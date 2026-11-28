@@ -2,6 +2,9 @@ import Foundation
 import Network
 import Security
 import os.log
+#if canImport(Darwin)
+import Darwin
+#endif
 
 import UIKit
 
@@ -1064,8 +1067,8 @@ class HlsProxyServer {
                 }
             } : nil,
             onCheckAudioDuplicate: (inspectMode == .audio) ? { [weak self] fp in
-                self?.stateLock.withLock { () -> Bool in
-                    guard let self else { return false }
+                guard let self else { return false }
+                return self.stateLock.withLock {
                     let now = Date()
                     if let prev = self.recentAudioFingerprints[fp] {
                         if prev.segmentName != segName && now.timeIntervalSince(prev.seenAt) < 600 {
@@ -1080,11 +1083,11 @@ class HlsProxyServer {
                         }
                     }
                     return false
-                } ?? false
+                }
             } : nil,
             shadowProbeRequirementProvider: (inspectMode == .audio) ? { [weak self] attemptTargetKey in
-                self?.stateLock.withLock { () -> (shouldProbe: Bool, inBlackout: Bool) in
-                    guard let self else { return (false, false) }
+                guard let self else { return (false, false) }
+                return self.stateLock.withLock {
                     let now = Date()
                     let inBlackout = self.blackoutTimeWindows.contains {
                         now.timeIntervalSince($0.recordedAt) < 45.0 && max($0.startSeconds, segStartSec) < min($0.endSeconds, segEndSec)
@@ -1100,7 +1103,7 @@ class HlsProxyServer {
                     let anyHostPoisoned = self.hostPoisonedUntil.values.contains { $0 > now }
                     let unverifiedAlternate = (verifiedCleanTarget != nil && verifiedCleanTarget != attemptTargetKey)
                     return (inBlackout || unverifiedAlternate || recentBanner || anyHostPoisoned, inBlackout)
-                } ?? (false, false)
+                }
             } : nil,
             onAllHostsBlackout: (inspectMode == .video) ? { [weak self] in
                 self?.stateLock.withLock {
@@ -1532,7 +1535,7 @@ final class DirectEdgeRequestTask: @unchecked Sendable {
 
     func resume() {
         guard let url = request.url else {
-            finish(error: NSError(domain: NSURLErrorDomain, code: NSURLErrorBadURL))
+            finish(error: URLError(.badURL))
             return
         }
 
@@ -1545,10 +1548,10 @@ final class DirectEdgeRequestTask: @unchecked Sendable {
         let tcpOptions = NWProtocolTCP.Options()
         tcpOptions.connectionTimeout = 5
         let params = NWParameters(tls: tlsOptions, tcp: tcpOptions)
-        let conn = NWConnection(host: NWEndpoint.Host(directIp), port: .https, using: params)
+        let conn = NWConnection(host: NWEndpoint.Host(directIp), port: 443, using: params)
 
         let timer = DispatchWorkItem { [weak self] in
-            self?.finish(error: NSError(domain: NSURLErrorDomain, code: NSURLErrorTimedOut))
+            self?.finish(error: URLError(.timedOut))
         }
 
         let shouldStart = lock.withLock { () -> Bool in
@@ -1570,7 +1573,7 @@ final class DirectEdgeRequestTask: @unchecked Sendable {
             case .failed(let err):
                 self.finish(error: err)
             case .cancelled:
-                self.finish(error: NSError(domain: NSURLErrorDomain, code: NSURLErrorCancelled))
+                self.finish(error: URLError(.cancelled))
             default:
                 break
             }
@@ -1607,7 +1610,7 @@ final class DirectEdgeRequestTask: @unchecked Sendable {
         reqLines.append("Connection: close")
         let raw = reqLines.joined(separator: "\r\n") + "\r\n\r\n"
         guard let reqData = raw.data(using: .utf8) else {
-            finish(error: NSError(domain: NSURLErrorDomain, code: NSURLErrorBadURL))
+            finish(error: URLError(.badURL))
             return
         }
         conn.send(content: reqData, completion: .contentProcessed { [weak self] error in
@@ -1662,7 +1665,7 @@ final class DirectEdgeRequestTask: @unchecked Sendable {
         guard let headerRange else {
             let oversized = lock.withLock { rawBuffer.count > 65_536 }
             if oversized {
-                finish(error: NSError(domain: NSURLErrorDomain, code: NSURLErrorBadServerResponse))
+                finish(error: URLError(.badServerResponse))
             }
             return
         }
@@ -1676,18 +1679,18 @@ final class DirectEdgeRequestTask: @unchecked Sendable {
         }
 
         guard let headerString = String(data: headerData, encoding: .utf8) ?? String(data: headerData, encoding: .isoLatin1) else {
-            finish(error: NSError(domain: NSURLErrorDomain, code: NSURLErrorBadServerResponse))
+            finish(error: URLError(.badServerResponse))
             return
         }
 
         let lines = headerString.components(separatedBy: "\r\n")
         guard let statusLine = lines.first else {
-            finish(error: NSError(domain: NSURLErrorDomain, code: NSURLErrorBadServerResponse))
+            finish(error: URLError(.badServerResponse))
             return
         }
         let statusParts = statusLine.split(separator: " ", maxSplits: 2)
         guard statusParts.count >= 2, let statusCode = Int(statusParts[1]) else {
-            finish(error: NSError(domain: NSURLErrorDomain, code: NSURLErrorBadServerResponse))
+            finish(error: URLError(.badServerResponse))
             return
         }
 
@@ -1714,7 +1717,7 @@ final class DirectEdgeRequestTask: @unchecked Sendable {
 
         let respUrl = request.url ?? URL(string: "https://\(sniHost)/")!
         guard let httpResp = HTTPURLResponse(url: respUrl, statusCode: statusCode, httpVersion: "HTTP/1.1", headerFields: headerFields) else {
-            finish(error: NSError(domain: NSURLErrorDomain, code: NSURLErrorBadServerResponse))
+            finish(error: URLError(.badServerResponse))
             return
         }
 
