@@ -23,6 +23,8 @@ struct PlayerConfig: Identifiable {
     let episodeSubtitles: [EpisodeKey: [PlaybackSubtitle]]
     let initialPlaybackTime: Double?
     let isInitiallyPaused: Bool
+    let backupAllohaResult: AllohaApiResult?
+    let backupCollapsResult: CollapsParser.ParseResult?
 
     init(
         iframeUrl: String?,
@@ -45,7 +47,9 @@ struct PlayerConfig: Identifiable {
         source: MediaStreamSource = .source1,
         episodeSubtitles: [EpisodeKey: [PlaybackSubtitle]] = [:],
         initialPlaybackTime: Double? = nil,
-        isInitiallyPaused: Bool = false
+        isInitiallyPaused: Bool = false,
+        backupAllohaResult: AllohaApiResult? = nil,
+        backupCollapsResult: CollapsParser.ParseResult? = nil
     ) {
         self.iframeUrl = iframeUrl
         self.title = title
@@ -68,6 +72,8 @@ struct PlayerConfig: Identifiable {
         self.episodeSubtitles = episodeSubtitles
         self.initialPlaybackTime = initialPlaybackTime
         self.isInitiallyPaused = isInitiallyPaused
+        self.backupAllohaResult = backupAllohaResult
+        self.backupCollapsResult = backupCollapsResult
     }
 }
 
@@ -84,7 +90,7 @@ struct HomeDirectPlayWrapper: View {
     var body: some View {
         SourceSelectionView(
             mode: .play,
-            isLoading: !fetchAttempted || viewModel.isFetchingSources || viewModel.isLoading,
+            isLoading: (!fetchAttempted && !viewModel.hasFinishedSourceFetch) || viewModel.isFetchingSources || viewModel.isLoading,
             source1Result: viewModel.sourceResultWrapper?.allohaResult,
             source2Result: viewModel.sourceResultWrapper?.collapsResult,
             kpId: viewModel.sourceResultWrapper?.kpId,
@@ -117,7 +123,9 @@ struct HomeDirectPlayWrapper: View {
                 backdropUrl: viewModel.details?.displayBackdropUrl ?? viewModel.details?.displayPosterUrl,
                 logoUrl: viewModel.details?.displayLogoUrl,
                 source: source,
-                episodeSubtitles: source == .source2 ? (wrapper?.collapsResult?.episodeSubtitles ?? [:]) : [:]
+                episodeSubtitles: source == .source2 ? (wrapper?.collapsResult?.episodeSubtitles ?? [:]) : [:],
+                backupAllohaResult: source == .source2 ? wrapper?.allohaResult : nil,
+                backupCollapsResult: source == .source1 ? wrapper?.collapsResult : nil
             )
             onPlay(config)
         }

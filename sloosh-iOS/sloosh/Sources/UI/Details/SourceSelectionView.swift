@@ -360,6 +360,20 @@ struct SourceSelectionView: View {
         }
         .animation(.easeInOut(duration: 0.25), value: isLoading)
         .animation(.easeInOut(duration: 0.25), value: selectedSource)
+        .onAppear { ensureWorkingSourceSelectedIfNeeded() }
+        .onChange(of: isLoading) { _, _ in ensureWorkingSourceSelectedIfNeeded() }
+        .onChange(of: source1Result != nil) { _, _ in ensureWorkingSourceSelectedIfNeeded() }
+        .onChange(of: source2Result != nil) { _, _ in ensureWorkingSourceSelectedIfNeeded() }
+    }
+
+    private func ensureWorkingSourceSelectedIfNeeded() {
+        guard !isLoading else { return }
+        if isSourceAvailable(selectedSource) { return }
+        let alternate: MediaStreamSource = (selectedSource == .source1) ? .source2 : .source1
+        if isSourceAvailable(alternate) {
+            // Автопереключение в рамках текущей шторки, не перезаписывая глобальную настройку предпочтений
+            selectedSource = alternate
+        }
     }
 
     @ViewBuilder
@@ -1018,10 +1032,10 @@ struct SingleSourceContentView: View {
 
             if mode == .play {
                 PlaybackProgressStore.shared.saveLastPlayed(mediaKey: currentKey, season: s, episode: e)
-                PlaybackProgressStore.shared.saveLastVoiceover(mediaKey: currentKey, source: sourceKey, voiceover: translation.name)
+                PlaybackProgressStore.shared.saveLastVoiceover(mediaKey: currentKey, source: sourceKey, voiceover: translation.name, recordAffinity: true)
                 if let kpId = kpId, kpId > 0 {
                     PlaybackProgressStore.shared.saveLastPlayed(kpId: kpId, season: s, episode: e)
-                    PlaybackProgressStore.shared.saveLastVoiceover(kpId: kpId, source: sourceKey, voiceover: translation.name)
+                    PlaybackProgressStore.shared.saveLastVoiceover(kpId: kpId, source: sourceKey, voiceover: translation.name, recordAffinity: false)
                 }
             }
 
@@ -1037,10 +1051,10 @@ struct SingleSourceContentView: View {
 
             if mode == .play {
                 PlaybackProgressStore.shared.saveLastPlayed(mediaKey: currentKey, season: nil, episode: nil)
-                PlaybackProgressStore.shared.saveLastVoiceover(mediaKey: currentKey, source: sourceKey, voiceover: translation.name)
+                PlaybackProgressStore.shared.saveLastVoiceover(mediaKey: currentKey, source: sourceKey, voiceover: translation.name, recordAffinity: true)
                 if let kpId = kpId, kpId > 0 {
                     PlaybackProgressStore.shared.saveLastPlayed(kpId: kpId, season: nil, episode: nil)
-                    PlaybackProgressStore.shared.saveLastVoiceover(kpId: kpId, source: sourceKey, voiceover: translation.name)
+                    PlaybackProgressStore.shared.saveLastVoiceover(kpId: kpId, source: sourceKey, voiceover: translation.name, recordAffinity: false)
                 }
             }
 

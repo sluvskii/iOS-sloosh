@@ -130,7 +130,7 @@ private enum AllohaTranslationRegex {
         pattern: "(?i)\\b(?:Blu-ray(?:\\s*CEE)?|BDRip|WEB-DL|HDTV|Line)\\b"
     )
     static let languageParen = try! NSRegularExpression(
-        pattern: "(?i)\\((?:Russian|Ukrainian|Kazakh|English|Uzbek|Turkish|Georgian|Japanese|Korean|Chinese)\\)"
+        pattern: "(?i)\\((?:Russian|Ukrainian|Kazakh|English|Uzbek|Turkish|Georgian|Japanese|Korean|Chinese|French|German|Spanish|Italian|Finnish|Polish|Portuguese)\\)"
     )
     static let dubWord = try! NSRegularExpression(pattern: "(?i)\\bDUB\\b")
     static let mvoWord = try! NSRegularExpression(pattern: "(?i)\\bMVO\\b")
@@ -144,6 +144,24 @@ private enum AllohaTranslationRegex {
     static let whitespace = try! NSRegularExpression(pattern: "\\s+")
     static let engTag = try! NSRegularExpression(pattern: "(?:^|[^a-z])eng(?:\\d*$|[^a-z])")
     static let rusTag = try! NSRegularExpression(pattern: "(?:^|[^a-z])rus(?:\\d*$|[^a-z])")
+    static let ukrTag = try! NSRegularExpression(pattern: "(?:^|[^a-z])ukr(?:\\d*$|[^a-z])")
+    static let kazTag = try! NSRegularExpression(pattern: "(?:^|[^a-z])kaz(?:\\d*$|[^a-z])")
+    static let uzbTag = try! NSRegularExpression(pattern: "(?:^|[^a-z])uzb(?:\\d*$|[^a-z])")
+    static let belTag = try! NSRegularExpression(pattern: "(?:^|[^a-z])bel(?:\\d*$|[^a-z])")
+    static let geoTag = try! NSRegularExpression(pattern: "(?:^|[^a-z])geo(?:\\d*$|[^a-z])")
+    static let turTag = try! NSRegularExpression(pattern: "(?:^|[^a-z])turk?(?:\\d*$|[^a-z])")
+    static let fraTag = try! NSRegularExpression(pattern: "(?:^|[^a-z])(?:fra|fre|fr)(?:\\d*$|[.\\s)\\]-]|[^a-z])")
+    static let deuTag = try! NSRegularExpression(pattern: "(?:^|[^a-z])(?:deu|ger)(?:\\d*$|[^a-z])")
+    static let spaTag = try! NSRegularExpression(pattern: "(?:^|[^a-z])(?:spa|esp)(?:\\d*$|[^a-z])")
+    static let itaTag = try! NSRegularExpression(pattern: "(?:^|[^a-z])ita(?:\\d*$|[^a-z])")
+    static let finTag = try! NSRegularExpression(pattern: "(?:^|[^a-z])fin\\d*(?:$|[.\\s)\\]-])")
+    static let polTag = try! NSRegularExpression(pattern: "(?:^|[^a-z])pol\\d*(?:$|[.\\s)\\]-])")
+    static let porTag = try! NSRegularExpression(pattern: "(?:^|[^a-z])por\\d*(?:$|[.\\s)\\]-])")
+    static let japTag = try! NSRegularExpression(pattern: "(?:^|[^a-z])(?:jpn|jap)(?:\\d*$|[^a-z])")
+    static let korTag = try! NSRegularExpression(pattern: "(?:^|[^a-z])kor(?:\\d*$|[^a-z])")
+    static let chiTag = try! NSRegularExpression(pattern: "(?:^|[^a-z])(?:chi|zho)(?:\\d*$|[^a-z])")
+    static let placeholderTrack = try! NSRegularExpression(pattern: "(?i)^(?:дорожка|track|audio)\\s*#?\\d+$")
+    static let nonDubRole = try! NSRegularExpression(pattern: "(?i)(?:многоголос|двухголос|одноголос|закадр|авторск|\\b(?:mvo|dvo|avo|vo)\\b|проф\\.|люб\\.)")
 
     static let replacements: [(regex: NSRegularExpression, template: String)] = [
         (codec, ""),
@@ -221,38 +239,83 @@ func normalizedAllohaTranslationName(_ raw: String?) -> String {
 func detectLanguageTag(in text: String) -> String? {
     languageTagCache.value(for: text) {
         let lower = text.lowercased()
-        if lower.contains("украин") || lower.contains("ukrain") || lower.contains("укр") || lower.contains("ukr") || lower == "uk" {
+        if lower.contains("украин") || lower.contains("ukrain") || lower.contains("укр") || lower == "uk" || AllohaTranslationRegex.matches(AllohaTranslationRegex.ukrTag, in: lower) {
             return "ukr"
         }
-        if lower.contains("казах") || lower.contains("kazakh") || lower.contains("kaz") || lower == "kk" {
+        if lower.contains("казах") || lower.contains("kazakh") || lower == "kk" || AllohaTranslationRegex.matches(AllohaTranslationRegex.kazTag, in: lower) {
             return "kaz"
         }
-        if lower.contains("узбек") || lower.contains("uzbek") || lower.contains("узб") || lower.contains("uzb") || lower == "uz" {
+        if lower.contains("узбек") || lower.contains("uzbek") || lower.contains("узб") || lower == "uz" || AllohaTranslationRegex.matches(AllohaTranslationRegex.uzbTag, in: lower) {
             return "uzb"
+        }
+        if lower.contains("белорус") || lower.contains("belarus") || lower == "be" || AllohaTranslationRegex.matches(AllohaTranslationRegex.belTag, in: lower) {
+            return "bel"
+        }
+        if lower.contains("грузин") || lower.contains("georgian") || lower == "ka" || AllohaTranslationRegex.matches(AllohaTranslationRegex.geoTag, in: lower) {
+            return "geo"
+        }
+        if lower.contains("турец") || lower.contains("turkish") || lower == "tr" || AllohaTranslationRegex.matches(AllohaTranslationRegex.turTag, in: lower) {
+            return "tur"
+        }
+        if lower.contains("француз") || lower.contains("франц") || lower.contains("french") || lower.contains("français") || lower.contains("francais") || lower == "fr" || AllohaTranslationRegex.matches(AllohaTranslationRegex.fraTag, in: lower) {
+            return "fra"
+        }
+        if lower.contains("немец") || lower.contains("german") || lower.contains("deutsch") || lower == "de" || AllohaTranslationRegex.matches(AllohaTranslationRegex.deuTag, in: lower) {
+            return "deu"
+        }
+        if lower.contains("испан") || lower.contains("spanish") || lower.contains("español") || lower.contains("espanol") || lower == "es" || AllohaTranslationRegex.matches(AllohaTranslationRegex.spaTag, in: lower) {
+            return "spa"
+        }
+        if lower.contains("итал") || lower.contains("italian") || lower.contains("italiano") || lower == "it" || AllohaTranslationRegex.matches(AllohaTranslationRegex.itaTag, in: lower) {
+            return "ita"
+        }
+        if lower.contains("финск") || lower.contains("finnish") || lower == "fi" || AllohaTranslationRegex.matches(AllohaTranslationRegex.finTag, in: lower) {
+            return "fin"
+        }
+        if lower.contains("польск") || lower.contains("polish") || lower == "pl" || AllohaTranslationRegex.matches(AllohaTranslationRegex.polTag, in: lower) {
+            return "pol"
+        }
+        if lower.contains("португ") || lower.contains("portuguese") || lower == "pt" || AllohaTranslationRegex.matches(AllohaTranslationRegex.porTag, in: lower) {
+            return "por"
+        }
+        if lower.contains("япон") || lower.contains("japan") || lower == "ja" || AllohaTranslationRegex.matches(AllohaTranslationRegex.japTag, in: lower) {
+            return "jap"
+        }
+        if lower.contains("корей") || lower.contains("korean") || lower == "ko" || AllohaTranslationRegex.matches(AllohaTranslationRegex.korTag, in: lower) {
+            return "kor"
+        }
+        if lower.contains("китай") || lower.contains("chinese") || lower == "zh" || AllohaTranslationRegex.matches(AllohaTranslationRegex.chiTag, in: lower) {
+            return "chi"
         }
         if lower.contains("оригинал") || lower.contains("original") || lower.contains("english") || lower.contains("английск") || lower == "en" || AllohaTranslationRegex.matches(AllohaTranslationRegex.engTag, in: lower) {
             return "eng"
         }
-        if lower.contains("грузин") || lower.contains("georgian") || lower.contains("geo") {
-            return "geo"
-        }
-        if lower.contains("турец") || lower.contains("turkish") || lower.contains("turk") {
-            return "tur"
-        }
-        if lower.contains("япон") || lower.contains("japan") || lower.contains("jap") {
-            return "jap"
-        }
-        if lower.contains("корей") || lower.contains("korean") || lower.contains("kor") {
-            return "kor"
-        }
-        if lower.contains("китай") || lower.contains("chinese") || lower.contains("chi") {
-            return "chi"
-        }
-        if lower.contains("русск") || lower.contains("russian") || lower == "ru" || AllohaTranslationRegex.matches(AllohaTranslationRegex.rusTag, in: lower) || lower.contains("дубл") || lower.contains("дуб") || lower.contains("закадр") || lower.contains("многоголос") {
+        if lower.contains("русск") || lower.contains("russian") || lower == "ru" || AllohaTranslationRegex.matches(AllohaTranslationRegex.rusTag, in: lower) || lower.contains("дубл") || lower.contains("дуб") || lower.contains("закадр") || lower.contains("многоголос") || lower.contains("одноголос") || lower.contains("двухголос") {
             return "rus"
         }
         return nil
     }
+}
+
+/// Проверяет, является ли название технической заглушкой ("delete", "Дорожка N", пустая строка)
+func isPlaceholderAudioTrackName(_ name: String?) -> Bool {
+    guard let trimmed = name?.trimmingCharacters(in: .whitespacesAndNewlines) else {
+        return true
+    }
+    if trimmed.isEmpty {
+        return true
+    }
+    let lower = trimmed.lowercased()
+    if lower == "delete" || lower == "deleted" || lower == "del" || lower == "removed" || lower == "none" || lower == "null" || lower == "undefined" {
+        return true
+    }
+    return AllohaTranslationRegex.matches(AllohaTranslationRegex.placeholderTrack, in: lower)
+}
+
+/// Возвращает список озвучек без технических заглушек ("delete", "Дорожка N"), если есть хотя бы одна живая дорожка.
+func filteredDisplayVoiceovers(from voices: [String]) -> [String] {
+    let realVoices = voices.filter { !isPlaceholderAudioTrackName($0) }
+    return realVoices.isEmpty ? voices : realVoices
 }
 
 /// Проверяет, относится ли название дорожки к оригиналу / английскому языку
@@ -278,7 +341,7 @@ func isRussianTranslation(_ name: String?) -> Bool {
     guard let name = name?.trimmingCharacters(in: .whitespacesAndNewlines), !name.isEmpty else {
         return false
     }
-    if isOriginalOrEnglishTranslation(name) {
+    if isPlaceholderAudioTrackName(name) || isOriginalOrEnglishTranslation(name) {
         return false
     }
     let tag = detectLanguageTag(in: name)
@@ -329,22 +392,22 @@ func isTranslationNoiseWord(_ word: String) -> Bool {
 }
 
 private let studioAliasGroups: [(canonical: String, aliases: [String])] = [
-    ("redheadsound", ["red head sound", "rhs"]),
+    ("redheadsound", ["red head sound", "rhs", "рхс", "redheadsound"]),
     ("flarrow", ["flarrow films", "flarrow"]),
     ("lostfilm", ["lostfilm", "лостфильм"]),
-    ("tvshows", ["tvshows"]),
-    ("newstudio", ["newstudio", "ньюстудио"]),
+    ("tvshows", ["tvshows", "tv shows", "твшоус"]),
+    ("newstudio", ["newstudio", "new studio", "ньюстудио"]),
     ("newcomers", ["newcomers"]),
     ("alexfilm", ["alexfilm"]),
-    ("kubik", ["кубик в кубе", "кубик"]),
-    ("hdrezka", ["hdrezka", "rezka"]),
-    ("baibako", ["baibako"]),
-    ("jaskier", ["jaskier", "жаскир"]),
+    ("kubik", ["кубик в кубе", "кубик", "kubik v kube", "kubik3"]),
+    ("hdrezka", ["hdrezka studio", "hdrezka st", "hdrezka", "rezka", "хдрезка", "резка"]),
+    ("baibako", ["baibako", "байбако"]),
+    ("jaskier", ["jaskier", "жаскир", "яскейр", "яскьер"]),
     ("novamedia", ["novamedia", "новамедиа"]),
     ("amedia", ["amedia", "амедиа"]),
     ("vsi", ["vsi"]),
     ("ironvoice", ["iron voice"]),
-    ("kuraj", ["кураж бамбей"]),
+    ("kuraj", ["кураж бамбей", "кураж-бамбей", "кураж"]),
     ("kravec", ["кравец-рекордз", "кравец"]),
     ("focus", ["focusstudio"]),
     ("pifagor", ["пифагор"]),
@@ -355,7 +418,30 @@ private let studioAliasGroups: [(canonical: String, aliases: [String])] = [
     ("fox", ["fox"]),
     ("omskbird", ["omskbird"]),
     ("novafilm", ["novafilm"]),
-    ("rentv", ["рен-тв", "рен тв"])
+    ("rentv", ["рен-тв", "рен тв"]),
+    ("moviedalen", ["moviedalen", "movie dalen", "мувидален"]),
+    ("levitation", ["le-vitation", "levitation", "le vitation", "левитация"]),
+    ("coldfilm", ["coldfilm", "колдфильм"]),
+    ("rudub", ["rudub", "рудаб"]),
+    ("dms", ["dragon money studio", "dms"]),
+    ("leproduction", ["le-production", "leproduction", "le production", "лепродакшн"]),
+    ("ledoyen", ["ledoyen", "le doyen"]),
+    ("viruseproject", ["viruseproject", "virusproject", "вируспроджект", "вирус проджект"]),
+    ("gear33", ["gear33", "gear 33"]),
+    ("ozz", ["ozz tv", "ozz", "озз"]),
+    ("kirillitsa", ["кириллица", "kirillitsa"]),
+    ("octopus", ["octopus", "октопус"]),
+    ("greentea", ["greentea", "green tea"]),
+    ("softbox", ["softbox", "софтбокс"]),
+    ("steponee", ["steponee", "степони"]),
+    ("ultradox", ["ultradox", "ультрадокс"]),
+    ("kerob", ["kerob", "кероб"]),
+    ("anilibria", ["anilibria", "анилибрия"]),
+    ("anidub", ["anidub", "анидаб"]),
+    ("studioband", ["студийная банда", "studioband", "studio band"]),
+    ("mosfilm", ["мосфильм", "mosfilm"]),
+    ("lenfilm", ["ленфильм", "lenfilm"]),
+    ("ozvuchim", ["озвучим"])
 ]
 
 private func canonicalStudioIds(in text: String) -> Set<String> {
@@ -492,6 +578,67 @@ func allohaTranslationNamesMatch(_ lhs: String?, _ rhs: String?, exactOnly: Bool
     return false
 }
 
+/// Проверяет, содержит ли название явный не-дубляжный маркер роли (MVO/DVO/AVO/VO/закадр/многоголосый/etc.)
+func hasExplicitNonDubRole(_ raw: String?) -> Bool {
+    guard let raw = raw?.trimmingCharacters(in: .whitespacesAndNewlines), !raw.isEmpty else {
+        return false
+    }
+    let norm = normalizedAllohaTranslationName(raw).lowercased()
+    return AllohaTranslationRegex.matches(AllohaTranslationRegex.nonDubRole, in: norm)
+}
+
+/// Вычисляет оценку совпадения двух названий озвучки (> 0 означает совпадение)
+func voiceoverMatchScore(
+    _ lhs: String?,
+    _ rhs: String?,
+    allowBareStudioToDubFallback: Bool = false
+) -> Int {
+    guard let lhsRaw = lhs?.trimmingCharacters(in: .whitespacesAndNewlines), !lhsRaw.isEmpty,
+          let rhsRaw = rhs?.trimmingCharacters(in: .whitespacesAndNewlines), !rhsRaw.isEmpty else {
+        return 0
+    }
+    if lhsRaw == rhsRaw {
+        return 1000
+    }
+
+    let left = normalizedAllohaTranslationName(lhsRaw).lowercased().replacingOccurrences(of: "ё", with: "е")
+    let right = normalizedAllohaTranslationName(rhsRaw).lowercased().replacingOccurrences(of: "ё", with: "е")
+    let leftIsSub = left.contains("субтитр") || left.contains("subtitle")
+    let rightIsSub = right.contains("субтитр") || right.contains("subtitle")
+    if leftIsSub != rightIsSub {
+        return 0
+    }
+    if left == right {
+        return 950
+    }
+    if allohaTranslationNamesMatch(lhsRaw, rhsRaw, exactOnly: false) {
+        return 800
+    }
+
+    if allowBareStudioToDubFallback {
+        let langLeft = detectLanguageTag(in: lhsRaw)
+        let langRight = detectLanguageTag(in: rhsRaw)
+        let langCompatible = (langLeft == nil || langLeft == "rus") && (langRight == nil || langRight == "rus")
+            || (langLeft != nil && langLeft == langRight)
+        guard langCompatible else { return 0 }
+
+        let leftStudios = canonicalStudioIds(in: left)
+        let rightStudios = canonicalStudioIds(in: right)
+        if !leftStudios.isEmpty && !rightStudios.isEmpty && !leftStudios.isDisjoint(with: rightStudios) {
+            let leftDub = left.contains("дубл")
+            let rightDub = right.contains("дубл")
+            if leftDub != rightDub {
+                // Разрешаем сопоставление «Студия» <-> «Дубляж Студия», только если голая студия не помечена как MVO/DVO/AVO/закадр
+                if (leftDub && !hasExplicitNonDubRole(rhsRaw)) || (rightDub && !hasExplicitNonDubRole(lhsRaw)) {
+                    return 500
+                }
+            }
+        }
+    }
+
+    return 0
+}
+
 /// Находит наиболее подходящий вариант аудиодорожки из audioVariants для заданной целевой озвучки
 func findMatchingAudioVariant(
     in audioVariants: [[String: Any]],
@@ -514,25 +661,59 @@ func findMatchingAudioVariant(
         return match
     }
 
-    // 2. Fuzzy / studio alias match
+    // 2. Strict fuzzy / studio alias match
     if let match = audioVariants.first(where: { allohaTranslationNamesMatch($0["title"] as? String, target, exactOnly: false) }) {
         return match
     }
 
-    // 3. Whole-word author/studio token match before generic language fallback
+    // 3. Cross-source bare-studio <-> explicit-dub match (e.g. "Red Head Sound" <-> "(Russian) Dub (RHS)")
+    if let match = audioVariants.max(by: {
+        voiceoverMatchScore($0["title"] as? String, target, allowBareStudioToDubFallback: true) <
+            voiceoverMatchScore($1["title"] as? String, target, allowBareStudioToDubFallback: true)
+    }), voiceoverMatchScore(match["title"] as? String, target, allowBareStudioToDubFallback: true) >= 500 {
+        return match
+    }
+
+    // 4. Whole-word author/studio token match before generic language fallback
     let targetWords = Set(distinctiveTranslationTokens(in: target))
     if !targetWords.isEmpty {
-        if let match = audioVariants.first(where: {
+        let targetWantsDub = normalizedAllohaTranslationName(target).lowercased().contains("дубл")
+        let tokenMatches = audioVariants.filter {
             let title = ($0["title"] as? String) ?? ""
             return !targetWords.isDisjoint(with: Set(distinctiveTranslationTokens(in: title)))
+        }
+        if let roleMatched = tokenMatches.first(where: {
+            let titleNorm = normalizedAllohaTranslationName($0["title"] as? String).lowercased()
+            return targetWantsDub ? titleNorm.contains("дубл") : !titleNorm.contains("дубл")
         }) {
-            return match
+            return roleMatched
+        }
+        if let firstTokenMatch = tokenMatches.first {
+            return firstTokenMatch
         }
     }
 
-    // 4. Language tag match only when target does not ask for a specific studio missing from variants
+    // 5. Generic language / theatrical dub match only when target does not ask for a missing studio
     let targetStudios = canonicalStudioIds(in: target)
+    let targetClean = normalizedAllohaTranslationName(target).lowercased()
     if targetStudios.isEmpty, let targetLang = detectLanguageTag(in: target) {
+        if targetLang == "rus" && targetClean.contains("дубл") {
+            let theatricalStudios: Set<String> = ["moviedalen", "pifagor", "nevafilm", "mosfilm", "lenfilm"]
+            let dubCandidates = audioVariants.filter {
+                let title = ($0["title"] as? String) ?? ""
+                let norm = normalizedAllohaTranslationName(title).lowercased()
+                return detectLanguageTag(in: title) == "rus" && norm.contains("дубл")
+            }
+            if let theatrical = dubCandidates.first(where: {
+                let studios = canonicalStudioIds(in: ($0["title"] as? String) ?? "")
+                return !studios.isDisjoint(with: theatricalStudios)
+            }) {
+                return theatrical
+            }
+            if let firstDub = dubCandidates.first {
+                return firstDub
+            }
+        }
         if let match = audioVariants.first(where: {
             guard let title = $0["title"] as? String else { return false }
             return detectLanguageTag(in: title) == targetLang
@@ -545,8 +726,7 @@ func findMatchingAudioVariant(
         return nil
     }
 
-    let targetClean = normalizedAllohaTranslationName(target).lowercased()
-    let isGenericTarget = targetClean.isEmpty || targetClean == "дубляж" || targetClean == "русский" || targetClean == "многоголосый"
+    let isGenericTarget = targetClean.isEmpty || targetClean == "дубляж" || targetClean == "дублированный" || targetClean == "русский" || targetClean == "многоголосый"
     let targetIsRussian = isRussianTranslation(target)
     let targetIsOriginal = isOriginalOrEnglishTranslation(target)
 
@@ -573,28 +753,116 @@ func findMatchingAudioVariant(
     return nil
 }
 
-/// Выбирает наиболее подходящую озвучку для пользователя, отдавая строгий приоритет
-/// русскому дубляжу перед оригиналом, если пользователь явно не выбрал оригинал.
-func bestTranslation(in translations: [AllohaTranslation], preferredName: String?) -> AllohaTranslation? {
+/// Адаптивная таблица предпочтений пользователя по студиям озвучки (затухающие баллы за явные выборы).
+enum VoiceoverAffinityStore {
+    private static let storageKey = "sloosh_voiceover_studio_affinity"
+    private static let decayFactor: Double = 0.92
+    private static let maxEntries: Int = 24
+    static let minimumAutoSelectScore: Double = 1.2
+
+    static func canonicalStudioKey(for rawName: String?) -> String? {
+        guard let rawName, !isPlaceholderAudioTrackName(rawName), !isOriginalOrEnglishTranslation(rawName) else {
+            return nil
+        }
+        let norm = normalizedAllohaTranslationName(rawName).lowercased().replacingOccurrences(of: "ё", with: "е")
+        if let studio = canonicalStudioIds(in: norm).sorted().first {
+            return "studio:\(studio)"
+        }
+        let tokens = distinctiveTranslationTokens(in: norm)
+        guard !tokens.isEmpty else { return nil }
+        return "tok:\(tokens.prefix(3).joined(separator: "_"))"
+    }
+
+    static func recordSelection(_ voiceoverName: String?, userDefaults: UserDefaults? = .standard) {
+        guard let userDefaults, let key = canonicalStudioKey(for: voiceoverName) else { return }
+        var map = (userDefaults.dictionary(forKey: storageKey) as? [String: Double]) ?? [:]
+        for (existingKey, score) in map {
+            let decayed = score * decayFactor
+            if decayed < 0.05 {
+                map.removeValue(forKey: existingKey)
+            } else {
+                map[existingKey] = decayed
+            }
+        }
+        map[key] = (map[key] ?? 0) + 1.0
+        if map.count > maxEntries {
+            let trimmed = map.sorted { $0.value > $1.value }.prefix(maxEntries)
+            map = Dictionary(uniqueKeysWithValues: trimmed.map { ($0.key, $0.value) })
+        }
+        userDefaults.set(map, forKey: storageKey)
+    }
+
+    static func score(for translationName: String?, userDefaults: UserDefaults? = .standard) -> Double {
+        guard let userDefaults, let key = canonicalStudioKey(for: translationName) else { return 0 }
+        let map = userDefaults.dictionary(forKey: storageKey) as? [String: Double]
+        return map?[key] ?? 0
+    }
+}
+
+/// Выбирает наиболее подходящую озвучку для пользователя, учитывая историю тайтла,
+/// кросс-источниковый перенос студии, глобальный выбор, изученные предпочтения и русский дубляж.
+func bestTranslation(
+    in translations: [AllohaTranslation],
+    preferredName: String?,
+    crossSourcePreferredName: String? = nil,
+    affinityDefaults: UserDefaults? = .standard
+) -> AllohaTranslation? {
     guard !translations.isEmpty else { return nil }
 
-    if let preferredName, !preferredName.isEmpty,
-       let match = translations.first(where: { allohaTranslationNamesMatch($0.name, preferredName, exactOnly: true) }) {
+    let nonPlaceholder = translations.filter { !isPlaceholderAudioTrackName($0.name) }
+    let pool = nonPlaceholder.isEmpty ? translations : nonPlaceholder
+
+    func bestMatch(for target: String?) -> AllohaTranslation? {
+        guard let target = target?.trimmingCharacters(in: .whitespacesAndNewlines),
+              !target.isEmpty,
+              !isPlaceholderAudioTrackName(target) else {
+            return nil
+        }
+        if let exact = pool.first(where: { allohaTranslationNamesMatch($0.name, target, exactOnly: true) }) {
+            return exact
+        }
+        if let strict = pool.first(where: { allohaTranslationNamesMatch($0.name, target, exactOnly: false) }) {
+            return strict
+        }
+        if let cross = pool.max(by: {
+            voiceoverMatchScore($0.name, target, allowBareStudioToDubFallback: true) <
+                voiceoverMatchScore($1.name, target, allowBareStudioToDubFallback: true)
+        }), voiceoverMatchScore(cross.name, target, allowBareStudioToDubFallback: true) >= 500 {
+            return cross
+        }
+        return nil
+    }
+
+    if let match = bestMatch(for: preferredName) {
         return match
     }
 
-    if let preferredName, !preferredName.isEmpty,
-       let match = translations.first(where: { allohaTranslationNamesMatch($0.name, preferredName, exactOnly: false) }) {
+    if let match = bestMatch(for: crossSourcePreferredName) {
         return match
     }
 
-    if let global = UserDefaults.standard.string(forKey: "alloha_last_translation_name"),
-       !isOriginalOrEnglishTranslation(global),
-       let match = translations.first(where: { allohaTranslationNamesMatch($0.name, global, exactOnly: false) }) {
-        return match
+    let defaults = affinityDefaults ?? UserDefaults.standard
+    for globalKey in ["sloosh_last_voiceover_global", "alloha_last_translation_name", "collaps_last_translation_name"] {
+        if let global = defaults.string(forKey: globalKey),
+           !isOriginalOrEnglishTranslation(global),
+           !isPlaceholderAudioTrackName(global),
+           let match = bestMatch(for: global) {
+            return match
+        }
     }
 
-    if let dubMatch = translations.first(where: {
+    // Пользовательская адаптация: любимая студия из прошлых просмотров (порог >= 1.2 баллов)
+    if let favoriteByAffinity = pool
+        .filter({ isRussianTranslation($0.name) })
+        .compactMap({ t -> (AllohaTranslation, Double)? in
+            let s = VoiceoverAffinityStore.score(for: t.name, userDefaults: affinityDefaults)
+            return s >= VoiceoverAffinityStore.minimumAutoSelectScore ? (t, s) : nil
+        })
+        .max(by: { $0.1 < $1.1 })?.0 {
+        return favoriteByAffinity
+    }
+
+    if let dubMatch = pool.first(where: {
         let n = $0.name.lowercased()
         let tag = detectLanguageTag(in: $0.name)
         return (n.contains("дубл") || n.contains("дуб") || n.contains("полное дублирование")) &&
@@ -604,27 +872,27 @@ func bestTranslation(in translations: [AllohaTranslation], preferredName: String
         return dubMatch
     }
 
-    let topStudios = ["пифагор", "невафильм", "red head sound", "rhs", "flarrow"]
-    if let studioMatch = translations.first(where: { t in
+    let topStudios = ["пифагор", "невафильм", "moviedalen", "red head sound", "rhs", "flarrow"]
+    if let studioMatch = pool.first(where: { t in
         let n = t.name.lowercased()
         return topStudios.contains(where: { n.contains($0) }) && isRussianTranslation(t.name)
     }) {
         return studioMatch
     }
 
-    let proKeywords = ["профессиональн", "проф", "многоголос", "hdrezka", "lostfilm", "кубик в кубе"]
-    if let proMatch = translations.first(where: { t in
+    let proKeywords = ["профессиональн", "проф", "многоголос", "hdrezka", "lostfilm", "кубик в кубе", "tvshows", "jaskier", "alexfilm"]
+    if let proMatch = pool.first(where: { t in
         let n = t.name.lowercased()
         return proKeywords.contains(where: { n.contains($0) }) && isRussianTranslation(t.name)
     }) {
         return proMatch
     }
 
-    if let anyRus = translations.first(where: { isRussianTranslation($0.name) }) {
+    if let anyRus = pool.first(where: { isRussianTranslation($0.name) }) {
         return anyRus
     }
 
-    return translations.first
+    return pool.first ?? translations.first
 }
 
 /// Precomputed O(1) lookup index for voiceover availability across all seasons and episodes.
@@ -690,7 +958,8 @@ struct AllohaSourceAvailabilityIndex: Sendable {
                 epObjMap[season.season] = seasonEpMap
             }
 
-            let nonSubNames = allNames.filter { !Self.isSubtitleName($0) }
+            let nonPlaceholder = allNames.filter { !Self.isSubtitleName($0) && !isPlaceholderAudioTrackName($0) }
+            let nonSubNames = nonPlaceholder.isEmpty ? allNames.filter { !Self.isSubtitleName($0) } : nonPlaceholder
             let useOriginalFallback = nonSubNames.isEmpty
             let effectiveNames = useOriginalFallback
                 ? allNames.map { Self.isSubtitleName($0) ? "Оригинал" : $0 }
@@ -781,7 +1050,9 @@ struct AllohaSourceAvailabilityIndex: Sendable {
             self.fuzzyNamesBySeason = fuzzySeasonMap
         } else {
             let movieTranslations = result.movie?.translations ?? result.seasons.first?.episodes.first?.translations ?? []
-            let allMovieNames = movieTranslations.map(\.name)
+            let rawMovieNames = movieTranslations.map(\.name)
+            let nonPlaceholder = rawMovieNames.filter { !isPlaceholderAudioTrackName($0) }
+            let allMovieNames = nonPlaceholder.isEmpty ? rawMovieNames : nonPlaceholder
             let nonSubNames = allMovieNames.filter { !Self.isSubtitleName($0) }
             let effectiveNames = nonSubNames.isEmpty
                 ? allMovieNames.map { Self.isSubtitleName($0) ? "Оригинал" : $0 }

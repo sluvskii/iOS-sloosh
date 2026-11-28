@@ -17,16 +17,41 @@ final class CollapsRepository: @unchecked Sendable {
         "Accept": "text/html,application/xhtml+xml"
     ]
 
+    private static let defaultEmbedHosts = [
+        "https://api.kinogram.best",
+        "https://api.luxembd.ws",
+        "https://api.embess.ws",
+        "https://api.delivembd.ws",
+        "https://api.manibm.ws"
+    ]
+    private static let healthyHostDefaultsKey = "sloosh_collaps_healthy_host"
+
     private let cacheLock = NSLock()
     private var cache: [String: (result: CollapsParser.ParseResult, expiresAt: Date)] = [:]
     private let cacheTtl: TimeInterval = 5 * 60 // 5 minutes
+    private var lastHealthyHost: String? = UserDefaults.standard.string(forKey: healthyHostDefaultsKey)
 
     private lazy var session: URLSession = {
         let config = URLSessionConfiguration.ephemeral
-        config.timeoutIntervalForRequest = 15
-        config.timeoutIntervalForResource = 30
+        config.timeoutIntervalForRequest = 6
+        config.timeoutIntervalForResource = 12
         return URLSession(configuration: config)
     }()
+
+    private func prioritizedEmbedHosts() -> [String] {
+        let preferred = cacheLock.withLock { lastHealthyHost }
+        guard let preferred = preferred?.trimmingCharacters(in: .whitespacesAndNewlines), !preferred.isEmpty else {
+            return Self.defaultEmbedHosts
+        }
+        return [preferred] + Self.defaultEmbedHosts.filter { $0 != preferred }
+    }
+
+    private func recordHealthyHost(_ hostBase: String) {
+        cacheLock.withLock {
+            lastHealthyHost = hostBase
+        }
+        UserDefaults.standard.set(hostBase, forKey: Self.healthyHostDefaultsKey)
+    }
 
     private init() {}
 
@@ -65,12 +90,16 @@ final class CollapsRepository: @unchecked Sendable {
             return true
         }
 
-        func queryEmbed(urlStr: String) async -> CollapsParser.ParseResult? {
+        func queryEmbed(urlStr: String, refererBase: String? = nil) async -> CollapsParser.ParseResult? {
             guard let url = URL(string: urlStr) else { return nil }
             var request = URLRequest(url: url)
             request.httpMethod = "GET"
+            request.timeoutInterval = 5.5
             for (k, v) in Self.embedHeaders {
                 request.setValue(v, forHTTPHeaderField: k)
+            }
+            if let refererBase {
+                request.setValue(refererBase + "/", forHTTPHeaderField: "Referer")
             }
             do {
                 let (data, response) = try await session.data(for: request)
@@ -102,23 +131,20 @@ final class CollapsRepository: @unchecked Sendable {
             return scraperResult
         }
 
-        // 2. Локальный фоллбэк: встроенный Swift-парсер через KP ID
-        if let kp = effectiveKp {
-            if let parsed = await queryEmbed(urlStr: "https://api.luxembd.ws/embed/kp/\(kp)"), isValidType(parsed) {
-                cacheLock.lock()
-                cache[cacheKey] = (result: parsed, expiresAt: Date().addingTimeInterval(cacheTtl))
-                cacheLock.unlock()
-                return parsed
-            }
-        }
+        // 2. Локальный пул зеркал (начинаем с последнего рабочего хоста, быстрый переход при 422/таймауте)
+        var embedPaths: [String] = []
+        if let kp = effectiveKp { embedPaths.append("/embed/kp/\(kp)") }
+        if let imdb = effectiveImdb { embedPaths.append("/embed/imdb/\(imdb)") }
 
-        // 3. Локальный фоллбэк: встроенный Swift-парсер через IMDB ID
-        if let imdb = effectiveImdb {
-            if let parsed = await queryEmbed(urlStr: "https://api.luxembd.ws/embed/imdb/\(imdb)"), isValidType(parsed) {
-                cacheLock.lock()
-                cache[cacheKey] = (result: parsed, expiresAt: Date().addingTimeInterval(cacheTtl))
-                cacheLock.unlock()
-                return parsed
+        for hostBase in prioritizedEmbedHosts() {
+            for path in embedPaths {
+                if let parsed = await queryEmbed(urlStr: "\(hostBase)\(path)"), isValidType(parsed) {
+                    recordHealthyHost(hostBase)
+                    cacheLock.lock()
+                    cache[cacheKey] = (result: parsed, expiresAt: Date().addingTimeInterval(cacheTtl))
+                    cacheLock.unlock()
+                    return parsed
+                }
             }
         }
 

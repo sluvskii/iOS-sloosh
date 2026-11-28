@@ -631,6 +631,8 @@ struct DetailsView: View {
     @State private var playerCustomHeaders: [String: String]? = nil
     @State private var playerStreamSource: MediaStreamSource = .source1
     @State private var playerEpisodeSubtitles: [EpisodeKey: [PlaybackSubtitle]] = [:]
+    @State private var playerBackupAllohaResult: AllohaApiResult? = nil
+    @State private var playerBackupCollapsResult: CollapsParser.ParseResult? = nil
     @State private var movieToDelete: DownloadItem? = nil
     @State private var showDeleteMovieAlert = false
     @State private var showShareToFriendSheet = false
@@ -1022,6 +1024,8 @@ struct DetailsView: View {
                             playerVoices = collaps.apiResult.allTranslationNames
                             playerSubtitles = subs
                             playerCustomHeaders = headers
+                            playerBackupAllohaResult = effectiveWrapper?.allohaResult
+                            playerBackupCollapsResult = nil
                         } else if let alloha = effectiveWrapper?.allohaResult {
                             playerStreamSource = .source1
                             playerEpisodeSubtitles = [:]
@@ -1029,6 +1033,8 @@ struct DetailsView: View {
                             playerVoices = alloha.allTranslationNames
                             playerSubtitles = subs
                             playerCustomHeaders = nil
+                            playerBackupAllohaResult = nil
+                            playerBackupCollapsResult = effectiveWrapper?.collapsResult
                         }
                         
                         selectedIframeUrl = translation.iframeUrl.isEmpty ? nil : translation.iframeUrl
@@ -1077,6 +1083,8 @@ struct DetailsView: View {
                 playerCustomHeaders = nil
                 playerStreamSource = .source1
                 playerEpisodeSubtitles = [:]
+                playerBackupAllohaResult = nil
+                playerBackupCollapsResult = nil
             }) {
                 if let details = viewModel.details {
                     let fallbackTitle = directPlaybackTitle ?? details.title ?? details.originalTitle ?? ""
@@ -1100,7 +1108,9 @@ struct DetailsView: View {
                             backdropUrl: details.displayBackdropUrl ?? details.displayPosterUrl,
                             logoUrl: details.displayLogoUrl,
                             streamSource: playerStreamSource,
-                            episodeSubtitles: playerEpisodeSubtitles
+                            episodeSubtitles: playerEpisodeSubtitles,
+                            backupAllohaResult: playerBackupAllohaResult,
+                            backupCollapsResult: playerBackupCollapsResult
                         )
                     } else if let streamUrl = playerStreamUrl {
                         PlayerView(
@@ -1122,7 +1132,9 @@ struct DetailsView: View {
                             backdropUrl: details.displayBackdropUrl ?? details.displayPosterUrl,
                             logoUrl: details.displayLogoUrl,
                             streamSource: playerStreamSource,
-                            episodeSubtitles: playerEpisodeSubtitles
+                            episodeSubtitles: playerEpisodeSubtitles,
+                            backupAllohaResult: playerBackupAllohaResult,
+                            backupCollapsResult: playerBackupCollapsResult
                         )
                     } else {
                         ZStack {
@@ -1181,6 +1193,8 @@ struct DetailsView: View {
                     playerCustomHeaders = pending.customHeaders
                     playerStreamSource = pending.source
                     playerEpisodeSubtitles = pending.episodeSubtitles
+                    playerBackupAllohaResult = pending.backupAllohaResult
+                    playerBackupCollapsResult = pending.backupCollapsResult
                     showPlayer = true
                 }
             }
@@ -3745,34 +3759,44 @@ class DetailsViewModel: ObservableObject {
         let effectiveTitle = (title?.isEmpty == false ? title : details?.title) ?? ""
         let effectiveOriginal = originalTitle ?? details?.originalTitle
         let effectiveYear = year ?? details?.year
-
-        do {
-            let result = try await AllohaRepository.shared.fetchByKpId(
-                kpId: kpId,
-                tmdbId: effectiveTmdbId,
-                imdbId: effectiveImdbId,
-                title: effectiveTitle,
-                originalTitle: effectiveOriginal,
-                year: effectiveYear,
-                isTv: true
-            )
-            if result.isSerial && !result.seasons.isEmpty {
-                self.inlineSourceWrapper = SourceResultWrapper(allohaResult: result, collapsResult: nil, kpId: kpId > 0 ? kpId : (effectiveTmdbId ?? 0))
-                return
-            }
-        } catch {
-            print("Alloha inline seasons error: \(error)")
-        }
-
-        // Fallback to Collaps for inline seasons
         let effectiveKp = kpId > 0 ? kpId : (self.details?.ids?.kp ?? self.details?.externalIds?.kp)
-        if let collaps = try? await CollapsRepository.shared.fetchMedia(
+        let preferredRaw = UserDefaults.standard.string(forKey: "preferredStreamSource") ?? MediaStreamSource.source1.rawValue
+        let preferCollaps = (MediaStreamSource(rawValue: preferredRaw) == .source2)
+
+        async let allohaTask: AllohaApiResult? = try? AllohaRepository.shared.fetchByKpId(
+            kpId: kpId,
+            tmdbId: effectiveTmdbId,
+            imdbId: effectiveImdbId,
+            title: effectiveTitle,
+            originalTitle: effectiveOriginal,
+            year: effectiveYear,
+            isTv: true
+        )
+        async let collapsTask: CollapsParser.ParseResult? = try? CollapsRepository.shared.fetchMedia(
             kpId: effectiveKp,
             imdbId: effectiveImdbId,
             title: effectiveTitle,
             isTv: true
-        ), collaps.apiResult.isSerial && !collaps.apiResult.seasons.isEmpty {
-            self.inlineSourceWrapper = SourceResultWrapper(allohaResult: collaps.apiResult, collapsResult: collaps, kpId: kpId > 0 ? kpId : (effectiveTmdbId ?? 0))
+        )
+
+        if preferCollaps {
+            if let collaps = await collapsTask, collaps.apiResult.isSerial && !collaps.apiResult.seasons.isEmpty {
+                let al = await allohaTask
+                let validAl = (al?.isSerial == true && !(al?.seasons.isEmpty ?? true)) ? al : nil
+                self.inlineSourceWrapper = SourceResultWrapper(allohaResult: validAl ?? collaps.apiResult, collapsResult: collaps, kpId: kpId > 0 ? kpId : (effectiveTmdbId ?? 0))
+                return
+            }
+            if let al = await allohaTask, al.isSerial && !al.seasons.isEmpty {
+                self.inlineSourceWrapper = SourceResultWrapper(allohaResult: al, collapsResult: nil, kpId: kpId > 0 ? kpId : (effectiveTmdbId ?? 0))
+            }
+        } else {
+            if let al = await allohaTask, al.isSerial && !al.seasons.isEmpty {
+                self.inlineSourceWrapper = SourceResultWrapper(allohaResult: al, collapsResult: nil, kpId: kpId > 0 ? kpId : (effectiveTmdbId ?? 0))
+                return
+            }
+            if let collaps = await collapsTask, collaps.apiResult.isSerial && !collaps.apiResult.seasons.isEmpty {
+                self.inlineSourceWrapper = SourceResultWrapper(allohaResult: collaps.apiResult, collapsResult: collaps, kpId: kpId > 0 ? kpId : (effectiveTmdbId ?? 0))
+            }
         }
     }
 
@@ -3863,61 +3887,107 @@ class DetailsViewModel: ObservableObject {
         sourceResultWrapper = nil
         isFetchingSources = true
         hasFinishedSourceFetch = false
-        defer {
-            isFetchingSources = false
-            hasFinishedSourceFetch = true
-        }
 
         let validKp = kpId > 0 ? kpId : (self.details?.ids?.kp ?? self.details?.externalIds?.kp)
-
-        async let allohaTask = AllohaRepository.shared.fetchByKpId(
-            kpId: kpId,
-            tmdbId: effectiveTmdbId,
-            imdbId: effectiveImdbId,
-            title: effectiveTitle,
-            originalTitle: effectiveOriginal,
-            year: effectiveYear,
-            isTv: isTvResolved
-        )
-
-        async let collapsTask = CollapsRepository.shared.fetchMedia(
-            kpId: validKp,
-            imdbId: effectiveImdbId,
-            title: effectiveTitle,
-            isTv: isTvResolved
-        )
-
-        var allohaResult = try? await allohaTask
-        var collapsResult = (try? await collapsTask) ?? nil
-
-        // Жёсткая санитаризация: исключаем попадание сериала в фильм и наоборот
-        if !isTvResolved {
-            if let al = allohaResult, al.isSerial {
-                allohaResult = nil
-            }
-            if let col = collapsResult, col.apiResult.isSerial {
-                collapsResult = nil
-            }
-        } else {
-            if let al = allohaResult, !al.isSerial {
-                allohaResult = nil
-            }
-            if let col = collapsResult, !col.apiResult.isSerial {
-                collapsResult = nil
-            }
-        }
-
         let resolvedKp = kpId > 0 ? kpId : (effectiveTmdbId ?? 0)
-        let wrapper = SourceResultWrapper(
-            allohaResult: allohaResult,
-            collapsResult: collapsResult,
-            kpId: resolvedKp
-        )
+        let preferredSourceRaw = UserDefaults.standard.string(forKey: "preferredStreamSource") ?? MediaStreamSource.source1.rawValue
+        let preferCollaps = (MediaStreamSource(rawValue: preferredSourceRaw) == .source2)
 
-        if !cacheKey.isEmpty && (allohaResult != nil || collapsResult != nil) {
-            sourcesCache[cacheKey] = (wrapper: wrapper, expiresAt: Date().addingTimeInterval(sourcesCacheTtl))
+        @MainActor
+        final class FetchState {
+            var allohaResult: AllohaApiResult?
+            var collapsResult: CollapsParser.ParseResult?
+            var allohaFinished = false
+            var collapsFinished = false
+            var unlocked = false
         }
-        self.sourceResultWrapper = wrapper
+        let state = FetchState()
+
+        @MainActor
+        func publishSnapshot() {
+            let wrapper = SourceResultWrapper(
+                allohaResult: state.allohaResult,
+                collapsResult: state.collapsResult,
+                kpId: resolvedKp
+            )
+            self.sourceResultWrapper = wrapper
+            if !cacheKey.isEmpty && (state.allohaResult != nil || state.collapsResult != nil) {
+                sourcesCache[cacheKey] = (wrapper: wrapper, expiresAt: Date().addingTimeInterval(sourcesCacheTtl))
+            }
+        }
+
+        @MainActor
+        func unlockIfReady() {
+            guard !state.unlocked else { return }
+            let bothDone = state.allohaFinished && state.collapsFinished
+            let preferredReady = preferCollaps
+                ? (state.collapsFinished && state.collapsResult != nil)
+                : (state.allohaFinished && state.allohaResult != nil)
+            if bothDone || preferredReady {
+                state.unlocked = true
+                isFetchingSources = false
+                hasFinishedSourceFetch = true
+            }
+        }
+
+        // Если предпочитаемый источник задерживается дольше 0.9s, а второй уже принес рабочие данные — открываем шторку сразу
+        let graceUnlockTask = Task { @MainActor [weak self] in
+            try? await Task.sleep(for: .milliseconds(900))
+            guard self != nil, !Task.isCancelled, !state.unlocked else { return }
+            if state.allohaResult != nil || state.collapsResult != nil {
+                state.unlocked = true
+                self?.isFetchingSources = false
+                self?.hasFinishedSourceFetch = true
+            }
+        }
+
+        await withTaskGroup(of: Void.self) { group in
+            group.addTask {
+                var raw = try? await AllohaRepository.shared.fetchByKpId(
+                    kpId: kpId,
+                    tmdbId: effectiveTmdbId,
+                    imdbId: effectiveImdbId,
+                    title: effectiveTitle,
+                    originalTitle: effectiveOriginal,
+                    year: effectiveYear,
+                    isTv: isTvResolved
+                )
+                if let al = raw {
+                    if !isTvResolved && al.isSerial { raw = nil }
+                    else if isTvResolved && !al.isSerial { raw = nil }
+                }
+                await MainActor.run {
+                    state.allohaResult = raw
+                    state.allohaFinished = true
+                    publishSnapshot()
+                    unlockIfReady()
+                }
+            }
+
+            group.addTask {
+                var raw = try? await CollapsRepository.shared.fetchMedia(
+                    kpId: validKp,
+                    imdbId: effectiveImdbId,
+                    title: effectiveTitle,
+                    isTv: isTvResolved
+                )
+                if let col = raw {
+                    if !isTvResolved && col.apiResult.isSerial { raw = nil }
+                    else if isTvResolved && !col.apiResult.isSerial { raw = nil }
+                }
+                await MainActor.run {
+                    state.collapsResult = raw
+                    state.collapsFinished = true
+                    publishSnapshot()
+                    unlockIfReady()
+                }
+            }
+        }
+
+        graceUnlockTask.cancel()
+        publishSnapshot()
+        isFetchingSources = false
+        hasFinishedSourceFetch = true
     }
 
     private func preferredAllohaTranslation(from movie: AllohaMovie) -> AllohaTranslation? {

@@ -38,12 +38,6 @@ struct PlayerContainerView: View {
                 .onAppear { vm.pipController = pipController }
                 .onChange(of: pipController) { _, newVal in vm.pipController = newVal }
 
-            // Маскировка промо-врезки Collaps (баннер в начале seg-1) и точного начального сика
-            if vm.isCollapsStream {
-                CollapsIntroMaskView(vm: vm, timeTracker: vm.timeTracker)
-                    .zIndex(1)
-            }
-
             // 3. (Буферизация перенесена в саму кнопку Play)
 
             // 4. Ошибка (показываем поверх видео, скрываем всё остальное)
@@ -104,8 +98,8 @@ struct PlayerContainerView: View {
                     }
                 }
 
-                // 9. Оверлей статуса совместного просмотра (Liquid Glass Toast)
-                if let toast = watchPartyRepo.lastStatusToast {
+                // 9. Оверлей статуса совместного просмотра или переключения источника (Liquid Glass Toast)
+                if let toast = watchPartyRepo.lastStatusToast ?? vm.sourceToastMessage {
                     let hasSeasonButton = !vm.isMovie && vm.currentSeason != nil && vm.currentEpisode != nil
                     let toastTopPadding: CGFloat = hasSeasonButton ? 108 : 80
 
@@ -312,6 +306,19 @@ struct PlayerContainerView: View {
                     .padding(.vertical, 10)
                     .glassEffect(.regular.interactive(), in: .capsule)
                     .buttonStyle(.glassPress)
+
+                    if vm.canSwitchStreamSource {
+                        let targetSource: MediaStreamSource = (vm.streamSource == .source1) ? .source2 : .source1
+                        Button(targetSource.title) {
+                            vm.switchStreamSource(to: targetSource, automatic: false)
+                        }
+                        .font(.system(size: 15, weight: .semibold))
+                        .foregroundStyle(.white)
+                        .padding(.horizontal, 20)
+                        .padding(.vertical, 10)
+                        .glassEffect(.regular.interactive(), in: .capsule)
+                        .buttonStyle(.glassPress)
+                    }
                 }
             }
         }
@@ -571,25 +578,5 @@ private struct MultiSeekFeedbackView: View {
             }
         }
         .ignoresSafeArea() // Полностью игнорируем челку/островки для плотного прилегания
-    }
-}
-
-private struct CollapsIntroMaskView: View {
-    @ObservedObject var vm: PlayerViewModel
-    @ObservedObject var timeTracker: PlayerTimeTracker
-
-    private var shouldMask: Bool {
-        timeTracker.currentTime < 3.9 ||
-        vm.isInitialSeekPending ||
-        (vm.isBuffering && timeTracker.currentTime < 4.5)
-    }
-
-    var body: some View {
-        if shouldMask {
-            Color.black
-                .ignoresSafeArea()
-                .allowsHitTesting(false)
-                .transition(.opacity)
-        }
     }
 }

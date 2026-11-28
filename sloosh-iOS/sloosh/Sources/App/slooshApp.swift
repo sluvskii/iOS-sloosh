@@ -62,10 +62,12 @@ struct slooshApp: App {
             print("Failed to set audio session category: \(error)")
         }
         
-        // Сбрасываем глобальную настройку озвучки, если там сохранён оригинал/английский
-        if let savedGlobal = UserDefaults.standard.string(forKey: "alloha_last_translation_name"),
-           isOriginalOrEnglishTranslation(savedGlobal) {
-            UserDefaults.standard.removeObject(forKey: "alloha_last_translation_name")
+        // Сбрасываем глобальную настройку озвучки, если там сохранён оригинал/иностранный язык или техническая заглушка
+        for globalKey in ["alloha_last_translation_name", "collaps_last_translation_name", "sloosh_last_voiceover_global"] {
+            if let savedGlobal = UserDefaults.standard.string(forKey: globalKey),
+               isOriginalOrEnglishTranslation(savedGlobal) || isPlaceholderAudioTrackName(savedGlobal) {
+                UserDefaults.standard.removeObject(forKey: globalKey)
+            }
         }
         
         // Configure TipKit

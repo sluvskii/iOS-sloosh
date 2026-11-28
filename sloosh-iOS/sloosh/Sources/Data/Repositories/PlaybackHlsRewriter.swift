@@ -68,6 +68,13 @@ class PlaybackHlsRewriter {
             if stripExistingSubtitles && isSubtitleMediaLine(line) {
                 continue
             }
+            if let replacedAudioLine = audioReplacements[i] {
+                if replacedAudioLine.isEmpty {
+                    continue
+                }
+                output.append(replacedAudioLine)
+                continue
+            }
             if line.hasPrefix("#EXT-X-VERSION:") {
                 hasEmittedVersion = true
                 let vStr = line.replacingOccurrences(of: "#EXT-X-VERSION:", with: "").trimmingCharacters(in: .whitespacesAndNewlines)
@@ -77,7 +84,7 @@ class PlaybackHlsRewriter {
                     continue
                 }
             }
-            output.append(audioReplacements[i] ?? line)
+            output.append(line)
         }
 
         if hasMediaTags && !hasEmittedVersion && !output.contains(where: { $0.hasPrefix("#EXT-X-VERSION:") }) {
@@ -85,15 +92,6 @@ class PlaybackHlsRewriter {
                 output.insert("#EXT-X-VERSION:4", at: extm3uIdx + 1)
             } else {
                 output.insert("#EXT-X-VERSION:4", at: 0)
-            }
-        }
-
-        let collapsDetected = isCollaps || master.contains("interkh.com") || master.contains("interkh") || voices.contains(where: { $0.contains("Дорожка") })
-        if collapsDetected && !output.contains(where: { $0.hasPrefix("#EXT-X-START") }) {
-            if let verIdx = output.firstIndex(where: { $0.hasPrefix("#EXT-X-VERSION") }) {
-                output.insert("#EXT-X-START:TIME-OFFSET=4.0,PRECISE=YES", at: verIdx + 1)
-            } else if let extm3uIdx = output.firstIndex(where: { $0.hasPrefix("#EXTM3U") }) {
-                output.insert("#EXT-X-START:TIME-OFFSET=4.0,PRECISE=YES", at: extm3uIdx + 1)
             }
         }
 
@@ -522,8 +520,6 @@ class PlaybackHlsRewriter {
 
         var result: [String] = []
         var skipNextUri = false
-        var hasEmittedStartOffset = false
-        let collapsDetected = isCollaps || baseUrl.host?.contains("interkh.com") == true || baseUrl.absoluteString.contains("interkh")
 
         for line in strippedLines {
             if line.isEmpty {
@@ -531,13 +527,6 @@ class PlaybackHlsRewriter {
                 continue
             }
             if line.hasPrefix("#") {
-                if collapsDetected && !hasEmittedStartOffset && line.hasPrefix("#EXTINF:") {
-                    if !result.contains(where: { $0.hasPrefix("#EXT-X-START") }) {
-                        result.append("#EXT-X-START:TIME-OFFSET=4.0,PRECISE=YES")
-                    }
-                    hasEmittedStartOffset = true
-                }
-
                 if line.hasPrefix("#EXT-X-STREAM-INF") {
                     if isUnsupportedCodec(line) {
                         skipNextUri = true
@@ -785,32 +774,46 @@ class PlaybackHlsRewriter {
                 ))
             }
 
-            // Pick EXACTLY ONE winning default track per GROUP-ID
+            // Pick EXACTLY ONE winning default track per GROUP-ID, ignoring placeholder slots when real tracks exist
+            let hasNamedEntries = entries.contains { !isPlaceholderAudioTrackName($0.displayLabel) }
+            let selectableEntries = hasNamedEntries ? entries.filter { !isPlaceholderAudioTrackName($0.displayLabel) } : entries
             var winningOrdinal: Int? = nil
             if let preferred = preferredVoiceName, !preferred.isEmpty {
-                winningOrdinal = entries.first(where: {
+                winningOrdinal = selectableEntries.first(where: {
                     allohaTranslationNamesMatch($0.displayLabel, preferred, exactOnly: true)
                 })?.ordinal
                 if winningOrdinal == nil {
-                    winningOrdinal = entries.first(where: {
+                    winningOrdinal = selectableEntries.first(where: {
                         allohaTranslationNamesMatch($0.displayLabel, preferred, exactOnly: false)
                     })?.ordinal
+                }
+                if winningOrdinal == nil {
+                    winningOrdinal = selectableEntries.max(by: {
+                        voiceoverMatchScore($0.displayLabel, preferred, allowBareStudioToDubFallback: true) <
+                            voiceoverMatchScore($1.displayLabel, preferred, allowBareStudioToDubFallback: true)
+                    }).flatMap { best in
+                        voiceoverMatchScore(best.displayLabel, preferred, allowBareStudioToDubFallback: true) >= 500 ? best.ordinal : nil
+                    }
                 }
                 if winningOrdinal == nil, !voices.isEmpty {
                     let voiceIdx = voices.firstIndex(where: { allohaTranslationNamesMatch($0, preferred, exactOnly: true) })
                         ?? voices.firstIndex(where: { allohaTranslationNamesMatch($0, preferred, exactOnly: false) })
                     if let voiceIdx {
-                        winningOrdinal = entries.first(where: { $0.resolvedIndex == voiceIdx })?.ordinal
+                        winningOrdinal = selectableEntries.first(where: { $0.resolvedIndex == voiceIdx })?.ordinal
                     }
                 }
                 if winningOrdinal == nil && isRussianTranslation(preferred) {
-                    winningOrdinal = entries.first(where: {
+                    winningOrdinal = selectableEntries.first(where: {
                         isRussianTranslation($0.displayLabel)
                     })?.ordinal
                 }
             }
 
             for entry in entries {
+                if hasNamedEntries && isPlaceholderAudioTrackName(entry.displayLabel) && entry.ordinal != winningOrdinal {
+                    replacements[entry.lineIndex] = ""
+                    continue
+                }
                 var output = entry.line
                 if entry.resolvedIndex != nil, (entry.rawName == nil || isGenericTrackName(entry.rawName!)) {
                     output = addOrReplaceAttribute(output, key: "NAME", value: entry.displayLabel)

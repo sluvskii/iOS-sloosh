@@ -39,7 +39,7 @@ struct PlaybackVoiceoverAndAdTests {
             preferredVoiceName: "Eng.Original",
             isCollaps: true
         )
-        check(rewrittenCollaps.contains("#EXT-X-START:TIME-OFFSET=4.0,PRECISE=YES"), "Collaps master includes 4.0s start offset")
+        check(!rewrittenCollaps.contains("#EXT-X-START:TIME-OFFSET=4.0"), "Collaps master does not clip intro with hardcoded 4.0s offset")
         check(rewrittenCollaps.contains("NAME=\"Eng.Original\""), "Sparse suffix eng4 still maps cleanly to ordinal track Eng.Original")
         let defaultYesMatches = rewrittenCollaps.components(separatedBy: "DEFAULT=YES").count - 1
         check(defaultYesMatches == 1, "Only one track may be marked DEFAULT=YES")
@@ -109,7 +109,7 @@ struct PlaybackVoiceoverAndAdTests {
             baseUrl: URL(string: "https://cdn.collaps-mirror.example/v/index-v1.m3u8")!,
             isCollaps: true
         ) { "proxy/\($0)" }
-        check(filteredMedia.contains("#EXT-X-START:TIME-OFFSET=4.0,PRECISE=YES"), "Explicit isCollaps flag adds 4.0s offset on mirror domains too")
+        check(!filteredMedia.contains("#EXT-X-START:TIME-OFFSET=4.0"), "Collaps media playlist does not emit hardcoded 4.0s offset")
         check(!filteredMedia.contains("preroll.ts") && !filteredMedia.contains("distribrey.com") && !filteredMedia.contains("liftapp.ink"), "Spliced SCTE35 and external ad discontinuity segments are stripped")
         check(filteredMedia.contains("proxy/seg-1-v1.ts") && filteredMedia.contains("proxy/seg-2-v1.ts"), "Genuine content segments are preserved and rewritten")
 
@@ -611,6 +611,160 @@ struct PlaybackVoiceoverAndAdTests {
         } else {
             check(false, "Failed to detect audio PTS jump")
         }
+
+        // 7. Extended foreign language detection and non-Russian filtering
+        check(detectLanguageTag(in: "Fr. Original") == "fra", "Fr. Original must resolve to fra, not eng")
+        check(detectLanguageTag(in: "German Original") == "deu", "German Original must resolve to deu")
+        check(!isRussianTranslation("Fr. Original"), "Fr. Original must not count as Russian translation")
+        check(!isRussianTranslation("fin3"), "fin3 ISO code must not count as Russian translation")
+        check(isRussianTranslation("Дубляж Red Head Sound"), "Russian dubbing must be detected as Russian")
+        check(isRussianTranslation("LostFilm"), "LostFilm must be detected as Russian")
+
+        // 8. Cross-source studio scoring and bare-studio <-> dub matching
+        check(
+            voiceoverMatchScore("Red Head Sound", "(Russian) Dub (RHS)", allowBareStudioToDubFallback: true) >= 500,
+            "Cross-source fallback matches bare RHS studio to explicit dubbing"
+        )
+        check(
+            voiceoverMatchScore("HDRezka Studio", "HDrezka Studio (Дубл.)", allowBareStudioToDubFallback: true) >= 500,
+            "Cross-source fallback matches bare HDRezka Studio to HDrezka dub"
+        )
+        let exactVsDub = [
+            AllohaTranslation(id: "bare", name: "HDRezka Studio", iframeUrl: "https://ex/1", streamUrl: nil),
+            AllohaTranslation(id: "dub", name: "HDrezka Studio (Дубл.)", iframeUrl: "https://ex/2", streamUrl: nil)
+        ]
+        check(
+            bestTranslation(in: exactVsDub, preferredName: "HDRezka Studio")?.id == "bare",
+            "Exact bare studio selection stays distinct from dubbing when both exist"
+        )
+
+        let suiteName = "sloosh.test.voiceover.\(UUID().uuidString)"
+        let testDefaults = UserDefaults(suiteName: suiteName)!
+        defer { testDefaults.removePersistentDomain(forName: suiteName) }
+
+        let rhsOnly = [
+            AllohaTranslation(id: "lost", name: "LostFilm", iframeUrl: "https://ex/l", streamUrl: "https://ex/l.m3u8"),
+            AllohaTranslation(id: "rhs", name: "Red Head Sound", iframeUrl: "https://ex/r", streamUrl: "https://ex/r.m3u8")
+        ]
+        let crossPicked = bestTranslation(
+            in: rhsOnly,
+            preferredName: nil,
+            crossSourcePreferredName: "Дубляж Red Head Sound",
+            affinityDefaults: testDefaults
+        )
+        check(crossPicked?.id == "rhs", "Cross-source preference Дубляж Red Head Sound resolves to bare Red Head Sound")
+
+        // 9. Placeholder filtering and 1:1 Collaps proxy index preservation
+        check(isPlaceholderAudioTrackName("delete"), "delete is treated as placeholder audio track")
+        check(isPlaceholderAudioTrackName("Дорожка 4"), "Дорожка 4 is treated as placeholder audio track")
+        check(!isPlaceholderAudioTrackName("TVShows"), "Real studio name TVShows is not a placeholder")
+        check(
+            filteredDisplayVoiceovers(from: ["Дубляж", "delete", "Дорожка 3", "Eng.Original"]) == ["Дубляж", "Eng.Original"],
+            "Display filter omits placeholder tracks while preserving real voices"
+        )
+
+        let collapsMasterWithDelete = """
+        #EXTM3U
+        #EXT-X-VERSION:3
+        #EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID="audio0",NAME="rus0",DEFAULT=YES,AUTOSELECT=YES,LANGUAGE="ru",URI="https://cdn.interkh.com/v/index-a1.m3u8"
+        #EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID="audio0",NAME="rus1",DEFAULT=NO,AUTOSELECT=NO,LANGUAGE="ru",URI="https://cdn.interkh.com/v/index-a2.m3u8"
+        #EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID="audio0",NAME="fin2",DEFAULT=NO,AUTOSELECT=NO,LANGUAGE="fi",URI="https://cdn.interkh.com/v/index-a3.m3u8"
+        #EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID="audio0",NAME="eng3",DEFAULT=NO,AUTOSELECT=NO,LANGUAGE="en",URI="https://cdn.interkh.com/v/index-a4.m3u8"
+        #EXT-X-STREAM-INF:BANDWIDTH=1000000,RESOLUTION=1280x720,AUDIO="audio0"
+        https://cdn.interkh.com/v/index-v1.m3u8
+        """
+        let rewrittenNoDelete = PlaybackHlsRewriter.rewrite(
+            master: collapsMasterWithDelete,
+            voices: ["Пифагор", "LostFilm", "delete", "Eng.Original"],
+            mediaId: "kp_535341",
+            preferredVoiceName: "Eng.Original",
+            isCollaps: true
+        )
+        check(!rewrittenNoDelete.contains("NAME=\"delete\"") && !rewrittenNoDelete.contains("index-a3.m3u8"), "Placeholder delete track is omitted from HLS audio group")
+        check(rewrittenNoDelete.contains("NAME=\"Eng.Original\"") && rewrittenNoDelete.contains("index-a4.m3u8"), "Surrounding 1:1 track indices remain intact")
+        check(rewrittenNoDelete.components(separatedBy: "\n").first(where: { $0.contains("NAME=\"Eng.Original\"") })?.contains("DEFAULT=YES") == true, "Eng.Original keeps DEFAULT=YES after placeholder omission")
+
+        let movieWithPlaceholder = AllohaApiResult(
+            title: "Test Movie",
+            isSerial: false,
+            movie: AllohaMovie(
+                title: "Test Movie",
+                iframeUrl: "https://ex/iframe",
+                translations: [
+                    AllohaTranslation(id: "1", name: "Пифагор", iframeUrl: "https://ex/iframe?t=1", streamUrl: "https://ex/1.m3u8"),
+                    AllohaTranslation(id: "2", name: "Дорожка 2", iframeUrl: "https://ex/iframe?t=2", streamUrl: "https://ex/2.m3u8"),
+                    AllohaTranslation(id: "3", name: "Eng.Original", iframeUrl: "https://ex/iframe?t=3", streamUrl: "https://ex/3.m3u8")
+                ]
+            ),
+            seasons: []
+        )
+        let movieIndex = AllohaSourceAvailabilityIndex(result: movieWithPlaceholder, effectiveIsSerial: false)
+        check(!movieIndex.movieNames.contains("Дорожка 2"), "Availability index hides placeholder movie tracks when real tracks exist")
+        check(movieIndex.movieNames.contains("Пифагор") && movieIndex.movieNames.contains("Eng.Original"), "Availability index preserves real movie tracks")
+
+        // 10. Adaptive VoiceoverAffinityStore memory
+        VoiceoverAffinityStore.recordSelection("LostFilm", userDefaults: testDefaults)
+        VoiceoverAffinityStore.recordSelection("LostFilm", userDefaults: testDefaults)
+        check(
+            VoiceoverAffinityStore.score(for: "LostFilm", userDefaults: testDefaults) >= VoiceoverAffinityStore.minimumAutoSelectScore,
+            "Repeated manual selections reach minimum auto-select affinity score"
+        )
+        let affinityPool = [
+            AllohaTranslation(id: "dub", name: "Дубляж", iframeUrl: "https://ex/d", streamUrl: nil),
+            AllohaTranslation(id: "lf", name: "LostFilm", iframeUrl: "https://ex/l", streamUrl: nil)
+        ]
+        check(
+            bestTranslation(in: affinityPool, preferredName: nil, crossSourcePreferredName: nil, affinityDefaults: testDefaults)?.id == "lf",
+            "Learned studio affinity outranks generic Дубляж when no title history exists"
+        )
+        check(
+            bestTranslation(in: affinityPool, preferredName: "Дубляж", crossSourcePreferredName: nil, affinityDefaults: testDefaults)?.id == "dub",
+            "Explicit title preference always overrides learned studio affinity"
+        )
+
+        // 11. AllohaRuntimeParser per-dub qualities, mirrors, AV1 (>1080p) filtering, subtitles and id_file groups
+        let allohaPayload: [String: Any] = [
+            "hlsSource": [
+                [
+                    "translation": "Eng.Original",
+                    "quality": [
+                        "1080": "https://cdn1.example/en_1080.m3u8 or https://cdn2.example/en_1080.m3u8"
+                    ]
+                ],
+                [
+                    "translation": "Red Head Sound",
+                    "quality": [
+                        "2160": "https://cdn1.example/ru_2160.m3u8",
+                        "1080": "https://cdn1.example/ru_1080.m3u8 or https://cdn2.example/ru_1080.m3u8",
+                        "720": "https://cdn1.example/ru_720.m3u8"
+                    ]
+                ]
+            ],
+            "subtitles": [
+                [
+                    "name": "Русские",
+                    "url": "https://cdn1.example/sub_ru.vtt or https://cdn2.example/sub_ru.vtt"
+                ]
+            ]
+        ]
+        let payloadData = try! JSONSerialization.data(withJSONObject: allohaPayload)
+        let payloadJSON = String(data: payloadData, encoding: .utf8)!
+        let parsedAlloha = AllohaRuntimeParser.parsePayload(payloadJSON, baseURL: "https://alloha.example/iframe", headers: ["Referer": "https://alloha.example/"])
+        check(parsedAlloha?["videoURL"] as? String == "https://cdn1.example/ru_1080.m3u8", "Russian track <= 1080p is selected as default Alloha videoURL")
+        let defaultQualities = parsedAlloha?["qualityVariants"] as? [[String: Any]] ?? []
+        check(defaultQualities.count == 2, "Per-dub quality variants isolate active dub (1080p, 720p) and strip 2160p AV1")
+        let mirrorsByUrl = parsedAlloha?["mirrorUrlsByUrl"] as? [String: [String]] ?? [:]
+        check(mirrorsByUrl["https://cdn1.example/ru_1080.m3u8"] == ["https://cdn2.example/ru_1080.m3u8"], "Alloha 'or' CDN mirror URLs are preserved in mirrorUrlsByUrl")
+        let parsedSubs = parsedAlloha?["subtitles"] as? [[String: Any]] ?? []
+        check(parsedSubs.first?["url"] as? String == "https://cdn1.example/sub_ru.vtt", "Alloha 'or' subtitle URL list splits cleanly")
+
+        let fileListHtml = """
+        <script>const fileList = JSON.parse('{"active":{"id":255873,"id_translation":234},"all":{"1":{"1":{"t234":{"id":255873,"translation":"LostFilm"},"t389":{"id":255874,"id_file":255873,"translation":"NewStudio"},"t199":{"id":999001,"translation":"Jaskier"}}}}}');</script>
+        """
+        let groupInfo = AllohaRuntimeParser.extractFileGroupInfo(from: fileListHtml)
+        check(groupInfo?.activeGroupId == "255873", "extractFileGroupInfo extracts active group id")
+        check(groupInfo?.groupsByTranslationId["234"] == "255873" && groupInfo?.groupsByTranslationId["389"] == "255873", "Translations sharing id_file map to identical file group")
+        check(groupInfo?.groupsByTranslationId["199"] == "999001", "Separate encode maps to distinct file group")
 
         print("PASS: \(count) playback voiceover and ad-filtering tests")
     }

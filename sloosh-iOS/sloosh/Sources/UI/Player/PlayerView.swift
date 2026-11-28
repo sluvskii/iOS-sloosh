@@ -97,6 +97,8 @@ struct PlayerView: View {
     let episodeSubtitles: [EpisodeKey: [PlaybackSubtitle]]
     let initialPlaybackTime: Double?
     let isInitiallyPaused: Bool
+    let backupAllohaResult: AllohaApiResult?
+    let backupCollapsResult: CollapsParser.ParseResult?
 
     @StateObject private var viewModel = PlayerViewModel()
     @Environment(\.dismiss) private var dismissEnv
@@ -122,7 +124,9 @@ struct PlayerView: View {
         streamSource: MediaStreamSource = .source1,
         episodeSubtitles: [EpisodeKey: [PlaybackSubtitle]] = [:],
         initialPlaybackTime: Double? = nil,
-        isInitiallyPaused: Bool = false
+        isInitiallyPaused: Bool = false,
+        backupAllohaResult: AllohaApiResult? = nil,
+        backupCollapsResult: CollapsParser.ParseResult? = nil
     ) {
         self.iframeUrl = iframeUrl
         self.fallbackTitle = fallbackTitle
@@ -145,6 +149,8 @@ struct PlayerView: View {
         self.episodeSubtitles = episodeSubtitles
         self.initialPlaybackTime = initialPlaybackTime
         self.isInitiallyPaused = isInitiallyPaused
+        self.backupAllohaResult = backupAllohaResult
+        self.backupCollapsResult = backupCollapsResult
     }
 
     init(config: PlayerConfig) {
@@ -169,7 +175,9 @@ struct PlayerView: View {
             streamSource: config.source,
             episodeSubtitles: config.episodeSubtitles,
             initialPlaybackTime: config.initialPlaybackTime,
-            isInitiallyPaused: config.isInitiallyPaused
+            isInitiallyPaused: config.isInitiallyPaused,
+            backupAllohaResult: config.backupAllohaResult,
+            backupCollapsResult: config.backupCollapsResult
         )
     }
 
@@ -196,6 +204,8 @@ struct PlayerView: View {
             viewModel.logoUrl = logoUrl
             viewModel.streamSource = streamSource
             viewModel.episodeSubtitles = episodeSubtitles
+            viewModel.backupAllohaResult = backupAllohaResult
+            viewModel.backupCollapsResult = backupCollapsResult
 
             if isInitiallyPaused {
                 viewModel.isPausedByUser = true
@@ -449,8 +459,12 @@ class PlayerViewModel: ObservableObject {
     var posterUrl: String?
     var backdropUrl: String?
     var logoUrl: String?
-    var streamSource: MediaStreamSource = .source1
+    @Published var streamSource: MediaStreamSource = .source1
     var episodeSubtitles: [EpisodeKey: [PlaybackSubtitle]] = [:]
+    var backupAllohaResult: AllohaApiResult?
+    var backupCollapsResult: CollapsParser.ParseResult?
+    @Published var isSwitchingSource = false
+    @Published var sourceToastMessage: String? = nil
 
     public var isCollapsStream: Bool {
         streamSource == .source2 ||
@@ -504,9 +518,30 @@ class PlayerViewModel: ObservableObject {
     private var currentIframeUrl: String?
     /// Все audioVariants из последнего resolve. Нужны для мгновенного переключения озвучки без re-resolve.
     private var resolvedAudioVariants: [[String: Any]] = []
+    /// Исходный 1:1 список дорожек для корректного маппинга Collaps index-aN в HlsProxyServer (даже если заглушки скрыты в UI).
+    private var rawProxyVoices: [String] = []
+    private var resolvedFileGroupsById: [String: String] = [:]
+    private var resolvedFileGroupsByName: [String: String] = [:]
+    private var activeFileGroupId: String?
+    private var mirrorUrlsByPrimaryUrl: [String: [String]] = [:]
+    private var failedMirrorUrls: Set<String> = []
+    private var hasAutoFailedOverSource = false
+    private var sourceToastDismissTask: Task<Void, Never>?
+    private var nextEpisodePrewarmTask: Task<Void, Never>?
+    private var prewarmedEpisodeKey: String?
     var isInitialSeekPending = false
     var pendingSeekPosition: Double?
     private var wasPlayingBeforeReload: Bool = false
+
+    var canSwitchStreamSource: Bool {
+        guard !isLocalPlayback else { return false }
+        if backupAllohaResult != nil || backupCollapsResult != nil {
+            return true
+        }
+        if let kp = currentKpId, kp > 0 { return true }
+        if let tmdb = tmdbId, tmdb > 0 { return true }
+        return !fallbackTitle.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+    }
 
     public var activeIframeUrl: String? {
         currentIframeUrl
@@ -739,6 +774,11 @@ class PlayerViewModel: ObservableObject {
                 isTv: isTv
             )
             guard let result else {
+                if !hasAutoFailedOverSource && canSwitchStreamSource {
+                    hasAutoFailedOverSource = true
+                    switchStreamSource(to: .source1, automatic: true)
+                    return
+                }
                 isLoading = false
                 error = "Не удалось обновить ссылку на резервный видеопоток"
                 return
@@ -769,6 +809,11 @@ class PlayerViewModel: ObservableObject {
             }
 
             guard let freshUrl = streamUrl, !freshUrl.isEmpty else {
+                if !hasAutoFailedOverSource && canSwitchStreamSource {
+                    hasAutoFailedOverSource = true
+                    switchStreamSource(to: .source1, automatic: true)
+                    return
+                }
                 isLoading = false
                 self.error = "Не удалось обновить ссылку на видео"
                 return
@@ -791,6 +836,11 @@ class PlayerViewModel: ObservableObject {
                 tmdbId: tmdbId
             )
         } catch {
+            if !hasAutoFailedOverSource && canSwitchStreamSource {
+                hasAutoFailedOverSource = true
+                switchStreamSource(to: .source1, automatic: true)
+                return
+            }
             isLoading = false
             self.error = "Не удалось обновить видеопоток: \(error.localizedDescription)"
         }
@@ -904,21 +954,11 @@ class PlayerViewModel: ObservableObject {
                 self.isInitialSeekPending = true
                 self.currentTime = saved
                 logDebug("beginLoad: initialized with saved progress \(saved)s for \(mediaId)")
-            } else if isCollapsStream {
-                self.pendingSeekPosition = 4.0
-                self.isInitialSeekPending = true
-                self.currentTime = 4.0
-                logDebug("beginLoad: Collaps stream initialized with 4.0s offset")
             } else {
                 self.pendingSeekPosition = nil
                 self.isInitialSeekPending = false
                 self.currentTime = 0
             }
-        } else if isCollapsStream {
-            self.pendingSeekPosition = 4.0
-            self.isInitialSeekPending = true
-            self.currentTime = 4.0
-            logDebug("beginLoad: Collaps stream initialized with 4.0s offset")
         } else {
             self.pendingSeekPosition = nil
             self.isInitialSeekPending = false
@@ -936,19 +976,32 @@ class PlayerViewModel: ObservableObject {
         if let iframeUrl, !iframeUrl.isEmpty {
             self.currentIframeUrl = iframeUrl
         }
-        // Сбрасываем кэш audioVariants — будет обновлён после resolve нового стрима
+        // Сбрасываем кэш audioVariants / мастер-URL / групп файлов при запуске нового стрима
         self.resolvedAudioVariants = []
+        self.resolvedFileGroupsById = [:]
+        self.resolvedFileGroupsByName = [:]
+        self.activeFileGroupId = nil
+        self.mirrorUrlsByPrimaryUrl = [:]
+        self.failedMirrorUrls.removeAll()
+        self.masterStreamURL = nil
+        self.nextEpisodePrewarmTask?.cancel()
+        self.nextEpisodePrewarmTask = nil
+        self.prewarmedEpisodeKey = nil
 
-        // Настраиваем availableVoiceovers: для сериалов берем озвучки конкретного эпизода,
-        // чтобы их порядок и индексы точно совпадали с аудиодорожками HLS манифеста (особенно для Источника 2)
-        if let seriesResult = self.seriesResult, let s = season, let e = episode,
-           let seasonObj = seriesResult.seasons.first(where: { $0.season == s }),
-           let epObj = seasonObj.episodes.first(where: { $0.episode == e }) {
-            self.availableVoiceovers = epObj.translations.map { $0.name }
-        } else if let seriesResult = self.seriesResult, let movie = seriesResult.movie {
-            self.availableVoiceovers = movie.translations.map { $0.name }
-        } else if !voices.isEmpty {
-            self.availableVoiceovers = voices
+        // Настраиваем availableVoiceovers (без заглушек "Дорожка N") и rawProxyVoices (1:1 для Collaps index-aN)
+        let rawSourceVoices: [String] = {
+            if let seriesResult = self.seriesResult, let s = season, let e = episode,
+               let seasonObj = seriesResult.seasons.first(where: { $0.season == s }),
+               let epObj = seasonObj.episodes.first(where: { $0.episode == e }) {
+                return epObj.translations.map { $0.name }
+            } else if let seriesResult = self.seriesResult, let movie = seriesResult.movie {
+                return movie.translations.map { $0.name }
+            }
+            return voices
+        }()
+        if !rawSourceVoices.isEmpty {
+            self.rawProxyVoices = rawSourceVoices
+            self.availableVoiceovers = filteredDisplayVoiceovers(from: rawSourceVoices)
         }
 
         if (kpId != nil || self.rootMediaKey != nil), let selectedVoiceover, !selectedVoiceover.isEmpty {
@@ -982,8 +1035,9 @@ class PlayerViewModel: ObservableObject {
                 // Online direct stream (e.g. Collaps / Source 2)
                 let effectiveHeaders = customHeaders ?? self.customHeaders ?? CollapsRepository.streamHeaders
                 self.customHeaders = effectiveHeaders
-                if self.availableVoiceovers.isEmpty && !voices.isEmpty {
-                    self.availableVoiceovers = voices
+                if self.rawProxyVoices.isEmpty && !voices.isEmpty {
+                    self.rawProxyVoices = voices
+                    self.availableVoiceovers = filteredDisplayVoiceovers(from: voices)
                 }
                 if !subtitles.isEmpty {
                     self.availableSubtitles = subtitles
@@ -995,15 +1049,15 @@ class PlayerViewModel: ObservableObject {
                     makeAutoQualityOption(url: directUrl)
                 ]
                 self.currentQualityKey = "Авто"
-                let effectiveVoices = self.availableVoiceovers.isEmpty ? voices : self.availableVoiceovers
-                playVideo(url: directUrl, headers: effectiveHeaders, voices: effectiveVoices, subtitles: subtitles)
+                let effectiveProxyVoices = self.rawProxyVoices.isEmpty ? (self.availableVoiceovers.isEmpty ? voices : self.availableVoiceovers) : self.rawProxyVoices
+                playVideo(url: directUrl, headers: effectiveHeaders, voices: effectiveProxyVoices, subtitles: subtitles)
                 Task { [weak self] in
                     guard let self else { return }
                     await self.fetchAndUpdateQualitiesFromMaster(url: directUrl, headers: effectiveHeaders)
                 }
             }
         } else if let iframe = iframeUrl, !iframe.isEmpty {
-            let effectiveVoices = self.availableVoiceovers.isEmpty ? voices : self.availableVoiceovers
+            let effectiveVoices = self.rawProxyVoices.isEmpty ? (self.availableVoiceovers.isEmpty ? voices : self.availableVoiceovers) : self.rawProxyVoices
             startParsing(iframeUrl: iframe, voices: effectiveVoices, subtitles: subtitles)
         } else if (kpId != nil && kpId! > 0) || (tmdbId != nil && tmdbId! > 0) {
             // Dynamic fetch from AllohaRepository if iframeUrl was not provided
@@ -1367,6 +1421,15 @@ class PlayerViewModel: ObservableObject {
             } catch {
                 guard let self, !Task.isCancelled else { return }
 
+                let urlCode = (error as? URLError)?.code
+                let isOffline = urlCode == .notConnectedToInternet || urlCode == .networkConnectionLost || urlCode == .dataNotAllowed
+                if !isOffline, !self.hasAutoFailedOverSource, self.canSwitchStreamSource {
+                    self.hasAutoFailedOverSource = true
+                    let altSource: MediaStreamSource = (self.streamSource == .source1) ? .source2 : .source1
+                    self.switchStreamSource(to: altSource, automatic: true)
+                    return
+                }
+
                 if let localized = error as? LocalizedError, let desc = localized.errorDescription {
                     self.error = desc
                 } else if error is URLError {
@@ -1404,6 +1467,10 @@ class PlayerViewModel: ObservableObject {
         resolver = nil
         subtitleFetchTask?.cancel()
         subtitleFetchTask = nil
+        nextEpisodePrewarmTask?.cancel()
+        nextEpisodePrewarmTask = nil
+        sourceToastDismissTask?.cancel()
+        sourceToastDismissTask = nil
         activeSubtitleCues.removeAll()
         currentSubtitleText = nil
 
@@ -1606,7 +1673,7 @@ class PlayerViewModel: ObservableObject {
         guard let player else { return }
         let current = player.currentTime().seconds
         let validCurrent = (current.isFinite && !current.isNaN && current >= 0) ? current : currentTime
-        let minTime: Double = isCollapsStream ? 4.0 : 0.0
+        let minTime: Double = 0.0
         let target: Double
         if currentDuration > 0 {
             target = max(minTime, min(currentDuration, validCurrent + seconds))
@@ -1620,7 +1687,7 @@ class PlayerViewModel: ObservableObject {
 
     func seek(to seconds: Double, isRemote: Bool = false) {
         guard let player else { return }
-        let minTime: Double = isCollapsStream ? 4.0 : 0.0
+        let minTime: Double = 0.0
         let effectiveSeconds = max(minTime, seconds)
         let time = CMTime(seconds: effectiveSeconds, preferredTimescale: 600)
         let isParty = WatchPartyRepository.shared.isConnected || isRemote
@@ -2090,17 +2157,65 @@ class PlayerViewModel: ObservableObject {
             WatchPartyRepository.shared.sendVoiceoverChange(translationName: effectiveVoiceoverName)
         }
 
-        // 2. Если найдена отдельная translation в seriesResult:
+        // 2. Быстрое 0ms переключение внутри уже загруженного /bnsi/ пула, если озвучка делит тот же id_file (видеопоток)
+        let targetFileGroupId: String? = {
+            guard let translation = targetTranslation else { return nil }
+            if let byId = resolvedFileGroupsById[translation.id] { return byId }
+            let norm = normalizedAllohaTranslationName(translation.name).lowercased()
+            return resolvedFileGroupsByName[translation.name] ?? resolvedFileGroupsByName[norm]
+        }()
+        let isSameFileEncode: Bool = {
+            if let targetFileGroupId, let active = activeFileGroupId {
+                return targetFileGroupId == active
+            }
+            return targetTranslation == nil || resolvedAudioVariants.count > 1
+        }()
+
+        if isSameFileEncode && !resolvedAudioVariants.isEmpty,
+           let fastVariant = findMatchingAudioVariant(
+               in: resolvedAudioVariants,
+               for: targetTranslation?.name ?? name,
+               isDedicatedIframe: targetTranslation != nil
+           ),
+           let variantUrlString = (fastVariant["url"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines),
+           let variantUrl = URL(string: variantUrlString) {
+            let matchedTitle = targetTranslation != nil ? effectiveVoiceoverName : canonicalName
+            logDebug("switchVoiceover: 0ms fast switch to '\(matchedTitle)' -> \(variantUrlString)")
+            if let newIframe = targetTranslation?.iframeUrl, !newIframe.isEmpty {
+                self.currentIframeUrl = newIframe
+            }
+            _currentTranslationName = matchedTitle
+            targetVoiceover = matchedTitle
+            persistVoiceoverSelection(matchedTitle, recordAffinity: true)
+            HlsProxyServer.shared.updatePreferredVoice(matchedTitle)
+            saveCurrentProgress()
+
+            self.masterStreamURL = nil
+            self.currentTime = savedTime
+            self.availableQualities = self.makeResolvedQualityOptions(
+                resolvedUrl: variantUrl,
+                qualityVariants: (fastVariant["qualityVariants"] as? [[String: Any]]) ?? [],
+                audioVariants: resolvedAudioVariants,
+                preferredAudioVariant: fastVariant
+            )
+
+            let (targetPlaybackUrl, activeBitrate) = self.selectPreservedPlaybackTarget(fallbackUrl: variantUrl)
+            self.reloadPlayback(to: targetPlaybackUrl, preferredPeakBitRate: activeBitrate, qualityKey: self.currentQualityKey)
+            NotificationCenter.default.post(name: NSNotification.Name("QualitiesUpdated"), object: nil)
+            return
+        }
+
+        // 3. Если найдена отдельная translation в seriesResult:
         if let translation = targetTranslation {
             let matchedCanonical = effectiveVoiceoverName
             logDebug("switchVoiceover: matched targetTranslation='\(matchedCanonical)', iframeUrl='\(translation.iframeUrl)'")
             _currentTranslationName = matchedCanonical
             targetVoiceover = matchedCanonical
-            persistVoiceoverSelection(matchedCanonical)
+            persistVoiceoverSelection(matchedCanonical, recordAffinity: true)
             HlsProxyServer.shared.updatePreferredVoice(matchedCanonical)
             saveCurrentProgress()
 
-            // 2a. Если уже есть прямой pre-resolved стрим
+            // 3a. Если уже есть прямой pre-resolved стрим
             if let streamUrlString = translation.streamUrl, let streamUrl = URL(string: streamUrlString) {
                 logDebug("switchVoiceover: using pre-resolved streamUrl=\(streamUrlString)")
                 self.currentTime = savedTime
@@ -2113,12 +2228,13 @@ class PlayerViewModel: ObservableObject {
                     return
                 }
 
+                self.masterStreamURL = nil
                 let (targetPlaybackUrl, activeBitrate) = self.selectPreservedPlaybackTarget(fallbackUrl: streamUrl)
-                reloadPlayback(to: targetPlaybackUrl, preferredPeakBitRate: activeBitrate)
+                reloadPlayback(to: targetPlaybackUrl, preferredPeakBitRate: activeBitrate, qualityKey: self.currentQualityKey)
                 return
             }
 
-            // 2b. Резолвим iframeUrl для выбранной озвучки, если он отличается от текущего
+            // 3b. Резолвим iframeUrl для выбранной озвучки, если это отдельный видеофайл (другой id_file)
             let iframeUrl = translation.iframeUrl
             if !iframeUrl.isEmpty && iframeUrl != self.currentIframeUrl {
                 self.currentIframeUrl = iframeUrl
@@ -2138,6 +2254,7 @@ class PlayerViewModel: ObservableObject {
                         var resolvedUrlString = (resolved["url"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
                         let audioVariants = (resolved["audioVariants"] as? [[String: Any]]) ?? []
                         self.resolvedAudioVariants = audioVariants
+                        self.applyResolvedFileGroupsAndMirrors(from: resolved)
 
                         let matchedVariant = findMatchingAudioVariant(in: audioVariants, for: translation.name, isDedicatedIframe: true)
                         if let matchedVariant,
@@ -2188,6 +2305,7 @@ class PlayerViewModel: ObservableObject {
 
                         let qualityVariants = (resolved["qualityVariants"] as? [[String: Any]]) ?? []
 
+                        self.masterStreamURL = nil
                         self.availableQualities = self.makeResolvedQualityOptions(
                             resolvedUrl: resolvedUrl,
                             qualityVariants: qualityVariants,
@@ -2209,7 +2327,7 @@ class PlayerViewModel: ObservableObject {
             }
         }
 
-        // 3. Быстрое переключение через resolvedAudioVariants (прямые HLS ссылки внутри текущего iframe)
+        // 4. Быстрое переключение через resolvedAudioVariants (fallback без targetTranslation)
         if !resolvedAudioVariants.isEmpty {
             if let variant = findMatchingAudioVariant(in: resolvedAudioVariants, for: name, isDedicatedIframe: false),
                let variantUrlString = (variant["url"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines),
@@ -2217,9 +2335,10 @@ class PlayerViewModel: ObservableObject {
                 logDebug("switchVoiceover: fast switching to audioVariant '\(canonicalName)' -> \(variantUrlString)")
                 _currentTranslationName = canonicalName
                 targetVoiceover = canonicalName
-                persistVoiceoverSelection(canonicalName)
+                persistVoiceoverSelection(canonicalName, recordAffinity: true)
                 saveCurrentProgress()
                 
+                self.masterStreamURL = nil
                 self.currentTime = savedTime
                 self.availableQualities = self.makeResolvedQualityOptions(
                     resolvedUrl: variantUrl,
@@ -2229,16 +2348,16 @@ class PlayerViewModel: ObservableObject {
                 )
                 
                 let (targetPlaybackUrl, activeBitrate) = self.selectPreservedPlaybackTarget(fallbackUrl: variantUrl)
-                self.reloadPlayback(to: targetPlaybackUrl, preferredPeakBitRate: activeBitrate)
+                self.reloadPlayback(to: targetPlaybackUrl, preferredPeakBitRate: activeBitrate, qualityKey: self.currentQualityKey)
                 NotificationCenter.default.post(name: NSNotification.Name("QualitiesUpdated"), object: nil)
                 return
             }
         }
 
-        // 4. Фолбэк: если это мульти-аудио HLS стрим без отдельных iframe, переключаем нативную аудиодорожку
+        // 5. Фолбэк: если это мульти-аудио HLS стрим без отдельных iframe, переключаем нативную аудиодорожку
         _currentTranslationName = canonicalName
         targetVoiceover = canonicalName
-        persistVoiceoverSelection(canonicalName)
+        persistVoiceoverSelection(canonicalName, recordAffinity: true)
         HlsProxyServer.shared.updatePreferredVoice(canonicalName)
         saveCurrentProgress()
         selectAudioTrackInPlayer(named: name, at: index)
@@ -2660,8 +2779,9 @@ class PlayerViewModel: ObservableObject {
 
             let mediaId = currentMediaId ?? (currentKpId.map { "kp_\($0)" } ?? "unknown")
             let proxyVoices: [String] = {
+                let orderedSourceVoices = self.rawProxyVoices.isEmpty ? voices : self.rawProxyVoices
                 if isCollapsStream || resolvedAudioVariants.count > 1 || self.availableVoiceovers.count <= 1 {
-                    return voices
+                    return orderedSourceVoices
                 }
                 if !voices.isEmpty && voices != self.availableVoiceovers {
                     return voices
@@ -2715,7 +2835,7 @@ class PlayerViewModel: ObservableObject {
             self.player?.pause()
         }
 
-        let minStartTime: Double = isCollapsStream ? 3.5 : 0.0
+        let minStartTime: Double = 0.0
         let targetSeek: Double = {
             if WatchPartyRepository.shared.isConnected,
                let session = WatchPartyRepository.shared.activeSession {
@@ -2866,6 +2986,9 @@ class PlayerViewModel: ObservableObject {
                     self.saveCurrentProgress()
                     return
                 }
+                if self.tryNextMirrorIfAvailable() {
+                    return
+                }
                 if self.playbackRetryCount < self.maxPlaybackRetries {
                     self.playbackRetryCount += 1
                     let attempt = self.playbackRetryCount
@@ -2877,6 +3000,12 @@ class PlayerViewModel: ObservableObject {
                         guard !self.isPreparedForDismiss, !self.isCleaningUp else { return }
                         self.retryPlayback()
                     }
+                    return
+                }
+                if !self.hasAutoFailedOverSource && self.canSwitchStreamSource {
+                    self.hasAutoFailedOverSource = true
+                    let altSource: MediaStreamSource = (self.streamSource == .source1) ? .source2 : .source1
+                    self.switchStreamSource(to: altSource, automatic: true)
                     return
                 }
                 self.error = "Воспроизведение было прервано. Нажмите «Попробовать снова»."
@@ -2973,11 +3102,14 @@ class PlayerViewModel: ObservableObject {
                                 self.logDebug("setupPlayerItemObservers: Retrying with quality '\(best.key)' after async quality population")
                                 self.changeQuality(to: best.key)
                             } else {
-                                // Still no alternatives — perform a clean reload
+                                // Still no alternatives — try CDN mirror or clean reload
+                                if self.tryNextMirrorIfAvailable() {
+                                    return
+                                }
                                 self.logDebug("setupPlayerItemObservers: No alternative quality found, retrying stream URL")
                                 HlsProxyServer.shared.start(
                                     headers: self.currentHeaders,
-                                    voices: self.resolvedAudioVariants.count > 1 || self.isCollapsStream ? self.availableVoiceovers : [self.targetVoiceover ?? self._currentTranslationName].compactMap { $0 }.filter { !$0.isEmpty },
+                                    voices: self.proxyVoiceList(),
                                     subtitles: self.availableSubtitles,
                                     mediaId: self.currentMediaId ?? (self.currentKpId.map { "kp_\($0)" } ?? "unknown"),
                                     preferredVoiceName: self.targetVoiceover ?? self._currentTranslationName,
@@ -2988,6 +3120,11 @@ class PlayerViewModel: ObservableObject {
                         }
                         return
                     } // end -11848
+
+                    // Сначала пробуем резервный CDN-зеркало (если у текущего потока Alloha было url1 or url2)
+                    if self.tryNextMirrorIfAvailable() {
+                        return
+                    }
 
                     // General retry for non-11848 errors: используем умный лимит попыток
                     if self.playbackRetryCount < self.maxPlaybackRetries, let url = self.originalStreamURL ?? self.currentPlaybackSourceURL {
@@ -3004,7 +3141,7 @@ class PlayerViewModel: ObservableObject {
                             if let origUrl = self.originalStreamURL {
                                 HlsProxyServer.shared.start(
                                     headers: self.currentHeaders,
-                                    voices: self.resolvedAudioVariants.count > 1 || self.isCollapsStream ? self.availableVoiceovers : [self.targetVoiceover ?? self._currentTranslationName].compactMap { $0 }.filter { !$0.isEmpty },
+                                    voices: self.proxyVoiceList(),
                                     subtitles: self.availableSubtitles,
                                     mediaId: self.currentMediaId ?? (self.currentKpId.map { "kp_\($0)" } ?? "unknown"),
                                     preferredVoiceName: self.targetVoiceover ?? self._currentTranslationName,
@@ -3015,6 +3152,12 @@ class PlayerViewModel: ObservableObject {
                                 self.reloadPlayback(to: url, preferredPeakBitRate: self.player?.currentItem?.preferredPeakBitRate, qualityKey: self.currentQualityKey)
                             }
                         }
+                    } else if !self.hasAutoFailedOverSource && self.canSwitchStreamSource {
+                        self.hasAutoFailedOverSource = true
+                        self.playbackRetryCount = 0
+                        let altSource: MediaStreamSource = (self.streamSource == .source1) ? .source2 : .source1
+                        self.logDebug("setupPlayerItemObservers: retries exhausted, failing over to \(altSource.rawValue)")
+                        self.switchStreamSource(to: altSource, automatic: true)
                     } else {
                         self.logDebug("setupPlayerItemObservers: stream reload retries exhausted, initiating full re-resolve via retryPlayback()")
                         self.playbackRetryCount = 0
@@ -3086,7 +3229,7 @@ class PlayerViewModel: ObservableObject {
         guard let player = self.player else { return }
         guard item === player.currentItem else { return }
 
-        let minStartTime: Double = isCollapsStream ? 4.0 : 0.0
+        let minStartTime: Double = 0.0
         let targetSeek: Double = {
             if WatchPartyRepository.shared.isConnected,
                let session = WatchPartyRepository.shared.activeSession {
@@ -3262,12 +3405,17 @@ class PlayerViewModel: ObservableObject {
                             self.showSkipOutro = true
                         }
                     }
+                    self.prewarmNextEpisodeIfNeeded()
                 } else {
                     if self.showSkipOutro {
                         withAnimation(.spring(response: 0.4, dampingFraction: 0.8)) {
                             self.showSkipOutro = false
                         }
                     }
+                }
+
+                if self.currentDuration >= 120 && t >= (self.currentDuration - 75) {
+                    self.prewarmNextEpisodeIfNeeded()
                 }
                 
                 // Сохраняем прогресс каждые 5 секунд (только если не висит начальный seek и позиция > 2 секунд)
@@ -3679,8 +3827,10 @@ class PlayerViewModel: ObservableObject {
     private func applyResolvedAllohaStream(_ resolved: [String: Any]) {
         var resolvedUrlString = (resolved["url"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
         let audioVariants = (resolved["audioVariants"] as? [[String: Any]]) ?? []
+        applyResolvedFileGroupsAndMirrors(from: resolved)
         logDebug("applyResolvedAllohaStream: resolvedUrlString=\(resolvedUrlString), audioVariants count=\(audioVariants.count)")
 
+        let treatAsDedicated = (currentIframeUrl != nil) && (audioVariants.count > 1)
         if let directUrl = targetDirectStreamUrl, !directUrl.isEmpty {
             // Pre-resolved URL stored at fetch time: use directly, no name matching needed.
             logDebug("applyResolvedAllohaStream: using targetDirectStreamUrl=\(directUrl)")
@@ -3689,7 +3839,7 @@ class PlayerViewModel: ObservableObject {
             // Check if audioVariants contains a track specifically matching our targetVoiceover or selectedVoiceover
             let targetVoice = targetVoiceover ?? _currentTranslationName
             if let target = targetVoice, !target.isEmpty {
-                if let matchingVariant = findMatchingAudioVariant(in: audioVariants, for: target, isDedicatedIframe: currentIframeUrl != nil),
+                if let matchingVariant = findMatchingAudioVariant(in: audioVariants, for: target, isDedicatedIframe: treatAsDedicated),
                    let variantUrl = (matchingVariant["url"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines), !variantUrl.isEmpty {
                     resolvedUrlString = variantUrl
                     let rawTitle = (matchingVariant["title"] as? String) ?? ""
@@ -3706,7 +3856,7 @@ class PlayerViewModel: ObservableObject {
                 }
             } else if !audioVariants.isEmpty {
                 // Если озвучка явно не выбрана, приоритетно отдаём русский вариант, а не английский дефолт 0
-                if let matchingVariant = findMatchingAudioVariant(in: audioVariants, for: "Дубляж", isDedicatedIframe: currentIframeUrl != nil),
+                if let matchingVariant = findMatchingAudioVariant(in: audioVariants, for: "Дубляж", isDedicatedIframe: treatAsDedicated),
                    let variantUrl = (matchingVariant["url"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines), !variantUrl.isEmpty {
                     resolvedUrlString = variantUrl
                     let rawTitle = (matchingVariant["title"] as? String) ?? ""
@@ -3751,12 +3901,14 @@ class PlayerViewModel: ObservableObject {
         // у нас ещё не было аутентичного списка озвучек из каталога / страницы выбора.
         let voices = resolvedVoiceovers(from: resolved)
         if !voices.isEmpty && self.availableVoiceovers.count <= 1 {
-            self.availableVoiceovers = voices
+            self.rawProxyVoices = voices
+            self.availableVoiceovers = filteredDisplayVoiceovers(from: voices)
         }
 
         let qualityVariants = (resolved["qualityVariants"] as? [[String: Any]]) ?? []
-        let matchedInitialVariant = findMatchingAudioVariant(in: audioVariants, for: targetVoiceover ?? _currentTranslationName, isDedicatedIframe: currentIframeUrl != nil)
+        let matchedInitialVariant = findMatchingAudioVariant(in: audioVariants, for: targetVoiceover ?? _currentTranslationName, isDedicatedIframe: treatAsDedicated)
 
+        self.masterStreamURL = nil
         availableQualities = makeResolvedQualityOptions(
             resolvedUrl: resolvedUrl,
             qualityVariants: qualityVariants,
@@ -3764,7 +3916,7 @@ class PlayerViewModel: ObservableObject {
             preferredAudioVariant: matchedInitialVariant
         )
         let (initialPlaybackUrl, initialBitrate) = selectPreservedPlaybackTarget(fallbackUrl: resolvedUrl)
-        playVideo(url: initialPlaybackUrl, headers: headers, voices: voices, subtitles: resolvedSubtitles)
+        playVideo(url: initialPlaybackUrl, headers: headers, voices: proxyVoiceList().isEmpty ? voices : proxyVoiceList(), subtitles: resolvedSubtitles)
         if let initialBitrate, initialBitrate > 0 {
             player?.currentItem?.preferredPeakBitRate = initialBitrate
         }
@@ -3812,10 +3964,25 @@ class PlayerViewModel: ObservableObject {
         parseMasterPlaylist(content: content, baseUrl: finalUrl)
     }
 
+    private func canonicalSubtitleLang(_ raw: String) -> String {
+        let lower = raw.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        switch lower {
+        case "ru", "rus", "russian", "рус", "русский": return "ru"
+        case "en", "eng", "english", "англ", "английский": return "en"
+        case "uk", "ukr", "ukrainian", "укр", "украинский": return "uk"
+        case "fr", "fre", "fra", "french", "франц", "французский": return "fr"
+        case "de", "deu", "ger", "german", "deutsch", "немец", "немецкий": return "de"
+        case "es", "spa", "esp", "spanish", "испан", "испанский": return "es"
+        case "it", "ita", "italian", "итал", "итальянский": return "it"
+        case "kk", "kaz", "kazakh", "каз", "казахский": return "kk"
+        default: return lower
+        }
+    }
+
     private func resolvedVoiceovers(from resolved: [String: Any]) -> [String] {
         let variants = (resolved["audioVariants"] as? [[String: Any]]) ?? []
         var seen = Set<String>()
-        return variants.compactMap { variant in
+        let extracted = variants.compactMap { variant -> String? in
             let title = (variant["title"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
             guard !title.isEmpty else { return nil }
             let cleanTitle = normalizedAllohaTranslationName(title).isEmpty ? title : normalizedAllohaTranslationName(title)
@@ -3825,6 +3992,7 @@ class PlayerViewModel: ObservableObject {
             }
             return seen.insert(cleanTitle).inserted ? cleanTitle : nil
         }
+        return filteredDisplayVoiceovers(from: extracted)
     }
 
     private func resolvedSubtitles(from resolved: [String: Any]) -> [PlaybackSubtitle] {
@@ -3839,11 +4007,12 @@ class PlayerViewModel: ObservableObject {
             let rawLanguage = ((item["language"] as? String) ?? (item["lang"] as? String) ?? "ru")
                 .trimmingCharacters(in: .whitespacesAndNewlines)
             let label = rawLabel.isEmpty ? "Субтитры" : rawLabel
-            let language = rawLanguage.isEmpty ? "ru" : rawLanguage
+            let language = rawLanguage.isEmpty ? "ru" : canonicalSubtitleLang(rawLanguage)
 
-            let normalizedUrlKey = url.lowercased()
-            let langLabelKey = "\(language.lowercased())|\(label.lowercased())"
-            guard seenUrls.insert(normalizedUrlKey).inserted,
+            let normalizedUrlKey = (URL(string: url)?.path ?? url).lowercased()
+            let langLabelKey = "\(language)|\(label.lowercased())"
+            guard seenUrls.insert(url.lowercased()).inserted,
+                  seenUrls.insert(normalizedUrlKey).inserted,
                   seenLangLabels.insert(langLabelKey).inserted else {
                 return nil
             }
@@ -3879,7 +4048,8 @@ class PlayerViewModel: ObservableObject {
             logDebug("selectAudioTrackInPlayer: \(reason) option='\(option.displayName)' title='\(self.extractTrackTitle(from: option))'")
         }
 
-        let exactOrderPriority: Bool = isCollapsStream || options.count == self.availableVoiceovers.count
+        // Учитываем, что технические заглушки ("delete"/"Дорожка N") вырезаются синхронно из master и availableVoiceovers
+        let exactOrderPriority: Bool = options.count == self.availableVoiceovers.count
 
         // 1. Exact match by authentic track title from HLS metadata
         if let option = options.first(where: {
@@ -4073,6 +4243,7 @@ class PlayerViewModel: ObservableObject {
             var skippedDummyCount = 0
             var skippedExternalLangs = Set<String>()
             var addedCount = 0
+            let hasExternalVtt = self.availableSubtitles.contains { !$0.url.hasPrefix("native_") }
             for (index, opt) in nativeOptions.enumerated() {
                 // Skip dummy Closed-Captions tracks (e.g. Alloha's empty "CC" track)
                 let upperName = opt.displayName.trimmingCharacters(in: .whitespacesAndNewlines).uppercased()
@@ -4080,17 +4251,24 @@ class PlayerViewModel: ObservableObject {
                     skippedDummyCount += 1
                     continue
                 }
-                // Skip if we already have an external VTT track covering the same language
-                let lang = opt.locale?.language.languageCode?.identifier ?? "ru"
+                if hasExternalVtt && (upperName.isEmpty || upperName == "UNKNOWN" || upperName == "НЕ ОПРЕДЕЛЕНО") {
+                    continue
+                }
+                // Skip if we already have an external VTT track covering the same canonical language
+                let lang = canonicalSubtitleLang(opt.locale?.language.languageCode?.identifier ?? "ru")
                 if self.availableSubtitles.contains(where: {
-                    !$0.url.hasPrefix("native_") && ($0.lang.lowercased() == lang.lowercased())
+                    !$0.url.hasPrefix("native_") && canonicalSubtitleLang($0.lang) == lang
                 }) {
-                    skippedExternalLangs.insert(lang.lowercased())
+                    skippedExternalLangs.insert(lang)
                     continue
                 }
                 let label = opt.displayName.isEmpty ? "Субтитры \(index + 1)" : opt.displayName
                 let nativeId = "native_\(index)"
-                if !self.availableSubtitles.contains(where: { $0.url == nativeId || $0.label.lowercased() == label.lowercased() }) {
+                if !self.availableSubtitles.contains(where: {
+                    $0.url == nativeId ||
+                    $0.label.lowercased() == label.lowercased() ||
+                    ($0.url.hasPrefix("native_") && canonicalSubtitleLang($0.lang) == lang && $0.label.lowercased() == label.lowercased())
+                }) {
                     self.availableSubtitles.append(PlaybackSubtitle(url: nativeId, label: label, lang: lang))
                     addedCount += 1
                 }
@@ -4134,33 +4312,342 @@ class PlayerViewModel: ObservableObject {
         AppDiagnostics.shared.log("[PlayerDebug] \(message)")
     }
 
-    private func persistVoiceoverSelection(_ name: String?) {
+    private func proxyVoiceList() -> [String] {
+        if !rawProxyVoices.isEmpty {
+            return rawProxyVoices
+        }
+        if isCollapsStream || resolvedAudioVariants.count > 1 || self.availableVoiceovers.count <= 1 {
+            return self.availableVoiceovers
+        }
+        return [self.targetVoiceover ?? self._currentTranslationName].compactMap { $0 }.filter { !$0.isEmpty }
+    }
+
+    private func applyResolvedFileGroupsAndMirrors(from resolved: [String: Any]) {
+        if let activeGroup = resolved["activeFileGroupId"] as? String, !activeGroup.isEmpty {
+            self.activeFileGroupId = activeGroup
+        }
+        if let byId = resolved["fileGroupsById"] as? [String: String], !byId.isEmpty {
+            self.resolvedFileGroupsById = byId
+        }
+        if let byName = resolved["fileGroupsByName"] as? [String: String], !byName.isEmpty {
+            self.resolvedFileGroupsByName = byName
+        }
+        if let mirrorMap = resolved["mirrorUrlsByUrl"] as? [String: [String]] {
+            for (primary, fallbacks) in mirrorMap where !fallbacks.isEmpty {
+                self.mirrorUrlsByPrimaryUrl[primary] = fallbacks
+            }
+        }
+        if let variants = resolved["qualityVariants"] as? [[String: Any]] {
+            for v in variants {
+                if let url = v["url"] as? String,
+                   let fallbacks = v["fallbackUrls"] as? [String],
+                   !fallbacks.isEmpty {
+                    self.mirrorUrlsByPrimaryUrl[url] = fallbacks
+                }
+            }
+        }
+        if let audioVariants = resolved["audioVariants"] as? [[String: Any]] {
+            for a in audioVariants {
+                if let qList = a["qualityVariants"] as? [[String: Any]] {
+                    for v in qList {
+                        if let url = v["url"] as? String,
+                           let fallbacks = v["fallbackUrls"] as? [String],
+                           !fallbacks.isEmpty {
+                            self.mirrorUrlsByPrimaryUrl[url] = fallbacks
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    private func tryNextMirrorIfAvailable() -> Bool {
+        guard !isCollapsStream,
+              let currentUrl = originalStreamURL?.absoluteString,
+              let mirrors = mirrorUrlsByPrimaryUrl[currentUrl],
+              !mirrors.isEmpty else {
+            return false
+        }
+        failedMirrorUrls.insert(currentUrl)
+        guard let nextMirrorString = mirrors.first(where: { !failedMirrorUrls.contains($0) }),
+              let nextMirrorUrl = URL(string: nextMirrorString) else {
+            return false
+        }
+        logDebug("tryNextMirrorIfAvailable: switching CDN mirror -> \(nextMirrorString)")
+        // Переносим список зеркал и на новый URL, если потребуется следующая попытка
+        mirrorUrlsByPrimaryUrl[nextMirrorString] = [currentUrl] + mirrors.filter { $0 != nextMirrorString }
+        self.masterStreamURL = nextMirrorUrl.absoluteURL
+        reloadPlayback(
+            to: nextMirrorUrl,
+            preferredPeakBitRate: player?.currentItem?.preferredPeakBitRate,
+            qualityKey: currentQualityKey
+        )
+        return true
+    }
+
+    private func showSourceToast(_ message: String) {
+        sourceToastDismissTask?.cancel()
+        withAnimation(.spring(response: 0.35, dampingFraction: 0.85)) {
+            self.sourceToastMessage = message
+        }
+        sourceToastDismissTask = Task { @MainActor [weak self] in
+            try? await Task.sleep(for: .seconds(3.0))
+            guard let self, !Task.isCancelled else { return }
+            withAnimation(.easeInOut(duration: 0.25)) {
+                self.sourceToastMessage = nil
+            }
+        }
+    }
+
+    private func prewarmNextEpisodeIfNeeded() {
+        guard !isMovie, !isCollapsStream,
+              let next = nextEpisodeCandidate(),
+              !next.translation.iframeUrl.isEmpty else {
+            return
+        }
+        let key = "\(next.season)_\(next.episode)_\(next.translation.id)"
+        guard key != prewarmedEpisodeKey else { return }
+        prewarmedEpisodeKey = key
+        let iframeUrl = next.translation.iframeUrl
+        nextEpisodePrewarmTask?.cancel()
+        nextEpisodePrewarmTask = Task {
+            await AllohaRuntimeResolver.prewarm(iframeUrl: iframeUrl)
+        }
+    }
+
+    func switchStreamSource(to targetSource: MediaStreamSource, automatic: Bool = false) {
+        guard !isLocalPlayback, !isSwitchingSource, !isPreparedForDismiss, !isCleaningUp else { return }
+        if targetSource == streamSource && !automatic { return }
+
+        let savedTime: Double = {
+            if self.isInitialSeekPending, let pending = self.pendingSeekPosition, pending > 2 { return pending }
+            let pos = self.player?.currentTime().seconds ?? 0
+            if pos.isFinite && !pos.isNaN && pos > 2 { return pos }
+            return self.currentTime
+        }()
+        saveCurrentProgress()
+
+        let previousSource = streamSource
+        let desiredVoice = targetVoiceover ?? _currentTranslationName
+        let effectiveKp = currentKpId
+        let effectiveTmdb = tmdbId
+        let effectiveTitle = fallbackTitle
+        let seasonNum = currentSeason
+        let episodeNum = currentEpisode
+        let isTv = !isMovie || ((seasonNum ?? 0) > 0 && (episodeNum ?? 0) > 0)
+
+        isSwitchingSource = true
+        isLoading = true
+        error = nil
+        resolveTask?.cancel()
+        resolver?.cancel()
+        nextEpisodePrewarmTask?.cancel()
+
+        Task { @MainActor [weak self] in
+            guard let self, !self.isPreparedForDismiss, !self.isCleaningUp else { return }
+            defer { self.isSwitchingSource = false }
+
+            if targetSource == .source2 {
+                let collapsResult: CollapsParser.ParseResult? = {
+                    if let cached = self.backupCollapsResult { return cached }
+                    return nil
+                }() ?? (try? await CollapsRepository.shared.fetchMedia(
+                    kpId: effectiveKp,
+                    imdbId: nil,
+                    title: effectiveTitle,
+                    isTv: isTv
+                ))
+
+                guard let collaps = collapsResult else {
+                    if automatic {
+                        self.isLoading = false
+                        self.error = "Не удалось загрузить видеопоток. Нажмите «Попробовать снова»."
+                    } else {
+                        self.streamSource = previousSource
+                        self.isLoading = false
+                        self.showSourceToast("Резервный источник недоступен")
+                    }
+                    return
+                }
+
+                if let existingAlloha = self.seriesResult, self.streamSource == .source1 {
+                    self.backupAllohaResult = existingAlloha
+                }
+                self.backupCollapsResult = collaps
+
+                let targetTranslations: [AllohaTranslation]
+                let targetSubs: [PlaybackSubtitle]
+                if isTv, let s = seasonNum, let e = episodeNum,
+                   let seasonObj = collaps.apiResult.seasons.first(where: { $0.season == s }),
+                   let epObj = seasonObj.episodes.first(where: { $0.episode == e }) {
+                    targetTranslations = epObj.translations
+                    targetSubs = collaps.episodeSubtitles[EpisodeKey(season: s, episode: e)] ?? []
+                } else {
+                    targetTranslations = collaps.apiResult.movie?.translations
+                        ?? collaps.apiResult.seasons.first?.episodes.first?.translations
+                        ?? []
+                    targetSubs = collaps.movieSubtitles
+                }
+
+                guard let chosen = bestTranslation(
+                    in: targetTranslations,
+                    preferredName: desiredVoice,
+                    crossSourcePreferredName: desiredVoice
+                ),
+                let streamUrl = chosen.streamUrl, !streamUrl.isEmpty else {
+                    if automatic {
+                        self.isLoading = false
+                        self.error = "Не удалось загрузить видеопоток. Нажмите «Попробовать снова»."
+                    } else {
+                        self.streamSource = previousSource
+                        self.isLoading = false
+                        self.showSourceToast("В резервном источнике серия недоступна")
+                    }
+                    return
+                }
+
+                self.streamSource = .source2
+                self.seriesResult = collaps.apiResult
+                self.episodeSubtitles = collaps.episodeSubtitles
+                self.customHeaders = CollapsRepository.streamHeaders
+                self.currentIframeUrl = nil
+                self.targetVoiceover = chosen.name
+                self._currentTranslationName = chosen.name
+                if savedTime > 2 {
+                    self.pendingSeekPosition = savedTime
+                    self.isInitialSeekPending = true
+                    self.currentTime = savedTime
+                }
+                self.hasStartedLoading = false
+                self.beginLoad(
+                    iframeUrl: nil,
+                    kpId: effectiveKp,
+                    season: seasonNum,
+                    episode: episodeNum,
+                    selectedVoiceover: chosen.name,
+                    directStreamUrl: streamUrl,
+                    voices: targetTranslations.map(\.name),
+                    subtitles: targetSubs,
+                    customHeaders: CollapsRepository.streamHeaders,
+                    mediaKey: self.mediaKey,
+                    tmdbId: effectiveTmdb
+                )
+                self.showSourceToast("Переключено на резервный источник")
+            } else {
+                let allohaResult: AllohaApiResult? = self.backupAllohaResult ?? (try? await AllohaRepository.shared.fetchByKpId(
+                    kpId: effectiveKp ?? 0,
+                    tmdbId: effectiveTmdb,
+                    imdbId: nil,
+                    title: effectiveTitle,
+                    originalTitle: nil,
+                    year: nil,
+                    isTv: isTv
+                ))
+
+                guard let alloha = allohaResult else {
+                    if automatic {
+                        self.isLoading = false
+                        self.error = "Не удалось загрузить видеопоток. Нажмите «Попробовать снова»."
+                    } else {
+                        self.streamSource = previousSource
+                        self.isLoading = false
+                        self.showSourceToast("Основной источник недоступен")
+                    }
+                    return
+                }
+
+                self.backupAllohaResult = alloha
+                let targetTranslations: [AllohaTranslation]
+                if isTv, let s = seasonNum, let e = episodeNum,
+                   let seasonObj = alloha.seasons.first(where: { $0.season == s }),
+                   let epObj = seasonObj.episodes.first(where: { $0.episode == e }) {
+                    targetTranslations = epObj.translations
+                } else {
+                    targetTranslations = alloha.movie?.translations
+                        ?? alloha.seasons.first?.episodes.first?.translations
+                        ?? []
+                }
+
+                guard let chosen = bestTranslation(
+                    in: targetTranslations,
+                    preferredName: desiredVoice,
+                    crossSourcePreferredName: desiredVoice
+                ),
+                !chosen.iframeUrl.isEmpty else {
+                    if automatic {
+                        self.isLoading = false
+                        self.error = "Не удалось загрузить видеопоток. Нажмите «Попробовать снова»."
+                    } else {
+                        self.streamSource = previousSource
+                        self.isLoading = false
+                        self.showSourceToast("В основном источнике серия недоступна")
+                    }
+                    return
+                }
+
+                self.streamSource = .source1
+                self.seriesResult = alloha
+                self.episodeSubtitles = [:]
+                self.customHeaders = nil
+                self.targetDirectStreamUrl = nil
+                self.currentIframeUrl = chosen.iframeUrl
+                self.targetVoiceover = chosen.name
+                self._currentTranslationName = chosen.name
+                if savedTime > 2 {
+                    self.pendingSeekPosition = savedTime
+                    self.isInitialSeekPending = true
+                    self.currentTime = savedTime
+                }
+                self.hasStartedLoading = false
+                self.beginLoad(
+                    iframeUrl: chosen.iframeUrl,
+                    kpId: effectiveKp,
+                    season: seasonNum,
+                    episode: episodeNum,
+                    selectedVoiceover: chosen.name,
+                    directStreamUrl: nil,
+                    voices: targetTranslations.map(\.name),
+                    subtitles: [],
+                    customHeaders: nil,
+                    mediaKey: self.mediaKey,
+                    tmdbId: effectiveTmdb
+                )
+                self.showSourceToast("Переключено на основной источник")
+            }
+        }
+    }
+
+    private func persistVoiceoverSelection(_ name: String?, recordAffinity: Bool = false) {
         let normalized = normalizedAllohaTranslationName(name)
         let finalName = normalized.isEmpty ? name : normalized
+        guard let validName = finalName, !validName.isEmpty, !isPlaceholderAudioTrackName(validName) else {
+            return
+        }
         let sourceKey = isCollapsStream ? "collaps" : "alloha"
         if let root = rootMediaKey {
             PlaybackProgressStore.shared.saveLastVoiceover(
                 mediaKey: root,
                 source: sourceKey,
-                voiceover: finalName
+                voiceover: validName,
+                recordAffinity: recordAffinity
             )
         } else if let kpId = currentKpId, kpId > 0 {
             PlaybackProgressStore.shared.saveLastVoiceover(
                 kpId: kpId,
                 source: sourceKey,
-                voiceover: finalName
+                voiceover: validName,
+                recordAffinity: recordAffinity
             )
         }
-        if let finalName, !finalName.isEmpty, !isOriginalOrEnglishTranslation(finalName) {
-            UserDefaults.standard.set(finalName, forKey: "\(sourceKey)_last_translation_name")
+        if !isOriginalOrEnglishTranslation(validName) {
+            UserDefaults.standard.set(validName, forKey: "sloosh_last_voiceover_global")
+            UserDefaults.standard.set(validName, forKey: "\(sourceKey)_last_translation_name")
         }
-        if let voice = finalName, !voice.isEmpty {
-            PlaybackAnalyticsService.shared.updateWatching(
-                season: currentSeason,
-                episode: currentEpisode,
-                translation: voice
-            )
-        }
+        PlaybackAnalyticsService.shared.updateWatching(
+            season: currentSeason,
+            episode: currentEpisode,
+            translation: validName
+        )
     }
 
     private func appendQualityVariants(_ variants: [[String: Any]], masterUrl: URL, to qualities: inout [PlaybackQualityOption], seenKeys: inout Set<String>) {

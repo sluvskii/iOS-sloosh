@@ -393,79 +393,125 @@ final class AllohaRepository: @unchecked Sendable {
         return try await performAllohaQuery(params: [param: value])
     }
 
+    private enum TokenAttemptOutcome: Sendable {
+        case success(AllohaApiResult, String)
+        case notFound(String)
+        case failed(String, Error)
+    }
+
+    private func querySingleToken(_ candidateToken: String, params: [String: String]) async -> TokenAttemptOutcome {
+        var queryItems = [URLQueryItem(name: "token", value: candidateToken)]
+        for (key, val) in params {
+            queryItems.append(URLQueryItem(name: key, value: val))
+        }
+        guard var comps = URLComponents(string: "\(AllohaRepository.activeBalancerBaseURL)/") else {
+            return .failed(candidateToken, URLError(.badURL))
+        }
+        comps.queryItems = queryItems
+        guard let url = comps.url else {
+            return .failed(candidateToken, URLError(.badURL))
+        }
+
+        var request = URLRequest(url: url)
+        request.timeoutInterval = 4.5
+        request.setValue("Mozilla/5.0 (iPhone; CPU iPhone OS 16_0 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/16.0 Mobile/15E148 Safari/604.1", forHTTPHeaderField: "User-Agent")
+
+        do {
+            let (data, response) = try await session.data(for: request)
+
+            guard let httpResponse = response as? HTTPURLResponse else {
+                return .failed(candidateToken, URLError(.badServerResponse))
+            }
+
+            if httpResponse.statusCode == 401 || httpResponse.statusCode == 403 || httpResponse.statusCode == 429 || httpResponse.statusCode >= 500 {
+                return .failed(candidateToken, URLError(.badServerResponse))
+            }
+
+            guard let json = try JSONSerialization.jsonObject(with: data) as? [String: Any] else {
+                return .failed(candidateToken, URLError(.cannotParseResponse))
+            }
+
+            let status = (json["status"] as? String)?.lowercased() ?? ""
+            if status == "error" {
+                let errorInfo = (json["error_info"] as? String)?.lowercased() ?? ""
+                if errorInfo.contains("not movie") {
+                    return .notFound(candidateToken)
+                }
+                return .failed(candidateToken, URLError(.userAuthenticationRequired))
+            }
+
+            guard status == "success", let dataObj = json["data"] as? [String: Any] else {
+                return .failed(candidateToken, URLError(.badServerResponse))
+            }
+
+            let parsed = try await parseAllohaData(dataObj)
+            return .success(parsed, candidateToken)
+        } catch {
+            return .failed(candidateToken, error)
+        }
+    }
+
     private func performAllohaQuery(params: [String: String]) async throws -> AllohaApiResult {
         let candidates = await ensureTokensLoaded()
         guard !candidates.isEmpty else {
             throw URLError(.userAuthenticationRequired)
         }
 
+        // Быстрый путь: сначала проверяем лучший здоровый токен (без лишней нагрузки на баленсер)
         var lastError: Error = URLError(.badServerResponse)
-
-        for candidateToken in candidates {
-            var queryItems = [URLQueryItem(name: "token", value: candidateToken)]
-            for (key, val) in params {
-                queryItems.append(URLQueryItem(name: key, value: val))
-            }
-            guard var comps = URLComponents(string: "\(AllohaRepository.activeBalancerBaseURL)/") else {
-                throw URLError(.badURL)
-            }
-            comps.queryItems = queryItems
-            guard let url = comps.url else {
-                throw URLError(.badURL)
-            }
-
-            var request = URLRequest(url: url)
-            request.timeoutInterval = 8
-            request.setValue("Mozilla/5.0 (iPhone; CPU iPhone OS 16_0 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/16.0 Mobile/15E148 Safari/604.1", forHTTPHeaderField: "User-Agent")
-
-            do {
-                let (data, response) = try await session.data(for: request)
-
-                guard let httpResponse = response as? HTTPURLResponse else {
-                    markTokenFailed(candidateToken)
-                    continue
-                }
-
-                if httpResponse.statusCode == 401 || httpResponse.statusCode == 403 || httpResponse.statusCode == 429 || httpResponse.statusCode >= 500 {
-                    markTokenFailed(candidateToken)
-                    lastError = URLError(.badServerResponse)
-                    continue
-                }
-
-                guard let json = try JSONSerialization.jsonObject(with: data) as? [String: Any] else {
-                    markTokenFailed(candidateToken)
-                    continue
-                }
-
-                let status = (json["status"] as? String)?.lowercased() ?? ""
-                if status == "error" {
-                    let errorInfo = (json["error_info"] as? String)?.lowercased() ?? ""
-                    if errorInfo.contains("not movie") {
-                        // Token is healthy! The title simply does not exist for this search query.
-                        markTokenSuccess(candidateToken)
-                        // DO NOT query backup tokens! Re-throw to advance caller to next param.
-                        throw URLError(.resourceUnavailable)
-                    }
-                    // Real token / auth / ban failure
-                    markTokenFailed(candidateToken)
-                    lastError = URLError(.userAuthenticationRequired)
-                    continue
-                }
-
-                guard status == "success", let dataObj = json["data"] as? [String: Any] else {
-                    markTokenFailed(candidateToken)
-                    continue
-                }
-
-                markTokenSuccess(candidateToken)
-                return try await parseAllohaData(dataObj)
-            } catch let error as URLError where error.code == .resourceUnavailable {
-                // Short-circuit: movie not found with a healthy token. Advance caller immediately.
-                throw error
-            } catch {
-                markTokenFailed(candidateToken)
+        if let primary = candidates.first {
+            switch await querySingleToken(primary, params: params) {
+            case .success(let result, let token):
+                markTokenSuccess(token)
+                return result
+            case .notFound(let token):
+                markTokenSuccess(token)
+                throw URLError(.resourceUnavailable)
+            case .failed(let token, let error):
+                markTokenFailed(token)
                 lastError = error
-                continue
+            }
+        }
+
+        // Если основной токен упал/отвалился по таймауту — гоняем оставшиеся пакетно (до 2 параллельно)
+        let remaining = Array(candidates.dropFirst())
+        if !remaining.isEmpty {
+            let batchSize = 2
+            var idx = 0
+            while idx < remaining.count {
+                let slice = Array(remaining[idx..<min(remaining.count, idx + batchSize)])
+                idx += batchSize
+                enum BatchResult {
+                    case result(AllohaApiResult)
+                    case notFound
+                    case none
+                }
+                let batchOutcome: BatchResult = await withTaskGroup(of: TokenAttemptOutcome.self) { group in
+                    for token in slice {
+                        group.addTask { await self.querySingleToken(token, params: params) }
+                    }
+                    for await outcome in group {
+                        switch outcome {
+                        case .success(let res, let token):
+                            self.markTokenSuccess(token)
+                            group.cancelAll()
+                            return .result(res)
+                        case .notFound(let token):
+                            self.markTokenSuccess(token)
+                            group.cancelAll()
+                            return .notFound
+                        case .failed(let token, let error):
+                            self.markTokenFailed(token)
+                            lastError = error
+                        }
+                    }
+                    return .none
+                }
+                switch batchOutcome {
+                case .result(let res): return res
+                case .notFound: throw URLError(.resourceUnavailable)
+                case .none: continue
+                }
             }
         }
 

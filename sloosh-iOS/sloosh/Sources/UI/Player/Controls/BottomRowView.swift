@@ -12,6 +12,9 @@ struct BottomRowView: View, Equatable {
     let availableSubtitles: [PlaybackSubtitle]
     let currentSubtitleUrl: String?
     let subtitleFontSize: SubtitleFontSize
+    let streamSource: MediaStreamSource
+    let canSwitchSource: Bool
+    let isSwitchingSource: Bool
     var onInteraction: (() -> Void)? = nil
 
     private let speeds: [Float] = [0.5, 0.75, 1.0, 1.25, 1.5, 2.0]
@@ -21,12 +24,20 @@ struct BottomRowView: View, Equatable {
         lhs.currentQualityKey == rhs.currentQualityKey &&
         lhs.currentSubtitleUrl == rhs.currentSubtitleUrl &&
         lhs.subtitleFontSize == rhs.subtitleFontSize &&
+        lhs.streamSource == rhs.streamSource &&
+        lhs.canSwitchSource == rhs.canSwitchSource &&
+        lhs.isSwitchingSource == rhs.isSwitchingSource &&
         lhs.availableQualities == rhs.availableQualities &&
         lhs.availableSubtitles == rhs.availableSubtitles
     }
 
     var body: some View {
         HStack(spacing: 0) {
+            // Переключатель источника (Основной / Резервный)
+            if canSwitchSource {
+                sourceMenu
+            }
+
             // Скорость воспроизведения (иконка спидометра + 1.0x)
             speedMenu
 
@@ -44,6 +55,40 @@ struct BottomRowView: View, Equatable {
         .frame(height: 44)
         .glassEffect(.regular.interactive(), in: .capsule)
         .tint(.white)
+    }
+
+    // MARK: - Источник (Основной / Резервный)
+
+    private var sourceMenu: some View {
+        Menu {
+            Section("Источник") {
+                ForEach(MediaStreamSource.allCases) { source in
+                    Button {
+                        if source != streamSource {
+                            vm.switchStreamSource(to: source, automatic: false)
+                        }
+                        onInteraction?()
+                    } label: {
+                        if source == streamSource {
+                            Label(source.title, systemImage: "checkmark")
+                        } else {
+                            Text(source.title)
+                        }
+                    }
+                }
+            }
+        } label: {
+            Image(systemName: "server.rack")
+                .font(.system(size: 14, weight: .medium))
+                .foregroundStyle(.white.opacity(isSwitchingSource ? 0.5 : 0.88))
+                .glassForeground()
+                .frame(width: 40, height: 44)
+                .contentShape(Rectangle())
+        }
+        .disabled(isSwitchingSource)
+        .buttonStyle(.glassPress)
+        .menuOrder(.priority)
+        .accessibilityLabel("Источник: \(streamSource.title)")
     }
 
     // MARK: - Скорость (спидометр + 1.0x)

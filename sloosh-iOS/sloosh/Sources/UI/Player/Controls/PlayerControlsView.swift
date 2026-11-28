@@ -116,6 +116,9 @@ struct PlayerControlsView: View {
                                     availableSubtitles: vm.availableSubtitles,
                                     currentSubtitleUrl: vm.currentSubtitle?.url,
                                     subtitleFontSize: subtitleSettings.fontSize,
+                                    streamSource: vm.streamSource,
+                                    canSwitchSource: vm.canSwitchStreamSource,
+                                    isSwitchingSource: vm.isSwitchingSource,
                                     onInteraction: onInteraction
                                 )
                                 .equatable()

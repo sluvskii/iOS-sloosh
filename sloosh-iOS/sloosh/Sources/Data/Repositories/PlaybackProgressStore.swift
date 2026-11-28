@@ -1145,28 +1145,59 @@ public final class PlaybackProgressStore: ObservableObject {
         isLastVoiceoverCacheLoaded = true
     }
 
-    public func saveLastVoiceover(mediaKey: String, source: String = "alloha", voiceover: String?) {
+    public func saveLastVoiceover(
+        mediaKey: String,
+        source: String = "alloha",
+        voiceover: String?,
+        recordAffinity: Bool = false
+    ) {
         guard !mediaKey.isEmpty else { return }
         ensureLastVoiceoverCacheLoaded()
         let activeUserId = currentUserId
-        let key = "\(source).lastVoiceover.\(mediaKey)"
+        let normalizedSource: String = {
+            let s = source.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+            if s == "source2" { return "collaps" }
+            if s == "source1" || s.isEmpty { return "alloha" }
+            return s
+        }()
+        let key = "\(normalizedSource).lastVoiceover.\(mediaKey)"
         let compositeKey = "\(activeUserId)_\(key)"
+        let crossKey = "preferred.lastVoiceover.\(mediaKey)"
+        let crossCompositeKey = "\(activeUserId)_\(crossKey)"
         
-        if let v = voiceover, !v.isEmpty {
+        let trimmedVoice = voiceover?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let usableVoice = (trimmedVoice.map { !$0.isEmpty && !isPlaceholderAudioTrackName($0) } == true) ? trimmedVoice : nil
+
+        if let v = usableVoice {
             lastVoiceoverCache[compositeKey] = v
+            lastVoiceoverCache[crossCompositeKey] = v
         } else {
             lastVoiceoverCache.removeValue(forKey: compositeKey)
         }
         
         let descriptor = FetchDescriptor<LastPlayedVoiceoverModel>(predicate: #Predicate { $0.userSourceKey == compositeKey })
-        if let v = voiceover, !v.isEmpty {
+        let crossDescriptor = FetchDescriptor<LastPlayedVoiceoverModel>(predicate: #Predicate { $0.userSourceKey == crossCompositeKey })
+        if let v = usableVoice {
             if let model = try? context.fetch(descriptor).first {
                 model.voiceover = v
             } else {
-                context.insert(LastPlayedVoiceoverModel(userId: activeUserId, key: key, source: source, voiceover: v))
+                context.insert(LastPlayedVoiceoverModel(userId: activeUserId, key: key, source: normalizedSource, voiceover: v))
+            }
+            if let crossModel = try? context.fetch(crossDescriptor).first {
+                crossModel.voiceover = v
+            } else {
+                context.insert(LastPlayedVoiceoverModel(userId: activeUserId, key: crossKey, source: "preferred", voiceover: v))
             }
             if !isOriginalOrEnglishTranslation(v) {
-                UserDefaults.standard.set(v, forKey: "alloha_last_translation_name")
+                UserDefaults.standard.set(v, forKey: "sloosh_last_voiceover_global")
+                if normalizedSource == "alloha" {
+                    UserDefaults.standard.set(v, forKey: "alloha_last_translation_name")
+                } else if normalizedSource == "collaps" {
+                    UserDefaults.standard.set(v, forKey: "collaps_last_translation_name")
+                }
+                if recordAffinity {
+                    VoiceoverAffinityStore.recordSelection(v)
+                }
             }
 
             // Keep existing ProgressRecordModel & memory cache in sync with latest selection
@@ -1188,7 +1219,7 @@ public final class PlaybackProgressStore: ObservableObject {
                     }
                 }
             }
-        } else {
+        } else if voiceover == nil || trimmedVoice?.isEmpty == true {
             if let model = try? context.fetch(descriptor).first {
                 context.delete(model)
             }
@@ -1200,18 +1231,39 @@ public final class PlaybackProgressStore: ObservableObject {
         guard !mediaKey.isEmpty else { return nil }
         ensureLastVoiceoverCacheLoaded()
         let activeUserId = currentUserId
-        let key = "\(source).lastVoiceover.\(mediaKey)"
-        let compositeKey = "\(activeUserId)_\(key)"
-        if let v = lastVoiceoverCache[compositeKey], !v.isEmpty {
-            return v
+        let normalizedSource: String = {
+            let s = source.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+            if s == "source2" { return "collaps" }
+            if s == "source1" || s.isEmpty { return "alloha" }
+            return s
+        }()
+        let altSource = normalizedSource == "alloha" ? "collaps" : "alloha"
+
+        let candidates = [
+            "\(activeUserId)_\(normalizedSource).lastVoiceover.\(mediaKey)",
+            "\(activeUserId)_preferred.lastVoiceover.\(mediaKey)",
+            "\(activeUserId)_\(altSource).lastVoiceover.\(mediaKey)"
+        ]
+        for key in candidates {
+            if let v = lastVoiceoverCache[key], !v.isEmpty, !isPlaceholderAudioTrackName(v) {
+                return v
+            }
         }
         let records = listProgressRecords(mediaKey: mediaKey)
-        return records.first(where: { $0.voiceover != nil && !$0.voiceover!.isEmpty })?.voiceover
+        return records.first(where: {
+            guard let v = $0.voiceover, !v.isEmpty else { return false }
+            return !isPlaceholderAudioTrackName(v)
+        })?.voiceover
     }
 
-    public func saveLastVoiceover(kpId: Int, source: String = "alloha", voiceover: String?) {
+    public func saveLastVoiceover(
+        kpId: Int,
+        source: String = "alloha",
+        voiceover: String?,
+        recordAffinity: Bool = false
+    ) {
         if kpId > 0 {
-            saveLastVoiceover(mediaKey: "kp_\(kpId)", source: source, voiceover: voiceover)
+            saveLastVoiceover(mediaKey: "kp_\(kpId)", source: source, voiceover: voiceover, recordAffinity: recordAffinity)
         }
     }
 
@@ -1374,13 +1426,18 @@ public final class PlaybackProgressStore: ObservableObject {
                     context.insert(LastPlayedEpisodeModel(userId: userId, kpId: remote.kpId, mediaKey: root, season: season, episode: episode))
                 }
 
-                if let voiceover = remote.voiceover, !voiceover.isEmpty {
+                if let voiceover = remote.voiceover, !voiceover.isEmpty, !isPlaceholderAudioTrackName(voiceover) {
                     let voKey = "\(userId)_alloha.lastVoiceover.\(root)"
                     let voDesc = FetchDescriptor<LastPlayedVoiceoverModel>(predicate: #Predicate { $0.userSourceKey == voKey })
                     if let voModel = try? context.fetch(voDesc).first {
                         voModel.voiceover = voiceover
                     } else {
                         context.insert(LastPlayedVoiceoverModel(userId: userId, key: "alloha.lastVoiceover.\(root)", source: "alloha", voiceover: voiceover))
+                    }
+                    let crossKey = "\(userId)_preferred.lastVoiceover.\(root)"
+                    let crossDesc = FetchDescriptor<LastPlayedVoiceoverModel>(predicate: #Predicate { $0.userSourceKey == crossKey })
+                    if (try? context.fetch(crossDesc).first) == nil {
+                        context.insert(LastPlayedVoiceoverModel(userId: userId, key: "preferred.lastVoiceover.\(root)", source: "preferred", voiceover: voiceover))
                     }
                 }
             }

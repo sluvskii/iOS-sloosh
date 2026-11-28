@@ -70,18 +70,19 @@ enum AllohaRuntimeParser {
                 continue
             }
 
-            var qualityVariants: [[String: Any]] = []
+            var perDubQualities: [[[String: Any]]] = []
             var audioVariants: [[String: Any]] = []
+            var mirrorMap: [String: [String]] = [:]
             var masterURL: URL?
             var adaptiveURL: URL?
 
             for (index, item) in source.enumerated() {
                 guard let quality = item["quality"] as? [String: Any] else { continue }
-                var itemVariants: [[String: Any]] = []
+                var allItemVariants: [[String: Any]] = []
                 var itemMasterURL: URL?
                 var itemAdaptiveURL: URL?
 
-                // Сортируем качества по убыванию: 1080 -> 720 -> 480 -> 360
+                // Сортируем качества по убыванию: 2160 -> 1440 -> 1080 -> 720 -> 480 -> 360
                 let sortedLabels = quality.keys.sorted { qualityHeight($0) > qualityHeight($1) }
 
                 for label in sortedLabels {
@@ -92,50 +93,65 @@ enum AllohaRuntimeParser {
                     }
                     guard let rawValue = quality[label] else { continue }
 
+                    var candidateURLs: [URL] = []
                     for rawURL in qualityURLStrings(from: rawValue) {
                         let lowerRaw = rawURL.lowercased()
                         if lowerRaw.contains("av1") || lowerRaw.contains("av01") {
                             continue
                         }
-
                         let urls = allohaURLs(from: rawURL, baseURL: baseURL).filter { url in
                             let lower = url.absoluteString.lowercased()
                             return !lower.contains("av1") && !lower.contains("av01")
                         }
-                        if masterURL == nil {
-                            masterURL = urls.first(where: { $0.lastPathComponent.lowercased().contains("master.m3u8") })
+                        for url in urls where !candidateURLs.contains(url) {
+                            candidateURLs.append(url)
                         }
-                        if adaptiveURL == nil {
-                            adaptiveURL = preferredAdaptiveURL(in: urls)
-                        }
-                        if itemMasterURL == nil {
-                            itemMasterURL = urls.first(where: { $0.lastPathComponent.lowercased().contains("master.m3u8") })
-                        }
-                        if itemAdaptiveURL == nil {
-                            itemAdaptiveURL = preferredAdaptiveURL(in: urls)
-                        }
-                        guard let target = urls.first(where: { !$0.lastPathComponent.lowercased().contains("master.m3u8") }) ?? urls.first else {
-                            continue
-                        }
-                        
-                        let normLabel = normalizedQualityLabel(label)
-
-                        let variant: [String: Any] = [
-                            "label": normLabel,
-                            "bandwidth": NSNull(),
-                            "resolution": NSNull(),
-                            "url": target.absoluteString
-                        ]
-                        itemVariants.append(variant)
-                        qualityVariants.append(variant)
                     }
+
+                    guard !candidateURLs.isEmpty else { continue }
+
+                    if masterURL == nil {
+                        masterURL = candidateURLs.first(where: { $0.lastPathComponent.lowercased().contains("master.m3u8") })
+                    }
+                    if adaptiveURL == nil {
+                        adaptiveURL = preferredAdaptiveURL(in: candidateURLs)
+                    }
+                    if itemMasterURL == nil {
+                        itemMasterURL = candidateURLs.first(where: { $0.lastPathComponent.lowercased().contains("master.m3u8") })
+                    }
+                    if itemAdaptiveURL == nil {
+                        itemAdaptiveURL = preferredAdaptiveURL(in: candidateURLs)
+                    }
+                    guard let target = candidateURLs.first(where: { !$0.lastPathComponent.lowercased().contains("master.m3u8") }) ?? candidateURLs.first else {
+                        continue
+                    }
+
+                    let fallbackUrls = candidateURLs
+                        .filter { $0.absoluteString != target.absoluteString }
+                        .map(\.absoluteString)
+                    if !fallbackUrls.isEmpty {
+                        mirrorMap[target.absoluteString] = fallbackUrls
+                    }
+
+                    let normLabel = normalizedQualityLabel(label)
+                    let variant: [String: Any] = [
+                        "label": normLabel,
+                        "bandwidth": NSNull(),
+                        "resolution": NSNull(),
+                        "url": target.absoluteString,
+                        "fallbackUrls": fallbackUrls
+                    ]
+                    allItemVariants.append(variant)
                 }
 
-                let sortedItemVariants = itemVariants.sorted {
+                // На Alloha потоки 1440p/2160p идут в AV1 (.ts) и ломают AVPlayer (-11848).
+                // Оставляем <= 1080p (H.264/HEVC), а > 1080p держим только если нет <= 1080p вариантов.
+                let standardPlayable = allItemVariants.filter { qualityHeight(($0["label"] as? String) ?? "") <= 1080 }
+                let filteredItemVariants = standardPlayable.isEmpty ? allItemVariants : standardPlayable
+
+                let sortedItemVariants = filteredItemVariants.sorted {
                     qualityHeight(($0["label"] as? String) ?? "") > qualityHeight(($1["label"] as? String) ?? "")
                 }
-                // Для выбранного аудио предпочитаем реальный поток высокого качества (1080p),
-                // а затем master.m3u8 / adaptiveURL как резервные
                 let chosenAudioURL = sortedItemVariants.first.flatMap { URL(string: ($0["url"] as? String) ?? "") }
                     ?? itemMasterURL
                     ?? itemAdaptiveURL
@@ -146,18 +162,24 @@ enum AllohaRuntimeParser {
                         "url": chosenAudioURL.absoluteString,
                         "qualityVariants": sortedItemVariants
                     ])
+                    perDubQualities.append(sortedItemVariants)
                 }
             }
 
-            qualityVariants.sort { qualityHeight(($0["label"] as? String) ?? "") > qualityHeight(($1["label"] as? String) ?? "") }
             let deduplicatedAudioVariants = deduplicatedAudioVariants(audioVariants)
-            let firstURL = deduplicatedAudioVariants.first?["url"] as? String
-            // Предпочитаем поток максимального разрешения (1080p) перед master.m3u8,
-            // так как у vkvideo master.m3u8 зафиксирован на 480p (854x358)
-            let pickedURL = (qualityVariants.first?["url"] as? String)
+            let preferredAudio = deduplicatedAudioVariants.first(where: {
+                isRussianTranslation($0["title"] as? String)
+            }) ?? deduplicatedAudioVariants.first
+
+            // Не смешиваем качества всех 15 озвучек в один плоский список: берём качества выбранной дорожки.
+            let defaultQualityVariants = (preferredAudio?["qualityVariants"] as? [[String: Any]])
+                ?? perDubQualities.first
+                ?? []
+            let firstURL = preferredAudio?["url"] as? String
+            let pickedURL = (defaultQualityVariants.first?["url"] as? String)
+                ?? firstURL
                 ?? masterURL?.absoluteString
                 ?? adaptiveURL?.absoluteString
-                ?? firstURL
             guard let pickedURL else { continue }
 
             let skips = extractSkips(from: object)
@@ -166,7 +188,8 @@ enum AllohaRuntimeParser {
                 "audioTracks": [],
                 "audioVariants": deduplicatedAudioVariants,
                 "subtitles": subtitleTracks(in: payload, baseURL: baseURL),
-                "qualityVariants": qualityVariants,
+                "qualityVariants": defaultQualityVariants,
+                "mirrorUrlsByUrl": mirrorMap,
                 "httpHeaders": headers,
                 "introRange": (skips["intro"] ?? NSNull()) as Any,
                 "outroRange": (skips["outro"] ?? NSNull()) as Any
@@ -364,7 +387,8 @@ enum AllohaRuntimeParser {
                 for item in subList {
                     let urlStr = (item["url"] as? String) ?? (item["src"] as? String) ?? (item["file"] as? String) ?? ""
                     let nameStr = (item["name"] as? String) ?? (item["label"] as? String) ?? (item["title"] as? String) ?? "Субтитры"
-                    if let u = makeURL(from: urlStr, baseURL: baseURL) {
+                    let splitUrls = splitAllohaURLList(urlStr)
+                    if let primaryRaw = splitUrls.first, let u = makeURL(from: primaryRaw, baseURL: baseURL) {
                         tracks.append(["name": nameStr, "url": u.absoluteString])
                     }
                 }
@@ -623,5 +647,115 @@ enum AllohaRuntimeParser {
         }
         if value is NSNumber { return nil }
         return nil
+    }
+
+    struct FileGroupInfo {
+        let activeGroupId: String?
+        let groupsByTranslationId: [String: String]
+        let groupsByTranslationName: [String: String]
+        let releaseQualityByTranslationId: [String: String]
+    }
+
+    static func extractFileGroupInfo(from payload: String) -> FileGroupInfo? {
+        guard payload.contains("fileList") || payload.contains("\"type\"") && payload.contains("\"active\"") else {
+            return nil
+        }
+
+        let jsonData: Data? = {
+            let trimmed = payload.trimmingCharacters(in: .whitespacesAndNewlines)
+            if trimmed.hasPrefix("{"), let d = trimmed.data(using: .utf8) {
+                return d
+            }
+            if let quoted = firstCapture(in: payload, pattern: #"fileList\s*=\s*JSON\.parse\(\s*'((?:\\.|[^'\\])*)'\s*\)"#) {
+                let unescaped = quoted
+                    .replacingOccurrences(of: "\\'", with: "'")
+                    .replacingOccurrences(of: "\\\\", with: "\\")
+                return unescaped.data(using: .utf8)
+            }
+            if let quoted = firstCapture(in: payload, pattern: #"fileList\s*=\s*JSON\.parse\(\s*"((?:\\.|[^"\\])*)"\s*\)"#) {
+                let decoded = decodeJavaScriptString(quoted)
+                return decoded.data(using: .utf8)
+            }
+            return nil
+        }()
+
+        guard let jsonData,
+              let root = try? JSONSerialization.jsonObject(with: jsonData) as? [String: Any] else {
+            return nil
+        }
+
+        func groupIdentifier(from entry: [String: Any]) -> String? {
+            if let idFile = entry["id_file"] {
+                let s = String(describing: idFile).trimmingCharacters(in: .whitespacesAndNewlines)
+                if !s.isEmpty && s != "<null>" && s.lowercased() != "null" && s != "0" {
+                    return s
+                }
+            }
+            if let id = entry["id"] {
+                let s = String(describing: id).trimmingCharacters(in: .whitespacesAndNewlines)
+                if !s.isEmpty && s != "<null>" && s.lowercased() != "null" && s != "0" {
+                    return s
+                }
+            }
+            return nil
+        }
+
+        var activeGroupId: String?
+        if let active = root["active"] as? [String: Any] {
+            activeGroupId = groupIdentifier(from: active)
+        }
+
+        var byId: [String: String] = [:]
+        var byName: [String: String] = [:]
+        var releaseById: [String: String] = [:]
+
+        func ingestEntry(_ entry: [String: Any], fallbackTranslationKey: String? = nil) {
+            guard let gid = groupIdentifier(from: entry) else { return }
+            let tidRaw = entry["id_translation"].map { String(describing: $0) }
+                ?? fallbackTranslationKey?.replacingOccurrences(of: "t", with: "")
+            if let tidRaw = tidRaw?.trimmingCharacters(in: .whitespacesAndNewlines),
+               !tidRaw.isEmpty, tidRaw != "<null>" {
+                byId[tidRaw] = gid
+                if let q = entry["quality"] as? String, !q.isEmpty {
+                    releaseById[tidRaw] = q
+                }
+            }
+            if let name = (entry["translation"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines),
+               !name.isEmpty {
+                let norm = normalizedAllohaTranslationName(name).lowercased()
+                byName[name] = gid
+                if !norm.isEmpty { byName[norm] = gid }
+            }
+        }
+
+        func traverse(_ node: Any, currentKey: String? = nil) {
+            guard let dict = node as? [String: Any] else {
+                if let arr = node as? [Any] {
+                    arr.forEach { traverse($0, currentKey: nil) }
+                }
+                return
+            }
+            if dict["id_translation"] != nil || (dict["id"] != nil && dict["translation"] != nil) {
+                ingestEntry(dict, fallbackTranslationKey: currentKey)
+                return
+            }
+            for (k, v) in dict {
+                traverse(v, currentKey: k)
+            }
+        }
+
+        if let allNode = root["all"] {
+            traverse(allNode)
+        }
+
+        guard activeGroupId != nil || !byId.isEmpty || !byName.isEmpty else {
+            return nil
+        }
+        return FileGroupInfo(
+            activeGroupId: activeGroupId,
+            groupsByTranslationId: byId,
+            groupsByTranslationName: byName,
+            releaseQualityByTranslationId: releaseById
+        )
     }
 }

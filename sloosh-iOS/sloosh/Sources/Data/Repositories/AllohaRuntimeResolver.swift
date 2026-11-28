@@ -5,11 +5,21 @@ import WebKit
 @MainActor
 final class AllohaRuntimeResolver: NSObject, WKNavigationDelegate, WKScriptMessageHandler {
     private static var iframeCache: [String: (result: [String: Any], expiresAt: Date)] = [:]
-    private static let cacheTtl: TimeInterval = 20 // 20 секунд — достаточно для повторных переходов, не мешает смене озвучки
+    private static let cacheTtl: TimeInterval = 45 // Достаточно для мгновенного предзагруженного старта, без задержки при смене озвучки
 
     /// Инвалидирует кэш для конкретного iframeUrl (используется при смене озвучки)
     static func invalidateCache(for iframeUrl: String) {
         iframeCache.removeValue(forKey: iframeUrl)
+    }
+
+    /// Фоново прогревает следующий эпизод в кэш, не прерывая текущее воспроизведение.
+    static func prewarm(iframeUrl: String) async {
+        guard !iframeUrl.isEmpty else { return }
+        if let cached = iframeCache[iframeUrl], cached.expiresAt > Date().addingTimeInterval(15) {
+            return
+        }
+        let resolver = AllohaRuntimeResolver()
+        _ = try? await resolver.resolve(iframeUrl: iframeUrl)
     }
 
     private static var uaIndex = 0
@@ -36,6 +46,7 @@ final class AllohaRuntimeResolver: NSObject, WKNavigationDelegate, WKScriptMessa
     private var bestMasterPayload: String?
     private var bestHlsSourcePayload: String?
     private var bestDirectPayload: String?
+    private var bestFileListPayload: String?
     private var continuation: CheckedContinuation<[String: Any], Error>?
     private var baseURL: URL?
 
@@ -72,13 +83,23 @@ final class AllohaRuntimeResolver: NSObject, WKNavigationDelegate, WKScriptMessa
         let provider = SharedWebViewProvider.shared
         let webView = provider.createIsolatedWebView(for: self, delegate: self)
         self.webView = webView
-        webView.customUserAgent = Self.nextUserAgent()
-
-        startTimeout()
+        let ua = Self.nextUserAgent()
+        webView.customUserAgent = ua
 
         var baseComponents = URLComponents(url: url, resolvingAgainstBaseURL: false)
         baseComponents?.query = nil
         let baseOriginUrl = baseComponents?.url ?? url.deletingLastPathComponent()
+
+        // Предварительно заполняем Referer/Origin/UA: CDN Alloha принимает их даже без задержки 4.5s на WS config_update
+        if let scheme = url.scheme, let host = url.host {
+            let portSuffix = url.port.map { ":\($0)" } ?? ""
+            let origin = "\(scheme)://\(host)\(portSuffix)"
+            headers["origin"] = origin
+            headers["referer"] = "\(origin)/"
+            headers["user-agent"] = ua
+        }
+
+        startTimeout()
 
         webView.loadHTMLString(Self.wrapperHTML(for: url), baseURL: baseOriginUrl)
     }
@@ -118,6 +139,10 @@ final class AllohaRuntimeResolver: NSObject, WKNavigationDelegate, WKScriptMessa
             pendingPayloads.removeFirst(pendingPayloads.count - 12)
         }
 
+        if payload.contains("fileList") && bestFileListPayload == nil {
+            bestFileListPayload = payload
+        }
+
         if isMasterPlaylistPayload(payload) {
             bestMasterPayload = payload
             scheduleFallbackResolve(for: payload, delay: bestHlsSourcePayload == nil ? 2.4 : 0.8)
@@ -132,10 +157,9 @@ final class AllohaRuntimeResolver: NSObject, WKNavigationDelegate, WKScriptMessa
 
         if payload.contains("hlsSource") {
             bestHlsSourcePayload = payload
-            // Если заголовки уже есть — парсим быстро, иначе даём время WS config_update
-            let delay: TimeInterval = hasAllohaPlaybackHeaders ? 0.5 : 4.5
+            // Заголовки Referer/Origin уже выставлены; ждём лишь короткое окно для WS/XHR заголовков и сразу отдаём поток
+            let delay: TimeInterval = hasAllohaPlaybackHeaders ? 0.15 : 0.45
             scheduleFallbackResolve(for: payload, delay: delay)
-            // Если заголовки уже есть — попробуем сразу
             if hasAllohaPlaybackHeaders {
                 resolveBestAvailablePayload(fallback: payload)
             }
@@ -144,7 +168,7 @@ final class AllohaRuntimeResolver: NSObject, WKNavigationDelegate, WKScriptMessa
 
         if isPlayablePayload(payload) {
             bestDirectPayload = payload
-            scheduleFallbackResolve(for: payload, delay: hasAllohaPlaybackHeaders ? 1.5 : 5.0)
+            scheduleFallbackResolve(for: payload, delay: hasAllohaPlaybackHeaders ? 0.35 : 0.85)
         }
     }
 
@@ -161,13 +185,17 @@ final class AllohaRuntimeResolver: NSObject, WKNavigationDelegate, WKScriptMessa
     private func resolveBestAvailablePayload(fallback: String) {
         guard let baseURL else { return }
 
-        // Собираем субтитры со ВСЕХ полученных payload (HTML, Playerjs, API)
+        // Собираем субтитры и fileList со ВСЕХ полученных payload (HTML, Playerjs, API)
         var allSubtitles: [[String: Any]] = []
-        let allPayloadsToScan = (pendingPayloads + [bestHlsSourcePayload, bestMasterPayload, bestDirectPayload, fallback])
+        var fileGroupInfo: AllohaRuntimeParser.FileGroupInfo?
+        let allPayloadsToScan = (pendingPayloads + [bestFileListPayload, bestHlsSourcePayload, bestMasterPayload, bestDirectPayload, fallback])
             .compactMap { $0 }
             .filter { !$0.isEmpty }
         for p in allPayloadsToScan {
             allSubtitles.append(contentsOf: AllohaRuntimeParser.subtitleTracks(in: p, baseURL: baseURL))
+            if fileGroupInfo == nil {
+                fileGroupInfo = AllohaRuntimeParser.extractFileGroupInfo(from: p)
+            }
         }
         var seenSubUrls = Set<String>()
         let uniqueSubtitles = allSubtitles.filter { sub in
@@ -196,28 +224,44 @@ final class AllohaRuntimeResolver: NSObject, WKNavigationDelegate, WKScriptMessa
                             "qualityVariants": qualityVariants
                         ]
                     }
-                    finish(with: [
+                    var result: [String: Any] = [
                         "url": url,
                         "subtitles": uniqueSubtitles,
                         "audioVariants": mappedVariants,
                         "qualityVariants": parsed["qualityVariants"] ?? [],
+                        "mirrorUrlsByUrl": parsed["mirrorUrlsByUrl"] ?? [String: [String]](),
                         "headers": headers,
                         "introRange": (parsed["introRange"] ?? NSNull()) as Any,
                         "outroRange": (parsed["outroRange"] ?? NSNull()) as Any
-                    ])
+                    ]
+                    if let fg = fileGroupInfo {
+                        if let active = fg.activeGroupId { result["activeFileGroupId"] = active }
+                        result["fileGroupsById"] = fg.groupsByTranslationId
+                        result["fileGroupsByName"] = fg.groupsByTranslationName
+                        result["releaseQualityById"] = fg.releaseQualityByTranslationId
+                    }
+                    finish(with: result)
                     return
                 }
             }
             if let url = parsed["videoURL"] as? String, !url.isEmpty {
-                finish(with: [
+                var result: [String: Any] = [
                     "url": url,
                     "subtitles": uniqueSubtitles,
                     "audioVariants": [],
                     "qualityVariants": parsed["qualityVariants"] ?? [],
+                    "mirrorUrlsByUrl": parsed["mirrorUrlsByUrl"] ?? [String: [String]](),
                     "headers": headers,
                     "introRange": (parsed["introRange"] ?? NSNull()) as Any,
                     "outroRange": (parsed["outroRange"] ?? NSNull()) as Any
-                ])
+                ]
+                if let fg = fileGroupInfo {
+                    if let active = fg.activeGroupId { result["activeFileGroupId"] = active }
+                    result["fileGroupsById"] = fg.groupsByTranslationId
+                    result["fileGroupsByName"] = fg.groupsByTranslationName
+                    result["releaseQualityById"] = fg.releaseQualityByTranslationId
+                }
+                finish(with: result)
                 return
             }
         }
@@ -382,6 +426,7 @@ final class AllohaRuntimeResolver: NSObject, WKNavigationDelegate, WKScriptMessa
       function looksPlayable(text) {
         return typeof text === 'string' && (
           text.indexOf('hlsSource') !== -1 ||
+          text.indexOf('fileList') !== -1 ||
           text.indexOf('.m3u8') !== -1 ||
           text.indexOf('.mp4') !== -1 ||
           text.indexOf('.vtt') !== -1 ||
