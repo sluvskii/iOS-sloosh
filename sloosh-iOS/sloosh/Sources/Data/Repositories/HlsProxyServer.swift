@@ -2730,7 +2730,7 @@ final class ProxyStreamContext: @unchecked Sendable {
                     return
                 }
 
-                let probeDecision = shadowProbeRequirementProvider?(targetKey) ?? (false, false)
+                let probeDecision: (shouldProbe: Bool, inBlackout: Bool) = shadowProbeRequirementProvider?(targetKey) ?? (shouldProbe: false, inBlackout: false)
                 if probeDecision.shouldProbe, let videoUrl = overlappingVideoUrl {
                     runShadowVideoProbe(videoUrl: videoUrl, host: host, directIp: directIp) { [weak self] probeVerdict in
                         guard let self else { return }
