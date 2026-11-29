@@ -1667,6 +1667,13 @@ enum MediaStreamSource: String, CaseIterable, Identifiable, Codable {
         case .source2: return "Резервный"
         }
     }
+
+    var shortTitle: String {
+        switch self {
+        case .source1: return "Осн"
+        case .source2: return "Рез"
+        }
+    }
 }
 
 enum CardStyle: String, CaseIterable, Identifiable {

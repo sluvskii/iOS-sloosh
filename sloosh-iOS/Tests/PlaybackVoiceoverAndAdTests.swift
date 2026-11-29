@@ -766,6 +766,15 @@ struct PlaybackVoiceoverAndAdTests {
         check(groupInfo?.groupsByTranslationId["234"] == "255873" && groupInfo?.groupsByTranslationId["389"] == "255873", "Translations sharing id_file map to identical file group")
         check(groupInfo?.groupsByTranslationId["199"] == "999001", "Separate encode maps to distinct file group")
 
+        // 12. Compact subtitle badges for player controls
+        check(PlaybackSubtitle(url: "u1", label: "Русские", lang: "ru").shortBadge == "RU", "Russian subtitle short badge must be RU")
+        check(PlaybackSubtitle(url: "u2", label: "Русские (форсированные)", lang: "ru").shortBadge == "Форс", "Forced subtitle short badge must be Форс")
+        check(PlaybackSubtitle(url: "u3", label: "English [CC]", lang: "en-US").shortBadge == "EN", "English locale subtitle resolves to EN")
+        check(PlaybackSubtitle(url: "u4", label: "Українські", lang: "ukr").shortBadge == "UA", "Ukrainian subtitle resolves to UA")
+        check(PlaybackSubtitle(url: "u5", label: "Немецкие", lang: "").shortBadge == "DE", "German label without lang code resolves to DE")
+        check(PlaybackSubtitle(url: "u6", label: "SDH", lang: "").shortBadge == "SDH", "Short uppercase ASCII subtitle label stays SDH")
+        check(PlaybackSubtitle(url: "u7", label: "Комментарии", lang: "").shortBadge == "Вкл", "Generic unmapped subtitle label falls back cleanly to Вкл")
+
         print("PASS: \(count) playback voiceover and ad-filtering tests")
     }
 

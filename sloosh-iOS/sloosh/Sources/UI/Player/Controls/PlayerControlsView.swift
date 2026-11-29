@@ -53,9 +53,10 @@ struct PlayerControlsView: View {
                                 onInteraction: onInteraction
                             )
                             .equatable()
+                            .layoutPriority(1)
                             .padding(.leading, 8)
                             
-                            Spacer()
+                            Spacer(minLength: 10)
                             
                             VStack(alignment: .trailing, spacing: 8) {
                                 if vm.showSkipIntro {

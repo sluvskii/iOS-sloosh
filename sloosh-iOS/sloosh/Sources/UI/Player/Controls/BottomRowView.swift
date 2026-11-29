@@ -1,10 +1,16 @@
 import SwiftUI
 
-// MARK: - Нижняя правая панель: скорость | качество | субтитры
-// Нативные Liquid Glass меню iOS с анимацией трансформации кнопки
+// MARK: - Нижняя правая панель: источник | скорость | качество | субтитры
+// Нативные Liquid Glass меню iOS с едиными компактными бейджами и адаптивной плотностью
 // Оптимизировано: View изолировано через Equatable от ежесекундного тика currentTime в PlayerViewModel
 
 struct BottomRowView: View, Equatable {
+    private enum BadgeDensity {
+        case full
+        case compact
+        case minimal
+    }
+
     let vm: PlayerViewModel
     let playbackRate: Float
     let availableQualities: [PlayerViewModel.PlaybackQualityOption]
@@ -32,35 +38,89 @@ struct BottomRowView: View, Equatable {
     }
 
     var body: some View {
-        HStack(spacing: 0) {
-            // Переключатель источника (Основной / Резервный)
-            if canSwitchSource {
-                sourceMenu
-            }
-
-            // Скорость воспроизведения (иконка спидометра + 1.0x)
-            speedMenu
-
-            // Качество видео (иконка шестеренки + 1080p, 720p, Авто)
-            if availableQualities.count > 1 {
-                qualityMenu
-            }
-
-            // Субтитры
-            if !availableSubtitles.isEmpty {
-                subtitlesMenu
-            }
+        ViewThatFits(in: .horizontal) {
+            controlsRow(density: .full, horizontalPadding: 9.5)
+            controlsRow(density: .compact, horizontalPadding: 8)
+            controlsRow(density: .minimal, horizontalPadding: 7)
         }
-        .padding(.horizontal, 2)
+        .padding(.horizontal, 4)
         .frame(height: 44)
         .glassEffect(.regular.interactive(), in: .capsule)
         .tint(.white)
     }
 
+    @ViewBuilder
+    private func controlsRow(density: BadgeDensity, horizontalPadding: CGFloat) -> some View {
+        HStack(spacing: 0) {
+            // Переключатель источника (Осн / Рез)
+            if canSwitchSource {
+                sourceMenu(density: density, horizontalPadding: horizontalPadding)
+            }
+
+            // Скорость воспроизведения (иконка спидометра + 1.0x)
+            speedMenu(density: density, horizontalPadding: horizontalPadding)
+
+            // Качество видео (иконка шестеренки + 1080p, 720p, Авто)
+            if availableQualities.count > 1 {
+                qualityMenu(horizontalPadding: horizontalPadding)
+            }
+
+            // Субтитры (иконка + RU / EN / Выкл)
+            if !availableSubtitles.isEmpty {
+                subtitlesMenu(density: density, horizontalPadding: horizontalPadding)
+            }
+        }
+    }
+
+    // MARK: - Единый шаблон кнопки
+
+    @ViewBuilder
+    private func capsuleControlLabel(
+        icon: String,
+        badge: String?,
+        isActive: Bool = true,
+        isLoading: Bool = false,
+        horizontalPadding: CGFloat
+    ) -> some View {
+        HStack(spacing: 4) {
+            if isLoading {
+                ProgressView()
+                    .controlSize(.mini)
+                    .tint(.white)
+                    .frame(width: 15, height: 15)
+            } else {
+                Image(systemName: icon)
+                    .font(.system(size: 13, weight: .medium))
+                    .frame(width: 15, alignment: .center)
+            }
+
+            if let badge, !badge.isEmpty {
+                Text(badge)
+                    .font(.system(size: 12.5, weight: .semibold))
+                    .lineLimit(1)
+                    .fixedSize(horizontal: true, vertical: false)
+            }
+        }
+        .foregroundStyle(.white.opacity(isLoading ? 0.55 : (isActive ? 0.92 : 0.62)))
+        .glassForeground(isEnabled: !isLoading)
+        .padding(.horizontal, badge == nil ? max(horizontalPadding, 9) : horizontalPadding)
+        .frame(minWidth: badge == nil ? 38 : nil, minHeight: 44, maxHeight: 44)
+        .contentShape(Rectangle())
+    }
+
     // MARK: - Источник (Основной / Резервный)
 
-    private var sourceMenu: some View {
-        Menu {
+    private func sourceMenu(density: BadgeDensity, horizontalPadding: CGFloat) -> some View {
+        let badge: String? = switch density {
+        case .full:
+            streamSource.shortTitle
+        case .compact:
+            (streamSource == .source2 || isSwitchingSource) ? streamSource.shortTitle : nil
+        case .minimal:
+            nil
+        }
+
+        return Menu {
             Section("Источник") {
                 ForEach(MediaStreamSource.allCases) { source in
                     Button {
@@ -78,12 +138,13 @@ struct BottomRowView: View, Equatable {
                 }
             }
         } label: {
-            Image(systemName: "server.rack")
-                .font(.system(size: 14, weight: .medium))
-                .foregroundStyle(.white.opacity(isSwitchingSource ? 0.5 : 0.88))
-                .glassForeground()
-                .frame(width: 40, height: 44)
-                .contentShape(Rectangle())
+            capsuleControlLabel(
+                icon: "server.rack",
+                badge: badge,
+                isActive: true,
+                isLoading: isSwitchingSource,
+                horizontalPadding: horizontalPadding
+            )
         }
         .disabled(isSwitchingSource)
         .buttonStyle(.glassPress)
@@ -93,8 +154,16 @@ struct BottomRowView: View, Equatable {
 
     // MARK: - Скорость (спидометр + 1.0x)
 
-    private var speedMenu: some View {
-        Menu {
+    private func speedMenu(density: BadgeDensity, horizontalPadding: CGFloat) -> some View {
+        let isCustomSpeed = abs(playbackRate - 1.0) > 0.01
+        let badge: String? = switch density {
+        case .full:
+            speedLabel
+        case .compact, .minimal:
+            isCustomSpeed ? speedLabel : nil
+        }
+
+        return Menu {
             ForEach(speeds, id: \.self) { rate in
                 Button {
                     vm.setPlaybackRate(rate)
@@ -110,17 +179,12 @@ struct BottomRowView: View, Equatable {
                 }
             }
         } label: {
-            HStack(spacing: 4.5) {
-                Image(systemName: "gauge.with.needle")
-                    .font(.system(size: 13, weight: .medium))
-                Text(speedLabel)
-                    .font(.system(size: 12.5, weight: .semibold))
-            }
-            .foregroundStyle(.white.opacity(0.92))
-            .glassForeground()
-            .padding(.horizontal, 10)
-            .frame(height: 44)
-            .contentShape(Rectangle())
+            capsuleControlLabel(
+                icon: "gauge.with.needle",
+                badge: badge,
+                isActive: true,
+                horizontalPadding: horizontalPadding
+            )
         }
         .buttonStyle(.glassPress)
         .menuOrder(.priority)
@@ -129,7 +193,7 @@ struct BottomRowView: View, Equatable {
 
     // MARK: - Качество (шестеренка + 1080p, 720p, Авто)
 
-    private var qualityMenu: some View {
+    private func qualityMenu(horizontalPadding: CGFloat) -> some View {
         Menu {
             Picker("Качество", selection: Binding(
                 get: { currentQualityKey ?? "" },
@@ -143,27 +207,33 @@ struct BottomRowView: View, Equatable {
                 }
             }
         } label: {
-            HStack(spacing: 4.5) {
-                Image(systemName: "gearshape")
-                    .font(.system(size: 13, weight: .medium))
-                Text(qualityLabel)
-                    .font(.system(size: 12.5, weight: .semibold))
-            }
-            .foregroundStyle(.white.opacity(0.92))
-            .glassForeground()
-            .padding(.horizontal, 10)
-            .frame(height: 44)
-            .contentShape(Rectangle())
+            capsuleControlLabel(
+                icon: "gearshape",
+                badge: qualityLabel,
+                isActive: true,
+                horizontalPadding: horizontalPadding
+            )
         }
         .buttonStyle(.glassPress)
         .menuOrder(.priority)
         .accessibilityLabel("Качество видео: \(qualityLabel)")
     }
 
-    // MARK: - Субтитры
+    // MARK: - Субтитры (RU / EN / Выкл)
 
-    private var subtitlesMenu: some View {
-        Menu {
+    private func subtitlesMenu(density: BadgeDensity, horizontalPadding: CGFloat) -> some View {
+        let isSubtitlesOn = currentSubtitleUrl != nil
+        let activeSub = activeSubtitle
+        let badge: String? = switch density {
+        case .full:
+            isSubtitlesOn ? (activeSub?.shortBadge ?? "Вкл") : "Выкл"
+        case .compact:
+            isSubtitlesOn ? (activeSub?.shortBadge ?? "Вкл") : nil
+        case .minimal:
+            isSubtitlesOn ? (activeSub?.shortBadge ?? "Вкл") : nil
+        }
+
+        return Menu {
             Section {
                 Picker("Субтитры", selection: Binding(
                     get: { currentSubtitleUrl ?? "none" },
@@ -203,16 +273,21 @@ struct BottomRowView: View, Equatable {
                 }
             }
         } label: {
-            Image(systemName: currentSubtitleUrl != nil ? "captions.bubble.fill" : "captions.bubble")
-                .font(.system(size: 16, weight: .medium))
-                .foregroundStyle(currentSubtitleUrl != nil ? .white : .white.opacity(0.85))
-                .glassForeground()
-                .frame(width: 44, height: 44)
-                .contentShape(Rectangle())
+            capsuleControlLabel(
+                icon: isSubtitlesOn ? "captions.bubble.fill" : "captions.bubble",
+                badge: badge,
+                isActive: isSubtitlesOn,
+                horizontalPadding: horizontalPadding
+            )
         }
         .buttonStyle(.glassPress)
         .menuOrder(.priority)
-        .accessibilityLabel(currentSubtitleUrl != nil ? "Субтитры (включены)" : "Субтитры")
+        .accessibilityLabel(isSubtitlesOn ? "Субтитры: \(activeSub?.label ?? "включены")" : "Субтитры: выключены")
+    }
+
+    private var activeSubtitle: PlaybackSubtitle? {
+        guard let url = currentSubtitleUrl else { return nil }
+        return availableSubtitles.first(where: { $0.url == url })
     }
 
     // MARK: - Хелперы
