@@ -919,6 +919,8 @@ class PlayerViewModel: ObservableObject {
             self.targetVoiceover = selectedVoiceover
         }
         self._currentTranslationName = selectedVoiceover
+        self.originalStreamURL = nil
+        self.currentPlaybackSourceURL = nil
         self.targetDirectStreamUrl = directStreamUrl
         if isCollapsStream && self.streamSource != .source2 {
             self.streamSource = .source2
@@ -2986,6 +2988,9 @@ class PlayerViewModel: ObservableObject {
                     self.saveCurrentProgress()
                     return
                 }
+                if self.isSwitchingSource {
+                    return
+                }
                 if self.tryNextMirrorIfAvailable() {
                     return
                 }
@@ -2994,10 +2999,10 @@ class PlayerViewModel: ObservableObject {
                     let attempt = self.playbackRetryCount
                     self.logDebug("setupPlayerItemObservers: failedToPlayToEndTime auto-retry (\(attempt)/\(self.maxPlaybackRetries))")
                     Task { @MainActor [weak self] in
-                        guard let self, !self.isPreparedForDismiss, !self.isCleaningUp else { return }
+                        guard let self, !self.isPreparedForDismiss, !self.isCleaningUp, !self.isSwitchingSource else { return }
                         let delay = Double(attempt) * 0.4
                         try? await Task.sleep(nanoseconds: UInt64(delay * 1_000_000_000))
-                        guard !self.isPreparedForDismiss, !self.isCleaningUp else { return }
+                        guard !self.isPreparedForDismiss, !self.isCleaningUp, !self.isSwitchingSource else { return }
                         self.retryPlayback()
                     }
                     return
@@ -3121,6 +3126,10 @@ class PlayerViewModel: ObservableObject {
                         return
                     } // end -11848
 
+                    if self.isSwitchingSource {
+                        return
+                    }
+
                     // Сначала пробуем резервный CDN-зеркало (если у текущего потока Alloha было url1 or url2)
                     if self.tryNextMirrorIfAvailable() {
                         return
@@ -3133,10 +3142,10 @@ class PlayerViewModel: ObservableObject {
                         print("Auto-retrying playback after failure (\(attempt)/\(self.maxPlaybackRetries)) with originalStreamURL...")
                         self.saveCurrentProgress()
                         Task { @MainActor [weak self] in
-                            guard let self, !self.isPreparedForDismiss, !self.isCleaningUp else { return }
+                            guard let self, !self.isPreparedForDismiss, !self.isCleaningUp, !self.isSwitchingSource else { return }
                             let delay = Double(attempt) * 0.4
                             try? await Task.sleep(nanoseconds: UInt64(delay * 1_000_000_000))
-                            guard !self.isPreparedForDismiss, !self.isCleaningUp else { return }
+                            guard !self.isPreparedForDismiss, !self.isCleaningUp, !self.isSwitchingSource else { return }
                             // Перезапускаем прокси перед retry, так как именно он мог упасть
                             if let origUrl = self.originalStreamURL {
                                 HlsProxyServer.shared.start(
@@ -4512,6 +4521,9 @@ class PlayerViewModel: ObservableObject {
                 self.seriesResult = collaps.apiResult
                 self.episodeSubtitles = collaps.episodeSubtitles
                 self.customHeaders = CollapsRepository.streamHeaders
+                self.originalStreamURL = nil
+                self.currentPlaybackSourceURL = nil
+                self.targetDirectStreamUrl = nil
                 self.currentIframeUrl = nil
                 self.targetVoiceover = chosen.name
                 self._currentTranslationName = chosen.name
@@ -4596,6 +4608,8 @@ class PlayerViewModel: ObservableObject {
                 self.seriesResult = alloha
                 self.episodeSubtitles = [:]
                 self.customHeaders = nil
+                self.originalStreamURL = nil
+                self.currentPlaybackSourceURL = nil
                 self.targetDirectStreamUrl = nil
                 self.currentIframeUrl = chosen.iframeUrl
                 self.targetVoiceover = chosen.name
