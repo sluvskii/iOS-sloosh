@@ -376,9 +376,6 @@ enum AllohaRuntimeParser {
         ]
 
         var tracks: [[String: Any]] = []
-        for pattern in patterns {
-            tracks.append(contentsOf: subtitleTracks(in: payload, pattern: pattern, baseURL: baseURL))
-        }
 
         // Direct JSON object array decoding if payload is JSON
         if let data = payload.data(using: .utf8),
@@ -398,6 +395,10 @@ enum AllohaRuntimeParser {
                     tracks.append(contentsOf: subtitleTracks(in: subStr, pattern: p, baseURL: baseURL))
                 }
             }
+        }
+
+        for pattern in patterns {
+            tracks.append(contentsOf: subtitleTracks(in: payload, pattern: pattern, baseURL: baseURL))
         }
 
         if tracks.isEmpty, let url = firstURL(in: payload, matchingExtensions: ["vtt", "srt"], baseURL: baseURL) {
@@ -553,12 +554,14 @@ enum AllohaRuntimeParser {
                 let second = String(text[secondRange])
                 let urlCandidate = first.contains(".vtt") || first.contains(".srt") ? first : second
                 let nameCandidate = urlCandidate == first ? second : first
-                guard let url = makeURL(from: urlCandidate, baseURL: baseURL) else { return nil }
+                let primaryUrl = splitAllohaURLList(urlCandidate).first ?? urlCandidate
+                guard let url = makeURL(from: primaryUrl, baseURL: baseURL) else { return nil }
                 return ["name": decodeJavaScriptString(nameCandidate), "url": url.absoluteString]
             } else if match.numberOfRanges >= 2,
                       let urlRange = Range(match.range(at: 1), in: text) {
                 let urlCandidate = String(text[urlRange])
-                guard let url = makeURL(from: urlCandidate, baseURL: baseURL) else { return nil }
+                let primaryUrl = splitAllohaURLList(urlCandidate).first ?? urlCandidate
+                guard let url = makeURL(from: primaryUrl, baseURL: baseURL) else { return nil }
                 return ["name": "Субтитры", "url": url.absoluteString]
             }
             return nil
