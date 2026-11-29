@@ -17,6 +17,8 @@ struct PlayerContainerView: View {
     @State private var isInteracting = false
     @State private var isZoomedToFill = false
     @State private var tapTask: Task<Void, Never>?
+    @State private var seekDebounceTask: Task<Void, Never>?
+    @State private var overlayDismissTask: Task<Void, Never>?
     @State private var consecutiveTaps: Int = 0
     @State private var activeTapSide: TapSide? = nil
     @State private var multiSeekSeconds: Int? = nil
@@ -123,15 +125,16 @@ struct PlayerContainerView: View {
         }
         .onDisappear {
             hideTask?.cancel()
-            tapTask?.cancel()
             lockHideTask?.cancel()
+            cancelDoubleTapState()
+            isInteracting = false
             if !(vm.pipController?.isPictureInPictureActive == true) {
                 watchPartyRepo.leaveSession()
             }
         }
         .onChange(of: vm.isPlaying) { _, playing in
             if playing {
-                if !vm.isInterfaceLocked {
+                if !vm.isInterfaceLocked && !isInteracting && multiSeekSeconds == nil {
                     scheduleAutoHide()
                 }
             } else {
@@ -141,32 +144,39 @@ struct PlayerContainerView: View {
         .onChange(of: isInteracting) { _, interacting in
             if interacting {
                 hideTask?.cancel()
-            } else if showControls && !vm.isInterfaceLocked {
+            } else if showControls && !vm.isInterfaceLocked && multiSeekSeconds == nil {
                 scheduleAutoHide()
             }
         }
         .onChange(of: vm.isInterfaceLocked) { _, locked in
             if locked {
                 hideTask?.cancel()
-                tapTask?.cancel()
+                cancelDoubleTapState()
+                isInteracting = false
                 showControls = false
                 showLockOverlay = true
                 scheduleLockAutoHide()
-                multiSeekSeconds = nil
-                activeTapSide = nil
             } else {
                 lockHideTask?.cancel()
                 showLockOverlay = false
             }
         }
-        .gesture(
-            MagnificationGesture()
+        .onChange(of: vm.isClipMode) { _, clipMode in
+            if clipMode {
+                hideTask?.cancel()
+                cancelDoubleTapState()
+                isInteracting = false
+            }
+        }
+        .simultaneousGesture(
+            MagnifyGesture()
                 .onEnded { val in
-                    guard !vm.isInterfaceLocked else { return }
-                    if !isZoomedToFill && val > 1.25 {
+                    guard !vm.isInterfaceLocked, !vm.isClipMode, vm.error == nil else { return }
+                    let scale = val.magnification
+                    if !isZoomedToFill && scale > 1.2 {
                         withAnimation(showAnimation) { isZoomedToFill = true }
                         UIImpactFeedbackGenerator(style: .medium).impactOccurred()
-                    } else if isZoomedToFill && val < 0.85 {
+                    } else if isZoomedToFill && scale < 0.85 {
                         withAnimation(showAnimation) { isZoomedToFill = false }
                         UIImpactFeedbackGenerator(style: .medium).impactOccurred()
                     }
@@ -202,28 +212,65 @@ struct PlayerContainerView: View {
         }
     }
 
-    private func handleTap(side: TapSide) {
-        tapTask?.cancel()
-        
-        if activeTapSide != side {
-            consecutiveTaps = 0
-            activeTapSide = side
-            multiSeekSeconds = nil
-            initialSeekTime = vm.currentTime
+    private func effectivePlayerPosition() -> Double {
+        if let playerPos = vm.player?.currentTime().seconds,
+           playerPos.isFinite && !playerPos.isNaN && playerPos >= 0 {
+            return playerPos
         }
-        
+        return vm.currentTime
+    }
+
+    private func effectiveDuration() -> Double {
+        if vm.currentDuration > 0 { return vm.currentDuration }
+        if let dur = vm.player?.currentItem?.duration.seconds,
+           dur.isFinite && !dur.isNaN && dur > 0 {
+            return dur
+        }
+        return 0
+    }
+
+    private func cancelDoubleTapState(commitPendingSeek: Bool = false) {
+        tapTask?.cancel()
+        tapTask = nil
+        seekDebounceTask?.cancel()
+        seekDebounceTask = nil
+        overlayDismissTask?.cancel()
+        overlayDismissTask = nil
+        if commitPendingSeek, let pending = vm.screenScrubTime {
+            vm.seek(to: pending)
+        }
+        vm.screenScrubTime = nil
+        consecutiveTaps = 0
+        activeTapSide = nil
+        multiSeekSeconds = nil
+    }
+
+    private func handleTap(side: TapSide) {
+        if activeTapSide != side {
+            cancelDoubleTapState(commitPendingSeek: multiSeekSeconds != nil)
+            activeTapSide = side
+            initialSeekTime = effectivePlayerPosition()
+        } else {
+            tapTask?.cancel()
+            tapTask = nil
+            seekDebounceTask?.cancel()
+            seekDebounceTask = nil
+            overlayDismissTask?.cancel()
+            overlayDismissTask = nil
+        }
+
         consecutiveTaps += 1
         let currentTaps = consecutiveTaps
-        
+
         if currentTaps == 1 {
             let wasControlsShown = showControls
             tapTask = Task { @MainActor in
-                try? await Task.sleep(for: .milliseconds(250))
+                try? await Task.sleep(for: .milliseconds(210))
                 guard !Task.isCancelled else { return }
-                
+
                 self.consecutiveTaps = 0
                 self.activeTapSide = nil
-                
+
                 withAnimation(wasControlsShown ? hideAnimation : showAnimation) {
                     self.showControls = !wasControlsShown
                 }
@@ -234,33 +281,46 @@ struct PlayerContainerView: View {
                 }
             }
         } else if currentTaps >= 2 {
-            let seconds = 10
+            if currentTaps == 2 && multiSeekSeconds == nil {
+                initialSeekTime = vm.screenScrubTime ?? effectivePlayerPosition()
+            }
+
+            let stepSeconds = 10
             let direction = (side == .right) ? 1.0 : -1.0
-            
-            let totalSeconds = (currentTaps - 1) * seconds
-            withAnimation(.spring(response: 0.35, dampingFraction: 0.75)) {
+            let totalSeconds = (currentTaps - 1) * stepSeconds
+
+            withAnimation(.spring(response: 0.3, dampingFraction: 0.78)) {
                 self.multiSeekSeconds = totalSeconds
             }
-            
-            let targetTime = initialSeekTime + Double(totalSeconds) * direction
-            vm.screenScrubTime = max(0, min(vm.currentDuration, targetTime))
-            
-            scheduleAutoHide()
+
+            let rawTarget = initialSeekTime + Double(totalSeconds) * direction
+            let dur = effectiveDuration()
+            let clampedTarget = dur > 0 ? max(0, min(dur, rawTarget)) : max(0, rawTarget)
+            vm.screenScrubTime = clampedTarget
+
+            hideTask?.cancel()
             UIImpactFeedbackGenerator(style: .light).impactOccurred()
-            
-            tapTask = Task { @MainActor in
-                try? await Task.sleep(for: .milliseconds(700))
+
+            seekDebounceTask = Task { @MainActor in
+                try? await Task.sleep(for: .milliseconds(180))
                 guard !Task.isCancelled else { return }
-                
                 if let finalScrubTime = vm.screenScrubTime {
                     vm.seek(to: finalScrubTime)
-                    vm.screenScrubTime = nil
                 }
-                
+            }
+
+            overlayDismissTask = Task { @MainActor in
+                try? await Task.sleep(for: .milliseconds(680))
+                guard !Task.isCancelled else { return }
+
+                vm.screenScrubTime = nil
                 self.consecutiveTaps = 0
-                withAnimation(.easeOut(duration: 0.4)) {
+                withAnimation(.easeOut(duration: 0.35)) {
                     self.activeTapSide = nil
                     self.multiSeekSeconds = nil
+                }
+                if self.showControls && vm.isPlaying && !vm.isInterfaceLocked {
+                    self.scheduleAutoHide()
                 }
             }
         }
@@ -338,7 +398,7 @@ struct PlayerContainerView: View {
 
     private func scheduleAutoHide() {
         hideTask?.cancel()
-        guard vm.isPlaying else { return }
+        guard vm.isPlaying, !isInteracting, multiSeekSeconds == nil else { return }
         hideTask = Task { @MainActor in
             while !Task.isCancelled {
                 try? await Task.sleep(for: .seconds(3.5))

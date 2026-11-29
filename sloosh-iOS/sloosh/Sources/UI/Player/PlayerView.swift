@@ -452,7 +452,9 @@ class PlayerViewModel: ObservableObject {
     @Published var clipPublishErrorMessage: String? = nil
     @Published var latestCapturedFrame: UIImage? = nil
     var onClipPlaybackTimeUpdated: ((Double) -> Void)? = nil
-    var pipController: AVPictureInPictureController?
+    var pipController: AVPictureInPictureController? {
+        didSet { observePiPController() }
+    }
 
     // MARK: - Meta
     var fallbackTitle: String = ""
@@ -475,6 +477,7 @@ class PlayerViewModel: ObservableObject {
     }
 
     private var lastSeekTimestamp: Date = .distantPast
+    private var activeSeekSequence: UInt64 = 0
 
     private var resolver: AllohaRuntimeResolver?
     private var resolveTask: Task<Void, Never>?
@@ -490,6 +493,7 @@ class PlayerViewModel: ObservableObject {
     private var foregroundObserver: NSObjectProtocol?
     private var audioInterruptionObserver: NSObjectProtocol?
     private var rateObserver: NSKeyValueObservation?
+    private var pipActiveObserver: NSKeyValueObservation?
     /// Оригинальный upstream URL стрима (без 127.0.0.1 прокси). Используется для перезапуска после фона.
     private var originalStreamURL: URL?
     /// Исходный мастер-URL стрима (плейлист или основной поток до переключения на сублисты качества).
@@ -1487,6 +1491,8 @@ class PlayerViewModel: ObservableObject {
         bufferObserver = nil
         rateObserver?.invalidate()
         rateObserver = nil
+        pipActiveObserver?.invalidate()
+        pipActiveObserver = nil
 
         isInterfaceLocked = false
         UIApplication.shared.isIdleTimerDisabled = false
@@ -1636,7 +1642,8 @@ class PlayerViewModel: ObservableObject {
         guard let player else { return }
         let rawPos = player.currentTime().seconds
         let effectivePos = (rawPos.isFinite && !rawPos.isNaN && rawPos >= 0) ? rawPos : currentTime
-        if isPlaying || player.rate > 0 || player.timeControlStatus == .playing {
+        let isEffectivelyPlaying = isPlaying || player.rate > 0 || player.timeControlStatus == .playing || (isBuffering && !isPausedByUser)
+        if isEffectivelyPlaying {
             player.pause()
             isPlaying = false
             isBuffering = false
@@ -1693,36 +1700,62 @@ class PlayerViewModel: ObservableObject {
         let effectiveSeconds = max(minTime, seconds)
         let time = CMTime(seconds: effectiveSeconds, preferredTimescale: 600)
         let isParty = WatchPartyRepository.shared.isConnected || isRemote
+        let currentPosRaw = player.currentTime().seconds
+        let currentPos = (currentPosRaw.isFinite && !currentPosRaw.isNaN && currentPosRaw >= 0) ? currentPosRaw : currentTime
+        let delta = abs(effectiveSeconds - currentPos)
         let requireExactCollapsSeek = isCollapsStream && effectiveSeconds <= 15.0
-        let tolerance = (isParty || requireExactCollapsSeek) ? CMTime.zero : CMTime(seconds: 1.5, preferredTimescale: 600)
+        let tolerance: CMTime = (isParty || requireExactCollapsSeek || delta <= 25.0)
+            ? CMTime.zero
+            : CMTime(seconds: 0.5, preferredTimescale: 600)
         let wasPlaying = !isPausedByUser
+        activeSeekSequence &+= 1
+        let seekToken = activeSeekSequence
         isUserSeeking = true
         lastSeekTimestamp = Date()
         currentTime = effectiveSeconds
         updateSubtitleCue(at: effectiveSeconds)
-        player.seek(to: time, toleranceBefore: tolerance, toleranceAfter: tolerance) { [weak self] _ in
-            MainActor.assumeIsolated {
-                guard let self else { return }
+        player.seek(to: time, toleranceBefore: tolerance, toleranceAfter: tolerance) { [weak self] finished in
+            Task { @MainActor [weak self] in
+                guard let self, self.activeSeekSequence == seekToken else { return }
                 self.isUserSeeking = false
-                if !WatchPartyRepository.shared.isConnected {
-                    self.saveCurrentProgress()
+                if finished {
+                    if !WatchPartyRepository.shared.isConnected {
+                        self.saveCurrentProgress()
+                    }
+                    if !isRemote {
+                        let scheduledStartMs: Int64? = wasPlaying ? (WatchPartyRepository.shared.calibratedNowMs + 250) : nil
+                        WatchPartyRepository.shared.sendPlaybackAction(
+                            isPlaying: wasPlaying,
+                            positionSec: effectiveSeconds,
+                            action: .seek,
+                            targetTime: effectiveSeconds,
+                            scheduledStartMs: scheduledStartMs
+                        )
+                    }
+                    if wasPlaying {
+                        self.playAtCurrentRate()
+                    }
                 }
-                if !isRemote {
-                    let scheduledStartMs: Int64? = wasPlaying ? (WatchPartyRepository.shared.calibratedNowMs + 250) : nil
-                    WatchPartyRepository.shared.sendPlaybackAction(
-                        isPlaying: wasPlaying,
-                        positionSec: effectiveSeconds,
-                        action: .seek,
-                        targetTime: effectiveSeconds,
-                        scheduledStartMs: scheduledStartMs
-                    )
-                }
-                if wasPlaying {
-                    self.playAtCurrentRate()
-                }
+                self.updateNowPlaying()
             }
         }
         updateNowPlaying()
+    }
+
+    private func observePiPController() {
+        pipActiveObserver?.invalidate()
+        pipActiveObserver = nil
+        guard let pipController else {
+            isPiPActive = false
+            return
+        }
+        isPiPActive = pipController.isPictureInPictureActive
+        pipActiveObserver = pipController.observe(\.isPictureInPictureActive, options: [.initial, .new]) { [weak self] _, change in
+            let active = change.newValue ?? false
+            Task { @MainActor [weak self] in
+                self?.isPiPActive = active
+            }
+        }
     }
 
     func togglePiP() {

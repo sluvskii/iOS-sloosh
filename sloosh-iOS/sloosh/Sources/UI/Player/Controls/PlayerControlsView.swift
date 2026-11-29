@@ -16,16 +16,13 @@ struct PlayerControlsView: View {
 
     var body: some View {
         ZStack {
-            // Лёгкое затемнение фона, когда контролы видны
+            // Лёгкое затемнение фона, когда контролы видны (не перехватывает касания, чтобы жесты и дабл-тап работали поверх открытого UI)
             LinearGradient(
                 colors: [.black.opacity(0.55), .clear, .clear, .black.opacity(0.45)],
                 startPoint: .top,
                 endPoint: .bottom
             )
-            .contentShape(Rectangle())
-            .onTapGesture {
-                onBackgroundTap?()
-            }
+            .allowsHitTesting(false)
             .opacity(showControls && !isSeeking ? 1 : 0)
             .animation(.easeInOut(duration: 0.24), value: showControls)
             .animation(.easeInOut(duration: 0.2), value: isSeeking)
@@ -129,7 +126,7 @@ struct PlayerControlsView: View {
                         .opacity(isSeeking ? 0 : 1)
                         .animation(.easeInOut(duration: 0.2), value: isSeeking)
 
-                        SeekBarView(vm: vm, timeTracker: vm.timeTracker, isInteracting: $isInteracting)
+                        SeekBarView(vm: vm, timeTracker: vm.timeTracker, isInteracting: $isInteracting, onInteraction: onInteraction)
                             .padding(.horizontal, 8)
                             .padding(.bottom, 24) // Увеличенный отступ
                     }

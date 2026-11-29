@@ -6,12 +6,14 @@ struct SeekBarView: View {
     let vm: PlayerViewModel
     @ObservedObject var timeTracker: PlayerTimeTracker
     @Binding var isInteracting: Bool
+    var onInteraction: (() -> Void)? = nil
     @State private var isDragging = false
     @State private var dragProgress: Double = 0
     @State private var isHStackScrubbing = false
     @State private var screenScrubInitialTime: Double = 0
     @State private var scrubStartLocationX: CGFloat = 0
     @State private var sliderWidth: CGFloat = 260
+    @State private var sliderOriginX: CGFloat = 56
 
     private var progress: Double {
         guard timeTracker.currentDuration > 0 else { return 0 }
@@ -48,8 +50,10 @@ struct SeekBarView: View {
                 onSeek: { val in
                     let dur = timeTracker.currentDuration
                     if dur > 0 {
+                        dragProgress = val
                         vm.seek(to: val * dur)
                     }
+                    onInteraction?()
                 }
             )
             .frame(height: 24)
@@ -57,9 +61,16 @@ struct SeekBarView: View {
             .blendMode(.plusLighter)
             .background(
                 GeometryReader { geo in
+                    let frame = geo.frame(in: .named("seekBarCapsule"))
                     Color.clear
-                        .onAppear { sliderWidth = geo.size.width }
-                        .onChange(of: geo.size.width) { _, w in sliderWidth = w }
+                        .onAppear {
+                            sliderWidth = frame.width
+                            sliderOriginX = frame.minX
+                        }
+                        .onChange(of: frame) { _, newFrame in
+                            sliderWidth = newFrame.width
+                            sliderOriginX = newFrame.minX
+                        }
                 }
             )
 
@@ -72,6 +83,7 @@ struct SeekBarView: View {
         .padding(.vertical, 12)
         .clipShape(Capsule())
         .glassEffect(.regular, in: .capsule)
+        .coordinateSpace(name: "seekBarCapsule")
         .accessibilityElement(children: .combine)
         .accessibilityLabel("Прогресс воспроизведения")
         .accessibilityValue("\(formatTime(displayTime)) из \(formatTime(timeTracker.currentDuration))")
@@ -87,8 +99,8 @@ struct SeekBarView: View {
                     guard timeTracker.currentDuration > 0 else { return }
                     if !isHStackScrubbing {
                         isHStackScrubbing = true
-                        screenScrubInitialTime = timeTracker.currentTime
-                        scrubStartLocationX = value.startLocation.x
+                        screenScrubInitialTime = timeTracker.screenScrubTime ?? timeTracker.currentTime
+                        scrubStartLocationX = value.startLocation.x - sliderOriginX
                         isInteracting = true
                     }
                     
@@ -98,7 +110,7 @@ struct SeekBarView: View {
                     let thumbX = (screenScrubInitialTime / timeTracker.currentDuration) * Double(trackWidth)
                     let distanceToThumb = abs(Double(startX) - thumbX)
                     
-                    let speedFactor = 1.0 + (distanceToThumb / Double(trackWidth)) * 5.0
+                    let speedFactor = 1.0 + (distanceToThumb / Double(trackWidth)) * 4.0
                     let baseMultiplier = timeTracker.currentDuration / Double(trackWidth)
                     let deltaSeconds = Double(value.translation.width) * baseMultiplier * speedFactor
                     
@@ -112,6 +124,9 @@ struct SeekBarView: View {
                     isHStackScrubbing = false
                     isInteracting = false
                     if let target = timeTracker.screenScrubTime {
+                        if timeTracker.currentDuration > 0 {
+                            dragProgress = target / timeTracker.currentDuration
+                        }
                         vm.seek(to: target)
                         timeTracker.screenScrubTime = nil
                     }
@@ -120,6 +135,16 @@ struct SeekBarView: View {
         .onChange(of: isDragging) { _, dragging in
             if dragging { isInteracting = true }
             else if !isHStackScrubbing { isInteracting = false }
+        }
+        .onDisappear {
+            if isDragging || isHStackScrubbing || isInteracting {
+                isDragging = false
+                isHStackScrubbing = false
+                isInteracting = false
+            }
+            if timeTracker.screenScrubTime != nil {
+                timeTracker.screenScrubTime = nil
+            }
         }
     }
 
@@ -160,6 +185,10 @@ struct SystemUISliderView: UIViewRepresentable {
         slider.addTarget(context.coordinator, action: #selector(Coordinator.valueChanged(_:)), for: .valueChanged)
         slider.addTarget(context.coordinator, action: #selector(Coordinator.editingDidBegin(_:)), for: .touchDown)
         slider.addTarget(context.coordinator, action: #selector(Coordinator.editingDidEnd(_:)), for: [.touchUpInside, .touchUpOutside, .touchCancel])
+
+        let tap = UITapGestureRecognizer(target: context.coordinator, action: #selector(Coordinator.handleTap(_:)))
+        tap.cancelsTouchesInView = false
+        slider.addGestureRecognizer(tap)
         
         return slider
     }
@@ -196,12 +225,27 @@ struct SystemUISliderView: UIViewRepresentable {
         @objc func editingDidBegin(_ sender: UISlider) {
             isEditing = true
             isDragging.wrappedValue = true
+            value.wrappedValue = Double(sender.value)
         }
 
         @objc func editingDidEnd(_ sender: UISlider) {
+            let target = Double(sender.value)
+            value.wrappedValue = target
             isEditing = false
             isDragging.wrappedValue = false
-            onSeek(Double(sender.value))
+            onSeek(target)
+        }
+
+        @objc func handleTap(_ recognizer: UITapGestureRecognizer) {
+            guard !isEditing, let slider = recognizer.view as? UISlider else { return }
+            let track = slider.trackRect(forBounds: slider.bounds)
+            guard track.width > 0 else { return }
+            let point = recognizer.location(in: slider)
+            let ratio = Double((point.x - track.minX) / track.width).clamped(to: 0...1)
+            slider.setValue(Float(ratio), animated: false)
+            value.wrappedValue = ratio
+            UIImpactFeedbackGenerator(style: .light).impactOccurred()
+            onSeek(ratio)
         }
     }
 }
