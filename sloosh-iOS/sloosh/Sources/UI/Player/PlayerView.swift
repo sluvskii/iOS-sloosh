@@ -4448,15 +4448,17 @@ class PlayerViewModel: ObservableObject {
             defer { self.isSwitchingSource = false }
 
             if targetSource == .source2 {
-                let collapsResult: CollapsParser.ParseResult? = {
-                    if let cached = self.backupCollapsResult { return cached }
-                    return nil
-                }() ?? (try? await CollapsRepository.shared.fetchMedia(
-                    kpId: effectiveKp,
-                    imdbId: nil,
-                    title: effectiveTitle,
-                    isTv: isTv
-                ))
+                let collapsResult: CollapsParser.ParseResult?
+                if let cached = self.backupCollapsResult {
+                    collapsResult = cached
+                } else {
+                    collapsResult = try? await CollapsRepository.shared.fetchMedia(
+                        kpId: effectiveKp,
+                        imdbId: nil,
+                        title: effectiveTitle,
+                        isTv: isTv
+                    )
+                }
 
                 guard let collaps = collapsResult else {
                     if automatic {
@@ -4534,15 +4536,20 @@ class PlayerViewModel: ObservableObject {
                 )
                 self.showSourceToast("Переключено на резервный источник")
             } else {
-                let allohaResult: AllohaApiResult? = self.backupAllohaResult ?? (try? await AllohaRepository.shared.fetchByKpId(
-                    kpId: effectiveKp ?? 0,
-                    tmdbId: effectiveTmdb,
-                    imdbId: nil,
-                    title: effectiveTitle,
-                    originalTitle: nil,
-                    year: nil,
-                    isTv: isTv
-                ))
+                let allohaResult: AllohaApiResult?
+                if let cached = self.backupAllohaResult {
+                    allohaResult = cached
+                } else {
+                    allohaResult = try? await AllohaRepository.shared.fetchByKpId(
+                        kpId: effectiveKp ?? 0,
+                        tmdbId: effectiveTmdb,
+                        imdbId: nil,
+                        title: effectiveTitle,
+                        originalTitle: nil,
+                        year: nil,
+                        isTv: isTv
+                    )
+                }
 
                 guard let alloha = allohaResult else {
                     if automatic {
