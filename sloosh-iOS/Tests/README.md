@@ -411,3 +411,36 @@ and offline fallback, admin regular/textless/logo/backdrop edits, same-URL resel
 reset and refresh on another device. Simulate failed admin writes and confirm the
 sheet does not report success. Renderer/policy/compiler CI is not a device test or
 a live Firebase/backend end-to-end validation.
+
+### Theme switching, navigation gestures and dark modal isolation
+
+- **Profile navigation state**: `showsSettings`, `showsDownloads` and `showsTierLists`
+  in `ProfileView` must stay ephemeral (`@State`, never `@SceneStorage`) so a forced
+  termination cannot re-push a stuck destination automatically when tapping the
+  Profile tab.
+- **Single full-width back recognizer**: `UINavigationController` configures
+  `sloosh.fullWidthPop` gated strictly to its own gesture name, `viewControllers.count > 1`,
+  `presentedViewController == nil` and `transitionCoordinator == nil`.
+  `FullWidthSwipeBack` must not attach a second simultaneous pan recognizer calling
+  SwiftUI `dismiss()`.
+- **Downloads rows & menu performance**: `ToolbarSectionMenu` omits animated word/symbol
+  content transitions inside morphing Liquid Glass menus; `DownloadArtworkView` decodes
+  local posters off the main actor; `DownloadRowView` separates row tap from Share/download
+  indicator buttons.
+- **Theme-change efficiency**: `VariableBlurView` invokes `super.traitCollectionDidChange`,
+  reuses cached gradient masks and honors `allowsDelayedHeals` (disabled on catalog poster
+  cards); `ContentView` caches rendered circular tab-bar avatars across renders.
+- **Dark-isolated Details sheets**: `EpisodeDetailsSheet`, `SourceSelectionView`,
+  `TrailerPlayerSheetView`, `ShareToFriendSheet`, `MovieSelectorSheet`,
+  `WatchPartyFriendPickerSheet` and `MediaArtworkPickerSheet` explicitly enforce
+  `.environment(\.colorScheme, .dark)` and `.preferredColorScheme(.dark)` (with glass
+  presentation background on `EpisodeDetailsSheet`) so switching the OS to Light Mode
+  never produces white sheets with invisible text.
+- **Light-mode contrast**: `SourceSelectionView`, `QualitySelectionSheet`,
+  `DownloadProgressBar` and `AdminDashboardView` pills adapt fill/placeholder colors to
+  `.primary` / `.secondary` when shown outside forced dark isolation.
+
+On device verify switching system Light ↔ Dark Appearance inside `DetailsView`
+(open `EpisodeDetailsSheet`, source/quality sheets, trailer, share sheet) and
+`DownloadsView` (open `ToolbarSectionMenu`, swipe/tap rows), force-quitting and
+relaunching into the Profile tab, and opening Settings.
