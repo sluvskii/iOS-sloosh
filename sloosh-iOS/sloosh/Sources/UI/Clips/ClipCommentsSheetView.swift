@@ -260,21 +260,12 @@ public struct ClipCommentsSheetView: View {
     // MARK: - Empty State View
 
     private var emptyStateView: some View {
-        VStack(spacing: 12) {
-            Image(systemName: "bubble.left.and.bubble.right.fill")
-                .font(.system(size: 38))
-                .foregroundStyle(.white.opacity(0.25))
-
-            Text("Пока нет комментариев")
-                .font(.system(size: 16, weight: .semibold))
-                .foregroundStyle(.white.opacity(0.85))
-
-            Text("Будьте первым, кто поделится мнением об этом моменте!")
-                .font(.system(size: 13))
-                .foregroundStyle(.white.opacity(0.5))
-                .multilineTextAlignment(.center)
-                .padding(.horizontal, 36)
-        }
+        AppEmptyStateView(
+            icon: "bubble.left.and.bubble.right.fill",
+            title: "Пока нет комментариев",
+            description: "Будьте первым, кто поделится мнением об этом моменте!",
+            style: .compact
+        )
     }
 
     // MARK: - Comment Row

@@ -110,9 +110,7 @@ struct SearchView: View {
             }
             .toolbar {
                 ToolbarItem(placement: .principal) {
-                    Text("Поиск")
-                        .font(.system(size: 18, weight: .semibold))
-                        .foregroundStyle(.primary)
+                    ToolbarScreenTitle("Поиск")
                 }
 
                 ToolbarItem(placement: .topBarTrailing) {
@@ -245,59 +243,31 @@ struct SearchView: View {
     }
 
     private var errorView: some View {
-        VStack(spacing: 14) {
-            Image(systemName: "wifi.exclamationmark")
-                .font(.system(size: 44, weight: .medium))
-                .foregroundStyle(.secondary)
-            Text(viewModel.error ?? "Не удалось загрузить результаты")
-                .font(.subheadline)
-                .multilineTextAlignment(.center)
-                .foregroundStyle(.secondary)
-                .frame(maxWidth: 280)
-            if viewModel.isInvalidRequest {
-                Button("Изменить фильтры") { showFilters = true }
-                    .buttonStyle(.bordered)
-                    .tint(Color.slooshAccent)
-            } else {
-                Button("Повторить") {
-                    Task { await viewModel.retry() }
-                }
-                .buttonStyle(.borderedProminent)
-                .tint(Color.slooshAccent)
-            }
-        }
-        .padding(24)
-        .frame(maxWidth: .infinity, maxHeight: .infinity)
+        AppEmptyStateView(
+            icon: "wifi.exclamationmark",
+            title: "Не удалось загрузить",
+            description: viewModel.error ?? "Проверьте соединение и попробуйте снова",
+            action: viewModel.isInvalidRequest
+                ? .init(label: "Изменить фильтры") { showFilters = true }
+                : .init(label: "Повторить") { Task { await viewModel.retry() } }
+        )
     }
 
     private var emptyView: some View {
-        VStack(spacing: 16) {
-            SearchEmptyState(
-                icon: "magnifyingglass",
-                title: "Ничего не найдено",
-                subtitle: viewModel.searchFilters.isEmpty
-                    ? "Проверьте написание названия или попробуйте другое слово"
-                    : "Попробуйте изменить или сбросить выбранные фильтры"
-            )
-            if !viewModel.searchFilters.isEmpty {
-                Button {
-                    UIImpactFeedbackGenerator(style: .light).impactOccurred()
+        AppEmptyStateView(
+            icon: "magnifyingglass",
+            title: "Ничего не найдено",
+            description: viewModel.searchFilters.isEmpty
+                ? "Проверьте написание названия или попробуйте другое слово"
+                : "Попробуйте изменить или сбросить выбранные фильтры",
+            action: viewModel.searchFilters.isEmpty
+                ? nil
+                : .init(label: "Сбросить фильтры", style: .glass) {
                     withAnimation(.spring(response: 0.3, dampingFraction: 0.8)) {
                         viewModel.searchFilters = SearchFilters()
                     }
-                } label: {
-                    Text("Сбросить фильтры")
-                        .font(.system(size: 14, weight: .semibold))
-                        .foregroundStyle(.primary)
-                        .glassForeground()
-                        .padding(.horizontal, 18)
-                        .padding(.vertical, 10)
-                        .glassEffect(.regular.interactive(), in: Capsule())
                 }
-                .buttonStyle(.glassPress)
-            }
-        }
-        .frame(maxWidth: .infinity, maxHeight: .infinity)
+        )
     }
 
     @ViewBuilder
@@ -307,57 +277,7 @@ struct SearchView: View {
         if !viewModel.isDiscovery && (hasFilters || hasCorrection) {
             VStack(alignment: .leading, spacing: 2) {
                 if hasFilters {
-                    ScrollView(.horizontal, showsIndicators: false) {
-                        HStack(spacing: 8) {
-                            ForEach(CatalogSearchFilter.allCases) { field in
-                                if let label = field.label(in: viewModel.searchFilters) {
-                                    Button {
-                                        UIImpactFeedbackGenerator(style: .light).impactOccurred()
-                                        withAnimation(.spring(response: 0.28, dampingFraction: 0.82)) {
-                                            viewModel.searchFilters = field.removing(from: viewModel.searchFilters)
-                                        }
-                                    } label: {
-                                        HStack(spacing: 5) {
-                                            Text(label)
-                                                .lineLimit(1)
-                                            Image(systemName: "xmark")
-                                                .font(.system(size: 10, weight: .bold))
-                                                .foregroundStyle(.secondary)
-                                        }
-                                        .font(.system(size: 13, weight: .medium))
-                                        .foregroundStyle(.primary)
-                                        .glassForeground()
-                                        .padding(.horizontal, 11)
-                                        .padding(.vertical, 6)
-                                        .contentShape(.capsule)
-                                        .glassEffect(.regular.interactive(), in: .capsule)
-                                    }
-                                    .buttonStyle(.glassPress)
-                                    .accessibilityLabel("Убрать фильтр: \(label)")
-                                    .transition(.scale(scale: 0.9).combined(with: .opacity))
-                                }
-                            }
-
-                            Button {
-                                UIImpactFeedbackGenerator(style: .medium).impactOccurred()
-                                withAnimation(.spring(response: 0.3, dampingFraction: 0.82)) {
-                                    viewModel.searchFilters = SearchFilters()
-                                }
-                            } label: {
-                                Text("Сбросить")
-                                    .font(.system(size: 13, weight: .semibold))
-                                    .foregroundStyle(Color.slooshAccent)
-                                    .padding(.horizontal, 11)
-                                    .padding(.vertical, 6)
-                                    .contentShape(.capsule)
-                                    .glassEffect(.regular.interactive(), in: .capsule)
-                            }
-                            .buttonStyle(.glassPress)
-                        }
-                        .padding(.horizontal, 16)
-                        .padding(.vertical, 6)
-                    }
-                    .scrollClipDisabled()
+                    ActiveSearchFiltersStrip(searchFilters: $viewModel.searchFilters)
                 }
 
                 if let resolved = viewModel.resolvedQuery {
@@ -647,19 +567,5 @@ struct SearchDiscoveryView: View {
         } action: { _, newOffset in
             scrollOffset = newOffset
         }
-    }
-}
-
-struct SearchEmptyState: View {
-    let icon: String
-    let title: String
-    let subtitle: String
-
-    var body: some View {
-        AppEmptyStateView(
-            icon: icon,
-            title: title,
-            description: subtitle
-        )
     }
 }

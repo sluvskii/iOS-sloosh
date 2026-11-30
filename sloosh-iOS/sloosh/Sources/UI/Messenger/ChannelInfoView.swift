@@ -184,9 +184,7 @@ public struct ChannelInfoView: View {
         .navigationBarTitleDisplayMode(.inline)
         .toolbar {
             ToolbarItem(placement: .principal) {
-                Text("Информация")
-                    .font(.system(size: 18, weight: .semibold))
-                    .foregroundStyle(.primary)
+                ToolbarScreenTitle("Информация")
             }
 
             if isOwner {

@@ -147,10 +147,7 @@ struct StudioCatalogView: View {
         .navigationBarTitleDisplayMode(.inline)
         .toolbar {
             ToolbarItem(placement: .principal) {
-                Text(studioName)
-                    .font(.system(size: 18, weight: .semibold))
-                    .foregroundStyle(.primary)
-                    .lineLimit(1)
+                ToolbarScreenTitle(studioName)
             }
         }
         .fullWidthSwipeBack()

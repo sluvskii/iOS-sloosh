@@ -51,9 +51,7 @@ public struct MessengerView: View {
         .navigationBarTitleDisplayMode(.inline)
         .toolbar {
             ToolbarItem(placement: .principal) {
-                Text("Чаты")
-                    .font(.system(size: 18, weight: .semibold))
-                    .foregroundStyle(.primary)
+                ToolbarScreenTitle("Чаты")
             }
 
             if authRepo.isAuthenticated {
@@ -424,9 +422,7 @@ private struct NewChatSheet: View {
                 }
 
                 ToolbarItem(placement: .principal) {
-                    Text("Новое сообщение")
-                        .font(.system(size: 18, weight: .semibold))
-                        .foregroundStyle(.primary)
+                    ToolbarScreenTitle("Новое сообщение")
                 }
             }
         }

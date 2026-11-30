@@ -378,7 +378,7 @@ struct ShareToFriendSheet: View {
                 .frame(height: 48)
                 .background(Color.slooshAccent, in: Capsule())
             }
-            .buttonStyle(ScaleButtonStyle())
+            .buttonStyle(.cardPress(scale: 0.96))
             .disabled(isSending || selectedUsers.isEmpty)
         }
     }
@@ -498,16 +498,6 @@ struct ShareToFriendSheet: View {
             )
             dismiss()
         }
-    }
-}
-
-// MARK: - Scale Button Style
-
-private struct ScaleButtonStyle: ButtonStyle {
-    func makeBody(configuration: Configuration) -> some View {
-        configuration.label
-            .scaleEffect(configuration.isPressed ? 0.96 : 1.0)
-            .animation(.easeOut(duration: 0.12), value: configuration.isPressed)
     }
 }
 

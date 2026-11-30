@@ -286,21 +286,12 @@ private struct ChannelReactionPickerView: View {
                         .padding(.vertical, 2)
                         .contentShape(Rectangle())
                 }
-                .buttonStyle(ChannelOpaquePressButtonStyle())
+                .buttonStyle(.tactilePress)
             }
         }
         .padding(.horizontal, 14)
         .padding(.vertical, 8)
         .glassEffect(.regular.interactive(), in: Capsule())
         .shadow(color: .black.opacity(0.2), radius: 10, x: 0, y: 5)
-    }
-}
-
-private struct ChannelOpaquePressButtonStyle: ButtonStyle {
-    func makeBody(configuration: Configuration) -> some View {
-        configuration.label
-            .scaleEffect(configuration.isPressed ? 0.92 : 1.0)
-            .opacity(1.0)
-            .animation(.spring(response: 0.22, dampingFraction: 0.68), value: configuration.isPressed)
     }
 }

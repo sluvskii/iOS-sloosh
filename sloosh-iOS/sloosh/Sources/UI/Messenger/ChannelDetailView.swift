@@ -342,7 +342,7 @@ public struct ChannelDetailView: View {
                 }
                 .glassEffect(.regular.interactive(), in: Circle())
             }
-            .buttonStyle(OpaquePressButtonStyle())
+            .buttonStyle(.tactilePress)
 
             // Floating Glass Text Field
             HStack(alignment: .bottom, spacing: 8) {
@@ -439,21 +439,14 @@ public struct ChannelDetailView: View {
     // MARK: - Empty State
 
     private var emptyStateView: some View {
-        VStack(spacing: 12) {
-            Image(systemName: "bubble.left.and.bubble.right.fill")
-                .font(.system(size: 44))
-                .foregroundColor(.secondary)
-
-            Text("Пока нет постов")
-                .font(.system(size: 20, weight: .bold))
-                .foregroundColor(.primary)
-
-            Text(isOwner ? "Опубликуйте ваш первый пост или прикрепите фильм для подписчиков!" : "Автор канала скоро опубликует первые новости!")
-                .font(.system(size: 14))
-                .foregroundColor(.secondary)
-                .multilineTextAlignment(.center)
-                .padding(.horizontal, 32)
-        }
+        AppEmptyStateView(
+            icon: "bubble.left.and.bubble.right.fill",
+            title: "Пока нет постов",
+            description: isOwner
+                ? "Опубликуйте ваш первый пост или прикрепите фильм для подписчиков!"
+                : "Автор канала скоро опубликует первые новости!",
+            style: .compact
+        )
     }
 
     // MARK: - Actions
@@ -640,14 +633,5 @@ public struct ChannelDetailView: View {
 
     private func toggleMuteAction() {
         isMuted.toggle()
-    }
-}
-
-private struct OpaquePressButtonStyle: ButtonStyle {
-    func makeBody(configuration: Configuration) -> some View {
-        configuration.label
-            .scaleEffect(configuration.isPressed ? 0.92 : 1.0)
-            .opacity(1.0)
-            .animation(.spring(response: 0.22, dampingFraction: 0.68), value: configuration.isPressed)
     }
 }

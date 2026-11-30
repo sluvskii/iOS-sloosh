@@ -4375,11 +4375,13 @@ private struct RelatedStudioSection: View {
                             Text(label)
                                 .font(.system(size: 13, weight: .semibold))
                                 .foregroundStyle(.primary)
+                                .glassForeground()
                                 .padding(.horizontal, 12)
                                 .padding(.vertical, 6)
+                                .contentShape(.capsule)
                                 .glassEffect(.regular.interactive(), in: Capsule())
                         }
-                        .buttonStyle(.plain)
+                        .buttonStyle(.glassPress)
                     }
                 }
                 .padding(.horizontal)

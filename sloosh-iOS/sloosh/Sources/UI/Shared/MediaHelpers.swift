@@ -73,10 +73,7 @@ func isCartoon(_ item: MediaDto) -> Bool {
 
 /// Облегчённая версия для случаев, когда жанры недоступны (например, FavoriteDto).
 func isCartoonByTitle(_ title: String?) -> Bool {
-    guard let t = title?.lowercased() else { return false }
-    // More strict checking by splitting words to avoid "мультиверс" triggering
-    let words = t.components(separatedBy: .punctuationCharacters.union(.whitespaces))
-    return words.contains("мультфильм") || words.contains("мультфильмы") || words.contains("аниме")
+    MediaCollectionCategory.isCartoonTitle(title)
 }
 
 // MARK: - TV Talk Show & Reality Detection

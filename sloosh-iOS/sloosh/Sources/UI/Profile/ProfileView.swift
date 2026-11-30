@@ -1,51 +1,11 @@
 import SwiftUI
 import UIKit
 
-enum FavoriteCategory: String, CaseIterable {
-    case all = "Все"
-    case movies = "Фильмы"
-    case tvShows = "Сериалы"
-    case cartoons = "Мульты"
+typealias FavoriteCategory = MediaCollectionCategory
 
-    var title: String { rawValue }
-
-    var icon: String {
-        switch self {
-        case .all: return "square.grid.2x2.fill"
-        case .movies: return "movieclapper.fill"
-        case .tvShows: return "tv.fill"
-        case .cartoons: return "teddybear.fill"
-        }
-    }
-    
-    var filterType: String? {
-        switch self {
-        case .all: return nil
-        case .movies: return "movie"
-        case .tvShows: return "tv"
-        case .cartoons: return "cartoon"
-        }
-    }
-
+extension MediaCollectionCategory {
     func filterFavorites(_ items: [FavoriteDto]) -> [FavoriteDto] {
-        switch self {
-        case .all:
-            return items
-        case .movies:
-            return items.filter { fav in
-                guard fav.type == "movie" else { return false }
-                return !isCartoonByTitle(fav.title)
-            }
-        case .tvShows:
-            return items.filter { fav in
-                guard fav.type == "tv" else { return false }
-                return !isCartoonByTitle(fav.title)
-            }
-        case .cartoons:
-            return items.filter { fav in
-                isCartoonByTitle(fav.title)
-            }
-        }
+        filter(items, mediaType: \.type, title: \.title)
     }
 }
 
@@ -95,9 +55,7 @@ struct ProfileView: View {
     }
 
     private var categoryCounts: [FavoriteCategory: Int] {
-        Dictionary(uniqueKeysWithValues: FavoriteCategory.allCases.map { category in
-            (category, favorites(for: category).count)
-        })
+        MediaCollectionCategory.counts(for: favoritesRepo.favorites, mediaType: \.type, title: \.title)
     }
 
     var body: some View {
@@ -136,53 +94,17 @@ struct ProfileView: View {
                 }
 
                 ToolbarItem(placement: .principal) {
-                    let counts = categoryCounts
                     let displayedCategory = headerCategory ?? selectedCategory
-                    Menu {
-                        ForEach(FavoriteCategory.allCases, id: \.self) { category in
-                            let count = counts[category] ?? 0
-                            let menuTitle = count > 0 ? "\(category.title) · \(count)" : category.title
-                            Button {
-                                UIImpactFeedbackGenerator(style: .light).impactOccurred()
-                                requestedCategory = category
-                            } label: {
-                                if selectedCategory == category {
-                                    Label(menuTitle, systemImage: "checkmark")
-                                } else {
-                                    Label(menuTitle, systemImage: category.icon)
-                                }
-                            }
-                        }
-                    } label: {
-                        VStack(spacing: 1) {
-                            Text(profileHeaderTitle)
-                                .font(.system(size: 17, weight: .semibold))
-                                .foregroundStyle(.primary)
-                                .lineLimit(1)
-                                .truncationMode(.tail)
-
-                            HStack(spacing: 4) {
-                                Image(systemName: displayedCategory.icon)
-                                    .font(.system(size: 10, weight: .semibold))
-                                    .foregroundStyle(.secondary)
-                                    .contentTransition(.symbolEffect(.replace))
-                                Text(displayedCategory.title)
-                                    .font(.system(size: 11, weight: .medium))
-                                    .foregroundStyle(.secondary)
-                                    .contentTransition(.numericText())
-                                Image(systemName: "chevron.down")
-                                    .font(.system(size: 8.5, weight: .bold))
-                                    .foregroundStyle(.secondary.opacity(0.85))
-                            }
-                        }
-                        .fixedSize(horizontal: false, vertical: true)
-                        .padding(.horizontal, 8)
-                        .padding(.vertical, 2)
-                        .contentShape(Rectangle())
+                    ToolbarSectionMenu(
+                        options: FavoriteCategory.allCases,
+                        selection: selectedCategory,
+                        displayedOption: displayedCategory,
+                        counts: categoryCounts,
+                        style: .titled(profileHeaderTitle),
+                        accessibilityLabelText: "\(profileHeaderTitle), избранное: \(displayedCategory.title)"
+                    ) { category in
+                        requestedCategory = category
                     }
-                    .buttonStyle(.plain)
-                    .tint(.primary)
-                    .accessibilityLabel("\(profileHeaderTitle), избранное: \(displayedCategory.title)")
                 }
                 .sharedBackgroundVisibility(.hidden)
 

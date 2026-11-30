@@ -57,63 +57,47 @@ private struct DownloadArtworkPlaceholder: View {
 
 struct DownloadsView: View {
     @ObservedObject private var downloadManager = DownloadManager.shared
-    @State private var selectedFilter = 0 // 0 = Все, 1 = Фильмы, 2 = Сериалы
+    @State private var selectedCategory: MediaCollectionCategory = .all
     @State private var playerItem: DownloadItem? = nil
     @State private var isExporting: Bool = false
     @State private var exportingTitle: String = ""
     @Environment(\.dismiss) private var dismiss
-    
+
     private var listItems: [DownloadItem] {
-        downloadManager.downloads.filter { item in
-            let isCartoon = isCartoonByTitle(item.title)
-            switch selectedFilter {
-            case 0: return true
-            case 1: return item.mediaType == "movie" && !isCartoon
-            case 2: return item.mediaType == "tv" && !isCartoon
-            case 3: return isCartoon
-            default: return true
-            }
-        }.sorted(by: { $0.addedAt > $1.addedAt })
+        selectedCategory
+            .filter(downloadManager.downloads, mediaType: { $0.mediaType }, title: { $0.title })
+            .sorted(by: { $0.addedAt > $1.addedAt })
     }
-    
+
+    private var categoryCounts: [MediaCollectionCategory: Int] {
+        MediaCollectionCategory.counts(for: downloadManager.downloads, mediaType: { $0.mediaType }, title: { $0.title })
+    }
+
     var body: some View {
         ZStack {
             Group {
                 if downloadManager.downloads.isEmpty {
                     emptyView
+                } else if listItems.isEmpty {
+                    categoryEmptyView
                 } else {
                     List {
-                        DownloadsCategoryPillStrip(selectedFilter: $selectedFilter)
+                        ForEach(listItems) { item in
+                            Button {
+                                if item.status == .completed {
+                                    playerItem = item
+                                }
+                            } label: {
+                                DownloadRowView(item: item, onShare: { shareItem in
+                                    shareDownloadedItem(shareItem)
+                                }, onSaveToPhotos: { photoItem in
+                                    saveToPhotosAction(photoItem)
+                                })
+                            }
+                            .buttonStyle(.cardPress(scale: 0.96))
                             .listRowBackground(Color.clear)
                             .listRowSeparator(.hidden)
-                            .listRowInsets(EdgeInsets(top: 4, leading: 0, bottom: 6, trailing: 0))
-
-                        if listItems.isEmpty {
-                            Text("В этой категории пока нет загрузок")
-                                .font(.subheadline)
-                                .foregroundStyle(.secondary)
-                                .frame(maxWidth: .infinity, alignment: .center)
-                                .padding(.vertical, 48)
-                                .listRowBackground(Color.clear)
-                                .listRowSeparator(.hidden)
-                        } else {
-                            ForEach(listItems) { item in
-                                Button {
-                                    if item.status == .completed {
-                                        playerItem = item
-                                    }
-                                } label: {
-                                    DownloadRowView(item: item, onShare: { shareItem in
-                                        shareDownloadedItem(shareItem)
-                                    }, onSaveToPhotos: { photoItem in
-                                        saveToPhotosAction(photoItem)
-                                    })
-                                }
-                                .buttonStyle(DownloadCardScaleButtonStyle())
-                                .listRowBackground(Color.clear)
-                                .listRowSeparator(.hidden)
-                                .listRowInsets(EdgeInsets(top: 8, leading: 16, bottom: 8, trailing: 16))
-                            }
+                            .listRowInsets(EdgeInsets(top: 8, leading: 16, bottom: 8, trailing: 16))
                         }
                     }
                     .listStyle(.plain)
@@ -121,6 +105,7 @@ struct DownloadsView: View {
                     .scrollEdgeEffectStyle(.soft, for: .all)
                 }
             }
+            .animation(.easeInOut(duration: 0.2), value: selectedCategory)
             
             if isExporting {
                 ZStack {
@@ -159,12 +144,31 @@ struct DownloadsView: View {
         .navigationBarTitleDisplayMode(.inline)
         .toolbar {
             ToolbarItem(placement: .principal) {
-                Text("Загрузки")
-                    .font(.system(size: 18, weight: .semibold))
-                    .foregroundStyle(.primary)
+                if !downloadManager.downloads.isEmpty || selectedCategory != .all {
+                    ToolbarSectionMenu(
+                        options: MediaCollectionCategory.allCases,
+                        selection: selectedCategory,
+                        counts: categoryCounts,
+                        style: .titled("Загрузки"),
+                        accessibilityLabelText: "Загрузки, раздел: \(selectedCategory.menuTitle)"
+                    ) { category in
+                        withAnimation(.easeInOut(duration: 0.2)) {
+                            selectedCategory = category
+                        }
+                    }
+                } else {
+                    ToolbarScreenTitle("Загрузки")
+                }
+            }
+            .sharedBackgroundVisibility(.hidden)
+        }
+        .sensoryFeedback(.selection, trigger: selectedCategory)
+        .background(Color(UIColor.systemBackground))
+        .onChange(of: downloadManager.downloads.isEmpty) { _, isEmpty in
+            if isEmpty && selectedCategory != .all {
+                selectedCategory = .all
             }
         }
-        .background(Color(UIColor.systemBackground))
         .onAppear {
             downloadManager.recalculateDiskSizesInBackground()
             HlsProxyServer.shared.start(headers: [:], voices: [], subtitles: [], mediaId: "local")
@@ -249,13 +253,19 @@ struct DownloadsView: View {
             description: "Скачивайте фильмы и сериалы для просмотра без интернета."
         )
     }
-}
 
-private struct DownloadCardScaleButtonStyle: ButtonStyle {
-    func makeBody(configuration: Configuration) -> some View {
-        configuration.label
-            .scaleEffect(configuration.isPressed ? 0.96 : 1.0)
-            .animation(.spring(response: 0.25, dampingFraction: 0.7), value: configuration.isPressed)
+    @ViewBuilder
+    private var categoryEmptyView: some View {
+        AppEmptyStateView(
+            icon: selectedCategory.menuIcon,
+            title: "В разделе «\(selectedCategory.menuTitle)» пусто",
+            description: "Загрузки из этой категории появятся здесь.",
+            action: .init(label: "Показать все", style: .glass) {
+                withAnimation(.easeInOut(duration: 0.2)) {
+                    selectedCategory = .all
+                }
+            }
+        )
     }
 }
 
@@ -448,48 +458,5 @@ private struct DownloadProgressBar: View {
                 }
         }
         .frame(height: 4)
-    }
-}
-
-private struct DownloadsCategoryPillStrip: View {
-    @Binding var selectedFilter: Int
-    private let titles = ["Все", "Фильмы", "Сериалы", "Мульты"]
-
-    var body: some View {
-        ScrollView(.horizontal, showsIndicators: false) {
-            HStack(spacing: 8) {
-                ForEach(Array(titles.enumerated()), id: \.offset) { index, title in
-                    let isSelected = selectedFilter == index
-                    Button {
-                        guard !isSelected else { return }
-                        UIImpactFeedbackGenerator(style: .light).impactOccurred()
-                        withAnimation(.spring(response: 0.3, dampingFraction: 0.85)) {
-                            selectedFilter = index
-                        }
-                    } label: {
-                        Text(title)
-                            .font(.system(size: 14, weight: isSelected ? .semibold : .medium))
-                            .foregroundStyle(isSelected ? Color.primary : Color.secondary)
-                            .lineLimit(1)
-                            .padding(.horizontal, 14)
-                            .padding(.vertical, 8)
-                            .background {
-                                if isSelected {
-                                    Capsule()
-                                        .fill(Color.primary.opacity(0.14))
-                                }
-                            }
-                            .contentShape(.capsule)
-                            .glassEffect(.regular.interactive(), in: .capsule)
-                    }
-                    .buttonStyle(.glassPress)
-                    .accessibilityAddTraits(isSelected ? .isSelected : [])
-                }
-            }
-            .padding(.horizontal, 16)
-            .padding(.vertical, 6)
-        }
-        .scrollClipDisabled()
-        .sensoryFeedback(.selection, trigger: selectedFilter)
     }
 }

@@ -41,7 +41,7 @@ public struct AdminDashboardView: View {
         .spring(response: 0.35, dampingFraction: 0.75, blendDuration: 0.1)
     }
 
-    private enum AdminTab: String, CaseIterable, Identifiable {
+    private enum AdminTab: String, CaseIterable, Identifiable, ToolbarMenuOption {
         case analytics = "Аналитика"
         case users = "Пользователи"
         case reports = "Жалобы"
@@ -51,6 +51,8 @@ public struct AdminDashboardView: View {
         case diagnostics = "Система"
 
         var id: Self { self }
+        var menuTitle: String { rawValue }
+        var menuIcon: String { icon }
 
         var icon: String {
             switch self {
@@ -102,37 +104,18 @@ public struct AdminDashboardView: View {
                     }
 
                     ToolbarItem(placement: .principal) {
-                        Menu {
-                            ForEach(AdminTab.allCases) { tab in
-                                Button {
-                                    withAnimation(.spring(response: 0.3, dampingFraction: 0.85)) {
-                                        selectedTab = tab
-                                    }
-                                } label: {
-                                    if selectedTab == tab {
-                                        Label(tab.rawValue, systemImage: "checkmark")
-                                    } else {
-                                        Label(tab.rawValue, systemImage: tab.icon)
-                                    }
-                                }
+                        ToolbarSectionMenu(
+                            options: AdminTab.allCases,
+                            selection: selectedTab,
+                            style: .titled("Админ-панель"),
+                            accessibilityLabelText: "Раздел админки: \(selectedTab.rawValue)"
+                        ) { tab in
+                            withAnimation(.spring(response: 0.3, dampingFraction: 0.85)) {
+                                selectedTab = tab
                             }
-                        } label: {
-                            HStack(spacing: 5) {
-                                Image(systemName: selectedTab.icon)
-                                    .font(.system(size: 13, weight: .semibold))
-                                Text(selectedTab.rawValue)
-                                    .font(.system(size: 16, weight: .semibold))
-                                Image(systemName: "chevron.down")
-                                    .font(.system(size: 11, weight: .bold))
-                                    .foregroundStyle(.secondary)
-                            }
-                            .foregroundStyle(.primary)
-                            .glassForeground()
-                            .lineLimit(1)
                         }
-                        .tint(.primary)
-                        .accessibilityLabel("Раздел админки: \(selectedTab.rawValue)")
                     }
+                    .sharedBackgroundVisibility(.hidden)
 
                     ToolbarItem(placement: .topBarTrailing) {
                         Button {
@@ -970,41 +953,30 @@ public struct AdminDashboardView: View {
 
             HStack(spacing: 8) {
                 if let uid = authRepo.currentUser?.id, !uid.isEmpty {
-                    Button {
+                    GlassFilterChip(
+                        title: "Скопировать UID",
+                        leadingIcon: "doc.on.doc",
+                        fontSize: 11.5,
+                        horizontalPadding: 10,
+                        verticalPadding: 7
+                    ) {
                         UIPasteboard.general.string = uid
-                        UIImpactFeedbackGenerator(style: .light).impactOccurred()
                         ToastManager.shared.show(title: "UID скопирован", icon: "doc.on.doc.fill")
-                    } label: {
-                        HStack(spacing: 5) {
-                            Image(systemName: "doc.on.doc")
-                                .font(.system(size: 10, weight: .semibold))
-                            Text("Скопировать UID")
-                                .font(.system(size: 11.5, weight: .semibold))
-                        }
-                        .padding(.horizontal, 10)
-                        .frame(height: 32)
-                        .glassEffect(.regular.interactive(), in: Capsule())
                     }
-                    .buttonStyle(.plain)
                 }
 
-                Button {
+                GlassFilterChip(
+                    title: "Проверить снова",
+                    leadingIcon: "arrow.clockwise",
+                    fontSize: 11.5,
+                    horizontalPadding: 10,
+                    verticalPadding: 7
+                ) {
                     Task {
                         await commentsRepo.checkServerAdminAccess()
                         await commentsRepo.fetchReports()
                     }
-                } label: {
-                    HStack(spacing: 5) {
-                        Image(systemName: "arrow.clockwise")
-                            .font(.system(size: 10, weight: .semibold))
-                        Text("Проверить снова")
-                            .font(.system(size: 11.5, weight: .semibold))
-                    }
-                    .padding(.horizontal, 10)
-                    .frame(height: 32)
-                    .glassEffect(.regular.interactive(), in: Capsule())
                 }
-                .buttonStyle(.plain)
             }
         }
         .padding(12)
@@ -1161,22 +1133,15 @@ public struct AdminDashboardView: View {
         tint: Color,
         action: @escaping () -> Void
     ) -> some View {
-        Button {
-            UIImpactFeedbackGenerator(style: .light).impactOccurred()
-            action()
-        } label: {
-            HStack(spacing: 5) {
-                Image(systemName: icon)
-                    .font(.system(size: 11, weight: .semibold))
-                Text(title)
-                    .font(.system(size: 12, weight: .semibold))
-            }
-            .foregroundColor(tint)
-            .padding(.horizontal, 10)
-            .frame(height: 30)
-            .glassEffect(.regular.interactive(), in: Capsule())
-        }
-        .buttonStyle(.plain)
+        GlassFilterChip(
+            title: title,
+            leadingIcon: icon,
+            tint: tint,
+            fontSize: 12,
+            horizontalPadding: 10,
+            verticalPadding: 7,
+            action: action
+        )
     }
 
     private func toggleSpoiler(_ group: CommentReportGroup) {
@@ -2026,17 +1991,6 @@ private struct AdminUserDetailSheet: View {
                 }
             }
         }
-    }
-}
-
-// MARK: - Admin Tab Scale Button Style (Tactile Spring Feedback)
-
-private struct AdminTabScaleButtonStyle: ButtonStyle {
-    func makeBody(configuration: Configuration) -> some View {
-        configuration.label
-            .scaleEffect(configuration.isPressed ? 0.94 : 1.0)
-            .opacity(configuration.isPressed ? 0.8 : 1.0)
-            .animation(.spring(response: 0.25, dampingFraction: 0.7), value: configuration.isPressed)
     }
 }
 

@@ -96,10 +96,7 @@ struct GenreCatalogView: View {
         .navigationBarTitleDisplayMode(.inline)
         .toolbar {
             ToolbarItem(placement: .principal) {
-                Text(displayTitle)
-                    .font(.system(size: 18, weight: .semibold))
-                    .foregroundStyle(.primary)
-                    .lineLimit(1)
+                ToolbarScreenTitle(displayTitle)
             }
         }
         .fullWidthSwipeBack()

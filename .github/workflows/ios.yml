@@ -108,6 +108,9 @@ jobs:
       - name: Test tier list policy
         run: bash sloosh-iOS/Tests/run-tier-list-tests.sh
 
+      - name: Test media collection categories
+        run: bash sloosh-iOS/Tests/run-collection-category-tests.sh
+
       - name: Install XcodeGen
         run: |
           if ! which xcodegen > /dev/null 2>&1; then

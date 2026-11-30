@@ -72,9 +72,7 @@ struct ContinueView: View {
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItem(placement: .principal) {
-                    Text("Продолжить")
-                        .font(.system(size: 18, weight: .semibold))
-                        .foregroundStyle(.primary)
+                    ToolbarScreenTitle("Продолжить")
                 }
             }
             .overlay {

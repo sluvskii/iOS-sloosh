@@ -525,36 +525,14 @@ struct MediaArtworkPickerSheet: View {
     // MARK: - Tab Picker Section (Fully rounded Capsule)
 
     private var tabPickerSection: some View {
-        HStack(spacing: 6) {
-            ForEach(ArtworkTab.allCases) { tab in
-                let isSelected = selectedTab == tab
-                Button {
-                    withAnimation(.spring(response: 0.28, dampingFraction: 0.8)) {
-                        selectedTab = tab
-                        selectedLanguageFilter = "ALL"
-                    }
-                } label: {
-                    HStack(spacing: 6) {
-                        Image(systemName: tab.icon)
-                            .font(.system(size: 13, weight: .medium))
-                        Text(tab.rawValue)
-                            .font(.system(size: 14, weight: .semibold))
-                    }
-                    .foregroundStyle(isSelected ? Color.primary : Color.secondary)
-                    .frame(maxWidth: .infinity)
-                    .padding(.vertical, 10)
-                    .background {
-                        if isSelected {
-                            Capsule().fill(Color.white.opacity(0.18))
-                        }
-                    }
-                    .clipShape(Capsule())
-                }
-                .buttonStyle(.plain)
-            }
+        GlassSegmentedControl(
+            options: ArtworkTab.allCases,
+            selection: $selectedTab,
+            title: { $0.rawValue },
+            icon: { $0.icon }
+        ) { _ in
+            selectedLanguageFilter = "ALL"
         }
-        .padding(4)
-        .glassEffect(in: Capsule())
     }
 
     // MARK: - Language Filter Section (Full bleed edge-to-edge Capsules)
@@ -605,26 +583,18 @@ struct MediaArtworkPickerSheet: View {
                             }
                         }()
 
-                        Button {
+                        GlassFilterChip(
+                            title: label,
+                            tint: isSelected ? .primary : .secondary,
+                            isSelected: isSelected,
+                            fontSize: 12,
+                            horizontalPadding: 12,
+                            verticalPadding: 6
+                        ) {
                             withAnimation(.easeInOut(duration: 0.2)) {
                                 selectedLanguageFilter = lang
                             }
-                        } label: {
-                            Text(label)
-                                .font(.system(size: 12, weight: isSelected ? .semibold : .regular))
-                                .foregroundStyle(isSelected ? Color.primary : Color.secondary)
-                                .padding(.horizontal, 12)
-                                .padding(.vertical, 6)
-                                .background {
-                                    if isSelected {
-                                        Capsule().fill(Color.white.opacity(0.2))
-                                    } else {
-                                        Capsule().fill(Color.white.opacity(0.06))
-                                    }
-                                }
-                                .clipShape(Capsule())
                         }
-                        .buttonStyle(.plain)
                     }
                 }
             }
@@ -1056,40 +1026,19 @@ struct MediaArtworkPickerSheet: View {
 
         return VStack(spacing: 12) {
             // Segmented mode selector: С текстом vs Для логотипов (без текста)
-            HStack(spacing: 6) {
-                ForEach(PosterMode.allCases) { mode in
-                    let isCurrent = (posterMode == mode)
-                    Button {
-                        withAnimation(.spring(response: 0.28, dampingFraction: 0.8)) {
-                            posterMode = mode
-                            if mode == .textless && selectedLanguageFilter == "ALL" {
-                                if posters.contains(where: { $0.iso_639_1 == nil || $0.iso_639_1?.isEmpty == true }) {
-                                    selectedLanguageFilter = "NONE"
-                                }
-                            }
-                        }
-                    } label: {
-                        HStack(spacing: 6) {
-                            Image(systemName: mode.icon)
-                                .font(.system(size: 11, weight: .semibold))
-                            Text(mode.rawValue)
-                                .font(.system(size: 12.5, weight: .semibold))
-                        }
-                        .foregroundStyle(isCurrent ? Color.primary : Color.secondary)
-                        .frame(maxWidth: .infinity)
-                        .padding(.vertical, 8)
-                        .background {
-                            if isCurrent {
-                                Capsule().fill(Color.white.opacity(0.18))
-                            }
-                        }
-                        .clipShape(Capsule())
+            GlassSegmentedControl(
+                options: PosterMode.allCases,
+                selection: $posterMode,
+                size: .compact,
+                title: { $0.rawValue },
+                icon: { $0.icon }
+            ) { mode in
+                if mode == .textless && selectedLanguageFilter == "ALL" {
+                    if posters.contains(where: { $0.iso_639_1 == nil || $0.iso_639_1?.isEmpty == true }) {
+                        selectedLanguageFilter = "NONE"
                     }
-                    .buttonStyle(.plain)
                 }
             }
-            .padding(3)
-            .glassEffect(in: Capsule())
 
             LazyVGrid(columns: columns, spacing: 10) {
                 ForEach(filteredItems, id: \.url) { item in

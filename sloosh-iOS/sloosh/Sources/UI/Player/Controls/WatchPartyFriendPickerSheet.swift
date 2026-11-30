@@ -109,40 +109,22 @@ struct WatchPartyFriendPickerSheet: View {
     // MARK: - Empty States
 
     private var emptyStateView: some View {
-        VStack(spacing: 12) {
-            Image(systemName: "person.2.slash")
-                .font(.system(size: 40))
-                .foregroundColor(.white.opacity(0.4))
-                .padding(.bottom, 4)
-
-            Text("Нет недавних диалогов")
-                .font(.system(size: 17, weight: .semibold))
-                .foregroundColor(.white)
-
-            Text("Начните переписку с другом в мессенджере, чтобы пригласить его к просмотру.")
-                .font(.system(size: 14))
-                .foregroundColor(.white.opacity(0.65))
-                .multilineTextAlignment(.center)
-                .padding(.horizontal, 32)
-        }
+        AppEmptyStateView(
+            icon: "person.2.slash",
+            title: "Нет недавних диалогов",
+            description: "Начните переписку с другом в мессенджере, чтобы пригласить его к просмотру.",
+            style: .compact
+        )
         .padding(.vertical, 40)
     }
 
     private var searchEmptyStateView: some View {
-        VStack(spacing: 8) {
-            Image(systemName: "magnifyingglass")
-                .font(.system(size: 32))
-                .foregroundColor(.secondary)
-                .padding(.bottom, 4)
-
-            Text("Ничего не найдено")
-                .font(.system(size: 16, weight: .semibold))
-                .foregroundColor(.white)
-
-            Text("По запросу «\(searchText)» нет диалогов.")
-                .font(.system(size: 13))
-                .foregroundColor(.secondary)
-        }
+        AppEmptyStateView(
+            icon: "magnifyingglass",
+            title: "Ничего не найдено",
+            description: "По запросу «\(searchText)» нет диалогов.",
+            style: .compact
+        )
         .padding(.vertical, 40)
     }
 }

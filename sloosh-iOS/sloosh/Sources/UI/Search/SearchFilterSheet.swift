@@ -10,7 +10,6 @@ struct SearchFilterSheet: View {
     @Binding var filters: SearchFilters
     var context: FilterContext = .search
     @Environment(\.dismiss) private var dismiss
-    @Namespace private var contentTypeNamespace
     @State private var draft: SearchFilters
     @State private var scrollOffset: CGFloat = 0
 
@@ -22,13 +21,17 @@ struct SearchFilterSheet: View {
 
     private let currentYear = Calendar.current.component(.year, from: Date())
 
-    private let contentTypes: [(title: String, value: String?)] = [
-        ("Все", nil),
-        ("Фильмы", "FILM"),
-        ("Сериалы", "TV_SERIES"),
-        ("Мульты", "CARTOON"),
-        ("Аниме", "ANIME")
-    ]
+    private let contentTypes: [String?] = [nil, "FILM", "TV_SERIES", "CARTOON", "ANIME"]
+
+    private func contentTypeTitle(for value: String?) -> String {
+        switch value {
+        case "FILM": return "Фильмы"
+        case "TV_SERIES": return "Сериалы"
+        case "CARTOON": return "Мульты"
+        case "ANIME": return "Аниме"
+        default: return "Все"
+        }
+    }
 
     private let ratingPresets: [Double] = [9.0, 8.5, 8.0, 7.5, 7.0, 6.0, 5.0]
     private var ratingOptions: [Double] {
@@ -108,10 +111,7 @@ struct SearchFilterSheet: View {
                 }
 
                 ToolbarItem(placement: .principal) {
-                    Text("Фильтры")
-                        .font(.system(size: 18, weight: .semibold))
-                        .foregroundStyle(.primary)
-                        .lineLimit(1)
+                    ToolbarScreenTitle("Фильтры")
                 }
 
                 ToolbarItem(placement: .topBarTrailing) {
@@ -150,36 +150,12 @@ struct SearchFilterSheet: View {
                     .font(.body)
             }
 
-            HStack(spacing: 2) {
-                ForEach(contentTypes, id: \.title) { option in
-                    let isSelected = draft.type == option.value
-                    Button {
-                        withAnimation(.spring(response: 0.28, dampingFraction: 0.78)) {
-                            draft.type = option.value
-                        }
-                    } label: {
-                        Text(option.title)
-                            .font(.system(size: 13, weight: isSelected ? .semibold : .medium))
-                            .foregroundStyle(isSelected ? Color.primary : Color.secondary)
-                            .lineLimit(1)
-                            .fixedSize(horizontal: true, vertical: false)
-                            .padding(.horizontal, 9)
-                            .padding(.vertical, 7)
-                            .frame(maxWidth: .infinity)
-                            .background {
-                                if isSelected {
-                                    Capsule()
-                                        .fill(Color.primary.opacity(0.16))
-                                        .matchedGeometryEffect(id: "contentTypePill", in: contentTypeNamespace)
-                                }
-                            }
-                            .contentShape(Capsule())
-                    }
-                    .buttonStyle(.plain)
-                }
-            }
-            .padding(3)
-            .background(Color.primary.opacity(0.07), in: Capsule())
+            GlassSegmentedControl(
+                options: contentTypes,
+                selection: $draft.type,
+                size: .compact,
+                title: { contentTypeTitle(for: $0) }
+            )
         }
         .padding(.vertical, 4)
     }

@@ -236,50 +236,22 @@ struct MediaCommentsSheetView: View {
     @ViewBuilder
     private var statusStateView: some View {
         if hasError {
-            VStack(spacing: 12) {
-                Image(systemName: "wifi.exclamationmark")
-                    .font(.system(size: 38))
-                    .foregroundStyle(.white.opacity(0.25))
-
-                Text("Не удалось загрузить")
-                    .font(.system(size: 16, weight: .semibold))
-                    .foregroundStyle(.white.opacity(0.85))
-
-                Text("Проверьте соединение и попробуйте снова")
-                    .font(.system(size: 13))
-                    .foregroundStyle(.white.opacity(0.5))
-                    .multilineTextAlignment(.center)
-                    .padding(.horizontal, 36)
-
-                Button {
+            AppEmptyStateView(
+                icon: "wifi.exclamationmark",
+                title: "Не удалось загрузить",
+                description: "Проверьте соединение и попробуйте снова",
+                style: .compact,
+                action: .init(label: "Повторить", style: .glass) {
                     Task { await repo.fetch(mediaKey: mediaKey, force: true) }
-                } label: {
-                    Text("Повторить")
-                        .font(.system(size: 14, weight: .semibold))
-                        .foregroundStyle(.white.opacity(0.85))
-                        .padding(.horizontal, 20)
-                        .frame(height: 40)
-                        .glassEffect(.regular.interactive(), in: Capsule())
                 }
-                .buttonStyle(.plain)
-                .padding(.top, 4)
-            }
+            )
         } else {
-            VStack(spacing: 12) {
-                Image(systemName: "bubble.left.and.bubble.right.fill")
-                    .font(.system(size: 38))
-                    .foregroundStyle(.white.opacity(0.25))
-
-                Text("Пока нет комментариев")
-                    .font(.system(size: 16, weight: .semibold))
-                    .foregroundStyle(.white.opacity(0.85))
-
-                Text("Будьте первым, кто поделится мнением об этом тайтле!")
-                    .font(.system(size: 13))
-                    .foregroundStyle(.white.opacity(0.5))
-                    .multilineTextAlignment(.center)
-                    .padding(.horizontal, 36)
-            }
+            AppEmptyStateView(
+                icon: "bubble.left.and.bubble.right.fill",
+                title: "Пока нет комментариев",
+                description: "Будьте первым, кто поделится мнением об этом тайтле!",
+                style: .compact
+            )
         }
     }
 

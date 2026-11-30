@@ -1,7 +1,7 @@
 import SwiftUI
 import UIKit
 
-enum HomeCategory: String, CaseIterable {
+enum HomeCategory: String, CaseIterable, ToolbarMenuOption {
     case all = "Все"
     case movies = "Фильмы"
     case tvShows = "Сериалы"
@@ -10,20 +10,8 @@ enum HomeCategory: String, CaseIterable {
 
     var title: String { rawValue }
 
-    var segmentedTitle: String {
-        switch self {
-        case .all:
-            return "Все"
-        case .movies:
-            return "Фильмы"
-        case .tvShows:
-            return "Сериалы"
-        case .cartoons:
-            return "Мульты"
-        case .anime:
-            return "Аниме"
-        }
-    }
+    var menuTitle: String { title }
+    var menuIcon: String { icon }
 
     var icon: String {
         switch self {
@@ -100,54 +88,23 @@ struct HomeView: View {
                         Image(systemName: "arrow.up.arrow.down")
                             .font(.system(size: 17, weight: .semibold))
                             .foregroundStyle(.primary)
+                            .glassForeground()
                     }
                     .tint(.primary)
                     .accessibilityLabel("Сортировка: \(viewModel.selectedFilter.title)")
                 }
 
                 ToolbarItem(placement: .principal) {
-                    Menu {
-                        ForEach(HomeCategory.allCases, id: \.self) { category in
-                            Button {
-                                UIImpactFeedbackGenerator(style: .light).impactOccurred()
-                                requestedCategory = category
-                            } label: {
-                                if viewModel.selectedCategory == category {
-                                    Label(category.title, systemImage: "checkmark")
-                                } else {
-                                    Label(category.title, systemImage: category.icon)
-                                }
-                            }
-                        }
-                    } label: {
-                        let displayedCategory = headerCategory ?? viewModel.selectedCategory
-                        VStack(spacing: 1) {
-                            HStack(spacing: 5) {
-                                Image(systemName: displayedCategory.icon)
-                                    .font(.system(size: 13.5, weight: .semibold))
-                                    .foregroundStyle(.primary)
-                                    .contentTransition(.symbolEffect(.replace))
-                                Text(displayedCategory.title)
-                                    .font(.system(size: 17, weight: .semibold))
-                                    .foregroundStyle(.primary)
-                                    .contentTransition(.numericText())
-                                Image(systemName: "chevron.down")
-                                    .font(.system(size: 10, weight: .bold))
-                                    .foregroundStyle(.secondary)
-                            }
-                            Text(viewModel.selectedFilter.title)
-                                .font(.system(size: 11, weight: .medium))
-                                .foregroundStyle(.secondary)
-                                .contentTransition(.numericText())
-                        }
-                        .fixedSize()
-                        .padding(.horizontal, 10)
-                        .padding(.vertical, 2)
-                        .contentShape(Rectangle())
+                    let displayedCategory = headerCategory ?? viewModel.selectedCategory
+                    ToolbarSectionMenu(
+                        options: HomeCategory.allCases,
+                        selection: viewModel.selectedCategory,
+                        displayedOption: displayedCategory,
+                        style: .prominentOption(subtitle: viewModel.selectedFilter.title),
+                        accessibilityLabelText: "Категория: \(displayedCategory.title), сортировка: \(viewModel.selectedFilter.title)"
+                    ) { category in
+                        requestedCategory = category
                     }
-                    .buttonStyle(.plain)
-                    .tint(.primary)
-                    .accessibilityLabel("Категория: \((headerCategory ?? viewModel.selectedCategory).title), сортировка: \(viewModel.selectedFilter.title)")
                 }
                 .sharedBackgroundVisibility(.hidden)
 
@@ -570,7 +527,7 @@ struct HomeCategoryContentView: View {
 
                 VStack(alignment: .leading, spacing: 12) {
                     if !viewModel.searchFilters.isEmpty {
-                        HomeActiveFiltersStrip(searchFilters: $viewModel.searchFilters)
+                        ActiveSearchFiltersStrip(searchFilters: $viewModel.searchFilters, verticalPadding: 4)
                             .transition(.move(edge: .top).combined(with: .opacity))
                     }
 
@@ -667,44 +624,6 @@ struct MovieDetailsNavigationLink<Label: View>: View {
                 .cardZoomTransitionSource(id: transitionID, in: navigationTransition, cornerRadius: 12)
         }
         .buttonStyle(.cardPress)
-    }
-}
-
-private struct HomeActiveFiltersStrip: View {
-    @Binding var searchFilters: SearchFilters
-
-    var body: some View {
-        ScrollView(.horizontal, showsIndicators: false) {
-            HStack(spacing: 8) {
-                ForEach(CatalogSearchFilter.allCases) { field in
-                    if let label = field.label(in: searchFilters) {
-                        Button {
-                            UIImpactFeedbackGenerator(style: .light).impactOccurred()
-                            withAnimation(.spring(response: 0.28, dampingFraction: 0.82)) {
-                                searchFilters = field.removing(from: searchFilters)
-                            }
-                        } label: {
-                            HStack(spacing: 4) {
-                                Text(label)
-                                    .lineLimit(1)
-                                Image(systemName: "xmark")
-                                    .font(.system(size: 10, weight: .bold))
-                            }
-                            .font(.system(size: 13, weight: .semibold))
-                            .foregroundStyle(Color.slooshAccent)
-                            .padding(.horizontal, 11)
-                            .padding(.vertical, 6)
-                            .contentShape(.capsule)
-                            .glassEffect(.regular.interactive(), in: .capsule)
-                        }
-                        .buttonStyle(.glassPress)
-                    }
-                }
-            }
-            .padding(.horizontal, 16)
-            .padding(.vertical, 4)
-        }
-        .scrollClipDisabled()
     }
 }
 

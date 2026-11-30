@@ -716,7 +716,7 @@ private struct iMessageReactionPickerView: View {
                         .padding(.vertical, 2)
                         .contentShape(Rectangle())
                 }
-                .buttonStyle(OpaquePressButtonStyle())
+                .buttonStyle(.tactilePress)
             }
         }
         .padding(.horizontal, 14)
@@ -1076,13 +1076,3 @@ private struct PeakMessageBubbleView: View {
 // MARK: - Chat Info View (Aliased to Unified UserProfileDetailView)
 
 public typealias ChatInfoView = UserProfileDetailView
-
-
-private struct OpaquePressButtonStyle: ButtonStyle {
-    func makeBody(configuration: Configuration) -> some View {
-        configuration.label
-            .scaleEffect(configuration.isPressed ? 0.92 : 1.0)
-            .opacity(1.0)
-            .animation(.spring(response: 0.22, dampingFraction: 0.68), value: configuration.isPressed)
-    }
-}
