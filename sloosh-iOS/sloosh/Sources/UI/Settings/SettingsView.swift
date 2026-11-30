@@ -376,10 +376,11 @@ struct SettingsView: View {
             }
         }
         .onChange(of: tabBarShowsLabelsDraft) { _, newValue in
+            guard newValue != tabBarShowsLabels else { return }
             applyTabBarLabelsTask?.cancel()
             applyTabBarLabelsTask = Task { @MainActor in
                 try? await Task.sleep(for: .milliseconds(350))
-                guard !Task.isCancelled else { return }
+                guard !Task.isCancelled, newValue != tabBarShowsLabels else { return }
                 tabBarShowsLabels = newValue
             }
         }

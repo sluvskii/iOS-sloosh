@@ -787,7 +787,8 @@ struct MoviePosterCard: View {
                     tintColor: .black,
                     tintOpacity: 0.82,
                     style: .dark,
-                    haloIntensity: 0
+                    haloIntensity: 0,
+                    allowsDelayedHeals: false
                 )
                 .frame(height: 60)
                 .frame(maxWidth: .infinity, alignment: .bottom)

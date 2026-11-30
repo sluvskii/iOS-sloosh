@@ -57,6 +57,7 @@ struct WatchPartyFriendPickerSheet: View {
         }
         .presentationDetents([.medium, .fraction(0.75)])
         .presentationDragIndicator(.visible)
+        .environment(\.colorScheme, .dark)
         .preferredColorScheme(.dark)
         .task {
             await messengerRepo.fetchConversations()

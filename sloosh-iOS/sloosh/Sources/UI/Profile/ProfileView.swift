@@ -15,9 +15,9 @@ struct ProfileView: View {
     @State private var selectedCategory: FavoriteCategory = .all
     @State private var requestedCategory: FavoriteCategory? = nil
     @State private var headerCategory: FavoriteCategory? = nil
-    @SceneStorage("profileShowsSettings") private var showsSettings = false
-    @SceneStorage("profileShowsDownloads") private var showsDownloads = false
-    @SceneStorage("profileShowsTierLists") private var showsTierLists = false
+    @State private var showsSettings = false
+    @State private var showsDownloads = false
+    @State private var showsTierLists = false
     @State private var deepLinkTierId: String?
     @State private var showAuthSheet = false
     @State private var showSignOutAlert = false

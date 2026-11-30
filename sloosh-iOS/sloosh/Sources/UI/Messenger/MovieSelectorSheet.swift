@@ -68,6 +68,7 @@ public struct MovieSelectorSheet: View {
         .presentationBackground { Color.clear.glassEffect(in: .rect) }
         .presentationDragIndicator(.visible)
         .presentationDetents([.medium, .large])
+        .environment(\.colorScheme, .dark)
         .preferredColorScheme(.dark)
     }
 

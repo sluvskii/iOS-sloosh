@@ -4,9 +4,17 @@ private struct DownloadArtworkView: View {
     let localUrl: URL?
     let remoteUrl: String?
 
+    @State private var localImage: UIImage? = nil
+
+    private var cachedLocalImage: UIImage? {
+        if let localImage { return localImage }
+        guard let local = localUrl else { return nil }
+        return ImageCache.shared.image(forKey: "local_poster:\(local.path)")
+    }
+
     var body: some View {
         Group {
-            if let local = localUrl, let image = UIImage(contentsOfFile: local.path) {
+            if let image = cachedLocalImage {
                 Image(uiImage: image)
                     .resizable()
                     .aspectRatio(contentMode: .fill)
@@ -33,6 +41,21 @@ private struct DownloadArtworkView: View {
             }
         }
         .background(Color(UIColor.secondarySystemFill))
+        .task(id: localUrl?.path) {
+            guard let path = localUrl?.path else { return }
+            let cacheKey = "local_poster:\(path)"
+            if let cached = ImageCache.shared.image(forKey: cacheKey) {
+                localImage = cached
+                return
+            }
+            let decoded = await Task.detached(priority: .userInitiated) { () -> UIImage? in
+                guard let raw = UIImage(contentsOfFile: path) else { return nil }
+                return await raw.byPreparingForDisplay() ?? raw
+            }.value
+            guard !Task.isCancelled, let decoded else { return }
+            ImageCache.shared.insertImage(decoded, forKey: cacheKey)
+            localImage = decoded
+        }
     }
 }
 
@@ -83,18 +106,20 @@ struct DownloadsView: View {
                 } else {
                     List {
                         ForEach(listItems) { item in
-                            Button {
-                                if item.status == .completed {
-                                    playerItem = item
-                                }
-                            } label: {
-                                DownloadRowView(item: item, onShare: { shareItem in
+                            DownloadRowView(
+                                item: item,
+                                onPlay: {
+                                    if item.status == .completed {
+                                        playerItem = item
+                                    }
+                                },
+                                onShare: { shareItem in
                                     shareDownloadedItem(shareItem)
-                                }, onSaveToPhotos: { photoItem in
+                                },
+                                onSaveToPhotos: { photoItem in
                                     saveToPhotosAction(photoItem)
-                                })
-                            }
-                            .buttonStyle(.cardPress(scale: 0.96))
+                                }
+                            )
                             .listRowBackground(Color.clear)
                             .listRowSeparator(.hidden)
                             .listRowInsets(EdgeInsets(top: 8, leading: 16, bottom: 8, trailing: 16))
@@ -271,57 +296,66 @@ struct DownloadsView: View {
 
 private struct DownloadRowView: View {
     let item: DownloadItem
+    var onPlay: () -> Void = {}
     var onShare: (DownloadItem) -> Void = { _ in }
     var onSaveToPhotos: (DownloadItem) -> Void = { _ in }
     
     var body: some View {
         HStack(spacing: 16) {
-            DownloadArtworkView(localUrl: item.localPosterUrl, remoteUrl: item.posterUrl)
-                .frame(width: 100, height: 150)
-                .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
-                .shadow(color: .black.opacity(0.1), radius: 4, x: 0, y: 2)
+            Button {
+                onPlay()
+            } label: {
+                HStack(spacing: 16) {
+                    DownloadArtworkView(localUrl: item.localPosterUrl, remoteUrl: item.posterUrl)
+                        .frame(width: 100, height: 150)
+                        .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
+                        .shadow(color: .black.opacity(0.1), radius: 4, x: 0, y: 2)
 
-            VStack(alignment: .leading, spacing: 6) {
-                Text(item.title)
-                    .font(.system(size: 18, weight: .bold))
-                    .foregroundStyle(.primary)
-                    .lineLimit(2)
-                
-                if let subtitle = subtitleText {
-                    Text(subtitle)
-                        .font(.system(size: 14, weight: .medium))
-                        .foregroundStyle(.secondary)
-                        .lineLimit(2)
-                }
+                    VStack(alignment: .leading, spacing: 6) {
+                        Text(item.title)
+                            .font(.system(size: 18, weight: .bold))
+                            .foregroundStyle(.primary)
+                            .lineLimit(2)
+                        
+                        if let subtitle = subtitleText {
+                            Text(subtitle)
+                                .font(.system(size: 14, weight: .medium))
+                                .foregroundStyle(.secondary)
+                                .lineLimit(2)
+                        }
 
-                Spacer(minLength: 0)
+                        Spacer(minLength: 0)
 
-                if item.status == .downloading {
-                    DownloadProgressBar(progress: item.progress)
-                        .padding(.top, 4)
-                    HStack {
-                        Text("Скачивание...")
-                        Spacer()
-                        Text("\(Int(item.progress * 100))%")
+                        if item.status == .downloading {
+                            DownloadProgressBar(progress: item.progress)
+                                .padding(.top, 4)
+                            HStack {
+                                Text("Скачивание...")
+                                Spacer()
+                                Text("\(Int(item.progress * 100))%")
+                            }
+                            .font(.system(size: 12, weight: .semibold))
+                            .foregroundStyle(.secondary)
+                        } else if item.status == .pending {
+                            Text("В очереди...")
+                                .font(.system(size: 13, weight: .medium))
+                                .foregroundStyle(.secondary)
+                        } else if item.status == .failed {
+                            Text(item.errorMessage ?? "Ошибка загрузки")
+                                .font(.system(size: 13, weight: .medium))
+                                .foregroundStyle(.red)
+                        } else if item.status == .completed {
+                            Text(item.sizeString)
+                                .font(.system(size: 13, weight: .medium))
+                                .foregroundStyle(.secondary)
+                        }
                     }
-                    .font(.system(size: 12, weight: .semibold))
-                    .foregroundStyle(.secondary)
-                } else if item.status == .pending {
-                    Text("В очереди...")
-                        .font(.system(size: 13, weight: .medium))
-                        .foregroundStyle(.secondary)
-                } else if item.status == .failed {
-                    Text(item.errorMessage ?? "Ошибка загрузки")
-                        .font(.system(size: 13, weight: .medium))
-                        .foregroundStyle(.red)
-                } else if item.status == .completed {
-                    Text(item.sizeString)
-                        .font(.system(size: 13, weight: .medium))
-                        .foregroundStyle(.secondary)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .padding(.vertical, 8)
                 }
+                .contentShape(Rectangle())
             }
-            .frame(maxWidth: .infinity, alignment: .leading)
-            .padding(.vertical, 8)
+            .buttonStyle(.cardPress(scale: 0.96))
 
             HStack(spacing: 12) {
                 if item.status == .completed {
@@ -450,7 +484,7 @@ private struct DownloadProgressBar: View {
     var body: some View {
         GeometryReader { geo in
             Capsule()
-                .fill(Color.white.opacity(0.2))
+                .fill(Color.primary.opacity(0.14))
                 .overlay(alignment: .leading) {
                     Capsule()
                         .fill(Color.slooshAccent)

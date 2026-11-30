@@ -402,16 +402,14 @@ public final class VariableBlurUIView: UIVisualEffectView {
     }
 
     public override func traitCollectionDidChange(_ previousTraitCollection: UITraitCollection?) {
+        super.traitCollectionDidChange(previousTraitCollection)
         if #available(iOS 13.0, *) {
             if self.traitCollection.hasDifferentColorAppearance(comparedTo: previousTraitCollection) {
-                self.resetEffect()
-                // Смена темы (light/dark) проходит с кроссфейдом: UIKit
-                // пересоздаёт/перерисовывает backdrop-слои уже ПОСЛЕ этого хука,
-                // и поставленные здесь фильтры срываются. Добиваем серией
-                // форс-переустановок сразу после завершения перехода — иначе
-                // бар до секунды вырождается в тёмный прямоугольник.
                 guard window != nil else { return }
-                scheduleDelayedHeals(delays: [0.1, 0.35, 0.8])
+                self.resetEffect()
+                if allowsDelayedHeals {
+                    scheduleDelayedHeals(delays: [0.1, 0.35, 0.8])
+                }
             }
         }
     }
@@ -519,10 +517,17 @@ public final class VariableBlurUIView: UIVisualEffectView {
         backdropLayer?.setValue(scale, forKey: "scale")
     }
 
+    private static let maskCacheLock = NSLock()
+    nonisolated(unsafe) private static var maskImageCache: [String: CGImage] = [:]
+
     /// Маска блюра. `.linear` — прежнее поведение (жёсткий линейный спад).
     /// `.easeOut` — растушёванный спад с длинным мягким хвостом: блюр держится
     /// сильным у края и долго «тлеет», создавая ореол рассеивания.
     private static func createMaskImage(direction: VariableBlurRepresentable.BlurDirection, easing: MaskEasing) -> CGImage? {
+        let cacheKey = "\(direction)_\(easing)"
+        if let cached = maskCacheLock.withLock({ maskImageCache[cacheKey] }) {
+            return cached
+        }
         let isHorizontal = (direction == .blurredLeadingClearTrailing || direction == .blurredTrailingClearLeading)
         let size: CGFloat = 256
         let width: CGFloat = isHorizontal ? size : 1
@@ -586,6 +591,8 @@ public final class VariableBlurUIView: UIVisualEffectView {
         }
 
         context.drawLinearGradient(gradient, start: startPoint, end: endPoint, options: [])
-        return context.makeImage()
+        guard let image = context.makeImage() else { return nil }
+        maskCacheLock.withLock { maskImageCache[cacheKey] = image }
+        return image
     }
 }

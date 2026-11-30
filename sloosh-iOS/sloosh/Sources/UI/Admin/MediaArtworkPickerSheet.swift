@@ -224,6 +224,7 @@ struct MediaArtworkPickerSheet: View {
                 await loadAvailableImagesIfNeeded()
             }
         }
+        .environment(\.colorScheme, .dark)
         .preferredColorScheme(.dark)
         .presentationBackground { Color.clear.glassEffect(in: .rect) }
         .presentationDragIndicator(.visible)

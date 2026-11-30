@@ -75,6 +75,8 @@ struct TrailerPlayerSheetView: View {
         .presentationDetents([.height(440)])
         .presentationDragIndicator(.visible)
         .presentationBackground { Color.clear.glassEffect(in: .rect) }
+        .environment(\.colorScheme, .dark)
+        .preferredColorScheme(.dark)
     }
 
     // MARK: - Floating Red YouTube Button

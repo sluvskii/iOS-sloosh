@@ -65,10 +65,10 @@ struct ShareToFriendSheet: View {
                     } label: {
                         Image(systemName: "xmark")
                             .font(.system(size: 15, weight: .bold))
-                            .foregroundStyle(.white)
+                            .foregroundStyle(.primary)
                             .glassForeground()
                     }
-                    .tint(.white)
+                    .tint(.primary)
                 }
 
                 // Кнопка Системный Шеринг
@@ -78,10 +78,10 @@ struct ShareToFriendSheet: View {
                     } label: {
                         Image(systemName: "square.and.arrow.up")
                             .font(.system(size: 16, weight: .semibold))
-                            .foregroundStyle(.white)
+                            .foregroundStyle(.primary)
                             .glassForeground()
                     }
-                    .tint(.white)
+                    .tint(.primary)
                 }
             }
             .task {
@@ -101,6 +101,7 @@ struct ShareToFriendSheet: View {
         .presentationDragIndicator(.visible)
         .presentationDetents([.height(340)])
         .animation(.spring(response: 0.35, dampingFraction: 0.8), value: selectedUsers.isEmpty)
+        .environment(\.colorScheme, .dark)
         .preferredColorScheme(.dark)
     }
 
@@ -217,7 +218,7 @@ struct ShareToFriendSheet: View {
         HStack(spacing: 12) {
             if let posterUrl = movie.displayPosterUrl, !posterUrl.isEmpty {
                 AsyncCachedImage(urlString: posterUrl) {
-                    Rectangle().fill(Color.white.opacity(0.08))
+                    Rectangle().fill(Color.secondary.opacity(0.16))
                 } content: { image in
                     Image(uiImage: image)
                         .resizable()
@@ -278,7 +279,7 @@ struct ShareToFriendSheet: View {
         HStack(spacing: 12) {
             if let thumbUrl = clip.displayThumbnailUrl, !thumbUrl.isEmpty {
                 AsyncCachedImage(urlString: thumbUrl) {
-                    Rectangle().fill(Color.white.opacity(0.08))
+                    Rectangle().fill(Color.secondary.opacity(0.16))
                 } content: { image in
                     Image(uiImage: image)
                         .resizable()
@@ -297,7 +298,8 @@ struct ShareToFriendSheet: View {
                         Text("Момент")
                             .font(.system(size: 9, weight: .semibold))
                     }
-                    .foregroundColor(.white)
+                    .foregroundStyle(.primary)
+                    .glassForeground()
                     .padding(.horizontal, 6)
                     .padding(.vertical, 2)
                     .glassEffect(.regular, in: Capsule())

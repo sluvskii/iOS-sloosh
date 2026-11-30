@@ -20,6 +20,12 @@ struct ContentView: View {
     @State private var loadedAvatarImage: UIImage? = resolveInitialAvatar(for: AuthRepository.shared.currentUser)
     @State private var avatarVersion: Int = 0
     @State private var activePlayerConfig: PlayerConfig? = nil
+    @Environment(\.colorScheme) private var colorScheme
+    private static let renderedTabAvatarCache: NSCache<NSString, UIImage> = {
+        let cache = NSCache<NSString, UIImage>()
+        cache.countLimit = 16
+        return cache
+    }()
 
     @ViewBuilder
     private func tabLabel(_ title: LocalizedStringKey, systemImage: String) -> some View {
@@ -35,11 +41,20 @@ struct ContentView: View {
     private func profileTabLabel() -> some View {
         if authRepo.isAuthenticated, let user = authRepo.currentUser {
             let currentAvatar = loadedAvatarImage ?? Self.resolveInitialAvatar(for: user)
-            let avatar = renderCircularAvatar(
-                from: currentAvatar,
-                initials: user.avatarInitials,
-                isSelected: selectedTab == .profile
-            )
+            let isSelected = selectedTab == .profile
+            let cacheKey = "\(user.id)_\(avatarVersion)_\(isSelected ? 1 : 0)_\(colorScheme == .dark ? "d" : "l")" as NSString
+            let avatar: UIImage = {
+                if let hit = Self.renderedTabAvatarCache.object(forKey: cacheKey) {
+                    return hit
+                }
+                let rendered = renderCircularAvatar(
+                    from: currentAvatar,
+                    initials: user.avatarInitials,
+                    isSelected: isSelected
+                )
+                Self.renderedTabAvatarCache.setObject(rendered, forKey: cacheKey)
+                return rendered
+            }()
             if tabBarShowsLabels {
                 Label {
                     Text("Профиль")

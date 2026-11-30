@@ -182,38 +182,51 @@ struct slooshApp: App {
 }
 
 extension UINavigationController: @retroactive UIGestureRecognizerDelegate {
+    private static let fullWidthPopGestureName = "sloosh.fullWidthPop"
+
     override open func viewDidLoad() {
         super.viewDidLoad()
-        
+
         guard let interactivePopGestureRecognizer = interactivePopGestureRecognizer,
               let targets = interactivePopGestureRecognizer.value(forKey: "targets") as? [NSObject],
               let targetObjc = targets.first,
               let target = targetObjc.value(forKey: "target") else {
             return
         }
-        
+
         interactivePopGestureRecognizer.isEnabled = false
-        
+
+        let existing = view.gestureRecognizers?.contains { $0.name == Self.fullWidthPopGestureName } ?? false
+        guard !existing else { return }
+
         let fullWidthPanGesture = UIPanGestureRecognizer(target: target, action: Selector(("handleNavigationTransition:")))
+        fullWidthPanGesture.name = Self.fullWidthPopGestureName
         fullWidthPanGesture.delegate = self
         view.addGestureRecognizer(fullWidthPanGesture)
     }
 
     public func gestureRecognizerShouldBegin(_ gestureRecognizer: UIGestureRecognizer) -> Bool {
-        guard viewControllers.count > 1 else { return false }
-        
+        guard gestureRecognizer.name == Self.fullWidthPopGestureName else {
+            return true
+        }
+        guard viewControllers.count > 1,
+              presentedViewController == nil,
+              transitionCoordinator == nil else {
+            return false
+        }
+
         if let topVC = viewControllers.last {
             let typeString = String(describing: type(of: topVC))
             if typeString.contains("DetailsView") {
                 return false
             }
         }
-        
+
         if let pan = gestureRecognizer as? UIPanGestureRecognizer {
             let velocity = pan.velocity(in: view)
             return velocity.x > 0 && abs(velocity.x) > abs(velocity.y)
         }
-        
-        return true
+
+        return false
     }
 }

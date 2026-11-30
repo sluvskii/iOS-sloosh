@@ -74,18 +74,15 @@ struct ToolbarSectionMenu<Option: ToolbarMenuOption>: View {
                     Image(systemName: activeDisplayedOption.menuIcon)
                         .font(.system(size: 10, weight: .semibold))
                         .foregroundStyle(.secondary)
-                        .contentTransition(.symbolEffect(.replace))
                     Text(activeDisplayedOption.menuTitle)
                         .font(.system(size: 11, weight: .medium))
                         .foregroundStyle(.secondary)
                         .lineLimit(1)
-                        .contentTransition(.numericText())
                     Image(systemName: "chevron.down")
                         .font(.system(size: 8.5, weight: .bold))
                         .foregroundStyle(.secondary.opacity(0.85))
                 }
             }
-            .fixedSize(horizontal: false, vertical: true)
             .padding(.horizontal, 8)
             .padding(.vertical, 2)
 
@@ -95,12 +92,10 @@ struct ToolbarSectionMenu<Option: ToolbarMenuOption>: View {
                     Image(systemName: activeDisplayedOption.menuIcon)
                         .font(.system(size: 13.5, weight: .semibold))
                         .foregroundStyle(.primary)
-                        .contentTransition(.symbolEffect(.replace))
                     Text(activeDisplayedOption.menuTitle)
                         .font(.system(size: 17, weight: .semibold))
                         .foregroundStyle(.primary)
                         .lineLimit(1)
-                        .contentTransition(.numericText())
                     Image(systemName: "chevron.down")
                         .font(.system(size: 10, weight: .bold))
                         .foregroundStyle(.secondary)
@@ -111,10 +106,8 @@ struct ToolbarSectionMenu<Option: ToolbarMenuOption>: View {
                         .font(.system(size: 11, weight: .medium))
                         .foregroundStyle(.secondary)
                         .lineLimit(1)
-                        .contentTransition(.numericText())
                 }
             }
-            .fixedSize()
             .padding(.horizontal, 10)
             .padding(.vertical, 2)
         }

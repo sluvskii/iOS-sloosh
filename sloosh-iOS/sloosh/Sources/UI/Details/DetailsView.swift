@@ -1062,6 +1062,7 @@ struct DetailsView: View {
                     }
                 }
                 .presentationDetents([.fraction(0.62)])
+                .environment(\.colorScheme, .dark)
                 .preferredColorScheme(.dark)
             }
             .fullScreenCover(isPresented: $showPlayer, onDismiss: {
@@ -1168,10 +1169,14 @@ struct DetailsView: View {
         .sheet(isPresented: $showShareToFriendSheet) {
             if let details = viewModel.details {
                 ShareToFriendSheet(movie: details)
+                    .environment(\.colorScheme, .dark)
+                    .preferredColorScheme(.dark)
             }
         }
         .sheet(item: $selectedTrailer) { trailer in
             TrailerPlayerSheetView(trailer: trailer)
+                .environment(\.colorScheme, .dark)
+                .preferredColorScheme(.dark)
         }
         .sheet(item: $directPlaybackMovie, onDismiss: {
             if let pending = pendingDirectPlayerConfig {
@@ -2700,6 +2705,9 @@ struct EpisodeDetailsSheet: View {
                 }
             }
         }
+        .presentationBackground { Color.clear.glassEffect(in: .rect) }
+        .environment(\.colorScheme, .dark)
+        .preferredColorScheme(.dark)
         .onAppear {
             guard item.isAvailable else { return }
             let root = item.movieId.hasPrefix("kp_") || item.movieId.hasPrefix("tmdb_") ? item.movieId : "kp_\(item.movieId)"
@@ -3383,6 +3391,9 @@ struct InlineEpisodesSection: View {
             .environmentObject(viewModel)
             .presentationDetents([.medium, .large])
             .presentationDragIndicator(.visible)
+            .presentationBackground { Color.clear.glassEffect(in: .rect) }
+            .environment(\.colorScheme, .dark)
+            .preferredColorScheme(.dark)
         }
     }
 

@@ -1504,19 +1504,19 @@ public struct AdminDashboardView: View {
         HStack(spacing: 10) {
             if let poster = media.displayPosterUrl, let url = URL(string: poster) {
                 AsyncCachedImage(url: url) {
-                    RoundedRectangle(cornerRadius: 6).fill(Color.white.opacity(0.1))
+                    RoundedRectangle(cornerRadius: 6).fill(Color.secondary.opacity(0.15))
                 } content: { img in
                     Image(uiImage: img)
                         .resizable()
                         .aspectRatio(2/3, contentMode: .fit)
                         .clipShape(RoundedRectangle(cornerRadius: 6))
                 } fallback: {
-                    RoundedRectangle(cornerRadius: 6).fill(Color.white.opacity(0.1))
+                    RoundedRectangle(cornerRadius: 6).fill(Color.secondary.opacity(0.15))
                 }
                 .frame(width: 36, height: 54)
             } else {
                 RoundedRectangle(cornerRadius: 6)
-                    .fill(Color.white.opacity(0.08))
+                    .fill(Color.secondary.opacity(0.15))
                     .frame(width: 36, height: 54)
             }
 
@@ -1568,14 +1568,14 @@ public struct AdminDashboardView: View {
             HStack(spacing: 10) {
                 if let poster = override.posterUrl, let url = URL(string: poster) {
                     AsyncCachedImage(url: url) {
-                        RoundedRectangle(cornerRadius: 6).fill(Color.white.opacity(0.1))
+                        RoundedRectangle(cornerRadius: 6).fill(Color.secondary.opacity(0.15))
                     } content: { img in
                         Image(uiImage: img)
                             .resizable()
                             .aspectRatio(2/3, contentMode: .fit)
                             .clipShape(RoundedRectangle(cornerRadius: 6))
                     } fallback: {
-                        RoundedRectangle(cornerRadius: 6).fill(Color.white.opacity(0.1))
+                        RoundedRectangle(cornerRadius: 6).fill(Color.secondary.opacity(0.15))
                     }
                     .frame(width: 36, height: 54)
                 }
@@ -1671,7 +1671,7 @@ public struct AdminDashboardView: View {
                         .foregroundColor(.primary)
                         .padding(.horizontal, 6)
                         .padding(.vertical, 2)
-                        .background(Color.white.opacity(0.1))
+                        .background(Color.secondary.opacity(0.15))
                         .clipShape(Capsule())
                 }
                 .padding(.top, 2)
@@ -1685,7 +1685,7 @@ public struct AdminDashboardView: View {
                         .foregroundColor(.primary)
                         .padding(.horizontal, 6)
                         .padding(.vertical, 2)
-                        .background(Color.white.opacity(0.1))
+                        .background(Color.secondary.opacity(0.15))
                         .clipShape(Capsule())
                 }
                 .padding(.top, 2)

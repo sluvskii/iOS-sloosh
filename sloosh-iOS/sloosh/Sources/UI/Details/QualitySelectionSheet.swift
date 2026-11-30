@@ -6,6 +6,7 @@ struct QualitySelectionSheet: View {
     @State private var selectedQuality: VideoQualityPreference = .auto
     @State private var rememberChoice: Bool = false
     @Environment(\.dismiss) private var dismiss
+    @Environment(\.colorScheme) private var colorScheme
     
     let onSelect: (VideoQualityPreference) -> Void
     
@@ -147,12 +148,12 @@ struct QualitySelectionSheet: View {
                 Text("Продолжить")
                     .font(.system(size: 19, weight: .heavy))
             }
-            .foregroundStyle(Color.black)
+            .foregroundStyle(colorScheme == .dark ? Color.black : Color(UIColor.systemBackground))
             .padding(.horizontal, 26)
             .frame(height: 50)
             .background(
                 Capsule()
-                    .fill(Color.white.opacity(0.94))
+                    .fill(colorScheme == .dark ? Color.white.opacity(0.94) : Color.primary)
             )
             .glassEffect(.regular.interactive(), in: .capsule)
             .shadow(color: Color.black.opacity(0.22), radius: 10, x: 0, y: 4)
