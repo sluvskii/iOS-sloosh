@@ -429,7 +429,9 @@ a live Firebase/backend end-to-end validation.
   indicator buttons.
 - **Theme-change efficiency**: `VariableBlurView` invokes `super.traitCollectionDidChange`,
   reuses cached gradient masks and honors `allowsDelayedHeals` (disabled on catalog poster
-  cards); `ContentView` caches rendered circular tab-bar avatars across renders.
+  cards); `ContentView` caches rendered circular tab-bar avatars across renders using
+  explicit avatar instance identity and `String(avatarVersion)` (preserving
+  `TierListPolicyTests` tab-tree identity contract).
 - **Dark-isolated Details sheets**: `EpisodeDetailsSheet`, `SourceSelectionView`,
   `TrailerPlayerSheetView`, `ShareToFriendSheet`, `MovieSelectorSheet`,
   `WatchPartyFriendPickerSheet` and `MediaArtworkPickerSheet` explicitly enforce
