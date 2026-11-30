@@ -775,6 +775,40 @@ struct PlaybackVoiceoverAndAdTests {
         check(PlaybackSubtitle(url: "u6", label: "SDH", lang: "").shortBadge == "SDH", "Short uppercase ASCII subtitle label stays SDH")
         check(PlaybackSubtitle(url: "u7", label: "Комментарии", lang: "").shortBadge == "Вкл", "Generic unmapped subtitle label falls back cleanly to Вкл")
 
+        // 13. Stricter 0.78 audio promo duration threshold & non-TS probe classification
+        let mediumShortAudio = makeSyntheticAudioTs(sampleRateIndex: 4, channelConfig: 2, pts90k: ptsTicks, frameCount: 280, fillByte: 0xE5)
+        if case .suspectAdSwap = HlsSegmentShield.evaluateAudioSegment(
+            data: mediumShortAudio,
+            isComplete: true,
+            expectedDurationSeconds: 10.0,
+            expectedStartPts90k: ptsTicks,
+            baseline: baselineAudio,
+            knownBannerFingerprints: []
+        ) {
+            check(true, "Rejects ~6.5s promo audio inside 10s segment with 0.78 threshold")
+        } else {
+            check(false, "Failed to reject ~6.5s promo audio inside 10s segment")
+        }
+
+        let cleanRealAudio = makeSyntheticAudioTs(sampleRateIndex: 4, channelConfig: 2, pts90k: ptsTicks, frameCount: 430, fillByte: 0xE6)
+        if case .clean = HlsSegmentShield.evaluateAudioSegment(
+            data: cleanRealAudio,
+            isComplete: true,
+            expectedDurationSeconds: 10.0,
+            expectedStartPts90k: ptsTicks,
+            baseline: baselineAudio,
+            knownBannerFingerprints: []
+        ) {
+            check(true, "Normal 9.98s audio segment inside 10s playlist passes cleanly")
+        } else {
+            check(false, "False positive rejecting valid 9.98s audio segment")
+        }
+
+        check(
+            HlsSegmentShield.inspectVideoPrefix(Data("<html>403 Forbidden</html>".utf8), isComplete: false) == .notTransportStream,
+            "HTML error probe payload is classified as notTransportStream"
+        )
+
         print("PASS: \(count) playback voiceover and ad-filtering tests")
     }
 

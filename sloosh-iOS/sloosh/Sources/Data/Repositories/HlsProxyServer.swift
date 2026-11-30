@@ -81,12 +81,15 @@ class HlsProxyServer {
         }
     }
 
+    private static let persistedAudioAdFingerprintsKey = "sloosh_known_audio_ad_fingerprints"
+
     private var currentMasterUrl: URL?
     private var failoverHosts: [String] = []
     private var streamDeclaredMaxFps: Double? = nil
     private var segmentBaselineSpsByTier: [String: Data] = [:]
     private var segmentBaselineAudioByTier: [String: HlsAudioStreamInfo] = [:]
     private var knownBannerAudioFingerprints: Set<UInt64> = []
+    private var persistedAudioAdFingerprintList: [UInt64] = []
     private var recentAudioFingerprints: [UInt64: (segmentName: String, seenAt: Date)] = [:]
     private var videoPtsOffsetByTier: [String: Int64] = [:]
     private var audioPtsOffsetByTier: [String: Int64] = [:]
@@ -151,8 +154,34 @@ class HlsProxyServer {
     }()
 
     private init() {
+        let savedFps = UserDefaults.standard
+            .stringArray(forKey: Self.persistedAudioAdFingerprintsKey)?
+            .compactMap { UInt64($0) } ?? []
+        if !savedFps.isEmpty {
+            stateLock.withLock {
+                self.persistedAudioAdFingerprintList = savedFps
+                self.knownBannerAudioFingerprints = Set(savedFps)
+            }
+        }
         NotificationCenter.default.addObserver(self, selector: #selector(appWillEnterForeground), name: UIApplication.willEnterForegroundNotification, object: nil)
         NotificationCenter.default.addObserver(self, selector: #selector(appDidEnterBackground), name: UIApplication.didEnterBackgroundNotification, object: nil)
+    }
+
+    private func recordLearnedAudioAdFingerprint(_ fp: UInt64) {
+        let snapshotToPersist: [String]? = stateLock.withLock {
+            guard knownBannerAudioFingerprints.insert(fp).inserted else {
+                return nil
+            }
+            persistedAudioAdFingerprintList.append(fp)
+            if persistedAudioAdFingerprintList.count > 64 {
+                let removed = persistedAudioAdFingerprintList.removeFirst()
+                knownBannerAudioFingerprints.remove(removed)
+            }
+            return persistedAudioAdFingerprintList.map { String($0) }
+        }
+        if let snapshotToPersist {
+            UserDefaults.standard.set(snapshotToPersist, forKey: Self.persistedAudioAdFingerprintsKey)
+        }
     }
 
     // MARK: - Background task management
@@ -222,7 +251,6 @@ class HlsProxyServer {
             self.streamDeclaredMaxFps = nil
             self.segmentBaselineSpsByTier.removeAll()
             self.segmentBaselineAudioByTier.removeAll()
-            self.knownBannerAudioFingerprints.removeAll()
             self.recentAudioFingerprints.removeAll()
             self.videoPtsOffsetByTier.removeAll()
             self.audioPtsOffsetByTier.removeAll()
@@ -333,7 +361,6 @@ class HlsProxyServer {
                     self.streamDeclaredMaxFps = nil
                     self.segmentBaselineSpsByTier.removeAll()
                     self.segmentBaselineAudioByTier.removeAll()
-                    self.knownBannerAudioFingerprints.removeAll()
                     self.recentAudioFingerprints.removeAll()
                     self.videoPtsOffsetByTier.removeAll()
                     self.audioPtsOffsetByTier.removeAll()
@@ -352,7 +379,7 @@ class HlsProxyServer {
             }
             currentMasterUrl = parsed
             if let host = parsed?.host, (self.isCollapsStream || host.lowercased().contains("interkh")) {
-                return [host, "x-bc.interkh.com", "hye1eaipby4w.interkh.com", "fzgbzcajzbbb.interkh.com", "cdnr.interkh.com"]
+                return [host, "x-bc.interkh.com", "hye1eaipby4w.interkh.com", "fzgbzcajzbbb.interkh.com", "cdnr.interkh.com", "ghzbfjzbazc.interkh.com"]
             }
             return nil
         }
@@ -378,7 +405,6 @@ class HlsProxyServer {
             self.streamDeclaredMaxFps = nil
             self.segmentBaselineSpsByTier.removeAll()
             self.segmentBaselineAudioByTier.removeAll()
-            self.knownBannerAudioFingerprints.removeAll()
             self.recentAudioFingerprints.removeAll()
             self.videoPtsOffsetByTier.removeAll()
             self.audioPtsOffsetByTier.removeAll()
@@ -709,7 +735,7 @@ class HlsProxyServer {
                                 self.streamDeclaredMaxFps = extractedMaxFps
                             }
                             if currentIsCollaps || (finalUrl.host?.lowercased().contains("interkh") == true) {
-                                return [finalUrl.host ?? ""] + extractedFailoverHosts + ["x-bc.interkh.com", "hye1eaipby4w.interkh.com", "fzgbzcajzbbb.interkh.com", "cdnr.interkh.com"]
+                                return [finalUrl.host ?? ""] + extractedFailoverHosts + ["x-bc.interkh.com", "hye1eaipby4w.interkh.com", "fzgbzcajzbbb.interkh.com", "cdnr.interkh.com", "ghzbfjzbazc.interkh.com"]
                             }
                             return nil
                         }
@@ -941,7 +967,7 @@ class HlsProxyServer {
             if let sem = overlappingSem {
                 await withCheckedContinuation { (cont: CheckedContinuation<Void, Never>) in
                     DispatchQueue.global(qos: .userInitiated).async {
-                        _ = sem.wait(timeout: .now() + .milliseconds(650))
+                        _ = sem.wait(timeout: .now() + .milliseconds(2200))
                         cont.resume()
                     }
                 }
@@ -972,6 +998,11 @@ class HlsProxyServer {
             )
         }
 
+        var effectiveRequest = request
+        if inspectMode != .none {
+            effectiveRequest.cachePolicy = .reloadIgnoringLocalCacheData
+        }
+
         let plan: (initial: ProxySegmentAttempt, fallbacks: [ProxySegmentAttempt])
         if inspectMode != .none {
             let effectivePromoted: (targetKey: String, host: String, directIp: String?)? = {
@@ -982,7 +1013,7 @@ class HlsProxyServer {
                 return promotedTarget
             }()
             plan = Self.buildAttemptPlan(
-                from: request,
+                from: effectiveRequest,
                 realUrl: realUrl,
                 failoverHosts: failoverHosts,
                 isCollaps: isCollaps,
@@ -991,7 +1022,7 @@ class HlsProxyServer {
                 preferredHealthyTarget: effectivePromoted
             )
         } else {
-            plan = (ProxySegmentAttempt(request: request, targetKey: originalHostLower, useFailoverSession: false, directIp: nil, delayMs: 0), [])
+            plan = (ProxySegmentAttempt(request: effectiveRequest, targetKey: originalHostLower, useFailoverSession: false, directIp: nil, stripRefererOrigin: false, delayMs: 0), [])
         }
 
         let overlappingVideoUrl = (inspectMode == .audio)
@@ -1062,17 +1093,14 @@ class HlsProxyServer {
                 self?.stateLock.withLock { self?.knownBannerAudioFingerprints ?? [] } ?? []
             } : nil,
             onLearnAudioAdFingerprint: (inspectMode == .audio) ? { [weak self] fp in
-                self?.stateLock.withLock {
-                    self?.knownBannerAudioFingerprints.insert(fp)
-                }
+                self?.recordLearnedAudioAdFingerprint(fp)
             } : nil,
             onCheckAudioDuplicate: (inspectMode == .audio) ? { [weak self] fp in
                 guard let self else { return false }
-                return self.stateLock.withLock {
+                let isDuplicate = self.stateLock.withLock {
                     let now = Date()
                     if let prev = self.recentAudioFingerprints[fp] {
                         if prev.segmentName != segName && now.timeIntervalSince(prev.seenAt) < 600 {
-                            self.knownBannerAudioFingerprints.insert(fp)
                             return true
                         }
                     } else {
@@ -1084,25 +1112,34 @@ class HlsProxyServer {
                     }
                     return false
                 }
+                if isDuplicate {
+                    self.recordLearnedAudioAdFingerprint(fp)
+                }
+                return isDuplicate
             } : nil,
-            shadowProbeRequirementProvider: (inspectMode == .audio) ? { [weak self] attemptTargetKey in
-                guard let self else { return (false, false) }
+            shadowProbeRequirementProvider: (inspectMode == .audio) ? { [weak self] attemptTargetKey, attemptDirectIp in
+                guard let self else { return (false, false, false) }
                 return self.stateLock.withLock {
                     let now = Date()
                     let inBlackout = self.blackoutTimeWindows.contains {
+                        now.timeIntervalSince($0.recordedAt) < 60.0 && max($0.startSeconds, segStartSec) < min($0.endSeconds, segEndSec)
+                    }
+                    let verifiedClean = self.cleanTargetByTimeWindow.reversed().first {
                         now.timeIntervalSince($0.recordedAt) < 45.0 && max($0.startSeconds, segStartSec) < min($0.endSeconds, segEndSec)
                     }
-                    let verifiedCleanTarget = self.cleanTargetByTimeWindow.reversed().first {
-                        now.timeIntervalSince($0.recordedAt) < 45.0 && max($0.startSeconds, segStartSec) < min($0.endSeconds, segEndSec)
-                    }?.targetKey
+                    let hasAudioBaseline = self.segmentBaselineAudioByTier[tierKey] != nil
+                    let verifiedMatchesSameIp = (verifiedClean?.targetKey == attemptTargetKey) && (attemptDirectIp != nil)
 
-                    if let verifiedCleanTarget, verifiedCleanTarget == attemptTargetKey && !inBlackout {
-                        return (false, false)
+                    if verifiedMatchesSameIp && hasAudioBaseline && !inBlackout {
+                        return (false, false, false)
                     }
-                    let recentBanner = self.lastBannerDetectedAt.map { now.timeIntervalSince($0) < 90.0 } ?? false
+
+                    let recentBanner = self.lastBannerDetectedAt.map { now.timeIntervalSince($0) < 600.0 } ?? false
                     let anyHostPoisoned = self.hostPoisonedUntil.values.contains { $0 > now }
-                    let unverifiedAlternate = (verifiedCleanTarget != nil && verifiedCleanTarget != attemptTargetKey)
-                    return (inBlackout || unverifiedAlternate || recentBanner || anyHostPoisoned, inBlackout)
+                    let unverifiedHostOrIp = (attemptDirectIp == nil) || (verifiedClean != nil && verifiedClean?.targetKey != attemptTargetKey)
+                    let shouldProbe = inBlackout || unverifiedHostOrIp || !hasAudioBaseline || recentBanner || anyHostPoisoned
+                    let strictReject = inBlackout || recentBanner || anyHostPoisoned || !hasAudioBaseline
+                    return (shouldProbe, inBlackout, strictReject)
                 }
             } : nil,
             onAllHostsBlackout: (inspectMode == .video) ? { [weak self] in
@@ -1120,7 +1157,7 @@ class HlsProxyServer {
                 guard !lower.isEmpty else { return }
                 self?.stateLock.withLock {
                     let now = Date()
-                    self?.hostPoisonedUntil[lower] = now.addingTimeInterval(25.0)
+                    self?.hostPoisonedUntil[lower] = now.addingTimeInterval(60.0)
                     self?.lastBannerDetectedAt = now
                     if self?.preferredHealthyTarget?.targetKey == lower {
                         self?.preferredHealthyTarget = nil
@@ -1191,6 +1228,9 @@ class HlsProxyServer {
         if isCollaps || originalHost.contains("interkh") {
             appendUniqueDomain("x-bc.interkh.com")
             appendUniqueDomain("hye1eaipby4w.interkh.com")
+            appendUniqueDomain("cdnr.interkh.com")
+            appendUniqueDomain("fzgbzcajzbbb.interkh.com")
+            appendUniqueDomain("ghzbfjzbazc.interkh.com")
         }
 
         struct CandidateTarget {
@@ -1200,27 +1240,24 @@ class HlsProxyServer {
             let useFailoverSession: Bool
         }
 
-        var allCandidates: [CandidateTarget] = []
-        var representedSingleIps = Set<String>()
+        var pinnedCandidates: [CandidateTarget] = []
+        var dnsCandidates: [CandidateTarget] = []
 
         for h in domainPool {
-            allCandidates.append(CandidateTarget(
+            dnsCandidates.append(CandidateTarget(
                 targetKey: h,
                 host: h,
                 directIp: nil,
                 useFailoverSession: h != originalHost
             ))
-            if let ips = edgeIpsByHost[h], ips.count == 1, let singleIp = ips.first {
-                representedSingleIps.insert(singleIp)
-            }
         }
 
         // Expand direct edge-node IP targets for hosts backed by multi-IP round-robin DNS (e.g., hye1eaipby4w, x-bc)
         if isCollaps || originalHost.contains("interkh") {
             let sniHost = domainPool.contains("hye1eaipby4w.interkh.com") ? "hye1eaipby4w.interkh.com" : (domainPool.first ?? originalHost)
             var extraEdgeIps: [(ip: String, host: String)] = []
-            var seenIps = representedSingleIps
-            for hostKey in ["hye1eaipby4w.interkh.com", "x-bc.interkh.com", "cdnr.interkh.com", originalHost] {
+            var seenIps = Set<String>()
+            for hostKey in [originalHost, "hye1eaipby4w.interkh.com", "x-bc.interkh.com", "cdnr.interkh.com", "fzgbzcajzbbb.interkh.com", "ghzbfjzbazc.interkh.com"] {
                 for ip in edgeIpsByHost[hostKey] ?? [] {
                     if !seenIps.contains(ip) {
                         seenIps.insert(ip)
@@ -1230,7 +1267,7 @@ class HlsProxyServer {
             }
             for item in extraEdgeIps {
                 let key = "\(item.host)@\(item.ip)"
-                allCandidates.append(CandidateTarget(
+                pinnedCandidates.append(CandidateTarget(
                     targetKey: key,
                     host: item.host,
                     directIp: item.ip,
@@ -1238,6 +1275,11 @@ class HlsProxyServer {
                 ))
             }
         }
+
+        // Prefer deterministic pinned-IP targets when resolved; keep DNS targets right after as IPv6/fallback safety net.
+        let allCandidates: [CandidateTarget] = pinnedCandidates.isEmpty
+            ? dnsCandidates
+            : (pinnedCandidates + dnsCandidates)
 
         var healthy: [CandidateTarget] = []
         var cooled: [CandidateTarget] = []
@@ -1276,6 +1318,7 @@ class HlsProxyServer {
                     targetKey: target.targetKey,
                     useFailoverSession: false,
                     directIp: nil,
+                    stripRefererOrigin: false,
                     delayMs: delayMs
                 )
             }
@@ -1292,12 +1335,13 @@ class HlsProxyServer {
                 targetKey: target.targetKey,
                 useFailoverSession: true,
                 directIp: target.directIp,
+                stripRefererOrigin: stripRefererOrigin,
                 delayMs: delayMs
             )
         }
 
         let initialAttempt = ordered.first.flatMap { makeAttempt($0) }
-            ?? ProxySegmentAttempt(request: originalRequest, targetKey: originalHost, useFailoverSession: false, directIp: nil, delayMs: 0)
+            ?? ProxySegmentAttempt(request: originalRequest, targetKey: originalHost, useFailoverSession: false, directIp: nil, stripRefererOrigin: false, delayMs: 0)
 
         var fallbacks: [ProxySegmentAttempt] = []
         for target in ordered.dropFirst() {
@@ -1315,11 +1359,12 @@ class HlsProxyServer {
                 targetKey: originalHost,
                 useFailoverSession: true,
                 directIp: nil,
+                stripRefererOrigin: true,
                 delayMs: 150
             ))
         }
 
-        return (initialAttempt, Array(fallbacks.prefix(8)))
+        return (initialAttempt, Array(fallbacks.prefix(10)))
     }
     
     private func rewriteM3u8(content: String, baseUrl: URL, isCollaps: Bool = false) -> String {
@@ -1476,6 +1521,7 @@ struct ProxySegmentAttempt: @unchecked Sendable {
     let targetKey: String
     let useFailoverSession: Bool
     let directIp: String?
+    let stripRefererOrigin: Bool
     let delayMs: Int
 }
 
@@ -1886,43 +1932,49 @@ final class DirectEdgeRequestTask: @unchecked Sendable {
 
 final class ProxyStreamContext: @unchecked Sendable {
     private enum ActiveHandle {
-        case urlSession(URLSessionDataTask, targetKey: String, host: String, directIp: String?)
-        case directEdge(DirectEdgeRequestTask, targetKey: String, host: String, directIp: String)
+        case urlSession(URLSessionDataTask, targetKey: String, host: String, directIp: String?, stripRefererOrigin: Bool)
+        case directEdge(DirectEdgeRequestTask, targetKey: String, host: String, directIp: String, stripRefererOrigin: Bool)
 
         var taskId: Int {
             switch self {
-            case .urlSession(let t, _, _, _): return t.taskIdentifier
-            case .directEdge(let t, _, _, _): return t.taskId
+            case .urlSession(let t, _, _, _, _): return t.taskIdentifier
+            case .directEdge(let t, _, _, _, _): return t.taskId
             }
         }
         var targetKey: String {
             switch self {
-            case .urlSession(_, let k, _, _): return k
-            case .directEdge(_, let k, _, _): return k
+            case .urlSession(_, let k, _, _, _): return k
+            case .directEdge(_, let k, _, _, _): return k
             }
         }
         var host: String {
             switch self {
-            case .urlSession(_, _, let h, _): return h
-            case .directEdge(_, _, let h, _): return h
+            case .urlSession(_, _, let h, _, _): return h
+            case .directEdge(_, _, let h, _, _): return h
             }
         }
         var directIp: String? {
             switch self {
-            case .urlSession(_, _, _, let ip): return ip
-            case .directEdge(_, _, _, let ip): return ip
+            case .urlSession(_, _, _, let ip, _): return ip
+            case .directEdge(_, _, _, let ip, _): return ip
+            }
+        }
+        var stripRefererOrigin: Bool {
+            switch self {
+            case .urlSession(_, _, _, _, let strip): return strip
+            case .directEdge(_, _, _, _, let strip): return strip
             }
         }
         func resume() {
             switch self {
-            case .urlSession(let t, _, _, _): t.resume()
-            case .directEdge(let t, _, _, _): t.resume()
+            case .urlSession(let t, _, _, _, _): t.resume()
+            case .directEdge(let t, _, _, _, _): t.resume()
             }
         }
         func cancel() {
             switch self {
-            case .urlSession(let t, _, _, _): t.cancel()
-            case .directEdge(let t, _, _, _): t.cancel()
+            case .urlSession(let t, _, _, _, _): t.cancel()
+            case .directEdge(let t, _, _, _, _): t.cancel()
             }
         }
     }
@@ -1949,7 +2001,7 @@ final class ProxyStreamContext: @unchecked Sendable {
     private let knownAudioAdFingerprintsProvider: (() -> Set<UInt64>)?
     private let onLearnAudioAdFingerprint: ((UInt64) -> Void)?
     private let onCheckAudioDuplicate: ((UInt64) -> Bool)?
-    private let shadowProbeRequirementProvider: ((String) -> (shouldProbe: Bool, inBlackout: Bool))?
+    private let shadowProbeRequirementProvider: ((String, String?) -> (shouldProbe: Bool, inBlackout: Bool, strictRejectOnProbeFailure: Bool))?
     private let onAllHostsBlackout: (() -> Void)?
     private let onHostPoisoned: ((String) -> Void)?
     private let onHostClean: ((String, String, String?) -> Void)?
@@ -1993,7 +2045,7 @@ final class ProxyStreamContext: @unchecked Sendable {
         knownAudioAdFingerprintsProvider: (() -> Set<UInt64>)?,
         onLearnAudioAdFingerprint: ((UInt64) -> Void)?,
         onCheckAudioDuplicate: ((UInt64) -> Bool)?,
-        shadowProbeRequirementProvider: ((String) -> (shouldProbe: Bool, inBlackout: Bool))?,
+        shadowProbeRequirementProvider: ((String, String?) -> (shouldProbe: Bool, inBlackout: Bool, strictRejectOnProbeFailure: Bool))?,
         onAllHostsBlackout: (() -> Void)?,
         onHostPoisoned: ((String) -> Void)?,
         onHostClean: ((String, String, String?) -> Void)?,
@@ -2045,11 +2097,11 @@ final class ProxyStreamContext: @unchecked Sendable {
                     self?.didComplete(taskId: tid, error: err)
                 }
             )
-            return .directEdge(edgeTask, targetKey: attempt.targetKey, host: host, directIp: directIp)
+            return .directEdge(edgeTask, targetKey: attempt.targetKey, host: host, directIp: directIp, stripRefererOrigin: attempt.stripRefererOrigin)
         } else {
             let sess = attempt.useFailoverSession ? failoverSession : primarySession
             let task = sess.dataTask(with: attempt.request)
-            return .urlSession(task, targetKey: attempt.targetKey, host: host, directIp: nil)
+            return .urlSession(task, targetKey: attempt.targetKey, host: host, directIp: nil, stripRefererOrigin: attempt.stripRefererOrigin)
         }
     }
 
@@ -2076,7 +2128,7 @@ final class ProxyStreamContext: @unchecked Sendable {
             finishVideoInspectionOnce()
             return
         }
-        if case .urlSession(let task, _, _, _) = handle {
+        if case .urlSession(let task, _, _, _, _) = handle {
             sessionDelegate?.register(taskId: task.taskIdentifier, context: self)
         }
         handle.resume()
@@ -2111,7 +2163,7 @@ final class ProxyStreamContext: @unchecked Sendable {
         }
         if shouldResume {
             handle.resume()
-        } else if case .urlSession(let task, _, _, _) = handle {
+        } else if case .urlSession(let task, _, _, _, _) = handle {
             sessionDelegate?.unregister(taskId: task.taskIdentifier)
         }
     }
@@ -2137,7 +2189,7 @@ final class ProxyStreamContext: @unchecked Sendable {
 
         switch result {
         case .launched(let newHandle, let oldHandle, let delayMs):
-            if case .urlSession(let task, _, _, _) = newHandle {
+            if case .urlSession(let task, _, _, _, _) = newHandle {
                 sessionDelegate?.register(taskId: task.taskIdentifier, context: self)
             }
             if cancelOldTask {
@@ -2549,34 +2601,46 @@ final class ProxyStreamContext: @unchecked Sendable {
         videoUrl: URL,
         host: String,
         directIp: String?,
+        stripRefererOrigin: Bool,
         completion: @escaping @Sendable (HlsSegmentVerdict?) -> Void
     ) {
         var baseReq = URLRequest(url: videoUrl)
         for (k, v) in (initialAttempt.request.allHTTPHeaderFields ?? [:]) {
             baseReq.setValue(v, forHTTPHeaderField: k)
         }
-        baseReq.setValue("bytes=0-8191", forHTTPHeaderField: "Range")
-        guard var probeReq = HlsSegmentShield.buildFailoverRequest(from: baseReq, failoverHost: host, stripRefererOrigin: false) else {
+        baseReq.setValue("bytes=0-32767", forHTTPHeaderField: "Range")
+        guard var probeReq = HlsSegmentShield.buildFailoverRequest(from: baseReq, failoverHost: host, stripRefererOrigin: stripRefererOrigin) else {
             completion(nil)
             return
         }
-        probeReq.setValue("bytes=0-8191", forHTTPHeaderField: "Range")
+        probeReq.setValue("bytes=0-32767", forHTTPHeaderField: "Range")
+        probeReq.cachePolicy = .reloadIgnoringLocalCacheData
 
         let evaluateProbe: @Sendable (Data?, HTTPURLResponse?) -> Void = { [weak self] data, httpResp in
-            guard let self, let data, !data.isEmpty else {
+            guard let self,
+                  let httpResp,
+                  (200...299).contains(httpResp.statusCode),
+                  let data, !data.isEmpty else {
                 completion(nil)
                 return
             }
-            let totalFromRange: Int64? = httpResp?
+            let totalFromRange: Int64? = httpResp
                 .value(forHTTPHeaderField: "Content-Range")?
                 .split(separator: "/")
                 .last
                 .flatMap { Int64($0.trimmingCharacters(in: .whitespacesAndNewlines)) }
-            let cl = totalFromRange ?? httpResp?.value(forHTTPHeaderField: "Content-Length").flatMap { Int64($0) }
-            let eTag = httpResp?.value(forHTTPHeaderField: "ETag")
+            let cl = totalFromRange ?? httpResp.value(forHTTPHeaderField: "Content-Length").flatMap { Int64($0) }
+            let eTag = httpResp.value(forHTTPHeaderField: "ETag")
+            let isFullSegment = cl.map { Int64(data.count) >= $0 } ?? false
+
+            if case .notTransportStream = HlsSegmentShield.inspectVideoPrefix(data, isComplete: isFullSegment) {
+                completion(nil)
+                return
+            }
+
             let verdict = HlsSegmentShield.evaluateSegment(
                 prefixData: data,
-                isComplete: true,
+                isComplete: isFullSegment,
                 expectedContentLength: cl,
                 eTag: eTag,
                 baselineSps: self.baselineSpsProvider?(),
@@ -2586,7 +2650,7 @@ final class ProxyStreamContext: @unchecked Sendable {
         }
 
         if let directIp, !directIp.isEmpty {
-            DirectEdgeRequestTask.fetchPrefix(request: probeReq, directIp: directIp, maxBytes: 8192, completion: evaluateProbe)
+            DirectEdgeRequestTask.fetchPrefix(request: probeReq, directIp: directIp, maxBytes: 32_768, completion: evaluateProbe)
         } else {
             let task = failoverSession.dataTask(with: probeReq) { data, resp, _ in
                 evaluateProbe(data, resp as? HTTPURLResponse)
@@ -2599,7 +2663,7 @@ final class ProxyStreamContext: @unchecked Sendable {
         enum CompletionState {
             case ignore
             case committed(error: Error?)
-            case bufferedComplete(headerData: Data, buffer: Data, expectedCL: Int64?, eTag: String?, targetKey: String, host: String, directIp: String?)
+            case bufferedComplete(headerData: Data, buffer: Data, expectedCL: Int64?, eTag: String?, targetKey: String, host: String, directIp: String?, stripRefererOrigin: Bool)
             case failedBeforeCommit
         }
 
@@ -2612,6 +2676,7 @@ final class ProxyStreamContext: @unchecked Sendable {
                 let tKey = activeHandle?.targetKey ?? realUrl.host ?? ""
                 let hName = activeHandle?.host ?? realUrl.host ?? ""
                 let dIp = activeHandle?.directIp
+                let strip = activeHandle?.stripRefererOrigin ?? false
                 return .bufferedComplete(
                     headerData: headerData,
                     buffer: pendingBuffer,
@@ -2619,7 +2684,8 @@ final class ProxyStreamContext: @unchecked Sendable {
                     eTag: pendingETag,
                     targetKey: tKey,
                     host: hName,
-                    directIp: dIp
+                    directIp: dIp,
+                    stripRefererOrigin: strip
                 )
             }
             return .failedBeforeCommit
@@ -2638,7 +2704,7 @@ final class ProxyStreamContext: @unchecked Sendable {
                 })
             }
 
-        case .bufferedComplete(let headerData, let buffer, let expectedCL, let eTag, let targetKey, let host, let directIp):
+        case .bufferedComplete(let headerData, let buffer, let expectedCL, let eTag, let targetKey, let host, let directIp, let stripRefererOrigin):
             if inspectionMode == .video {
                 let baseline = baselineSpsProvider?()
                 if !buffer.isEmpty,
@@ -2730,27 +2796,29 @@ final class ProxyStreamContext: @unchecked Sendable {
                     return
                 }
 
-                let probeDecision: (shouldProbe: Bool, inBlackout: Bool) = shadowProbeRequirementProvider?(targetKey) ?? (shouldProbe: false, inBlackout: false)
+                let probeDecision = shadowProbeRequirementProvider?(targetKey, directIp) ?? (shouldProbe: false, inBlackout: false, strictRejectOnProbeFailure: false)
                 if probeDecision.shouldProbe, let videoUrl = overlappingVideoUrl {
-                    runShadowVideoProbe(videoUrl: videoUrl, host: host, directIp: directIp) { [weak self] probeVerdict in
+                    runShadowVideoProbe(videoUrl: videoUrl, host: host, directIp: directIp, stripRefererOrigin: stripRefererOrigin) { [weak self] probeVerdict in
                         guard let self else { return }
                         let stillValid = self.lock.withLock { !self.isCancelled && taskId == self.activeTaskId && !self.pendingDecisionCommitted }
                         guard stillValid else { return }
 
                         var isSwap = false
+                        var confirmedBanner = false
                         if case .suspectAdSwap = probeVerdict {
                             isSwap = true
-                        } else if probeVerdict == nil && probeDecision.inBlackout {
+                            confirmedBanner = true
+                        } else if probeVerdict == nil && probeDecision.strictRejectOnProbeFailure {
                             isSwap = true
                         }
 
                         if isSwap {
-                            if let info = parsedInfo, !info.isDigitalSilence {
+                            if confirmedBanner, let info = parsedInfo, !info.isDigitalSilence {
                                 self.onLearnAudioAdFingerprint?(info.payloadFingerprint)
                             }
                             self.onHostPoisoned?(targetKey)
                             if self.trySwitchToFallback(fromTaskId: taskId, cancelOldTask: false) {
-                                AppDiagnostics.shared.log("HlsProxyServer: shadow video probe caught ad on \(targetKey) for \(self.realUrl.lastPathComponent), switching audio to fallback")
+                                AppDiagnostics.shared.log("HlsProxyServer: shadow video probe \(confirmedBanner ? "caught ad" : "rejected uncertain audio") on \(targetKey) for \(self.realUrl.lastPathComponent), switching audio to fallback")
                                 return
                             }
                             if self.sendSilentAudioReplacementIfNeeded(taskId: taskId) {
@@ -2782,7 +2850,7 @@ final class ProxyStreamContext: @unchecked Sendable {
                     return
                 }
 
-                if let info = parsedInfo {
+                if let info = parsedInfo, !probeDecision.strictRejectOnProbeFailure {
                     onRecordAudioBaseline?(info)
                 }
                 onHostClean?(targetKey, host, directIp)

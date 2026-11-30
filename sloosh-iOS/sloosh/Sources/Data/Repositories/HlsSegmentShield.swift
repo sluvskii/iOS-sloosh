@@ -361,9 +361,9 @@ enum HlsSegmentShield {
 
             if isComplete,
                let expectedDurationSeconds,
-               expectedDurationSeconds >= 5.0,
+               expectedDurationSeconds >= 4.0,
                info.decodedDuration > 0,
-               info.decodedDuration < expectedDurationSeconds * 0.65 {
+               info.decodedDuration < expectedDurationSeconds * 0.78 {
                 return .suspectAdSwap(
                     reason: "short audio segment (\(String(format: "%.2fs", info.decodedDuration)) vs \(String(format: "%.2fs", expectedDurationSeconds)))",
                     info: info
@@ -414,7 +414,7 @@ enum HlsSegmentShield {
         }
         guard pos + 7 <= bytes.count else { return nil }
 
-        let firstHdrLen = (bytes[pos + 1] & 0x01) != 0 ? 7 : 9
+        _ = (bytes[pos + 1] & 0x01) != 0 ? 7 : 9
         let firstProfile = Int((bytes[pos + 2] >> 6) & 0x03)
         let firstFreqIdx = Int((bytes[pos + 2] >> 2) & 0x0F)
         let firstChCfg = Int(((bytes[pos + 2] & 0x01) << 2) | ((bytes[pos + 3] >> 6) & 0x03))
