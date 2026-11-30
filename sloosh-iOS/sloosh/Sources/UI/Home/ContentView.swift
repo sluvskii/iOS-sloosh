@@ -42,7 +42,17 @@ struct ContentView: View {
         if authRepo.isAuthenticated, let user = authRepo.currentUser {
             let currentAvatar = loadedAvatarImage ?? Self.resolveInitialAvatar(for: user)
             let isSelected = selectedTab == .profile
-            let cacheKey = "\(user.id)_\(avatarVersion)_\(isSelected ? 1 : 0)_\(colorScheme == .dark ? "d" : "l")" as NSString
+            let avatarSourceTag = currentAvatar.map {
+                let kind = (loadedAvatarImage === $0) ? "r" : "i"
+                return kind + String(ObjectIdentifier($0).hashValue)
+            } ?? ("n_" + user.avatarInitials)
+            let cacheKey = [
+                user.id,
+                String(avatarVersion),
+                avatarSourceTag,
+                isSelected ? "1" : "0",
+                colorScheme == .dark ? "d" : "l"
+            ].joined(separator: "_") as NSString
             let avatar: UIImage = {
                 if let hit = Self.renderedTabAvatarCache.object(forKey: cacheKey) {
                     return hit
