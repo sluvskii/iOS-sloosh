@@ -781,6 +781,7 @@ struct SingleSourceContentView: View {
     let customHeaders: [String: String]
     let onCommit: (AllohaTranslation, Int?, Int?, [PlaybackSubtitle], [String: String]) -> Void
 
+    @Environment(\.colorScheme) private var colorScheme
     @State private var selectedSeason: Int?
     @State private var selectedEpisode: Int?
     @State private var selectedTranslationName: String?
