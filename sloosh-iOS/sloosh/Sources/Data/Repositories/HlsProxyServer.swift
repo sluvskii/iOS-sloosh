@@ -2608,12 +2608,12 @@ final class ProxyStreamContext: @unchecked Sendable {
         for (k, v) in (initialAttempt.request.allHTTPHeaderFields ?? [:]) {
             baseReq.setValue(v, forHTTPHeaderField: k)
         }
-        baseReq.setValue("bytes=0-32767", forHTTPHeaderField: "Range")
+        baseReq.setValue("bytes=0-65535", forHTTPHeaderField: "Range")
         guard var probeReq = HlsSegmentShield.buildFailoverRequest(from: baseReq, failoverHost: host, stripRefererOrigin: stripRefererOrigin) else {
             completion(nil)
             return
         }
-        probeReq.setValue("bytes=0-32767", forHTTPHeaderField: "Range")
+        probeReq.setValue("bytes=0-65535", forHTTPHeaderField: "Range")
         probeReq.cachePolicy = .reloadIgnoringLocalCacheData
 
         let evaluateProbe: @Sendable (Data?, HTTPURLResponse?) -> Void = { [weak self] data, httpResp in
@@ -2650,7 +2650,7 @@ final class ProxyStreamContext: @unchecked Sendable {
         }
 
         if let directIp, !directIp.isEmpty {
-            DirectEdgeRequestTask.fetchPrefix(request: probeReq, directIp: directIp, maxBytes: 32_768, completion: evaluateProbe)
+            DirectEdgeRequestTask.fetchPrefix(request: probeReq, directIp: directIp, maxBytes: 65_536, completion: evaluateProbe)
         } else {
             let task = failoverSession.dataTask(with: probeReq) { data, resp, _ in
                 evaluateProbe(data, resp as? HTTPURLResponse)

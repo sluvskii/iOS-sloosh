@@ -804,9 +804,22 @@ struct PlaybackVoiceoverAndAdTests {
             check(false, "False positive rejecting valid 9.98s audio segment")
         }
 
+        let shortHtml = Data("<html>403 Forbidden</html>".utf8)
         check(
-            HlsSegmentShield.inspectVideoPrefix(Data("<html>403 Forbidden</html>".utf8), isComplete: false) == .notTransportStream,
-            "HTML error probe payload is classified as notTransportStream"
+            HlsSegmentShield.evaluateSegment(
+                prefixData: shortHtml,
+                isComplete: false,
+                expectedContentLength: nil,
+                eTag: nil,
+                baselineSps: nil,
+                declaredMaxFps: 24.0
+            ) == nil,
+            "Truncated <188B probe payload stays pending (nil) instead of clean"
+        )
+        let fullHtmlError = Data(String(repeating: "<html>403 Forbidden error page</html>", count: 8).utf8)
+        check(
+            HlsSegmentShield.inspectVideoPrefix(fullHtmlError, isComplete: false) == .notTransportStream,
+            "HTML error probe payload >=188B is classified as notTransportStream"
         )
 
         print("PASS: \(count) playback voiceover and ad-filtering tests")
