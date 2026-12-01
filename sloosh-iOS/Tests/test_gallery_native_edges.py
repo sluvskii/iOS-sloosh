@@ -110,6 +110,26 @@ class GalleryNativeEdgesTests(unittest.TestCase):
                             "handoverTopBlurOpacity", "asyncAfter"]:
                 self.assertNotIn(removed, source)
 
+    def test_native_top_effect_is_gated_per_vertical_page_not_by_spacing(self):
+        modifier = read("Shared/GalleryTopScrollEdge.swift")
+        for contract in ["@State private var allowsTopEffect = false",
+                         ".scrollEdgeEffectHidden(!allowsTopEffect, for: .top)",
+                         ".onScrollGeometryChange(for: Bool.self)",
+                         "GalleryScrollEdgeVisibility.allowsTopEffect(",
+                         "geometry.contentOffset.y", "geometry.contentInsets.top"]:
+            self.assertIn(contract, modifier)
+        for forbidden in [".padding(", ".opacity(", ".animation(", "withAnimation(",
+                          "VariableBlur", "Timer(", "DispatchQueue", "for: .all", "for: .bottom"]:
+            self.assertNotIn(forbidden, modifier)
+        for path, start, end in [
+            ("Home/HomeView.swift", "private struct HomeGalleryScrollPage:", "struct MovieDetailsNavigationLink"),
+            ("Profile/ProfileView.swift", "private struct ProfileGalleryScrollPage:", "private struct ProfileFavoritePageView:"),
+        ]:
+            page = section(read(path), start, end)
+            self.assertEqual(page.count(".galleryTopScrollEdge()"), 1)
+            self.assertIn(".padding(.top, topClearance + 8)", page)
+        self.assertNotIn(".galleryTopScrollEdge()", read("Shared/NativeGalleryPager.swift"))
+
     def test_home_pagination_and_filter_reset_remain_page_scoped(self):
         page = section(read("Home/HomeView.swift"), "private struct HomeGalleryScrollPage:",
                        "struct MovieDetailsNavigationLink")

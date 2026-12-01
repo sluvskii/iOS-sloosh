@@ -369,6 +369,7 @@ private struct ProfileGalleryScrollPage: View {
             }
             .scrollIndicators(.hidden)
             .scrollEdgeEffectStyle(.soft, for: .all)
+            .galleryTopScrollEdge()
             .refreshable {
                 await CloudSyncService.shared.syncAllDataAsync(force: true)
                 favoritesRepo.reloadFromDb()

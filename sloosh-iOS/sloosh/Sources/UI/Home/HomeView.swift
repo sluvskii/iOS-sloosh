@@ -364,6 +364,7 @@ private struct HomeGalleryScrollPage: View {
             }
             .scrollIndicators(.hidden)
             .scrollEdgeEffectStyle(.soft, for: .all)
+            .galleryTopScrollEdge()
             .refreshable { await viewModel.refresh(category: category) }
             .onScrollGeometryChange(for: Bool.self) { geometry in
                 geometry.contentSize.height > 0 &&
