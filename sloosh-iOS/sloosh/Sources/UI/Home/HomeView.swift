@@ -572,18 +572,6 @@ struct HomeCategoryContentView: View {
                 }
             }
         }
-        .overlay {
-            HorizontalGalleryTopBlurOverlay(
-                metrics: metrics,
-                swipe: metrics.swipe,
-                current: viewModel.selectedCategory,
-                all: HomeCategory.allCases,
-                hasContent: { cat in
-                    let key = HomeCacheKey(category: cat, filter: viewModel.selectedFilter, searchFilters: viewModel.searchFilters)
-                    return !(viewModel.cachedItems[key]?.isEmpty ?? false)
-                }
-            )
-        }
     }
 }
 

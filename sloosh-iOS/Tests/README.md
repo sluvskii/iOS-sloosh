@@ -446,3 +446,25 @@ On device verify switching system Light ↔ Dark Appearance inside `DetailsView`
 (open `EpisodeDetailsSheet`, source/quality sheets, trailer, share sheet) and
 `DownloadsView` (open `ToolbarSectionMenu`, swipe/tap rows), force-quitting and
 relaunching into the Profile tab, and opening Settings.
+
+### Home/Profile: только системный верхний scroll-edge эффект
+
+`python3 sloosh-iOS/Tests/test_gallery_native_edges.py` проверяет исходный контракт:
+на Home и в Профиле сохранен `.scrollEdgeEffectStyle(.soft, for: .all)`, удалены
+`HorizontalGalleryTopBlurOverlay`, состояние handover и его таймеры. Контракты
+восстановления вертикальной позиции и непрерывных/отмененных горизонтальных
+свайпов сохранены. Постерный blur, «Моменты» и эффект перемотки не менялись.
+Это проверки исходников; сборку UIKit/SwiftUI проверяет полный iOS build в CI.
+
+На устройстве проверить Home и Профиль в светлой/темной теме:
+
+1. Прокрутить раздел B; перейти в A и оставить его наверху. Свайп A → B и обратно:
+   сохраняются позиции, нет дополнительного кастомного верхнего слоя/затухания.
+2. Отменить свайп на середине; поменять направление; быстро пройти несколько
+   разделов; повторить переход через меню заголовка, в том числе в пустой раздел.
+3. После смены фильтра/сортировки проверить сброс позиции, pull-to-refresh,
+   вертикальную прокрутку, открытие Details и возврат.
+4. Проверить момент включения **системного** верхнего эффекта: у галереи один общий
+   вертикальный ScrollView, и он узнает целевую сохраненную позицию при commit
+   категории. Удаление кастомной подложки не гарантирует мгновенного системного
+   blur во время перетаскивания; тайминги iOS этими тестами не проверены.
