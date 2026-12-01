@@ -1,13 +1,12 @@
 import SwiftUI
 import UIKit
 
-/// Explicitly tells UIKit which VERTICAL scroll view drives the native bar effects.
-/// Without this registration a nested horizontal pager can be picked by UIKit's
-/// heuristic instead. This uses UIViewController's public content-scroll-view API;
-/// it does not change bar appearances, backgrounds, gestures, offsets or filters.
-/// Each nested vertical root explicitly opts into UIKit safe-area inset adjustment.
+/// Routes native bar effects to the vertical page and measures missing top clearance.
+/// Padding is applied in SwiftUI AFTER the reference anchor, not as an inset/offset
+/// override. No bar appearance, gesture or blur filter is changed here.
 struct NativeGalleryScrollOwner: UIViewRepresentable {
     let isActive: Bool
+    @Binding var topClearance: CGFloat
 
     func makeCoordinator() -> Coordinator { Coordinator() }
 
@@ -22,6 +21,8 @@ struct NativeGalleryScrollOwner: UIViewRepresentable {
 
     func updateUIView(_ uiView: AnchorView, context: Context) {
         context.coordinator.isActive = isActive
+        let binding = $topClearance
+        context.coordinator.onTopClearanceChange = { binding.wrappedValue = $0 }
         context.coordinator.resolve(from: uiView)
     }
 
@@ -46,9 +47,12 @@ struct NativeGalleryScrollOwner: UIViewRepresentable {
 
     final class Coordinator {
         var isActive = false
+        var onTopClearanceChange: (CGFloat) -> Void = { _ in }
         private weak var scrollView: UIScrollView?
         private weak var owner: UIViewController?
-        private var originalInsetAdjustment: UIScrollView.ContentInsetAdjustmentBehavior?
+        private var lastClearance: CGFloat?
+        private var pendingClearance: CGFloat?
+        private var measurementGeneration = 0
 
         func resolve(from anchor: UIView) {
             var ancestor = anchor.superview
@@ -64,19 +68,11 @@ struct NativeGalleryScrollOwner: UIViewRepresentable {
             if scrollView !== enclosingScroll {
                 releaseOwnership()
                 scrollView = enclosingScroll
-                originalInsetAdjustment = enclosingScroll.contentInsetAdjustmentBehavior
-            }
-            // `.automatic` can skip a vertical scroll view nested in a horizontal
-            // pager. Opt EVERY page in, including offscreen/short pages, so its first
-            // row starts below the bars before it becomes the active edge owner.
-            // UIKit computes the actual insets; do not add a guessed toolbar height
-            // or move contentOffset when switching categories.
-            if enclosingScroll.contentInsetAdjustmentBehavior != .always {
-                enclosingScroll.contentInsetAdjustmentBehavior = .always
             }
             enclosingScroll.scrollsToTop = isActive && anchor.window != nil
-            guard isActive, anchor.window != nil else {
+            guard let window = anchor.window else {
                 releaseBarEdges()
+                invalidateMeasurements()
                 return
             }
 
@@ -85,13 +81,33 @@ struct NativeGalleryScrollOwner: UIViewRepresentable {
                 responder = current.next
             }
             guard var controller = responder as? UIViewController else { return }
-            // Register the content controller of THIS navigation entry, never the
-            // navigation controller's current top entry (which may be Details).
+            // Resolve THIS navigation entry, never register against the current
+            // top entry (which may be Details during an interactive push/pop).
             while let parent = controller.parent,
                   !(parent is UINavigationController), !(parent is UITabBarController) {
                 controller = parent
             }
-            guard controller.parent is UINavigationController else { return }
+            guard controller.parent is UINavigationController,
+                  let navigation = controller.navigationController else { return }
+
+            // Measure inactive pages too: they need clearance BEFORE a swipe arrives.
+            // Use model-layout coordinates, not animated presentation-layer frames,
+            // and do not sample a different navigation entry's bar.
+            if navigation.topViewController === controller, !navigation.isNavigationBarHidden {
+                let barBottom = navigation.navigationBar.convert(navigation.navigationBar.bounds, to: window).maxY
+                let anchorY = anchor.convert(anchor.bounds, to: window).minY
+                reportClearance(GalleryTopClearance.required(
+                    navigationBarBottom: barBottom,
+                    anchorMinY: anchorY,
+                    contentOffsetY: enclosingScroll.contentOffset.y,
+                    adjustedTopInset: enclosingScroll.adjustedContentInset.top
+                ))
+            }
+
+            guard isActive else {
+                releaseBarEdges()
+                return
+            }
             if owner !== controller {
                 releaseBarEdges()
                 owner = controller
@@ -104,14 +120,31 @@ struct NativeGalleryScrollOwner: UIViewRepresentable {
             }
         }
 
+        private func reportClearance(_ value: CGFloat) {
+            if let previous = pendingClearance ?? lastClearance, abs(previous - value) < 0.5 { return }
+            pendingClearance = value
+            let generation = measurementGeneration
+            // Publish outside updateUIView/layout. Coalesce measurements; this is
+            // not a timed blur handover and never changes the page's scroll offset.
+            DispatchQueue.main.async { [weak self] in
+                guard let self, self.measurementGeneration == generation,
+                      let latest = self.pendingClearance else { return }
+                self.pendingClearance = nil
+                self.lastClearance = latest
+                self.onTopClearanceChange(latest)
+            }
+        }
+
+        private func invalidateMeasurements() {
+            measurementGeneration += 1
+            pendingClearance = nil
+            lastClearance = nil
+        }
+
         func releaseOwnership() {
             scrollView?.scrollsToTop = false
             releaseBarEdges()
-            if let scrollView, let originalInsetAdjustment,
-               scrollView.contentInsetAdjustmentBehavior == .always {
-                scrollView.contentInsetAdjustmentBehavior = originalInsetAdjustment
-            }
-            originalInsetAdjustment = nil
+            invalidateMeasurements()
             scrollView = nil
         }
 
