@@ -78,6 +78,17 @@ class GalleryNativeEdgesTests(unittest.TestCase):
                           "UINavigationBarAppearance", "DispatchQueue", "Timer("]:
             self.assertNotIn(forbidden, owner)
 
+    def test_every_vertical_page_uses_system_safe_area_insets(self):
+        # Structural regression check only, not a measured layout assertion.
+        owner = read("Shared/NativeGalleryScrollOwner.swift")
+        self.assertIn("originalInsetAdjustment = enclosingScroll.contentInsetAdjustmentBehavior", owner)
+        self.assertIn("enclosingScroll.contentInsetAdjustmentBehavior = .always", owner)
+        self.assertIn("scrollView.contentInsetAdjustmentBehavior = originalInsetAdjustment", owner)
+        self.assertLess(owner.index("enclosingScroll.contentInsetAdjustmentBehavior = .always"),
+                        owner.index("guard isActive, anchor.window != nil"))
+        for manual_inset in [".contentInset.top =", ".contentInset =", "setContentOffset("]:
+            self.assertNotIn(manual_inset, owner)
+
     def test_no_custom_gesture_spring_or_temporary_blur(self):
         self.assertFalse((SOURCES / "Shared/HorizontalGallerySwipeAttachment.swift").exists())
         for path in ["Shared/NativeGalleryPager.swift", "Shared/NativeGalleryScrollOwner.swift"]:
