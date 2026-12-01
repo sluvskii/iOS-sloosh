@@ -5,6 +5,7 @@ import UIKit
 /// Without this registration a nested horizontal pager can be picked by UIKit's
 /// heuristic instead. This uses UIViewController's public content-scroll-view API;
 /// it does not change bar appearances, backgrounds, gestures, offsets or filters.
+/// Each nested vertical root explicitly opts into UIKit safe-area inset adjustment.
 struct NativeGalleryScrollOwner: UIViewRepresentable {
     let isActive: Bool
 
@@ -47,6 +48,7 @@ struct NativeGalleryScrollOwner: UIViewRepresentable {
         var isActive = false
         private weak var scrollView: UIScrollView?
         private weak var owner: UIViewController?
+        private var originalInsetAdjustment: UIScrollView.ContentInsetAdjustmentBehavior?
 
         func resolve(from anchor: UIView) {
             var ancestor = anchor.superview
@@ -62,6 +64,15 @@ struct NativeGalleryScrollOwner: UIViewRepresentable {
             if scrollView !== enclosingScroll {
                 releaseOwnership()
                 scrollView = enclosingScroll
+                originalInsetAdjustment = enclosingScroll.contentInsetAdjustmentBehavior
+            }
+            // `.automatic` can skip a vertical scroll view nested in a horizontal
+            // pager. Opt EVERY page in, including offscreen/short pages, so its first
+            // row starts below the bars before it becomes the active edge owner.
+            // UIKit computes the actual insets; do not add a guessed toolbar height
+            // or move contentOffset when switching categories.
+            if enclosingScroll.contentInsetAdjustmentBehavior != .always {
+                enclosingScroll.contentInsetAdjustmentBehavior = .always
             }
             enclosingScroll.scrollsToTop = isActive && anchor.window != nil
             guard isActive, anchor.window != nil else {
@@ -96,6 +107,11 @@ struct NativeGalleryScrollOwner: UIViewRepresentable {
         func releaseOwnership() {
             scrollView?.scrollsToTop = false
             releaseBarEdges()
+            if let scrollView, let originalInsetAdjustment,
+               scrollView.contentInsetAdjustmentBehavior == .always {
+                scrollView.contentInsetAdjustmentBehavior = originalInsetAdjustment
+            }
+            originalInsetAdjustment = nil
             scrollView = nil
         }
 
