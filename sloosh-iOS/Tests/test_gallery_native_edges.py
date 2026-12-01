@@ -60,6 +60,16 @@ class GalleryNativeEdgesTests(unittest.TestCase):
             with self.subTest(contract=retained):
                 self.assertIn(retained, engine)
 
+    def test_header_content_transitions_without_fixed_layout(self):
+        # Source contract only: device checks must cover theme/menu responsiveness.
+        menu = section(read("Shared/ToolbarSectionMenu.swift"),
+                       "struct ToolbarSectionMenu<", "struct ToolbarScreenTitle:")
+        self.assertEqual(menu.count(".contentTransition(.numericText())"), 3)
+        self.assertEqual(menu.count(".contentTransition(.symbolEffect(.replace))"), 2)
+        self.assertNotIn(".fixedSize(", menu)
+        self.assertNotIn(".id(", menu)
+        self.assertNotIn(".animation(", menu)
+
     def test_other_blur_uses_are_not_removed(self):
         for path in ["Home/HomeView.swift", "Shared/UserProfileDetailView.swift",
                      "Player/PlayerContainerView.swift", "Clips/ClipsFeedView.swift"]:
