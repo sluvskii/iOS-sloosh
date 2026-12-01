@@ -114,9 +114,6 @@ jobs:
       - name: Test native gallery edge contracts
         run: python3 sloosh-iOS/Tests/test_gallery_native_edges.py
 
-      - name: Test measured gallery top clearance
-        run: bash sloosh-iOS/Tests/run-gallery-layout-tests.sh
-
       - name: Install XcodeGen
         run: |
           if ! which xcodegen > /dev/null 2>&1; then

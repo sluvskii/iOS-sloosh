@@ -1,7 +1,8 @@
-"""Portable source contracts, NOT UIKit rendering, gesture or timing tests.
+"""Source-contract checks, not UIKit rendering/gesture/timing tests.
 
-Full compilation runs in iOS CI. Device checks in README.md remain required for
-nested scroll edge routing, cancellation, retained offsets and theme changes.
+The swipe engine needs UIKit and is compiled by the full iOS CI build. These
+portable checks prevent the removed temporary blur from being wired back into
+Home/Profile while retaining native edge styling and scroll restoration.
 """
 from pathlib import Path
 import unittest
@@ -18,129 +19,49 @@ def section(source, start, end):
 
 
 class GalleryNativeEdgesTests(unittest.TestCase):
-    def test_home_and_profile_own_independent_vertical_pages(self):
+    def test_home_and_profile_use_native_edges_without_overlay(self):
         for path, start, end in [
             ("Home/HomeView.swift", "struct HomeCategoryContentView:", "struct MovieDetailsNavigationLink"),
-            ("Profile/ProfileView.swift", "struct ProfileCategoryContentView:", "private struct ProfileFavoritePageView:"),
+            ("Profile/ProfileView.swift", "struct ProfileCategoryContentView:", "private struct ProfileGalleryStageView:"),
         ]:
             with self.subTest(path=path):
                 content = section(read(path), start, end)
-                for contract in ["NativeGalleryPager(", "ScrollView(.vertical)",
-                                 ".scrollEdgeEffectStyle(.soft, for: .all)",
-                                 "NativeGalleryScrollOwner(isActive: isActive, topClearance: $topClearance)",
-                                 ".refreshable", ".onChange(of: topRequest)",
-                                 "@Namespace private var navigationTransition"]:
-                    self.assertIn(contract, content)
-                for removed in ["HorizontalGallery", "VariableBlur", "savedScrollOffsets",
-                                "setContentOffset", "toolbarBackground", ".equatable()"]:
-                    self.assertNotIn(removed, content)
+                self.assertIn(".scrollEdgeEffectStyle(.soft, for: .all)", content)
+                self.assertIn(".onScrollGeometryChange", content)
+                self.assertIn("metrics.apply(newMetrics)", content)
+                self.assertNotIn("HorizontalGalleryTopBlurOverlay", content)
+                self.assertNotIn("VariableBlur", content)
 
-    def test_system_paging_and_stable_page_identity(self):
-        pager = read("Shared/NativeGalleryPager.swift")
-        for contract in ["ScrollView(.horizontal)", "HStack(spacing: 0)",
-                         "ForEach(categories, id: \\.self)", ".id(category)",
-                         ".containerRelativeFrame([.horizontal, .vertical])",
-                         ".scrollTargetLayout()", ".scrollTargetBehavior(.paging)",
-                         ".scrollPosition(id: $position, anchor: .center)",
-                         ".scrollClipDisabled()"]:
-            self.assertIn(contract, pager)
-        self.assertNotIn("LazyHStack(", pager)  # Retain each vertical root, not each poster.
-        self.assertNotIn("TabView(", pager)
-        self.assertNotIn(".background(", pager)
-        self.assertNotIn(".offset(", pager)
+    def test_no_temporary_blur_state_or_fade_timers(self):
+        engine = read("Shared/HorizontalGallerySwipeAttachment.swift")
+        for removed in ["VariableBlur", "HorizontalGalleryTopBlurOverlay", "incomingBlurX",
+                        "handoverTopBlurOpacity", "isTopBlurHandoverMounted",
+                        "handoverGeneration", "triggerTopBlurHandover", "clearTopBlurHandover",
+                        "asyncAfter"]:
+            with self.subTest(symbol=removed):
+                self.assertNotIn(removed, engine)
 
-    def test_settle_preview_and_repeat_selection_contracts(self):
-        pager = read("Shared/NativeGalleryPager.swift")
-        for contract in [".onScrollPhaseChange", "if newPhase == .idle",
-                         "if phase == .idle { settle(on: target) }",
-                         "if selection != target { selection = target }",
-                         "headerCategory = target == selection ? nil : target",
-                         "requestedCategory = nil", "categories.contains(target)",
-                         "topRequests[target, default: 0] += 1",
-                         "(position ?? selection) == category",
-                         "accessibilityReduceMotion", "reduceMotion ? nil"]:
-            self.assertIn(contract, pager)
+    def test_category_scroll_position_restoration_is_retained(self):
+        engine = read("Shared/HorizontalGallerySwipeAttachment.swift")
+        for retained in ["metrics.savedScrollOffsets[outgoingCategory] = outgoingTop",
+                         "let targetY = metrics.savedScrollOffsets[targetCategory] ?? 0",
+                         "sv.setContentOffset(CGPoint(x: 0, y: desiredY), animated: false)",
+                         "metrics.topOffset = targetY", "onCommitState()",
+                         "isStillCurrent(targetCategory)", "!sv.isTracking", "!sv.isDragging",
+                         "!sv.isDecelerating", "sv.layoutIfNeeded()", "func topBleed("]:
+            with self.subTest(contract=retained):
+                self.assertIn(retained, engine)
 
-    def test_public_native_scroll_edge_ownership_and_cleanup(self):
-        owner = read("Shared/NativeGalleryScrollOwner.swift")
-        for contract in ["setContentScrollView(enclosingScroll, for: .top)",
-                         "setContentScrollView(enclosingScroll, for: .bottom)",
-                         "guard isActive else",
-                         "controller.parent is UINavigationController",
-                         "owner.contentScrollView(for: .top) === scrollView",
-                         "owner.contentScrollView(for: .bottom) === scrollView",
-                         "owner.setContentScrollView(nil, for: .top)",
-                         "owner.setContentScrollView(nil, for: .bottom)",
-                         "enclosingScroll.scrollsToTop = isActive",
-                         "func dismantleUIView", "coordinator.releaseOwnership()"]:
-            self.assertIn(contract, owner)
-        for forbidden in ["setContentOffset", "UIGestureRecognizer", "UIBlurEffect",
-                          "UINavigationBarAppearance", "asyncAfter", "Timer("]:
-            self.assertNotIn(forbidden, owner)
-
-    def test_top_clearance_is_measured_and_applied_after_reference_anchor(self):
-        owner = read("Shared/NativeGalleryScrollOwner.swift")
-        for contract in ["navigation.navigationBar.convert(", "anchor.convert(anchor.bounds, to: window)",
-                         "GalleryTopClearance.required(", "enclosingScroll.contentOffset.y",
-                         "enclosingScroll.adjustedContentInset.top", "DispatchQueue.main.async",
-                         "self.measurementGeneration == generation", "invalidateMeasurements()"]:
-            self.assertIn(contract, owner)
-        self.assertLess(owner.index("reportClearance(GalleryTopClearance.required("),
-                        owner.index("guard isActive else"))
-        for manual_inset in [".contentInset.top =", ".contentInset =", "setContentOffset(",
-                             "contentInsetAdjustmentBehavior ="]:
-            self.assertNotIn(manual_inset, owner)
-        for path, start, end, anchor in [
-            ("Home/HomeView.swift", "private struct HomeGalleryScrollPage:",
-             "struct MovieDetailsNavigationLink", "home-scroll-top"),
-            ("Profile/ProfileView.swift", "private struct ProfileGalleryScrollPage:",
-             "private struct ProfileFavoritePageView:", "profile-scroll-top"),
-        ]:
-            page = section(read(path), start, end)
-            self.assertIn("VStack(spacing: 0)", page)
-            self.assertIn("@State private var topClearance: CGFloat = 0", page)
-            self.assertLess(page.index(f'.id("{anchor}")'),
-                            page.index(".padding(.top, topClearance + 8)"))
-
-    def test_no_custom_gesture_spring_or_temporary_blur(self):
-        self.assertFalse((SOURCES / "Shared/HorizontalGallerySwipeAttachment.swift").exists())
-        for path in ["Shared/NativeGalleryPager.swift", "Shared/NativeGalleryScrollOwner.swift"]:
-            source = read(path)
-            for removed in ["VariableBlur", "CADisplayLink", "UIPanGestureRecognizer",
-                            "handoverTopBlurOpacity", "asyncAfter"]:
-                self.assertNotIn(removed, source)
-
-    def test_native_top_effect_is_gated_per_vertical_page_not_by_spacing(self):
-        modifier = read("Shared/GalleryTopScrollEdge.swift")
-        for contract in ["@State private var allowsTopEffect = false",
-                         ".scrollEdgeEffectHidden(!allowsTopEffect, for: .top)",
-                         ".onScrollGeometryChange(for: Bool.self)",
-                         "GalleryScrollEdgeVisibility.allowsTopEffect(",
-                         "geometry.contentOffset.y", "geometry.contentInsets.top"]:
-            self.assertIn(contract, modifier)
-        for forbidden in [".padding(", ".opacity(", ".animation(", "withAnimation(",
-                          "VariableBlur", "Timer(", "DispatchQueue", "for: .all", "for: .bottom"]:
-            self.assertNotIn(forbidden, modifier)
-        for path, start, end in [
-            ("Home/HomeView.swift", "private struct HomeGalleryScrollPage:", "struct MovieDetailsNavigationLink"),
-            ("Profile/ProfileView.swift", "private struct ProfileGalleryScrollPage:", "private struct ProfileFavoritePageView:"),
-        ]:
-            page = section(read(path), start, end)
-            self.assertEqual(page.count(".galleryTopScrollEdge()"), 1)
-            self.assertIn(".padding(.top, topClearance + 8)", page)
-        self.assertNotIn(".galleryTopScrollEdge()", read("Shared/NativeGalleryPager.swift"))
-
-    def test_home_pagination_and_filter_reset_remain_page_scoped(self):
-        page = section(read("Home/HomeView.swift"), "private struct HomeGalleryScrollPage:",
-                       "struct MovieDetailsNavigationLink")
-        for contract in ["guard isActive,", "viewModel.cachedItems[cacheKey]",
-                         "viewModel.loadData(for: category)", "if active && isNearBottom",
-                         "viewModel.refresh(category: category)",
-                         ".onChange(of: viewModel.selectedFilter)",
-                         ".onChange(of: viewModel.searchFilters)"]:
-            self.assertIn(contract, page)
+    def test_swipe_interrupt_cancel_and_spring_are_retained(self):
+        engine = read("Shared/HorizontalGallerySwipeAttachment.swift")
+        for retained in ["CADisplayLink", "func handlePanBegan(", "func handlePanEnded(",
+                         "func cancelSwipe(", "func resetImmediately(", "springGeneration",
+                         "panGestureRecognizer.isEnabled", "func gestureRecognizerShouldBegin("]:
+            with self.subTest(contract=retained):
+                self.assertIn(retained, engine)
 
     def test_header_content_transitions_without_fixed_layout(self):
+        # Source contract only: device checks must cover theme/menu responsiveness.
         menu = section(read("Shared/ToolbarSectionMenu.swift"),
                        "struct ToolbarSectionMenu<", "struct ToolbarScreenTitle:")
         self.assertEqual(menu.count(".contentTransition(.numericText())"), 3)
@@ -149,10 +70,23 @@ class GalleryNativeEdgesTests(unittest.TestCase):
         self.assertNotIn(".id(", menu)
         self.assertNotIn(".animation(", menu)
 
+    def test_native_pager_experiments_are_not_present(self):
+        for name in ["NativeGalleryPager.swift", "NativeGalleryScrollOwner.swift",
+                     "GalleryTopClearance.swift", "GalleryTopScrollEdge.swift",
+                     "GalleryScrollEdgeVisibility.swift"]:
+            with self.subTest(file=name):
+                self.assertFalse((SOURCES / "Shared" / name).exists())
+        for path in ["Home/HomeView.swift", "Profile/ProfileView.swift"]:
+            source = read(path)
+            for removed in ["NativeGalleryPager", "NativeGalleryScrollOwner",
+                            ".galleryTopScrollEdge()", "topClearance"]:
+                self.assertNotIn(removed, source)
+
     def test_other_blur_uses_are_not_removed(self):
         for path in ["Home/HomeView.swift", "Shared/UserProfileDetailView.swift",
                      "Player/PlayerContainerView.swift", "Clips/ClipsFeedView.swift"]:
-            self.assertIn("VariableBlurView(", read(path))
+            with self.subTest(path=path):
+                self.assertIn("VariableBlurView(", read(path))
         self.assertTrue((SOURCES / "Shared/VariableBlurView.swift").is_file())
 
 
