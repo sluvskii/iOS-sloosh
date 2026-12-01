@@ -24,7 +24,6 @@ struct ProfileView: View {
     @State private var showEditProfileSheet = false
     @State private var showAdminDashboard = false
     @State private var showMyProfile = false
-    @Namespace private var navigationTransition
     @AppStorage("cardDensity") private var cardDensity: CardDensity = .regular
     @State private var directPlaybackMovie: MediaDto?
     @State private var pendingPlayerConfig: PlayerConfig?
@@ -46,14 +45,6 @@ struct ProfileView: View {
         return [GridItem(.adaptive(minimum: minWidth), spacing: spacing)]
     }
 
-    private func favorites(for category: FavoriteCategory) -> [FavoriteDto] {
-        category.filterFavorites(favoritesRepo.favorites)
-    }
-
-    var filteredFavorites: [FavoriteDto] {
-        favorites(for: selectedCategory)
-    }
-
     private var categoryCounts: [FavoriteCategory: Int] {
         MediaCollectionCategory.counts(for: favoritesRepo.favorites, mediaType: \.type, title: \.title)
     }
@@ -65,8 +56,6 @@ struct ProfileView: View {
                 requestedCategory: $requestedCategory,
                 headerCategory: $headerCategory,
                 favoritesRepo: favoritesRepo,
-                favorites: filteredFavorites,
-                navigationTransition: navigationTransition,
                 columns: columns,
                 cardDensity: cardDensity,
                 directPlaybackMovie: $directPlaybackMovie
@@ -318,40 +307,62 @@ struct ProfileCategoryContentView: View {
     @Binding var requestedCategory: FavoriteCategory?
     @Binding var headerCategory: FavoriteCategory?
     @ObservedObject var favoritesRepo: FavoritesRepository
-    let favorites: [FavoriteDto]
-    let navigationTransition: Namespace.ID
     let columns: [GridItem]
     let cardDensity: CardDensity
     @Binding var directPlaybackMovie: MediaDto?
 
-    @State private var metrics = HorizontalGalleryMetricsBox<FavoriteCategory>()
+    var body: some View {
+        NativeGalleryPager(
+            categories: FavoriteCategory.allCases,
+            selection: $selectedCategory,
+            requestedCategory: $requestedCategory,
+            headerCategory: $headerCategory
+        ) { category, isActive, topRequest in
+            ProfileGalleryScrollPage(
+                category: category,
+                isActive: isActive,
+                topRequest: topRequest,
+                favoritesRepo: favoritesRepo,
+                columns: columns,
+                cardDensity: cardDensity,
+                directPlaybackMovie: $directPlaybackMovie
+            )
+        }
+    }
+}
+
+private struct ProfileGalleryScrollPage: View {
+    let category: FavoriteCategory
+    let isActive: Bool
+    let topRequest: Int
+    @ObservedObject var favoritesRepo: FavoritesRepository
+    @Namespace private var navigationTransition
+    let columns: [GridItem]
+    let cardDensity: CardDensity
+    @Binding var directPlaybackMovie: MediaDto?
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     var body: some View {
-        ScrollViewReader { scrollProxy in
-            ScrollView {
+        ScrollViewReader { proxy in
+            ScrollView(.vertical) {
                 Color.clear.frame(height: 0).id("profile-scroll-top")
-
-                ProfileGalleryStageView(
-                    selectedCategory: $selectedCategory,
-                    requestedCategory: $requestedCategory,
-                    headerCategory: $headerCategory,
-                    favoritesRepo: favoritesRepo,
-                    activeFavorites: favorites,
-                    navigationTransition: navigationTransition,
+                    .background(NativeGalleryScrollOwner(isActive: isActive))
+                ProfileFavoritePageView(
+                    category: category,
+                    hasAnyFavorites: !favoritesRepo.favorites.isEmpty,
+                    favorites: category.filterFavorites(favoritesRepo.favorites),
                     columns: columns,
                     cardDensity: cardDensity,
-                    metrics: metrics,
-                    swipe: metrics.swipe,
-                    scrollProxy: scrollProxy,
-                    directPlaybackMovie: $directPlaybackMovie
+                    navigationTransition: navigationTransition,
+                    onDirectPlay: { directPlaybackMovie = $0 },
+                    onDeleteFavorite: { favorite in
+                        if let mediaId = favorite.mediaId, let type = favorite.type {
+                            favoritesRepo.removeFromFavorites(mediaId: mediaId, mediaType: type)
+                        }
+                    }
                 )
                 .padding(.top, 8)
                 .padding(.bottom, 16)
-            }
-            .onScrollGeometryChange(for: HorizontalGalleryScrollMetrics.self) { geometry in
-                HorizontalGalleryScrollMetrics.from(geometry)
-            } action: { _, newMetrics in
-                metrics.apply(newMetrics)
             }
             .scrollIndicators(.hidden)
             .scrollEdgeEffectStyle(.soft, for: .all)
@@ -359,203 +370,11 @@ struct ProfileCategoryContentView: View {
                 await CloudSyncService.shared.syncAllDataAsync(force: true)
                 favoritesRepo.reloadFromDb()
             }
-        }
-    }
-}
-
-private struct ProfileGalleryStageView: View {
-    @Binding var selectedCategory: FavoriteCategory
-    @Binding var requestedCategory: FavoriteCategory?
-    @Binding var headerCategory: FavoriteCategory?
-    @ObservedObject var favoritesRepo: FavoritesRepository
-    let activeFavorites: [FavoriteDto]
-    let navigationTransition: Namespace.ID
-    let columns: [GridItem]
-    let cardDensity: CardDensity
-    let metrics: HorizontalGalleryMetricsBox<FavoriteCategory>
-    @ObservedObject var swipe: HorizontalGallerySwipeController<FavoriteCategory>
-    let scrollProxy: ScrollViewProxy
-    @Binding var directPlaybackMovie: MediaDto?
-
-    var body: some View {
-        let all = FavoriteCategory.allCases
-        let activeCategory = selectedCategory
-        let pageWidth = max(1, metrics.width)
-        let fullPageHeight = max(UIScreen.main.bounds.height, metrics.fullHeight)
-        let stepStride = pageWidth + HorizontalGallerySwipeController<FavoriteCategory>.pageGap
-        let offset = swipe.effectiveOffset(current: activeCategory, in: all, pageWidth: pageWidth)
-
-        ZStack(alignment: .topLeading) {
-            ForEach(swipe.visibleCategories(current: activeCategory, in: all), id: \.self) { cat in
-                let isActive = cat == activeCategory
-                let catFavorites = isActive ? activeFavorites : cat.filterFavorites(favoritesRepo.favorites)
-                let hasContent = !favoritesRepo.favorites.isEmpty && !catFavorites.isEmpty
-                let rawSavedY = isActive ? 0 : (metrics.savedScrollOffsets[cat] ?? 0)
-                let savedY = hasContent ? rawSavedY : 0
-                let topBleed = metrics.topBleed(isActive: isActive, savedY: savedY, extraTopMargin: 10)
-                let xPos = isActive ? offset : (offset + (swipe.slideDirection > 0 ? stepStride : -stepStride))
-                let yPos = isActive ? 0 : (metrics.topOffset - topBleed)
-                let clipHeight: CGFloat? = isActive ? nil : (fullPageHeight + topBleed)
-
-                EquatableView(
-                    content: ProfileFavoritePageView(
-                        category: cat,
-                        hasAnyFavorites: !favoritesRepo.favorites.isEmpty,
-                        favorites: catFavorites,
-                        columns: columns,
-                        cardDensity: cardDensity,
-                        navigationTransition: navigationTransition,
-                        onDirectPlay: { media in
-                            directPlaybackMovie = media
-                        },
-                        onDeleteFavorite: { favorite in
-                            if let mediaId = favorite.mediaId, let type = favorite.type {
-                                favoritesRepo.removeFromFavorites(mediaId: mediaId, mediaType: type)
-                            }
-                        }
-                    )
-                )
-                .offset(y: isActive ? 0 : -(savedY - topBleed))
-                .frame(width: pageWidth, height: clipHeight, alignment: .top)
-                .clipped()
-                .allowsHitTesting(isActive)
-                .offset(x: xPos, y: yPos)
+            .onChange(of: topRequest) { _, _ in
+                withAnimation(isActive && !reduceMotion ? .easeOut(duration: 0.24) : nil) {
+                    proxy.scrollTo("profile-scroll-top", anchor: .top)
+                }
             }
-        }
-        .background(
-            HorizontalGallerySwipeAttachment(
-                onBegan: { translationX in
-                    swipe.handlePanBegan(
-                        translationX,
-                        metrics: metrics,
-                        current: selectedCategory,
-                        in: all,
-                        pageWidth: pageWidth,
-                        onPreviewCandidate: { candidate, _ in
-                            if let candidate {
-                                if headerCategory != candidate {
-                                    withAnimation(.spring(response: 0.28, dampingFraction: 0.88)) {
-                                        headerCategory = candidate
-                                    }
-                                }
-                            } else if headerCategory != nil {
-                                withAnimation(.spring(response: 0.28, dampingFraction: 0.88)) {
-                                    headerCategory = nil
-                                }
-                            }
-                        },
-                        isStillCurrent: { target in
-                            selectedCategory == target
-                        },
-                        onCommitState: { target in
-                            headerCategory = nil
-                            selectedCategory = target
-                        }
-                    )
-                },
-                onChanged: { translationX in
-                    swipe.handlePanChanged(
-                        translationX,
-                        metrics: metrics,
-                        current: selectedCategory,
-                        in: all,
-                        pageWidth: pageWidth,
-                        onPreviewCandidate: { candidate, _ in
-                            if let candidate {
-                                if headerCategory != candidate {
-                                    withAnimation(.spring(response: 0.28, dampingFraction: 0.88)) {
-                                        headerCategory = candidate
-                                    }
-                                }
-                            } else if headerCategory != nil {
-                                withAnimation(.spring(response: 0.28, dampingFraction: 0.88)) {
-                                    headerCategory = nil
-                                }
-                            }
-                        },
-                        isStillCurrent: { target in
-                            selectedCategory == target
-                        },
-                        onCommitState: { target in
-                            headerCategory = nil
-                            selectedCategory = target
-                        }
-                    )
-                },
-                onEnded: { translationX, velocityX, didFinish in
-                    swipe.handlePanEnded(
-                        translationX,
-                        velocityX: velocityX,
-                        didFinish: didFinish,
-                        metrics: metrics,
-                        current: selectedCategory,
-                        in: all,
-                        pageWidth: pageWidth,
-                        onPrepareCommitHeader: { target in
-                            if headerCategory != target {
-                                withAnimation(.spring(response: 0.32, dampingFraction: 0.88)) {
-                                    headerCategory = target
-                                }
-                            }
-                        },
-                        onPrepareCancelHeader: {
-                            if headerCategory != nil {
-                                withAnimation(.spring(response: 0.28, dampingFraction: 0.88)) {
-                                    headerCategory = nil
-                                }
-                            }
-                        },
-                        isStillCurrent: { target in
-                            selectedCategory == target
-                        },
-                        onCommitState: { target in
-                            headerCategory = nil
-                            selectedCategory = target
-                        }
-                    )
-                },
-                onScrollViewFound: { sv in
-                    if swipe.attachedScrollView !== sv {
-                        swipe.attachedScrollView = sv
-                    }
-                },
-                onWindowDismiss: {
-                    if swipe.dragOffset != 0 || swipe.slideDirection != 0 {
-                        swipe.resetImmediately {
-                            headerCategory = nil
-                        }
-                    }
-                }
-            )
-        )
-        .onChange(of: requestedCategory) { _, target in
-            guard let target else { return }
-            requestedCategory = nil
-            swipe.handleRequestedCategoryChange(
-                to: target,
-                metrics: metrics,
-                current: selectedCategory,
-                in: all,
-                scrollToTop: {
-                    withAnimation(.easeOut(duration: 0.22)) {
-                        scrollProxy.scrollTo("profile-scroll-top", anchor: .top)
-                    }
-                },
-                onPrepareCommitHeader: { next in
-                    if headerCategory != next {
-                        withAnimation(.spring(response: 0.32, dampingFraction: 0.88)) {
-                            headerCategory = next
-                        }
-                    }
-                },
-                isStillCurrent: { next in
-                    selectedCategory == next
-                },
-                onCommitState: { next in
-                    headerCategory = nil
-                    selectedCategory = next
-                }
-            )
         }
     }
 }

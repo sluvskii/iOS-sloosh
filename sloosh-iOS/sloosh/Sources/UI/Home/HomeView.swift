@@ -51,7 +51,6 @@ struct HomeView: View {
     @StateObject private var viewModel = HomeViewModel()
     @ObservedObject private var deepLinkManager = DeepLinkManager.shared
     @ObservedObject private var mediaOverrides = MediaOverridesRepository.shared
-    @Namespace private var navigationTransition
     @State private var pendingPlayerConfig: PlayerConfig? = nil
     @State private var requestedCategory: HomeCategory? = nil
     @State private var headerCategory: HomeCategory? = nil
@@ -60,7 +59,6 @@ struct HomeView: View {
         NavigationStack {
             HomeCategoryContentView(
                 viewModel: viewModel,
-                navigationTransition: navigationTransition,
                 requestedCategory: $requestedCategory,
                 headerCategory: $headerCategory
             )
@@ -295,282 +293,100 @@ private struct HomeCategoryGridView: View, Equatable {
     }
 }
 
-private struct HomeGalleryStageView: View {
+struct HomeCategoryContentView: View {
     @ObservedObject var viewModel: HomeViewModel
-    let navigationTransition: Namespace.ID
-    let cardDensity: CardDensity
-    let spacing: CGFloat
-    let padding: CGFloat
-    let extraTopBleedMargin: CGFloat
-    let metrics: HorizontalGalleryMetricsBox<HomeCategory>
-    @ObservedObject var swipe: HorizontalGallerySwipeController<HomeCategory>
-    let scrollProxy: ScrollViewProxy
     @Binding var requestedCategory: HomeCategory?
     @Binding var headerCategory: HomeCategory?
 
-    private func preloadIfNeeded(_ cat: HomeCategory?) {
-        guard let cat else { return }
-        let key = HomeCacheKey(category: cat, filter: viewModel.selectedFilter, searchFilters: viewModel.searchFilters)
-        guard viewModel.cachedItems[key] == nil, !(viewModel.isLoading[key] ?? false) else { return }
-        Task { await viewModel.loadData(for: cat, force: false, prefetchAdjacent: false) }
-    }
+    @AppStorage("cardDensity") private var cardDensity: CardDensity = .regular
 
     var body: some View {
-        let all = HomeCategory.allCases
-        let activeCategory = viewModel.selectedCategory
-        let pageWidth = max(1, metrics.width)
-        let fullPageHeight = max(UIScreen.main.bounds.height, metrics.fullHeight)
-        let stepStride = pageWidth + HorizontalGallerySwipeController<HomeCategory>.pageGap
-        let offset = swipe.effectiveOffset(current: activeCategory, in: all, pageWidth: pageWidth)
-
-        ZStack(alignment: .topLeading) {
-            ForEach(swipe.visibleCategories(current: activeCategory, in: all), id: \.self) { cat in
-                let isActive = cat == activeCategory
-                let key = HomeCacheKey(category: cat, filter: viewModel.selectedFilter, searchFilters: viewModel.searchFilters)
-                let items = viewModel.cachedItems[key]
-                let hasContent = !(items?.isEmpty ?? false)
-                let rawSavedY = isActive ? 0 : (metrics.savedScrollOffsets[cat] ?? 0)
-                let savedY = hasContent ? rawSavedY : 0
-                let topBleed = metrics.topBleed(isActive: isActive, savedY: savedY, extraTopMargin: extraTopBleedMargin)
-                let xPos = isActive ? offset : (offset + (swipe.slideDirection > 0 ? stepStride : -stepStride))
-                let yPos = isActive ? 0 : (metrics.topOffset - topBleed)
-                let clipHeight: CGFloat? = isActive ? nil : (fullPageHeight + topBleed)
-
-                EquatableView(
-                    content: HomeCategoryGridView(
-                        category: cat,
-                        filter: viewModel.selectedFilter,
-                        items: items,
-                        isLoading: viewModel.isLoading[key] ?? false,
-                        isLoadingMore: isActive && (viewModel.isLoadingMore[key] ?? false),
-                        cardDensity: cardDensity,
-                        spacing: spacing,
-                        padding: padding,
-                        navigationTransition: navigationTransition,
-                        onDirectPlay: { movie in
-                            viewModel.directPlaybackMovie = movie
-                        },
-                        onLoadMore: { targetCat in
-                            Task { await viewModel.loadData(for: targetCat) }
-                        }
-                    )
-                )
-                .offset(y: isActive ? 0 : -(savedY - topBleed))
-                .frame(width: pageWidth, height: clipHeight, alignment: .top)
-                .clipped()
-                .allowsHitTesting(isActive)
-                .offset(x: xPos, y: yPos)
-            }
-        }
-        .animation(.easeInOut(duration: 0.18), value: viewModel.selectedFilter)
-        .background(
-            HorizontalGallerySwipeAttachment(
-                onBegan: { translationX in
-                    swipe.handlePanBegan(
-                        translationX,
-                        metrics: metrics,
-                        current: viewModel.selectedCategory,
-                        in: all,
-                        pageWidth: pageWidth,
-                        preloadIfNeeded: preloadIfNeeded,
-                        onPreviewCandidate: { candidate, _ in
-                            if let candidate {
-                                if headerCategory != candidate {
-                                    withAnimation(.spring(response: 0.28, dampingFraction: 0.88)) {
-                                        headerCategory = candidate
-                                    }
-                                }
-                            } else if headerCategory != nil {
-                                withAnimation(.spring(response: 0.28, dampingFraction: 0.88)) {
-                                    headerCategory = nil
-                                }
-                            }
-                        },
-                        isStillCurrent: { target in
-                            viewModel.selectedCategory == target
-                        },
-                        onCommitState: { target in
-                            headerCategory = nil
-                            viewModel.selectedCategory = target
-                        }
-                    )
-                },
-                onChanged: { translationX in
-                    swipe.handlePanChanged(
-                        translationX,
-                        metrics: metrics,
-                        current: viewModel.selectedCategory,
-                        in: all,
-                        pageWidth: pageWidth,
-                        preloadIfNeeded: preloadIfNeeded,
-                        onPreviewCandidate: { candidate, _ in
-                            if let candidate {
-                                if headerCategory != candidate {
-                                    withAnimation(.spring(response: 0.28, dampingFraction: 0.88)) {
-                                        headerCategory = candidate
-                                    }
-                                }
-                            } else if headerCategory != nil {
-                                withAnimation(.spring(response: 0.28, dampingFraction: 0.88)) {
-                                    headerCategory = nil
-                                }
-                            }
-                        },
-                        isStillCurrent: { target in
-                            viewModel.selectedCategory == target
-                        },
-                        onCommitState: { target in
-                            headerCategory = nil
-                            viewModel.selectedCategory = target
-                        }
-                    )
-                },
-                onEnded: { translationX, velocityX, didFinish in
-                    swipe.handlePanEnded(
-                        translationX,
-                        velocityX: velocityX,
-                        didFinish: didFinish,
-                        metrics: metrics,
-                        current: viewModel.selectedCategory,
-                        in: all,
-                        pageWidth: pageWidth,
-                        preloadIfNeeded: preloadIfNeeded,
-                        onPrepareCommitHeader: { target in
-                            if headerCategory != target {
-                                withAnimation(.spring(response: 0.32, dampingFraction: 0.88)) {
-                                    headerCategory = target
-                                }
-                            }
-                        },
-                        onPrepareCancelHeader: {
-                            if headerCategory != nil {
-                                withAnimation(.spring(response: 0.28, dampingFraction: 0.88)) {
-                                    headerCategory = nil
-                                }
-                            }
-                        },
-                        isStillCurrent: { target in
-                            viewModel.selectedCategory == target
-                        },
-                        onCommitState: { target in
-                            headerCategory = nil
-                            viewModel.selectedCategory = target
-                        }
-                    )
-                },
-                onScrollViewFound: { sv in
-                    if swipe.attachedScrollView !== sv {
-                        swipe.attachedScrollView = sv
-                    }
-                },
-                onWindowDismiss: {
-                    if swipe.dragOffset != 0 || swipe.slideDirection != 0 {
-                        swipe.resetImmediately {
-                            headerCategory = nil
-                        }
-                    }
-                }
-            )
-        )
-        .onChange(of: requestedCategory) { _, target in
-            guard let target else { return }
-            requestedCategory = nil
-            swipe.handleRequestedCategoryChange(
-                to: target,
-                metrics: metrics,
-                current: viewModel.selectedCategory,
-                in: all,
-                scrollToTop: {
-                    withAnimation(.easeOut(duration: 0.24)) {
-                        scrollProxy.scrollTo("home-scroll-top", anchor: .top)
-                    }
-                },
-                preloadIfNeeded: preloadIfNeeded,
-                onPrepareCommitHeader: { next in
-                    if headerCategory != next {
-                        withAnimation(.spring(response: 0.32, dampingFraction: 0.88)) {
-                            headerCategory = next
-                        }
-                    }
-                },
-                isStillCurrent: { next in
-                    viewModel.selectedCategory == next
-                },
-                onCommitState: { next in
-                    headerCategory = nil
-                    viewModel.selectedCategory = next
-                }
+        NativeGalleryPager(
+            categories: HomeCategory.allCases,
+            selection: $viewModel.selectedCategory,
+            requestedCategory: $requestedCategory,
+            headerCategory: $headerCategory
+        ) { category, isActive, topRequest in
+            HomeGalleryScrollPage(
+                viewModel: viewModel,
+                category: category,
+                isActive: isActive,
+                topRequest: topRequest,
+                cardDensity: cardDensity
             )
         }
     }
 }
 
-struct HomeCategoryContentView: View {
+/// Each category owns a real vertical ScrollView; switching pages never changes its offset.
+private struct HomeGalleryScrollPage: View {
     @ObservedObject var viewModel: HomeViewModel
-    let navigationTransition: Namespace.ID
-    @Binding var requestedCategory: HomeCategory?
-    @Binding var headerCategory: HomeCategory?
+    let category: HomeCategory
+    let isActive: Bool
+    let topRequest: Int
+    let cardDensity: CardDensity
+    @Namespace private var navigationTransition
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @State private var isNearBottom = false
 
-    @AppStorage("cardDensity") private var cardDensity: CardDensity = .regular
-    @State private var metrics = HorizontalGalleryMetricsBox<HomeCategory>()
+    private var cacheKey: HomeCacheKey {
+        HomeCacheKey(category: category, filter: viewModel.selectedFilter, searchFilters: viewModel.searchFilters)
+    }
 
     var body: some View {
-        let category = viewModel.selectedCategory
-
         ScrollViewReader { proxy in
-            ScrollView {
-                let spacing: CGFloat = cardDensity == .compact ? 8 : 16
-                let padding: CGFloat = cardDensity == .compact ? 12 : 16
-
-                // Invisible anchor used to scroll-to-top on sort/filter switch
+            ScrollView(.vertical) {
                 Color.clear.frame(height: 0).id("home-scroll-top")
-
+                    .background(NativeGalleryScrollOwner(isActive: isActive))
                 VStack(alignment: .leading, spacing: 12) {
                     if !viewModel.searchFilters.isEmpty {
                         ActiveSearchFiltersStrip(searchFilters: $viewModel.searchFilters, verticalPadding: 4)
-                            .transition(.move(edge: .top).combined(with: .opacity))
                     }
-
-                    HomeGalleryStageView(
-                        viewModel: viewModel,
-                        navigationTransition: navigationTransition,
+                    HomeCategoryGridView(
+                        category: category,
+                        filter: viewModel.selectedFilter,
+                        items: viewModel.cachedItems[cacheKey],
+                        isLoading: viewModel.isLoading[cacheKey] ?? false,
+                        isLoadingMore: viewModel.isLoadingMore[cacheKey] ?? false,
                         cardDensity: cardDensity,
-                        spacing: spacing,
-                        padding: padding,
-                        extraTopBleedMargin: viewModel.searchFilters.isEmpty ? 10 : 58,
-                        metrics: metrics,
-                        swipe: metrics.swipe,
-                        scrollProxy: proxy,
-                        requestedCategory: $requestedCategory,
-                        headerCategory: $headerCategory
+                        spacing: cardDensity == .compact ? 8 : 16,
+                        padding: cardDensity == .compact ? 12 : 16,
+                        navigationTransition: navigationTransition,
+                        onDirectPlay: { viewModel.directPlaybackMovie = $0 },
+                        onLoadMore: { _ in loadMoreIfNeeded() }
                     )
                 }
                 .padding(.top, 8)
                 .padding(.bottom, 16)
-                .animation(.spring(response: 0.32, dampingFraction: 0.85), value: viewModel.searchFilters.isEmpty)
-            }
-            .onScrollGeometryChange(for: HorizontalGalleryScrollMetrics.self) { geometry in
-                HorizontalGalleryScrollMetrics.from(geometry)
-            } action: { _, newMetrics in
-                metrics.apply(newMetrics)
             }
             .scrollIndicators(.hidden)
             .scrollEdgeEffectStyle(.soft, for: .all)
-            .refreshable {
-                await viewModel.refresh(category: category)
+            .refreshable { await viewModel.refresh(category: category) }
+            .onScrollGeometryChange(for: Bool.self) { geometry in
+                geometry.contentSize.height > 0 &&
+                    geometry.visibleRect.maxY >= geometry.contentSize.height - 200
+            } action: { _, nearBottom in
+                isNearBottom = nearBottom
+                if nearBottom { loadMoreIfNeeded() }
             }
-            .onChange(of: viewModel.selectedFilter) { _, _ in
-                metrics.savedScrollOffsets.removeAll()
-                withAnimation(.easeOut(duration: 0.2)) {
-                    proxy.scrollTo("home-scroll-top", anchor: .top)
-                }
+            .onChange(of: isActive) { _, active in
+                // A cached short page may already have appeared while offscreen.
+                if active && isNearBottom { loadMoreIfNeeded() }
             }
-            .onChange(of: viewModel.searchFilters) { _, _ in
-                metrics.savedScrollOffsets.removeAll()
-                withAnimation(.easeOut(duration: 0.2)) {
-                    proxy.scrollTo("home-scroll-top", anchor: .top)
-                }
-            }
+            .onChange(of: topRequest) { _, _ in scrollToTop(proxy) }
+            .onChange(of: viewModel.selectedFilter) { _, _ in scrollToTop(proxy) }
+            .onChange(of: viewModel.searchFilters) { _, _ in scrollToTop(proxy) }
+        }
+    }
+
+    private func loadMoreIfNeeded() {
+        guard isActive, !(viewModel.cachedItems[cacheKey]?.isEmpty ?? true) else { return }
+        Task { await viewModel.loadData(for: category) }
+    }
+
+    private func scrollToTop(_ proxy: ScrollViewProxy) {
+        withAnimation(isActive && !reduceMotion ? .easeOut(duration: 0.24) : nil) {
+            proxy.scrollTo("home-scroll-top", anchor: .top)
         }
     }
 }
