@@ -8,3 +8,9 @@ swiftc -parse-as-library \
   Tests/GalleryTopClearanceTests.swift \
   -o "$test_dir/gallery-layout-tests"
 "$test_dir/gallery-layout-tests"
+
+swiftc -parse-as-library \
+  sloosh/Sources/UI/Shared/GalleryScrollEdgeVisibility.swift \
+  Tests/GalleryScrollEdgeVisibilityTests.swift \
+  -o "$test_dir/gallery-edge-visibility-tests"
+"$test_dir/gallery-edge-visibility-tests"
