@@ -360,17 +360,6 @@ struct ProfileCategoryContentView: View {
                 favoritesRepo.reloadFromDb()
             }
         }
-        .overlay {
-            HorizontalGalleryTopBlurOverlay(
-                metrics: metrics,
-                swipe: metrics.swipe,
-                current: selectedCategory,
-                all: FavoriteCategory.allCases,
-                hasContent: { cat in
-                    cat == selectedCategory ? !favorites.isEmpty : true
-                }
-            )
-        }
     }
 }
 
