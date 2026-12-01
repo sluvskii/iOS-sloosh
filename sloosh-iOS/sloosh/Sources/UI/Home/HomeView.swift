@@ -327,6 +327,7 @@ private struct HomeGalleryScrollPage: View {
     let cardDensity: CardDensity
     @Namespace private var navigationTransition
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @State private var topClearance: CGFloat = 0
     @State private var isNearBottom = false
 
     private var cacheKey: HomeCacheKey {
@@ -336,28 +337,30 @@ private struct HomeGalleryScrollPage: View {
     var body: some View {
         ScrollViewReader { proxy in
             ScrollView(.vertical) {
-                Color.clear.frame(height: 0).id("home-scroll-top")
-                    .background(NativeGalleryScrollOwner(isActive: isActive))
-                VStack(alignment: .leading, spacing: 12) {
-                    if !viewModel.searchFilters.isEmpty {
-                        ActiveSearchFiltersStrip(searchFilters: $viewModel.searchFilters, verticalPadding: 4)
+                VStack(spacing: 0) {
+                    Color.clear.frame(height: 0).id("home-scroll-top")
+                        .background(NativeGalleryScrollOwner(isActive: isActive, topClearance: $topClearance))
+                    VStack(alignment: .leading, spacing: 12) {
+                        if !viewModel.searchFilters.isEmpty {
+                            ActiveSearchFiltersStrip(searchFilters: $viewModel.searchFilters, verticalPadding: 4)
+                        }
+                        HomeCategoryGridView(
+                            category: category,
+                            filter: viewModel.selectedFilter,
+                            items: viewModel.cachedItems[cacheKey],
+                            isLoading: viewModel.isLoading[cacheKey] ?? false,
+                            isLoadingMore: viewModel.isLoadingMore[cacheKey] ?? false,
+                            cardDensity: cardDensity,
+                            spacing: cardDensity == .compact ? 8 : 16,
+                            padding: cardDensity == .compact ? 12 : 16,
+                            navigationTransition: navigationTransition,
+                            onDirectPlay: { viewModel.directPlaybackMovie = $0 },
+                            onLoadMore: { _ in loadMoreIfNeeded() }
+                        )
                     }
-                    HomeCategoryGridView(
-                        category: category,
-                        filter: viewModel.selectedFilter,
-                        items: viewModel.cachedItems[cacheKey],
-                        isLoading: viewModel.isLoading[cacheKey] ?? false,
-                        isLoadingMore: viewModel.isLoadingMore[cacheKey] ?? false,
-                        cardDensity: cardDensity,
-                        spacing: cardDensity == .compact ? 8 : 16,
-                        padding: cardDensity == .compact ? 12 : 16,
-                        navigationTransition: navigationTransition,
-                        onDirectPlay: { viewModel.directPlaybackMovie = $0 },
-                        onLoadMore: { _ in loadMoreIfNeeded() }
-                    )
+                    .padding(.top, topClearance + 8)
+                    .padding(.bottom, 16)
                 }
-                .padding(.top, 8)
-                .padding(.bottom, 16)
             }
             .scrollIndicators(.hidden)
             .scrollEdgeEffectStyle(.soft, for: .all)

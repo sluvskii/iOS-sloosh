@@ -341,28 +341,31 @@ private struct ProfileGalleryScrollPage: View {
     let cardDensity: CardDensity
     @Binding var directPlaybackMovie: MediaDto?
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @State private var topClearance: CGFloat = 0
 
     var body: some View {
         ScrollViewReader { proxy in
             ScrollView(.vertical) {
-                Color.clear.frame(height: 0).id("profile-scroll-top")
-                    .background(NativeGalleryScrollOwner(isActive: isActive))
-                ProfileFavoritePageView(
-                    category: category,
-                    hasAnyFavorites: !favoritesRepo.favorites.isEmpty,
-                    favorites: category.filterFavorites(favoritesRepo.favorites),
-                    columns: columns,
-                    cardDensity: cardDensity,
-                    navigationTransition: navigationTransition,
-                    onDirectPlay: { directPlaybackMovie = $0 },
-                    onDeleteFavorite: { favorite in
-                        if let mediaId = favorite.mediaId, let type = favorite.type {
-                            favoritesRepo.removeFromFavorites(mediaId: mediaId, mediaType: type)
+                VStack(spacing: 0) {
+                    Color.clear.frame(height: 0).id("profile-scroll-top")
+                        .background(NativeGalleryScrollOwner(isActive: isActive, topClearance: $topClearance))
+                    ProfileFavoritePageView(
+                        category: category,
+                        hasAnyFavorites: !favoritesRepo.favorites.isEmpty,
+                        favorites: category.filterFavorites(favoritesRepo.favorites),
+                        columns: columns,
+                        cardDensity: cardDensity,
+                        navigationTransition: navigationTransition,
+                        onDirectPlay: { directPlaybackMovie = $0 },
+                        onDeleteFavorite: { favorite in
+                            if let mediaId = favorite.mediaId, let type = favorite.type {
+                                favoritesRepo.removeFromFavorites(mediaId: mediaId, mediaType: type)
+                            }
                         }
-                    }
-                )
-                .padding(.top, 8)
-                .padding(.bottom, 16)
+                    )
+                    .padding(.top, topClearance + 8)
+                    .padding(.bottom, 16)
+                }
             }
             .scrollIndicators(.hidden)
             .scrollEdgeEffectStyle(.soft, for: .all)

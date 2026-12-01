@@ -27,7 +27,7 @@ class GalleryNativeEdgesTests(unittest.TestCase):
                 content = section(read(path), start, end)
                 for contract in ["NativeGalleryPager(", "ScrollView(.vertical)",
                                  ".scrollEdgeEffectStyle(.soft, for: .all)",
-                                 "NativeGalleryScrollOwner(isActive: isActive)",
+                                 "NativeGalleryScrollOwner(isActive: isActive, topClearance: $topClearance)",
                                  ".refreshable", ".onChange(of: topRequest)",
                                  "@Namespace private var navigationTransition"]:
                     self.assertIn(contract, content)
@@ -65,7 +65,7 @@ class GalleryNativeEdgesTests(unittest.TestCase):
         owner = read("Shared/NativeGalleryScrollOwner.swift")
         for contract in ["setContentScrollView(enclosingScroll, for: .top)",
                          "setContentScrollView(enclosingScroll, for: .bottom)",
-                         "guard isActive, anchor.window != nil",
+                         "guard isActive else",
                          "controller.parent is UINavigationController",
                          "owner.contentScrollView(for: .top) === scrollView",
                          "owner.contentScrollView(for: .bottom) === scrollView",
@@ -75,19 +75,32 @@ class GalleryNativeEdgesTests(unittest.TestCase):
                          "func dismantleUIView", "coordinator.releaseOwnership()"]:
             self.assertIn(contract, owner)
         for forbidden in ["setContentOffset", "UIGestureRecognizer", "UIBlurEffect",
-                          "UINavigationBarAppearance", "DispatchQueue", "Timer("]:
+                          "UINavigationBarAppearance", "asyncAfter", "Timer("]:
             self.assertNotIn(forbidden, owner)
 
-    def test_every_vertical_page_uses_system_safe_area_insets(self):
-        # Structural regression check only, not a measured layout assertion.
+    def test_top_clearance_is_measured_and_applied_after_reference_anchor(self):
         owner = read("Shared/NativeGalleryScrollOwner.swift")
-        self.assertIn("originalInsetAdjustment = enclosingScroll.contentInsetAdjustmentBehavior", owner)
-        self.assertIn("enclosingScroll.contentInsetAdjustmentBehavior = .always", owner)
-        self.assertIn("scrollView.contentInsetAdjustmentBehavior = originalInsetAdjustment", owner)
-        self.assertLess(owner.index("enclosingScroll.contentInsetAdjustmentBehavior = .always"),
-                        owner.index("guard isActive, anchor.window != nil"))
-        for manual_inset in [".contentInset.top =", ".contentInset =", "setContentOffset("]:
+        for contract in ["navigation.navigationBar.convert(", "anchor.convert(anchor.bounds, to: window)",
+                         "GalleryTopClearance.required(", "enclosingScroll.contentOffset.y",
+                         "enclosingScroll.adjustedContentInset.top", "DispatchQueue.main.async",
+                         "self.measurementGeneration == generation", "invalidateMeasurements()"]:
+            self.assertIn(contract, owner)
+        self.assertLess(owner.index("reportClearance(GalleryTopClearance.required("),
+                        owner.index("guard isActive else"))
+        for manual_inset in [".contentInset.top =", ".contentInset =", "setContentOffset(",
+                             "contentInsetAdjustmentBehavior ="]:
             self.assertNotIn(manual_inset, owner)
+        for path, start, end, anchor in [
+            ("Home/HomeView.swift", "private struct HomeGalleryScrollPage:",
+             "struct MovieDetailsNavigationLink", "home-scroll-top"),
+            ("Profile/ProfileView.swift", "private struct ProfileGalleryScrollPage:",
+             "private struct ProfileFavoritePageView:", "profile-scroll-top"),
+        ]:
+            page = section(read(path), start, end)
+            self.assertIn("VStack(spacing: 0)", page)
+            self.assertIn("@State private var topClearance: CGFloat = 0", page)
+            self.assertLess(page.index(f'.id("{anchor}")'),
+                            page.index(".padding(.top, topClearance + 8)"))
 
     def test_no_custom_gesture_spring_or_temporary_blur(self):
         self.assertFalse((SOURCES / "Shared/HorizontalGallerySwipeAttachment.swift").exists())
