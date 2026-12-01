@@ -423,8 +423,8 @@ a live Firebase/backend end-to-end validation.
   `presentedViewController == nil` and `transitionCoordinator == nil`.
   `FullWidthSwipeBack` must not attach a second simultaneous pan recognizer calling
   SwiftUI `dismiss()`.
-- **Downloads rows & menu performance**: `ToolbarSectionMenu` omits animated word/symbol
-  content transitions inside morphing Liquid Glass menus; `DownloadArtworkView` decodes
+- **Downloads rows & menu performance**: `ToolbarSectionMenu` retains flexible layout
+  and restored word/symbol content transitions (see device checks below); `DownloadArtworkView` decodes
   local posters off the main actor; `DownloadRowView` separates row tap from Share/download
   indicator buttons.
 - **Theme-change efficiency**: `VariableBlurView` invokes `super.traitCollectionDidChange`,
@@ -447,27 +447,47 @@ On device verify switching system Light ↔ Dark Appearance inside `DetailsView`
 `DownloadsView` (open `ToolbarSectionMenu`, swipe/tap rows), force-quitting and
 relaunching into the Profile tab, and opening Settings.
 
-### Home/Profile: только системный верхний scroll-edge эффект
+### Home/Profile: системный пейджер и независимая прокрутка разделов
 
-`python3 sloosh-iOS/Tests/test_gallery_native_edges.py` проверяет исходный контракт:
-на Home и в Профиле сохранен `.scrollEdgeEffectStyle(.soft, for: .all)`, удалены
-`HorizontalGalleryTopBlurOverlay`, состояние handover и его таймеры. Контракты
-восстановления вертикальной позиции и непрерывных/отмененных горизонтальных
-свайпов сохранены. Постерный blur, «Моменты» и эффект перемотки не менялись.
-Это проверки исходников; сборку UIKit/SwiftUI проверяет полный iOS build в CI.
+`python3 sloosh-iOS/Tests/test_gallery_native_edges.py` проверяет **исходные контракты**:
+`NativeGalleryPager` использует горизонтальный SwiftUI ScrollView, `.paging` и
+стабильный HStack страниц (не LazyHStack). В каждой странице — свой вертикальный
+ScrollView с `.scrollEdgeEffectStyle(.soft, for: .all)`. Никакого TabView-фона,
+временного VariableBlur, ручной пружины, pan recognizer или перестановки offset.
+`NativeGalleryScrollOwner` через публичный `setContentScrollView(_:for:)` связывает
+верхнюю/нижнюю системную панель с вертикальным ScrollView ближайшей страницы.
+При отмене/уходе освобождает только собственную регистрацию; Details не выбирается
+через `navigationController.topViewController`. Только видимая страница запрашивает
+дозагрузку Home. Каждая страница имеет отдельный namespace для zoom-переходов.
 
-На устройстве проверить Home и Профиль в светлой/темной теме:
+Позиции сохраняются жизненным циклом смонтированных ScrollView, а не восстановлением
+в commit. Выбор данных фиксируется после нативного settle; заголовок и источник
+системного scroll-edge следуют ближайшей странице. Повторный выбор раздела в меню
+прокручивает его наверх. Смена сортировки/фильтров сбрасывает позиции всех Home-страниц.
+Постерный blur, «Моменты», playback/auth/artwork не менялись.
 
-1. Прокрутить раздел B; перейти в A и оставить его наверху. Свайп A → B и обратно:
-   сохраняются позиции, нет дополнительного кастомного верхнего слоя/затухания.
-2. Отменить свайп на середине; поменять направление; быстро пройти несколько
-   разделов; повторить переход через меню заголовка, в том числе в пустой раздел.
-3. После смены фильтра/сортировки проверить сброс позиции, pull-to-refresh,
-   вертикальную прокрутку, открытие Details и возврат.
-4. Проверить момент включения **системного** верхнего эффекта: у галереи один общий
-   вертикальный ScrollView, и он узнает целевую сохраненную позицию при commit
-   категории. Удаление кастомной подложки не гарантирует мгновенного системного
-   blur во время перетаскивания; тайминги iOS этими тестами не проверены.
+**Это прототип взаимодействия.** CI проверяет компиляцию, не внешний вид UIKit,
+плавность, сохранение координат или отсутствие сплошной панели на устройстве.
+Нельзя считать успешный CI доказательством сохранения progressive blur.
+
+На iPhone проверить Home и Профиль (светлая/темная тема, обе плотности карточек):
+
+1. Прокрутить B; перейти в A и оставить его наверху. Медленный свайп A → B,
+   быстрый флик и обратно: контент идёт под панелями, сверху мягкий progressive
+   blur, **не сплошная полоса**, нет задержанного кастомного слоя. Отменить после
+   середины: заголовок и источник системного эффекта должны вернуться к A.
+2. Разные позиции в 3–5 разделах; переход через меню в дальний раздел, назад,
+   повторный выбор текущего раздела (наверх). Проверить отсутствие скачка y.
+3. Быстрые повторные свайпы, смена направления во время deceleration, крайние
+   страницы, диагональные жесты и вертикальная прокрутка: нативное удержание оси,
+   нет зависшей страницы/жеста/заголовка. Поворот устройства сохраняет категорию.
+4. Pull-to-refresh в каждой странице, смена фильтра/сортировки (сброс позиций),
+   снятие фильтров, длинные/короткие/пустые выдачи, дозагрузка только видимого Home.
+5. Details → интерактивный возврат/отмена возврата, плеер → закрытие, другая вкладка
+   → обратно, фон/активация, смена системной темы: scroll-edge не исчезает, прокрутка
+   не сбрасывается, zoom привязан к нажатой карточке, статусы избранного актуальны.
+6. VoiceOver, Reduce Motion, Dynamic Type: доступны текущая страница и выбор
+   категории, нет анимации программного перелистывания при Reduce Motion.
 
 ### Анимации верхнего меню разделов
 
