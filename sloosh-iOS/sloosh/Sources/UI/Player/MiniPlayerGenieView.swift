@@ -22,6 +22,7 @@ private struct MiniPlayerGenieUniforms {
     var alpha: Float
     var hasTexture: Float
     var isTopSink: Float
+    var lockBlend: Float
 }
 
 private struct MiniPlayerMeshVertex {
@@ -174,6 +175,7 @@ final class MiniPlayerGenieDirector: ObservableObject {
     }
 
     @Published private(set) var isMetalVisible: Bool = false
+    @Published private(set) var didFinishSuctionClose: Bool = false
 
     private(set) var mode: Mode = .idle
 
@@ -191,12 +193,14 @@ final class MiniPlayerGenieDirector: ObservableObject {
     fileprivate var globalScale: CGFloat = 1
     fileprivate var alpha: CGFloat = 1
     fileprivate var topInertiaOffset: CGPoint = .zero
+    fileprivate var lockBlend: CGFloat = 0
 
     // Цели для интерактивного режима
     private var targetCurve: CGFloat = 0
     private var targetSlide: CGFloat = 0
     private var targetScale: CGFloat = 1
     private var targetInertia: CGPoint = .zero
+    private var targetLockBlend: CGFloat = 0
 
     // Физика броска / возврата
     private var cardVelocity: CGPoint = .zero
@@ -230,6 +234,7 @@ final class MiniPlayerGenieDirector: ObservableObject {
         sinkPos: CGPoint,
         dragTravel: CGFloat,
         outerRadius: CGFloat,
+        isOverCloseTarget: Bool,
         velocity: CGSize
     ) {
         self.viewModel = vm
@@ -238,6 +243,9 @@ final class MiniPlayerGenieDirector: ObservableObject {
         self.cornerRadius = cornerRadius
         self.sinkPos = sinkPos
         self.isTopSink = false
+        if didFinishSuctionClose {
+            didFinishSuctionClose = false
+        }
 
         if mode == .idle {
             _ = vm.ensureMetalVideoOutput()
@@ -247,6 +255,7 @@ final class MiniPlayerGenieDirector: ObservableObject {
             self.globalScale = 1
             self.alpha = 1
             self.topInertiaOffset = .zero
+            self.lockBlend = 0
             self.frameConfirmed = false
             self.untexturedWaitTicks = 0
         }
@@ -259,6 +268,7 @@ final class MiniPlayerGenieDirector: ObservableObject {
             sinkPos: sinkPos,
             dragTravel: dragTravel,
             outerRadius: outerRadius,
+            isOverCloseTarget: isOverCloseTarget,
             velocity: velocity
         )
         ensureDisplayLinkRunning()
@@ -271,6 +281,7 @@ final class MiniPlayerGenieDirector: ObservableObject {
         sinkPos: CGPoint,
         dragTravel: CGFloat,
         outerRadius: CGFloat,
+        isOverCloseTarget: Bool,
         velocity: CGSize
     ) {
         guard mode == .trackingDrag else { return }
@@ -284,13 +295,14 @@ final class MiniPlayerGenieDirector: ObservableObject {
         let rawProx = max(0, min(1, (outerRadius - d) / max(1, outerRadius - inner)))
         // C² smoothstep: полное отсутствие резких порогов по мере приближения к крестику
         let smoothProx = rawProx * rawProx * rawProx * (rawProx * (rawProx * 6 - 15) + 10)
-        // Плавный вход от 18pt до 54pt пути пальца, чтобы нижний угол не прыгал в деформацию с первого пикселя
-        let travelRamp = max(0, min(1, (dragTravel - 18.0) / 36.0))
+        // Плавный вход от 18pt до 68pt пути пальца — бесшовное нарастание даже из нижних углов
+        let travelRamp = max(0, min(1, (dragTravel - 18.0) / 50.0))
         let p = smoothProx * travelRamp
 
         targetCurve = min(1.0, p * 1.25)
         targetSlide = p * 0.24
-        targetScale = 1.0 - p * 0.18
+        targetScale = 1.0 - p * 0.16
+        targetLockBlend = isOverCloseTarget ? 1.0 : max(0, (p - 0.55) / 0.45) * 0.42
 
         // Лёгкий инерционный хвост на широком крае при быстром перемещении рядом со сферой
         let clampVx = max(-1400, min(1400, velocity.width))
@@ -322,6 +334,9 @@ final class MiniPlayerGenieDirector: ObservableObject {
         self.isTopSink = isTopSink
         self.suctionDuration = max(0.22, duration)
         self.completionHandler = completion
+        if didFinishSuctionClose {
+            didFinishSuctionClose = false
+        }
         _ = vm.ensureMetalVideoOutput()
 
         if mode == .idle {
@@ -330,6 +345,7 @@ final class MiniPlayerGenieDirector: ObservableObject {
             self.slideProgress = 0
             self.globalScale = 1.0
             self.topInertiaOffset = .zero
+            self.lockBlend = isTopSink ? 0.0 : 0.35
             self.frameConfirmed = false
             self.untexturedWaitTicks = 0
         }
@@ -376,6 +392,8 @@ final class MiniPlayerGenieDirector: ObservableObject {
         curveProgress = 0
         slideProgress = 0
         globalScale = 1
+        lockBlend = 0
+        targetLockBlend = 0
         topInertiaOffset = .zero
         renderer?.layerView?.isHidden = true
         renderer?.releaseCachedTexture()
@@ -430,11 +448,22 @@ final class MiniPlayerGenieDirector: ObservableObject {
             return
 
         case .trackingDrag:
-            // Мягкое экспоненциальное сглаживание на 120Hz — никакой ступенчатости при любом движении пальца
-            let follow = 1.0 - exp(-22.0 * dtF)
+            guard frameConfirmed else {
+                // Держим геометрию 100% плоской, пока Metal не покажет первый кадр поверх VideoLayerView
+                curveProgress = 0
+                slideProgress = 0
+                globalScale = 1
+                lockBlend = 0
+                topInertiaOffset = .zero
+                alpha = 1.0
+                return
+            }
+            // Мягкое экспоненциальное сглаживание на 120Hz: плавно из плоского состояния в S-воронку
+            let follow = 1.0 - exp(-14.5 * dtF)
             curveProgress += (targetCurve - curveProgress) * follow
             slideProgress += (targetSlide - slideProgress) * follow
             globalScale += (targetScale - globalScale) * follow
+            lockBlend += (targetLockBlend - lockBlend) * follow
             topInertiaOffset.x += (targetInertia.x - topInertiaOffset.x) * follow
             topInertiaOffset.y += (targetInertia.y - topInertiaOffset.y) * follow
             alpha = 1.0
@@ -449,6 +478,8 @@ final class MiniPlayerGenieDirector: ObservableObject {
             curveProgress += (1.0 - curveProgress) * curveFollow
             slideProgress = suctionStartSlide + (1.0 - suctionStartSlide) * easedSlide
             globalScale += (0.78 - globalScale) * (1.0 - exp(-12.0 * dtF))
+            let suctionTargetLock: CGFloat = isTopSink ? 0.0 : 1.0
+            lockBlend += (suctionTargetLock - lockBlend) * (1.0 - exp(-16.0 * dtF))
 
             // Инерционный полёт верхнего края с вязким затуханием, затем стягивание в ось горлышка
             let dragDecay = exp(-6.8 * dtF)
@@ -474,6 +505,7 @@ final class MiniPlayerGenieDirector: ObservableObject {
             }
 
             if u >= 1.0 {
+                didFinishSuctionClose = true
                 let finish = completionHandler
                 stopImmediately(detachVideoOutput: true)
                 finish?()
@@ -495,6 +527,7 @@ final class MiniPlayerGenieDirector: ObservableObject {
             curveProgress += (0.0 - curveProgress) * unwind
             slideProgress += (0.0 - slideProgress) * unwind
             globalScale += (1.0 - globalScale) * unwind
+            lockBlend += (0.0 - lockBlend) * unwind
             topInertiaOffset.x *= exp(-18.0 * dtF)
             topInertiaOffset.y *= exp(-18.0 * dtF)
             alpha = 1.0
@@ -685,7 +718,8 @@ final class MiniPlayerGenieRenderer: NSObject {
             sinkWidth: 26.0,
             alpha: Float(director.alpha),
             hasTexture: cachedMetalTexture != nil ? 1.0 : 0.0,
-            isTopSink: director.isTopSink ? 1.0 : 0.0
+            isTopSink: director.isTopSink ? 1.0 : 0.0,
+            lockBlend: Float(director.lockBlend)
         )
 
         encoder.setRenderPipelineState(pipelineState)

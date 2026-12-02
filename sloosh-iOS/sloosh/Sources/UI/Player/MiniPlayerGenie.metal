@@ -20,19 +20,21 @@ struct GenieUniforms {
     float alpha;             // offset 76
     float hasTexture;        // offset 80
     float isTopSink;         // зарезервировано для совместимости uniform-буфера (offset 84)
+    float lockBlend;         // 0...1 — слипание/красное слияние со сферой закрытия (offset 88)
 };
 
 struct GenieVertexOut {
     float4 position [[position]];
     float2 localUV;          // исходные 0...1 координаты внутри карточки (для SDF-скругления)
     float curveIntensity;    // степень сжатия в воронке для мягкого оптического блика
+    float neckFactor;        // 0...1 — близость участка к устью сферы закрытия
 };
 
 /// Безсингулярная и строго монотонная 2D Genie-деформация (принцип Apple BCGenieEffect):
 /// - Продольная проекция на ось `cardCenter -> sinkPos` гарантирует `zTail <= zNose` на любом
-///   расстоянии (включая полное перекрытие карты со сферой `×`): треугольники никогда не выворачиваются
-///   и не складываются гармошкой.
-/// - Поперечное сужение вдоль кубической S-кривой всегда остаётся строго положительным (`perpScale >= 0.05`).
+///   расстоянии (включая полное перекрытие карты со сферой `×`): треугольники никогда не выворачиваются.
+/// - При слипании (`lockBlend -> 1`) горлышко формирует мениск шириной под сферу закрытия,
+///   создавая ощущение перетекания видео прямо в кнопку `×`.
 vertex GenieVertexOut miniPlayerGenieVertex(
     GenieVertexIn in [[stage_in]],
     constant GenieUniforms &u [[buffer(1)]]
@@ -64,14 +66,17 @@ vertex GenieVertexOut miniPlayerGenieVertex(
 
     float curveP = clamp(u.curveProgress, 0.0, 1.0);
     float slideP = clamp(u.slideProgress, 0.0, 1.0);
+    float lockB = clamp(u.lockBlend, 0.0, 1.0);
 
-    // 1. Поперечное сужение горлышка вдоль кубической S-кривой (строго > 0, без выворота сетки)
-    float minNeckFactor = clamp(u.sinkWidth / max(1.0, min(u.cardSize.x, u.cardSize.y)), 0.05, 0.35);
-    float neckCompress = clamp(curveP * (0.66 * (1.0 - minNeckFactor)) + slideP * 0.31, 0.0, 0.94);
-    float perpScale = max(0.04, 1.0 - neckCompress * sCurve);
+    // 1. Поперечное сужение горлышка вдоль кубической S-кривой (строго > 0)
+    float targetNeckWidth = mix(u.sinkWidth, 44.0, lockB * (1.0 - slideP));
+    float minNeckFactor = clamp(targetNeckWidth / max(1.0, min(u.cardSize.x, u.cardSize.y)), 0.05, 0.45);
+    float neckCompress = clamp(curveP * (0.68 * (1.0 - minNeckFactor)) + slideP * 0.30, 0.0, 0.94);
+    // Лёгкое менисковое расширение на самом стыке со сферой при захвате — визуально «слипается» с кругом ×
+    float tipFlare = lockB * (1.0 - slideP) * pow(sCurve, 4.0) * 0.14;
+    float perpScale = max(0.04, 1.0 - neckCompress * sCurve + tipFlare * curveP);
 
-    // 2. Монотонный поток к sinkPos: dot(cardCenter - sinkPos, unitDir) == -dist <= 0 всегда,
-    //    поэтому zTail = (-dist - maxExtent) * (1 - trailFlow) <= zNose = (-dist + maxExtent) * (1 - leadFlow)
+    // 2. Монотонный поток к sinkPos: zTail <= zNose на любом расстоянии
     float trailFlowDir = pow(slideP, 1.75);
     float leadFlowDir = min(1.0, slideP * 1.38 + curveP * 0.14);
     float centerFlow = slideP;
@@ -82,8 +87,8 @@ vertex GenieVertexOut miniPlayerGenieVertex(
     float zNose = (-dist + maxExtent) * (1.0 - leadFlow);
     float warpedLong = mix(zTail, zNose, tRaw);
 
-    float radialShrink = 1.0 - (curveP * 0.18 + slideP * 0.72) * (1.0 - dLen);
-    float tailTighten = 1.0 - trailFlow * 0.45;
+    float radialShrink = 1.0 - (curveP * 0.16 + slideP * 0.74) * (1.0 - dLen);
+    float tailTighten = 1.0 - trailFlow * 0.48;
     float warpedPerp = localPerp * perpScale * radialShrink * tailTighten;
 
     float2 warpedPoint = u.sinkPos + unitDir * warpedLong + unitPerp * warpedPerp;
@@ -100,6 +105,7 @@ vertex GenieVertexOut miniPlayerGenieVertex(
     out.position = float4(ndc, 0.0, 1.0);
     out.localUV = in.gridUV;
     out.curveIntensity = sCurve * curveP * dLen;
+    out.neckFactor = sCurve * curveP;
     return out;
 }
 
@@ -118,7 +124,6 @@ fragment half4 miniPlayerGenieFragment(
     float2 halfBox = u.cardSize * 0.5;
     float2 p = (in.localUV - 0.5) * u.cardSize;
     float sd = sdRoundedBox(p, halfBox, u.cornerRadius);
-    // Ограничиваем fwidth сверху (<= 2.25pt), чтобы сильное сжатие горлышка не "съедало" края
     float aa = clamp(fwidth(sd), 0.75, 2.25);
     float mask = 1.0 - smoothstep(-aa, aa, sd);
 
@@ -133,11 +138,20 @@ fragment half4 miniPlayerGenieFragment(
     }
 
     // Деликатный светлый блик преломления по кромке горлышка
-    float edgeHighlight = (1.0 - smoothstep(0.0, clamp(aa * 2.2, 2.0, 4.5), abs(sd))) * in.curveIntensity * 0.14;
+    float edgeBand = 1.0 - smoothstep(0.0, clamp(aa * 2.2, 2.0, 4.5), abs(sd));
+    float edgeHighlight = edgeBand * in.curveIntensity * 0.14;
     rgb = min(rgb + half3(half(edgeHighlight)), half3(1.0h));
 
+    // Мягкое красное свечение слияния на самом устье воронки при наведении/засасывании в сферу ×
+    float fusionTip = clamp(pow(in.neckFactor, 2.0) * clamp(u.lockBlend, 0.0, 1.0), 0.0, 1.0);
+    if (fusionTip > 0.005) {
+        half3 redGlass = half3(0.95h, 0.18h, 0.22h);
+        rgb = mix(rgb, redGlass, half(fusionTip * 0.52));
+        rgb = min(rgb + redGlass * half(edgeBand * fusionTip * 0.24), half3(1.0h));
+    }
+
     // Лёгкая глубина по мере входа в сферу закрытия
-    float depthFade = mix(1.0, 0.85, clamp(u.slideProgress * in.curveIntensity, 0.0, 1.0));
+    float depthFade = mix(1.0, 0.86, clamp(u.slideProgress * in.curveIntensity, 0.0, 1.0));
     rgb *= half(depthFade);
 
     half a = half(mask * u.alpha);
