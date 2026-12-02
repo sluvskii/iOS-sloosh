@@ -17,6 +17,7 @@ struct ContentView: View {
     @ObservedObject private var authRepo = AuthRepository.shared
     @ObservedObject private var messengerRepo = MessengerRepository.shared
     @ObservedObject private var watchPartyRepo = WatchPartyRepository.shared
+    @ObservedObject private var miniPlayer = PlayerMiniSessionManager.shared
     @State private var loadedAvatarImage: UIImage? = resolveInitialAvatar(for: AuthRepository.shared.currentUser)
     @State private var avatarVersion: Int = 0
     @State private var activePlayerConfig: PlayerConfig? = nil
@@ -165,6 +166,34 @@ struct ContentView: View {
                         .ignoresSafeArea(edges: .top)
                         .allowsHitTesting(false)
                 }
+
+                FloatingMiniPlayerView(
+                    manager: miniPlayer,
+                    containerSize: proxy.size
+                )
+                .zIndex(50)
+                .animation(.spring(response: 0.36, dampingFraction: 0.84), value: miniPlayer.isMiniVisible)
+
+                // Отдельный узел для fullScreenCover развёрнутого мини-плеера (без конфликта с activePlayerConfig)
+                Color.clear
+                    .frame(width: 0, height: 0)
+                    .allowsHitTesting(false)
+                    .fullScreenCover(isPresented: $miniPlayer.isExpandedPresented) {
+                        if let vm = miniPlayer.activeViewModel {
+                            PlayerPresenter(
+                                vm: vm,
+                                onDismiss: {
+                                    miniPlayer.close()
+                                },
+                                onMinimize: {
+                                    miniPlayer.collapseFromExpanded()
+                                }
+                            )
+                            .ignoresSafeArea()
+                            .preferredColorScheme(.dark)
+                            .environment(\.colorScheme, .dark)
+                        }
+                    }
             }
             .withToasts()
             .fullScreenCover(item: $activePlayerConfig, onDismiss: {
@@ -176,8 +205,19 @@ struct ContentView: View {
             }
             .onReceive(watchPartyRepo.$activePartyPlayerConfig) { config in
                 if let config {
-                    activePlayerConfig = config
+                    let wasExpanded = miniPlayer.isExpandedPresented
+                    if miniPlayer.activeViewModel != nil {
+                        miniPlayer.close(preserveSharedServices: true)
+                    }
                     watchPartyRepo.activePartyPlayerConfig = nil
+                    if wasExpanded {
+                        Task { @MainActor in
+                            try? await Task.sleep(nanoseconds: 350_000_000)
+                            activePlayerConfig = config
+                        }
+                    } else {
+                        activePlayerConfig = config
+                    }
                 }
             }
             .onAppear {
@@ -193,6 +233,7 @@ struct ContentView: View {
             }
             .onChange(of: authRepo.isAuthenticated) { _, isAuth in
                 if !isAuth {
+                    miniPlayer.close()
                     loadedAvatarImage = nil
                     messengerRepo.stopConversationsPolling()
                 } else {

@@ -4,11 +4,12 @@ import AVKit
 import MediaPlayer
 import TipKit
 
-// MARK: - Верхняя панель: [X] [PiP | AirPlay]    [Логотип / Сезон]    [WatchParty | Ножницы] [Замок]
+// MARK: - Верхняя панель: [X] [Свернуть | PiP | AirPlay]    [Логотип / Сезон]    [WatchParty | Ножницы] [Замок]
 
 struct TopBarView: View {
     @ObservedObject var vm: PlayerViewModel
     let onDismiss: () -> Void
+    var onMinimize: (() -> Void)? = nil
     @Binding var isInteracting: Bool
     var onInteraction: (() -> Void)? = nil
 
@@ -25,7 +26,7 @@ struct TopBarView: View {
                 )
                 .equatable()
                 .frame(height: 44)
-                .padding(.horizontal, 168)
+                .padding(.horizontal, 204)
                 .allowsHitTesting(false)
 
                 // Зеркальные левая и правая группы в GlassEffectContainer для нативного Liquid Glass слипания
@@ -86,10 +87,26 @@ struct TopBarView: View {
         .accessibilityLabel("Закрыть плеер")
     }
 
-    // MARK: - Левая двойная капсула: PiP + AirPlay
+    // MARK: - Левая капсула: Свернуть в мини-плеер + PiP + AirPlay
 
     private var leftDualActionsGroup: some View {
         HStack(spacing: 0) {
+            if let onMinimize {
+                Button {
+                    UIImpactFeedbackGenerator(style: .light).impactOccurred()
+                    onMinimize()
+                } label: {
+                    Image(systemName: "chevron.down")
+                        .font(.system(size: 17, weight: .semibold))
+                        .foregroundStyle(.white.opacity(0.9))
+                        .glassForeground()
+                        .frame(width: 44, height: 44)
+                        .contentShape(Rectangle())
+                }
+                .buttonStyle(.glassPress)
+                .accessibilityLabel("Свернуть в мини-плеер")
+            }
+
             if AVPictureInPictureController.isPictureInPictureSupported() {
                 Button {
                     UIImpactFeedbackGenerator(style: .light).impactOccurred()

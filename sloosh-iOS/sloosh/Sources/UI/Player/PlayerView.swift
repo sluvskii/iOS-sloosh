@@ -10,12 +10,19 @@ import Combine
 struct PlayerPresenter: UIViewControllerRepresentable {
     @ObservedObject var vm: PlayerViewModel
     var onDismiss: () -> Void
+    var onMinimize: (() -> Void)? = nil
 
     func makeUIViewController(context: Context) -> PlayerHostingController<PlayerContainerView> {
         vm.acquirePlaybackFocus()
-        let container = PlayerContainerView(vm: vm, onDismiss: {
-            context.coordinator.dismissPlayer()
-        })
+        let container = PlayerContainerView(
+            vm: vm,
+            onDismiss: {
+                context.coordinator.dismissPlayer()
+            },
+            onMinimize: {
+                context.coordinator.minimizePlayer()
+            }
+        )
         let hc = PlayerHostingController(rootView: container)
         hc.overrideUserInterfaceStyle = .dark
         hc.onDismissed = {
@@ -29,21 +36,26 @@ struct PlayerPresenter: UIViewControllerRepresentable {
         uiViewController.overrideUserInterfaceStyle = .dark
     }
 
-    func makeCoordinator() -> Coordinator { Coordinator(vm: vm, onDismiss: onDismiss) }
+    func makeCoordinator() -> Coordinator {
+        Coordinator(vm: vm, onDismiss: onDismiss, onMinimize: onMinimize)
+    }
 
     class Coordinator {
         weak var hostingController: UIViewController?
         private let vm: PlayerViewModel
         private let onDismiss: () -> Void
+        private let onMinimize: (() -> Void)?
         private var dismissCalled = false
+        private var isMinimizing = false
 
-        init(vm: PlayerViewModel, onDismiss: @escaping () -> Void) {
+        init(vm: PlayerViewModel, onDismiss: @escaping () -> Void, onMinimize: (() -> Void)?) {
             self.vm = vm
             self.onDismiss = onDismiss
+            self.onMinimize = onMinimize
         }
 
         func dismissPlayer() {
-            guard !dismissCalled else { return }
+            guard !dismissCalled, !isMinimizing else { return }
             dismissCalled = true
             if Thread.isMainThread {
                 MainActor.assumeIsolated {
@@ -58,13 +70,43 @@ struct PlayerPresenter: UIViewControllerRepresentable {
             }
         }
 
+        func minimizePlayer() {
+            guard !dismissCalled, !isMinimizing else { return }
+            isMinimizing = true
+            if Thread.isMainThread {
+                MainActor.assumeIsolated {
+                    PlayerMiniSessionManager.shared.minimize(vm: vm)
+                    if let onMinimize {
+                        onMinimize()
+                    } else {
+                        onDismiss()
+                    }
+                }
+            } else {
+                Task { @MainActor in
+                    PlayerMiniSessionManager.shared.minimize(vm: self.vm)
+                    if let onMinimize = self.onMinimize {
+                        onMinimize()
+                    } else {
+                        self.onDismiss()
+                    }
+                }
+            }
+        }
+
         func didDismiss() {
             if Thread.isMainThread {
                 MainActor.assumeIsolated {
+                    if isMinimizing || PlayerMiniSessionManager.shared.isManaging(vm) {
+                        return
+                    }
                     vm.cleanup()
                 }
             } else {
                 Task { @MainActor in
+                    if self.isMinimizing || PlayerMiniSessionManager.shared.isManaging(self.vm) {
+                        return
+                    }
                     self.vm.cleanup()
                 }
             }
@@ -182,17 +224,26 @@ struct PlayerView: View {
     }
 
     var body: some View {
-        PlayerPresenter(vm: viewModel) {
-            dismissEnv()
-        }
+        PlayerPresenter(
+            vm: viewModel,
+            onDismiss: {
+                dismissEnv()
+            },
+            onMinimize: {
+                dismissEnv()
+            }
+        )
         .ignoresSafeArea()
         .preferredColorScheme(.dark)
         .environment(\.colorScheme, .dark)
         .onDisappear {
-            viewModel.cleanup()
+            if !PlayerMiniSessionManager.shared.isManaging(viewModel) {
+                viewModel.cleanup()
+            }
         }
         .onAppear {
             guard viewModel.player == nil else { return }
+            PlayerMiniSessionManager.shared.closeForReplacement(except: viewModel)
             viewModel.player = AVPlayer()
             viewModel.fallbackTitle = fallbackTitle
             viewModel.targetQualityPreference = initialQuality
@@ -1499,7 +1550,7 @@ class PlayerViewModel: ObservableObject {
     }
 
     /// Полная очистка ресурсов после завершения анимации закрытия плеера
-    func cleanup() {
+    func cleanup(preserveSharedServices: Bool = false) {
         detachVideoOutput()
         prepareForDismiss()
         guard !isCleaningUp else { return }
@@ -1561,6 +1612,29 @@ class PlayerViewModel: ObservableObject {
         // Keep moments blocked until proxy/audio teardown is finished too. A
         // resumed moment must not have its audio session deactivated underneath it.
         let focusID = playbackFocusID
+        if preserveSharedServices {
+            self.player = nil
+            self.legibleDelegate = nil
+            self.legibleOutput = nil
+
+            if !finalIsSeekPending, let finalMediaId, finalPos > 1 {
+                PlaybackProgressStore.shared.save(
+                    mediaId: finalMediaId,
+                    kpId: self.currentKpId,
+                    tmdbId: self.tmdbId,
+                    season: self.currentSeason,
+                    episode: self.currentEpisode,
+                    positionSec: finalPos,
+                    durationSec: finalDur,
+                    voiceover: finalVoiceover,
+                    forceDiskSave: true
+                )
+                PlaybackProgressStore.shared.scheduleCloudProgressPush(force: true)
+            }
+            PlaybackFocus.shared.endMainPlayer(focusID)
+            return
+        }
+
         // Отложенная очистка: даём UI-анимации закрытия завершиться без малейших микрофризов
         Task { @MainActor [weak self] in
             try? await Task.sleep(nanoseconds: 350_000_000)
@@ -1583,12 +1657,14 @@ class PlayerViewModel: ObservableObject {
                 PlaybackProgressStore.shared.scheduleCloudProgressPush(force: true)
             }
 
-            HlsProxyServer.shared.stop()
+            if !PlaybackFocus.shared.hasOtherMainPlayer(besides: focusID) {
+                HlsProxyServer.shared.stop()
 
-            await Task.detached(priority: .utility) {
-                try? AVAudioSession.sharedInstance().setActive(false, options: .notifyOthersOnDeactivation)
-                try? AVAudioSession.sharedInstance().setCategory(.playback, mode: .default, options: [.mixWithOthers])
-            }.value
+                await Task.detached(priority: .utility) {
+                    try? AVAudioSession.sharedInstance().setActive(false, options: .notifyOthersOnDeactivation)
+                    try? AVAudioSession.sharedInstance().setCategory(.playback, mode: .default, options: [.mixWithOthers])
+                }.value
+            }
             PlaybackFocus.shared.endMainPlayer(focusID)
         }
     }

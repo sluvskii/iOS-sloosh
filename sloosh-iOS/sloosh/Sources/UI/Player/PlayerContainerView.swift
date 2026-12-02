@@ -6,6 +6,7 @@ import AVKit
 struct PlayerContainerView: View {
     @ObservedObject var vm: PlayerViewModel
     let onDismiss: () -> Void
+    var onMinimize: (() -> Void)? = nil
 
     @ObservedObject private var watchPartyRepo = WatchPartyRepository.shared
 
@@ -104,6 +105,7 @@ struct PlayerContainerView: View {
                         PlayerControlsView(
                             vm: vm,
                             onDismiss: onDismiss,
+                            onMinimize: onMinimize,
                             onBackgroundTap: {
                                 withAnimation(hideAnimation) {
                                     showControls = false
@@ -196,7 +198,7 @@ struct PlayerContainerView: View {
             cancelDoubleTapState()
             endHoldSpeedIfNeeded()
             isInteracting = false
-            if !(vm.pipController?.isPictureInPictureActive == true) {
+            if !(vm.pipController?.isPictureInPictureActive == true) && !PlayerMiniSessionManager.shared.isManaging(vm) {
                 watchPartyRepo.leaveSession()
             }
         }

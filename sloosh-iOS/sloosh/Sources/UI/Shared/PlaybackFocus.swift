@@ -23,6 +23,10 @@ final class PlaybackFocus: ObservableObject {
         hasMainPlayer = !mainPlayers.isEmpty
     }
 
+    func hasOtherMainPlayer(besides id: UUID) -> Bool {
+        mainPlayers.contains { $0 != id }
+    }
+
     func claimMoment(_ owner: ClipPlaybackCoordinator) -> Bool {
         guard !hasMainPlayer else { return false }
         if let previous = momentOwner, previous !== owner {
