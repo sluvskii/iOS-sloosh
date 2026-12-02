@@ -1955,7 +1955,7 @@ class PlayerViewModel: ObservableObject {
 
     /// Захват текущего кадра из работающего декодера плеера (AVPlayerItemVideoOutput).
     /// Подключается только по требованию, забирает уже отрендеренный декодером кадр без доп. перемоток.
-    func captureCurrentFrame() -> UIImage? {
+    func captureCurrentFrame(targetWidth: CGFloat = 320) -> UIImage? {
         guard let player, let item = player.currentItem else { return nil }
         if videoOutput == nil {
             attachVideoOutputIfNeeded()
@@ -1966,10 +1966,10 @@ class PlayerViewModel: ObservableObject {
             return nil
         }
         let ciImage = CIImage(cvPixelBuffer: pixelBuffer)
-        // Даунскейл до ширины слота плёнки — кадр 1080p в память не нужен
-        let targetWidth: CGFloat = 320
-        let scale = targetWidth / max(1.0, ciImage.extent.width)
-        let scaled = ciImage.transformed(by: CGAffineTransform(scaleX: scale, y: scale))
+        let scale = min(1.0, targetWidth / max(1.0, ciImage.extent.width))
+        let scaled = scale < 0.999
+            ? ciImage.transformed(by: CGAffineTransform(scaleX: scale, y: scale))
+            : ciImage
         guard let cgImage = Self.sharedCIContext.createCGImage(scaled, from: scaled.extent) else { return nil }
         let img = UIImage(cgImage: cgImage)
         self.latestCapturedFrame = img

@@ -96,7 +96,7 @@ final class PlayerMiniSessionManager: ObservableObject {
     }
 }
 
-// MARK: - Плавающий мини-плеер (нативная физика iOS PiP + Liquid Glass)
+// MARK: - Плавающий мини-плеер (нативная физика iOS PiP + Liquid Glass + Metal-воронка)
 
 private enum MiniPlayerCorner: String, CaseIterable {
     case topLeading
@@ -141,6 +141,20 @@ private struct MiniPlayerControlsTransitionModifier: ViewModifier {
     }
 }
 
+/// Зафиксированное состояние геометрии и кадра для 120fps Metal-схлопывания.
+private struct MiniPlayerClosingSnapshot {
+    let frame: UIImage?
+    let cardCenter: CGPoint
+    let cardSize: CGSize
+    let cornerRadius: CGFloat
+    let sinkPos: CGPoint
+    let initialPull: CGFloat
+    let swirlDir: Float
+    let startDate: Date
+    let duration: TimeInterval
+    let showBottomOrb: Bool
+}
+
 struct FloatingMiniPlayerView: View {
     @ObservedObject var manager: PlayerMiniSessionManager
     let containerSize: CGSize
@@ -183,15 +197,15 @@ private struct FloatingMiniPlayerOverlay: View {
     @State private var isPinching = false
     @State private var hitPinchBoundary = false
     @State private var isOverCloseTarget = false
-    @State private var isClosing = false
-    @State private var closingViaTarget = false
-    @State private var closeOrbSwallow = false
-    @State private var closeOrbFading = false
-    @State private var approachTiltSign: Double = 1
+    @State private var swirlDir: Float = 1.0
+    @State private var liveVideoFrame: UIImage?
+    @State private var closingSnapshot: MiniPlayerClosingSnapshot?
+    @State private var vortexReferenceDate = Date()
     @State private var showControls = false
     @State private var seekBackPulse = false
     @State private var seekForwardPulse = false
     @State private var hideControlsTask: Task<Void, Never>?
+    @State private var frameRefreshTask: Task<Void, Never>?
     @State private var miniPipController: AVPictureInPictureController?
     @Namespace private var miniGlassNS
 
@@ -201,8 +215,10 @@ private struct FloatingMiniPlayerOverlay: View {
     private let topReserved: CGFloat = 56
     private let bottomReserved: CGFloat = 78
     private let stashPeek: CGFloat = 42
-    private let closeTargetSize: CGFloat = 62
-    private let closeTargetRadius: CGFloat = 74
+    private let closeTargetSize: CGFloat = 54
+    private let closeTargetRadius: CGFloat = 78
+
+    private var isClosing: Bool { closingSnapshot != nil }
 
     private var minCardWidth: CGFloat { 164 }
 
@@ -236,7 +252,7 @@ private struct FloatingMiniPlayerOverlay: View {
         return min(1, max(0, (liveCardWidth - minCardWidth) / span))
     }
 
-    private var baseCornerRadius: CGFloat {
+    private var cardCornerRadius: CGFloat {
         16 + 8 * sizeRatio
     }
 
@@ -249,8 +265,12 @@ private struct FloatingMiniPlayerOverlay: View {
     private var leadingBound: CGFloat { horizontalInset + cardSize.width / 2 }
     private var trailingBound: CGFloat { max(leadingBound, containerSize.width - horizontalInset - cardSize.width / 2) }
 
+    /// Чистая позиция сферы «×» над плавающим таб-баром (никогда не наезжает на вкладки).
     private var closeTargetCenter: CGPoint {
-        CGPoint(x: containerSize.width / 2, y: containerSize.height - 38)
+        CGPoint(
+            x: containerSize.width / 2,
+            y: max(topBound + 48, containerSize.height - 108)
+        )
     }
 
     private func centerPoint(for target: MiniPlayerCorner) -> CGPoint {
@@ -278,29 +298,30 @@ private struct FloatingMiniPlayerOverlay: View {
         CGPoint(x: restingCenter.x + translation.width, y: restingCenter.y + translation.height)
     }
 
-    /// Непрерывная близость к зоне закрытия `0...1` — обеспечивает мягкую гравитацию и морфинг ещё до захвата.
-    private var closeProximity: CGFloat {
-        if isClosing && closingViaTarget { return 1 }
-        if isOverCloseTarget { return 1 }
+    /// Непрерывная сила гравитационного притяжения `0...1` для Metal-шейдера во время перетаскивания.
+    private var liveVortexPull: CGFloat {
         guard showsCloseTarget else { return 0 }
         let raw = rawCenter(dragTranslation)
         let dist = hypot(raw.x - closeTargetCenter.x, raw.y - closeTargetCenter.y)
-        let outer = closeTargetRadius * 2.25
+        let outer = closeTargetRadius * 2.45
         guard dist < outer else { return 0 }
-        let t = max(0, min(1, (outer - dist) / max(1, outer - closeTargetRadius)))
-        return t * t
+        let linear = max(0, min(1, (outer - dist) / max(1, outer - closeTargetRadius * 0.55)))
+        let smooth = linear * linear * (3 - 2 * linear)
+        return isOverCloseTarget ? max(0.76, smooth) : smooth * 0.72
+    }
+
+    /// Пока карточка находится в зоне Metal-искажения или схлопывается, её рисует GPU-шейдер.
+    private var isLiveMetalWarpActive: Bool {
+        !isClosing && liveVortexPull > 0.02 && liveVideoFrame != nil
     }
 
     private var displayCenter: CGPoint {
-        if isClosing && closingViaTarget {
-            return closeTargetCenter
-        }
         let raw = rawCenter(dragTranslation)
         var y = raw.y
         if y < topBound {
             y = topBound - rubberBand(topBound - y, limit: 52)
         }
-        let maxY = containerSize.height - cardSize.height * 0.22
+        let maxY = containerSize.height - cardSize.height * 0.20
         if y > maxY {
             y = maxY + rubberBand(y - maxY, limit: 34)
         }
@@ -314,18 +335,12 @@ private struct FloatingMiniPlayerOverlay: View {
         }
 
         let clamped = CGPoint(x: x, y: y)
-        if isOverCloseTarget {
-            // Мягкая привязка к центру воронки с 16% живого параллакса за пальцем
+        // Деликатная магнитная тяга к сфере (18%), чтобы окно не перекрывало сферу, а красиво тянулось к ней воронкой
+        if liveVortexPull > 0 {
+            let tug = liveVortexPull * 0.18
             return CGPoint(
-                x: clamped.x + (closeTargetCenter.x - clamped.x) * 0.84,
-                y: clamped.y + (closeTargetCenter.y - clamped.y) * 0.84
-            )
-        }
-        if closeProximity > 0 {
-            let pull = closeProximity * 0.28
-            return CGPoint(
-                x: clamped.x + (closeTargetCenter.x - clamped.x) * pull,
-                y: clamped.y + (closeTargetCenter.y - clamped.y) * pull
+                x: clamped.x + (closeTargetCenter.x - clamped.x) * tug,
+                y: clamped.y + (closeTargetCenter.y - clamped.y) * tug
             )
         }
         return clamped
@@ -341,7 +356,7 @@ private struct FloatingMiniPlayerOverlay: View {
             return (side, progress)
         }
 
-        guard isDragging, !isOverCloseTarget, !isPinching, closeProximity < 0.15 else { return (nil, 0) }
+        guard isDragging, !isOverCloseTarget, !isPinching, liveVortexPull < 0.05 else { return (nil, 0) }
         let raw = rawCenter(dragTranslation)
         let offLeft = max(0, leadingBound - raw.x)
         let offRight = max(0, raw.x - trailingBound)
@@ -369,40 +384,6 @@ private struct FloatingMiniPlayerOverlay: View {
         showControls && stashedSide == nil && !isDragging && !isPinching && !isClosing
     }
 
-    /// Скругление карточки: при затягивании в зону закрытия окно плавно округляется в мягкую каплю.
-    private var effectiveCornerRadius: CGFloat {
-        if isClosing && closingViaTarget {
-            return cardSize.height * 0.5
-        }
-        if isOverCloseTarget {
-            return cardSize.height * 0.44
-        }
-        return baseCornerRadius + closeProximity * 12
-    }
-
-    private var cardScale: CGFloat {
-        if isClosing {
-            return closingViaTarget ? 0.05 : 0.78
-        }
-        if isOverCloseTarget {
-            return 0.42
-        }
-        if closeProximity > 0 {
-            return 1.0 - closeProximity * 0.14
-        }
-        return 1.0
-    }
-
-    private var cardRotation: Angle {
-        if isClosing && closingViaTarget {
-            return .degrees(approachTiltSign * 14)
-        }
-        if isOverCloseTarget {
-            return .degrees(approachTiltSign * 4.5)
-        }
-        return .zero
-    }
-
     private var episodeSubtitle: String? {
         guard !vm.isMovie, let season = vm.currentSeason, let episode = vm.currentEpisode else {
             return nil
@@ -414,23 +395,53 @@ private struct FloatingMiniPlayerOverlay: View {
     }
 
     private var shouldShowStandaloneBuffering: Bool {
-        !isControlsVisible && stashedSide == nil && !isPinching && !isOverCloseTarget && !isClosing && (vm.isLoading || vm.isBuffering) && vm.error == nil
+        !isControlsVisible && stashedSide == nil && !isPinching && !isLiveMetalWarpActive && !isClosing && (vm.isLoading || vm.isBuffering) && vm.error == nil
     }
 
     // MARK: Body
 
     var body: some View {
         ZStack(alignment: .top) {
+            // 1. Обычная живая карточка (остаётся в иерархии с opacity 0.001 во время Metal-искажения, чтобы AVPlayer/PiP не рвались)
             card
+                .opacity((isLiveMetalWarpActive || isClosing) ? 0.001 : 1.0)
+                .allowsHitTesting(!isClosing)
                 .offset(
                     x: displayCenter.x - containerSize.width / 2,
                     y: displayCenter.y - cardSize.height / 2
                 )
 
-            // Изолированный контейнер цели закрытия — анимация не перехватывает .offset карточки
+            // 2. Живой GPU Metal-слой искажения при приближении к сфере закрытия
+            if isLiveMetalWarpActive, let frame = liveVideoFrame {
+                MiniPlayerLiveVortexCanvas(
+                    frame: frame,
+                    fallbackLogoUrl: vm.displayLogoUrl,
+                    containerSize: containerSize,
+                    cardCenter: displayCenter,
+                    cardSize: cardSize,
+                    cornerRadius: cardCornerRadius,
+                    sinkPos: closeTargetCenter,
+                    pull: liveVortexPull,
+                    swirlDir: swirlDir,
+                    referenceDate: vortexReferenceDate
+                )
+                .allowsHitTesting(false)
+            }
+
+            // 3. Финальное 120fps Metal-затягивание при отпускании в сферу или нажатии «×»
+            if let snapshot = closingSnapshot {
+                MiniPlayerImplosionVortexCanvas(
+                    snapshot: snapshot,
+                    fallbackLogoUrl: vm.displayLogoUrl,
+                    containerSize: containerSize
+                )
+                .allowsHitTesting(false)
+            }
+
+            // 4. Чистая Liquid Glass сфера «×» поверх таб-бара (без плоского красного круга и без текста)
             ZStack {
-                if showsCloseTarget || (isClosing && closingViaTarget) {
-                    closeTarget
+                if showsCloseTarget || (closingSnapshot?.showBottomOrb == true) {
+                    closeTargetView
                         .transition(.opacity.combined(with: .scale(scale: 0.65)))
                 }
             }
@@ -442,6 +453,7 @@ private struct FloatingMiniPlayerOverlay: View {
             .allowsHitTesting(false)
         }
         .onAppear {
+            vm.attachVideoOutputIfNeeded()
             if !vm.isPlaying {
                 withAnimation(.spring(duration: 0.34, bounce: 0.08)) {
                     showControls = true
@@ -450,50 +462,54 @@ private struct FloatingMiniPlayerOverlay: View {
         }
         .onDisappear {
             hideControlsTask?.cancel()
+            frameRefreshTask?.cancel()
+            if !vm.isClipMode {
+                vm.detachVideoOutput()
+            }
         }
     }
 
-    // MARK: Цель закрытия (чистая стеклянная сфера с эффектом втягивания, без текста)
+    // MARK: Чистая Liquid Glass сфера закрытия
 
-    private var closeTarget: some View {
-        let activeRedOpacity: Double = isOverCloseTarget || closeOrbSwallow
-            ? 0.86
-            : Double(closeProximity) * 0.32
-        let orbScale: CGFloat = {
-            if closeOrbFading { return 0.42 }
-            if closeOrbSwallow { return 1.26 }
-            if isOverCloseTarget { return 1.18 }
-            return 1.0 + closeProximity * 0.10
-        }()
+    @ViewBuilder
+    private var closeTargetView: some View {
+        if let snapshot = closingSnapshot, snapshot.showBottomOrb {
+            TimelineView(.animation) { timeline in
+                let elapsed = timeline.date.timeIntervalSince(snapshot.startDate)
+                let p = min(1.0, max(0.0, elapsed / max(0.01, snapshot.duration)))
+                // Лёгкий тактильный импульс при втягивании последнего кадра и плавное растворение
+                let pulse = sin(min(1.0, p / 0.72) * .pi) * 0.14
+                let fade = 1.0 - smoothstep(0.68, 1.0, p)
+                let scale = (1.06 + pulse) * (0.55 + 0.45 * fade)
 
-        return Image(systemName: "xmark")
-            .font(.system(size: isOverCloseTarget ? 22 : 19, weight: .bold))
-            .foregroundStyle(isOverCloseTarget ? Color.white : Color.white.opacity(0.92))
-            .glassForeground(isEnabled: !isOverCloseTarget)
-            .frame(width: closeTargetSize, height: closeTargetSize)
-            .background {
-                ZStack {
-                    // Мягкое красное свечение / ореол при захвате окна (не меняет layout bounds 62x62)
-                    Circle()
-                        .fill(Color.red.opacity(isOverCloseTarget || closeOrbSwallow ? 0.36 : 0))
-                        .frame(width: closeTargetSize + 26, height: closeTargetSize + 26)
-                        .blur(radius: 14)
-                        .scaleEffect(closeOrbSwallow ? 1.35 : (isOverCloseTarget ? 1.05 : 0.7))
-
-                    Circle()
-                        .fill(Color.red.opacity(activeRedOpacity))
-                }
+                liquidGlassCloseOrb(isCaptured: true)
+                    .scaleEffect(scale)
+                    .opacity(fade)
+                    .blur(radius: (1.0 - fade) * 8)
             }
+        } else {
+            let scale: CGFloat = isOverCloseTarget ? 1.14 : (1.0 + liveVortexPull * 0.08)
+            liquidGlassCloseOrb(isCaptured: isOverCloseTarget)
+                .scaleEffect(scale)
+                .animation(.spring(duration: 0.30, bounce: 0.22), value: isOverCloseTarget)
+        }
+    }
+
+    private func liquidGlassCloseOrb(isCaptured: Bool) -> some View {
+        Image(systemName: "xmark")
+            .font(.system(size: isCaptured ? 20 : 18, weight: .semibold))
+            .foregroundStyle(isCaptured ? Color.white : Color.white.opacity(0.92))
+            .glassForeground()
+            .frame(width: closeTargetSize, height: closeTargetSize)
             .glassEffect(.regular, in: .circle)
-            .shadow(color: .black.opacity(0.30), radius: 12, x: 0, y: 5)
-            .scaleEffect(orbScale)
-            .opacity(closeOrbFading ? 0 : 1)
-            .blur(radius: closeOrbFading ? 10 : 0)
-            .animation(.spring(duration: 0.34, bounce: 0.22), value: isOverCloseTarget)
-            .animation(.spring(duration: 0.22, bounce: 0.32), value: closeOrbSwallow)
-            .animation(.easeOut(duration: 0.18), value: closeOrbFading)
+            .shadow(color: .black.opacity(0.28), radius: 12, x: 0, y: 5)
             .environment(\.colorScheme, .dark)
             .accessibilityHidden(true)
+    }
+
+    private func smoothstep(_ edge0: Double, _ edge1: Double, _ x: Double) -> Double {
+        let t = min(1.0, max(0.0, (x - edge0) / max(1e-5, edge1 - edge0)))
+        return t * t * (3.0 - 2.0 * t)
     }
 
     // MARK: Карточка
@@ -501,14 +517,8 @@ private struct FloatingMiniPlayerOverlay: View {
     private var card: some View {
         let stash = liveStashState
         let stashProgress = stash.progress
-        let shape = RoundedRectangle(cornerRadius: effectiveCornerRadius, style: .continuous)
-
-        let suctionBlur: CGFloat = {
-            if isClosing { return closingViaTarget ? 22 : 16 }
-            if isOverCloseTarget { return 11 }
-            return closeProximity > 0.15 ? closeProximity * 5 : 0
-        }()
-        let videoBlur: CGFloat = (stashProgress > 0.01 ? 14 * stashProgress : 0) + suctionBlur
+        let shape = RoundedRectangle(cornerRadius: cardCornerRadius, style: .continuous)
+        let videoBlur: CGFloat = stashProgress > 0.01 ? 14 * stashProgress : 0
 
         return ZStack {
             Color.black
@@ -518,12 +528,11 @@ private struct FloatingMiniPlayerOverlay: View {
                 player: vm.player,
                 pipController: $miniPipController,
                 blurRadius: videoBlur,
-                stashProgress: stashProgress,
-                desaturation: isOverCloseTarget ? 0.35 : (isClosing && closingViaTarget ? 0.65 : 0)
+                stashProgress: stashProgress
             )
 
             // 2. Индикатор WatchParty при скрытых контролах
-            if watchPartyRepo.isConnected && !isControlsVisible && stashProgress < 0.2 && !isOverCloseTarget {
+            if watchPartyRepo.isConnected && !isControlsVisible && stashProgress < 0.2 {
                 VStack {
                     HStack {
                         Circle()
@@ -550,7 +559,7 @@ private struct FloatingMiniPlayerOverlay: View {
                     .transition(.blurFade)
             }
 
-            // 4. Затемнение HUD вынесено отдельно — плавный fade без масштабирования!
+            // 4. Затемнение HUD отдельно от контролов — чистый fade без масштабирования
             if isControlsVisible {
                 LinearGradient(
                     colors: [
@@ -565,7 +574,7 @@ private struct FloatingMiniPlayerOverlay: View {
                 .transition(.opacity)
             }
 
-            // 5. Сами контролы (логотип, кнопки, прогресс) с мягким блюр-масштабом
+            // 5. Сами контролы с мягким блюр-появлением
             if isControlsVisible {
                 controlsContent
                     .transition(.asymmetric(
@@ -580,25 +589,15 @@ private struct FloatingMiniPlayerOverlay: View {
                     ))
             }
 
-            // 6. Лёгкая матовая вуаль при засасывании в цель закрытия
-            if isOverCloseTarget || (isClosing && closingViaTarget) {
-                Color.red.opacity(isClosing ? 0.28 : 0.14)
-                    .allowsHitTesting(false)
-                    .transition(.opacity)
-            }
-
-            // 7. Матовый Liquid Glass слой боковой полки — без обводок и лишних иконок, только крупная стрелка
+            // 6. Матовый Liquid Glass слой боковой полки — без обводок и иконки звука, только крупная стрелка
             if let side = stash.side, stashProgress > 0.01 {
                 stashedGlassOverlay(side: side, progress: stashProgress, shape: shape)
             }
         }
         .frame(width: cardSize.width, height: cardSize.height)
         .clipShape(shape)
-        .shadow(color: .black.opacity(isOverCloseTarget ? 0.25 : 0.40), radius: 18, x: 0, y: 10)
+        .shadow(color: .black.opacity(0.40), radius: 18, x: 0, y: 10)
         .shadow(color: .black.opacity(0.20), radius: 4, x: 0, y: 2)
-        .scaleEffect(cardScale)
-        .rotationEffect(cardRotation)
-        .opacity(isClosing ? 0 : (isOverCloseTarget ? 0.88 : 1.0))
         .environment(\.colorScheme, .dark)
         .contentShape(shape)
         .onTapGesture {
@@ -866,6 +865,29 @@ private struct FloatingMiniPlayerOverlay: View {
         }
     }
 
+    // MARK: Живой захват кадров для Metal-искажения
+
+    private func startLiveFrameRefreshIfNeeded() {
+        guard frameRefreshTask == nil else { return }
+        if liveVideoFrame == nil {
+            liveVideoFrame = vm.captureCurrentFrame(targetWidth: 640) ?? vm.latestCapturedFrame
+        }
+        vortexReferenceDate = Date()
+        frameRefreshTask = Task { @MainActor in
+            while !Task.isCancelled {
+                if let captured = vm.captureCurrentFrame(targetWidth: 640) {
+                    liveVideoFrame = captured
+                }
+                try? await Task.sleep(for: .milliseconds(45))
+            }
+        }
+    }
+
+    private func stopLiveFrameRefresh() {
+        frameRefreshTask?.cancel()
+        frameRefreshTask = nil
+    }
+
     // MARK: Действия
 
     private func handleTap() {
@@ -890,49 +912,76 @@ private struct FloatingMiniPlayerOverlay: View {
 
     private func expand() {
         hideControlsTask?.cancel()
+        stopLiveFrameRefresh()
         UIImpactFeedbackGenerator(style: .light).impactOccurred()
         manager.expand()
     }
 
-    /// Закрытие по кнопке «×» в углу мини-плеера — мягкое растворение на месте без полёта вниз.
+    /// Закрытие по кнопке «×» в углу мини-плеера — аккуратная Metal-воронка прямо в угол кнопки «×».
     private func closeFromButton() {
         guard !isClosing else { return }
-        hideControlsTask?.cancel()
-        UIImpactFeedbackGenerator(style: .light).impactOccurred()
-        closingViaTarget = false
-        withAnimation(.easeOut(duration: 0.24)) {
-            isClosing = true
-        }
-        let targetVM = vm
-        Task { @MainActor in
-            try? await Task.sleep(for: .milliseconds(230))
-            if manager.isManaging(targetVM) {
-                manager.close(leaveWatchParty: true)
-            }
-        }
+        let topEdgeInset = (7 + 5 * sizeRatio).rounded()
+        let topBtnSize = (26 + 8 * sizeRatio).rounded()
+        let center = displayCenter
+        let cornerButtonSink = CGPoint(
+            x: center.x + cardSize.width / 2 - topEdgeInset - topBtnSize / 2,
+            y: center.y - cardSize.height / 2 + topEdgeInset + topBtnSize / 2
+        )
+        triggerMetalImplosion(
+            sinkPos: cornerButtonSink,
+            initialPull: 0.14,
+            swirl: -1.0,
+            duration: 0.34,
+            showBottomOrb: false
+        )
     }
 
-    /// Эффект засасывания в стеклянную сферу «×» с размытием, лёгким вращением и «глотком» самой сферы.
-    private func closeIntoTarget() {
+    /// Закрытие перетаскиванием в нижнюю сферу — полноценная Metal-воронка прямо в центр сферы.
+    private func closeIntoBottomOrb() {
         guard !isClosing else { return }
-        hideControlsTask?.cancel()
-        UIImpactFeedbackGenerator(style: .medium).impactOccurred()
-        closingViaTarget = true
+        triggerMetalImplosion(
+            sinkPos: closeTargetCenter,
+            initialPull: max(0.76, liveVortexPull),
+            swirl: swirlDir,
+            duration: 0.44,
+            showBottomOrb: true
+        )
+    }
 
-        withAnimation(.timingCurve(0.42, 0.0, 0.85, 0.2, duration: 0.26)) {
-            isClosing = true
-        }
+    private func triggerMetalImplosion(
+        sinkPos: CGPoint,
+        initialPull: CGFloat,
+        swirl: Float,
+        duration: TimeInterval,
+        showBottomOrb: Bool
+    ) {
+        hideControlsTask?.cancel()
+        stopLiveFrameRefresh()
+        UIImpactFeedbackGenerator(style: .medium).impactOccurred()
+
+        let captured = vm.captureCurrentFrame(targetWidth: 640) ?? liveVideoFrame ?? vm.latestCapturedFrame
+        let center = displayCenter
+        showControls = false
+        isDragging = false
+        isOverCloseTarget = false
+
+        closingSnapshot = MiniPlayerClosingSnapshot(
+            frame: captured,
+            cardCenter: center,
+            cardSize: cardSize,
+            cornerRadius: cardCornerRadius,
+            sinkPos: sinkPos,
+            initialPull: initialPull,
+            swirlDir: swirl,
+            startDate: Date(),
+            duration: duration,
+            showBottomOrb: showBottomOrb
+        )
 
         let targetVM = vm
+        let delayMs = Int((duration * 1000).rounded()) + 20
         Task { @MainActor in
-            // Сфера слегка «проглатывает» окно в момент его исчезновения
-            try? await Task.sleep(for: .milliseconds(110))
-            closeOrbSwallow = true
-
-            try? await Task.sleep(for: .milliseconds(130))
-            closeOrbFading = true
-
-            try? await Task.sleep(for: .milliseconds(180))
+            try? await Task.sleep(for: .milliseconds(delayMs))
             if manager.isManaging(targetVM) {
                 manager.close(leaveWatchParty: true)
             }
@@ -973,16 +1022,24 @@ private struct FloatingMiniPlayerOverlay: View {
                 guard stashedSide == nil else { return }
                 let raw = rawCenter(value.translation)
                 let distance = hypot(raw.x - closeTargetCenter.x, raw.y - closeTargetCenter.y)
+                let outerZone = closeTargetRadius * 2.45
+
+                if distance < outerZone {
+                    startLiveFrameRefreshIfNeeded()
+                } else {
+                    stopLiveFrameRefresh()
+                }
+
                 let threshold = isOverCloseTarget ? closeTargetRadius + 22 : closeTargetRadius
                 let over = distance < threshold
                 if over != isOverCloseTarget {
                     if over {
-                        approachTiltSign = raw.x <= closeTargetCenter.x ? -1 : 1
+                        swirlDir = raw.x <= closeTargetCenter.x ? -1.0 : 1.0
                         UIImpactFeedbackGenerator(style: .rigid).impactOccurred()
                     } else {
                         UISelectionFeedbackGenerator().selectionChanged()
                     }
-                    withAnimation(.spring(duration: 0.34, bounce: 0.16)) {
+                    withAnimation(.spring(duration: 0.30, bounce: 0.18)) {
                         isOverCloseTarget = over
                     }
                 }
@@ -1000,10 +1057,11 @@ private struct FloatingMiniPlayerOverlay: View {
         let raw = rawCenter(translation)
 
         if isOverCloseTarget {
-            isDragging = false
-            closeIntoTarget()
+            closeIntoBottomOrb()
             return
         }
+
+        stopLiveFrameRefresh()
 
         let projected = CGPoint(
             x: raw.x + vx * 0.15,
@@ -1071,6 +1129,7 @@ private struct FloatingMiniPlayerOverlay: View {
                 guard stashedSide == nil, !isClosing else { return }
                 if !isPinching {
                     isPinching = true
+                    stopLiveFrameRefresh()
                     hideControlsTask?.cancel()
                     if showControls {
                         withAnimation(.easeOut(duration: 0.16)) {
@@ -1123,6 +1182,153 @@ private struct FloatingMiniPlayerOverlay: View {
     }
 }
 
+// MARK: - GPU Metal-холсты (живое искажение при приближении + 120fps воронка при закрытии)
+
+private struct MiniPlayerLiveVortexCanvas: View {
+    let frame: UIImage?
+    let fallbackLogoUrl: URL?
+    let containerSize: CGSize
+    let cardCenter: CGPoint
+    let cardSize: CGSize
+    let cornerRadius: CGFloat
+    let sinkPos: CGPoint
+    let pull: CGFloat
+    let swirlDir: Float
+    let referenceDate: Date
+
+    var body: some View {
+        TimelineView(.animation) { timeline in
+            let elapsed = Float(timeline.date.timeIntervalSince(referenceDate))
+            MiniPlayerVortexSurface(
+                frame: frame,
+                fallbackLogoUrl: fallbackLogoUrl,
+                containerSize: containerSize,
+                cardCenter: cardCenter,
+                cardSize: cardSize,
+                cornerRadius: cornerRadius,
+                sinkPos: sinkPos,
+                pull: Float(pull),
+                progress: 0,
+                time: elapsed,
+                swirlDir: swirlDir
+            )
+        }
+    }
+}
+
+private struct MiniPlayerImplosionVortexCanvas: View {
+    let snapshot: MiniPlayerClosingSnapshot
+    let fallbackLogoUrl: URL?
+    let containerSize: CGSize
+
+    var body: some View {
+        TimelineView(.animation) { timeline in
+            let elapsed = max(0, timeline.date.timeIntervalSince(snapshot.startDate))
+            let rawProgress = min(1.0, elapsed / max(0.01, snapshot.duration))
+            // Плавный ускоряющийся разгон затягивания (кубический ease-in-out)
+            let eased = rawProgress < 0.5
+                ? 2.0 * rawProgress * rawProgress
+                : 1.0 - pow(-2.0 * rawProgress + 2.0, 2.0) / 2.0
+
+            MiniPlayerVortexSurface(
+                frame: snapshot.frame,
+                fallbackLogoUrl: fallbackLogoUrl,
+                containerSize: containerSize,
+                cardCenter: snapshot.cardCenter,
+                cardSize: snapshot.cardSize,
+                cornerRadius: snapshot.cornerRadius,
+                sinkPos: snapshot.sinkPos,
+                pull: Float(snapshot.initialPull),
+                progress: Float(eased),
+                time: Float(elapsed),
+                swirlDir: snapshot.swirlDir
+            )
+        }
+    }
+}
+
+private struct MiniPlayerVortexSurface: View {
+    let frame: UIImage?
+    let fallbackLogoUrl: URL?
+    let containerSize: CGSize
+    let cardCenter: CGPoint
+    let cardSize: CGSize
+    let cornerRadius: CGFloat
+    let sinkPos: CGPoint
+    let pull: Float
+    let progress: Float
+    let time: Float
+    let swirlDir: Float
+
+    var body: some View {
+        let cardRect = CGRect(
+            x: cardCenter.x - cardSize.width / 2,
+            y: cardCenter.y - cardSize.height / 2,
+            width: cardSize.width,
+            height: cardSize.height
+        )
+        let sinkRect = CGRect(x: sinkPos.x - 42, y: sinkPos.y - 42, width: 84, height: 84)
+        let screenBounds = CGRect(origin: .zero, size: containerSize).insetBy(dx: -40, dy: -40)
+        let canvasRect = cardRect.union(sinkRect).insetBy(dx: -32, dy: -32).intersection(screenBounds)
+        let localCardCenter = CGPoint(x: cardCenter.x - canvasRect.minX, y: cardCenter.y - canvasRect.minY)
+        let localSinkPos = CGPoint(x: sinkPos.x - canvasRect.minX, y: sinkPos.y - canvasRect.minY)
+        let maxSample = min(260, max(canvasRect.width, canvasRect.height) * 0.65)
+
+        let shader = ShaderLibrary.miniPlayerVortexEffect(
+            .float2(localCardCenter),
+            .float2(cardSize),
+            .float2(localSinkPos),
+            .float(Float(cornerRadius)),
+            .float(pull),
+            .float(progress),
+            .float(time),
+            .float(swirlDir)
+        )
+
+        ZStack(alignment: .topLeading) {
+            Color.clear
+
+            Group {
+                if let frame {
+                    Image(uiImage: frame)
+                        .resizable()
+                        .aspectRatio(contentMode: .fill)
+                } else {
+                    ZStack {
+                        Color(white: 0.10)
+                        if let logoUrl = fallbackLogoUrl {
+                            AsyncCachedImage(url: logoUrl) {
+                                Color.clear
+                            } content: { img in
+                                Image(uiImage: img)
+                                    .resizable()
+                                    .aspectRatio(contentMode: .fit)
+                                    .frame(maxHeight: 28)
+                                    .padding(.horizontal, 20)
+                            } fallback: {
+                                Color.clear
+                            }
+                        }
+                    }
+                }
+            }
+            .frame(width: cardSize.width, height: cardSize.height)
+            .clipped()
+            .offset(
+                x: localCardCenter.x - cardSize.width / 2,
+                y: localCardCenter.y - cardSize.height / 2
+            )
+        }
+        .frame(width: canvasRect.width, height: canvasRect.height, alignment: .topLeading)
+        .layerEffect(shader, maxSampleOffset: CGSize(width: maxSample, height: maxSample))
+        .shadow(color: .black.opacity(0.32 * Double(1.0 - progress)), radius: 14, x: 0, y: 8)
+        .offset(
+            x: canvasRect.midX - containerSize.width / 2,
+            y: canvasRect.minY
+        )
+    }
+}
+
 // MARK: - Изолированные сабвью мини-плеера
 
 private struct MiniPlayerVideoSurface: View {
@@ -1130,10 +1336,8 @@ private struct MiniPlayerVideoSurface: View {
     @Binding var pipController: AVPictureInPictureController?
     let blurRadius: CGFloat
     let stashProgress: CGFloat
-    var desaturation: Double = 0
 
     var body: some View {
-        let baseSat = stashProgress > 0.01 ? 1.0 + 0.24 * Double(stashProgress) : 1.0
         VideoLayerView(
             player: player,
             pipController: $pipController,
@@ -1141,7 +1345,7 @@ private struct MiniPlayerVideoSurface: View {
         )
         .scaleEffect(stashProgress > 0.01 ? 1.0 + 0.08 * stashProgress : 1.0)
         .blur(radius: blurRadius)
-        .saturation(max(0.2, baseSat - desaturation))
+        .saturation(stashProgress > 0.01 ? 1.0 + 0.24 * Double(stashProgress) : 1.0)
         .allowsHitTesting(false)
     }
 }
