@@ -10,24 +10,46 @@ class AppDelegate: NSObject, UIApplicationDelegate {
     }
 
     static func lockToLandscape() {
-        AppDelegate.orientationLock = .landscape
-        let scenes = UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }
-        if let windowScene = scenes.first(where: { $0.activationState == .foregroundActive }) ?? scenes.first {
-            windowScene.requestGeometryUpdate(.iOS(interfaceOrientations: .landscape)) { _ in }
-            for window in windowScene.windows {
-                window.rootViewController?.setNeedsUpdateOfSupportedInterfaceOrientations()
+        let apply = {
+            AppDelegate.orientationLock = .landscape
+            let scenes = UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }
+            if let windowScene = scenes.first(where: { $0.activationState == .foregroundActive }) ?? scenes.first {
+                for window in windowScene.windows {
+                    notifyOrientationUpdate(from: window.rootViewController)
+                }
+                windowScene.requestGeometryUpdate(.iOS(interfaceOrientations: .landscape)) { _ in }
             }
+        }
+        if Thread.isMainThread {
+            apply()
+        } else {
+            DispatchQueue.main.async(execute: apply)
         }
     }
 
     static func lockToPortrait() {
-        AppDelegate.orientationLock = .portrait
-        let scenes = UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }
-        if let windowScene = scenes.first(where: { $0.activationState == .foregroundActive }) ?? scenes.first {
-            windowScene.requestGeometryUpdate(.iOS(interfaceOrientations: .portrait)) { _ in }
-            for window in windowScene.windows {
-                window.rootViewController?.setNeedsUpdateOfSupportedInterfaceOrientations()
+        let apply = {
+            AppDelegate.orientationLock = .portrait
+            let scenes = UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }
+            if let windowScene = scenes.first(where: { $0.activationState == .foregroundActive }) ?? scenes.first {
+                for window in windowScene.windows {
+                    notifyOrientationUpdate(from: window.rootViewController)
+                }
+                windowScene.requestGeometryUpdate(.iOS(interfaceOrientations: .portrait)) { _ in }
             }
+        }
+        if Thread.isMainThread {
+            apply()
+        } else {
+            DispatchQueue.main.async(execute: apply)
+        }
+    }
+
+    private static func notifyOrientationUpdate(from controller: UIViewController?) {
+        var current = controller
+        while let vc = current {
+            vc.setNeedsUpdateOfSupportedInterfaceOrientations()
+            current = vc.presentedViewController
         }
     }
     

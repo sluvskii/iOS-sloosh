@@ -101,7 +101,7 @@ struct TopBarView: View {
                 UIImpactFeedbackGenerator(style: .light).impactOccurred()
                 onMinimize()
             } label: {
-                Label("Свернуть", systemImage: "arrow.down.right.and.arrow.up.left")
+                Label("Свернуть", systemImage: "chevron.down")
             }
             Button(role: .destructive) {
                 UIImpactFeedbackGenerator(style: .medium).impactOccurred()
@@ -110,10 +110,11 @@ struct TopBarView: View {
                 Label("Закрыть просмотр", systemImage: "xmark")
             }
         } label: {
-            Image(systemName: "arrow.down.right.and.arrow.up.left")
-                .font(.system(size: 18, weight: .semibold))
+            Image(systemName: "chevron.down")
+                .font(.system(size: 20, weight: .bold))
                 .foregroundStyle(.white)
                 .glassForeground()
+                .offset(y: 1)
                 .frame(width: 44, height: 44)
                 .contentShape(Circle())
         } primaryAction: {

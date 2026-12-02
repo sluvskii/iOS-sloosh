@@ -7,8 +7,19 @@ import UIKit
 final class PlayerHostingController<Content: View>: UIHostingController<Content> {
 
     var onDismissed: (() -> Void)?
+    var isDismissingOrMinimizing: Bool = false
+
     override var supportedInterfaceOrientations: UIInterfaceOrientationMask {
-        .landscape
+        (isDismissingOrMinimizing || AppDelegate.orientationLock == .portrait) ? .portrait : .landscape
+    }
+
+    private var isLeavingHierarchy: Bool {
+        isDismissingOrMinimizing
+            || isBeingDismissed
+            || isMovingFromParent
+            || (parent?.isBeingDismissed ?? false)
+            || (parent?.isMovingFromParent ?? false)
+            || (navigationController?.isBeingDismissed ?? false)
     }
 
     override var preferredInterfaceOrientationForPresentation: UIInterfaceOrientation {
@@ -39,6 +50,7 @@ final class PlayerHostingController<Content: View>: UIHostingController<Content>
 
     override func viewWillAppear(_ animated: Bool) {
         super.viewWillAppear(animated)
+        isDismissingOrMinimizing = false
         overrideUserInterfaceStyle = .dark
         view.tintColor = .white
         AppDelegate.lockToLandscape()
@@ -46,14 +58,16 @@ final class PlayerHostingController<Content: View>: UIHostingController<Content>
 
     override func viewWillDisappear(_ animated: Bool) {
         super.viewWillDisappear(animated)
-        if isBeingDismissed {
+        if isLeavingHierarchy {
+            isDismissingOrMinimizing = true
             AppDelegate.lockToPortrait()
         }
     }
 
     override func viewDidDisappear(_ animated: Bool) {
         super.viewDidDisappear(animated)
-        if isBeingDismissed {
+        if isLeavingHierarchy {
+            isDismissingOrMinimizing = true
             AppDelegate.lockToPortrait()
             onDismissed?()
         }
