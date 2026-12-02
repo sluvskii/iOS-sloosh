@@ -1957,6 +1957,20 @@ class PlayerViewModel: ObservableObject {
         }
     }
 
+    /// Временное ускорение 2.0x при удержании пальца (не меняет выбранную скорость и не сбивает Watch Party).
+    func setTemporaryHoldSpeed(_ enabled: Bool) {
+        guard !WatchPartyRepository.shared.isConnected else { return }
+        if enabled {
+            guard isPlaying, !isPausedByUser, playbackRate < 2.0 else { return }
+            player?.rate = 2.0
+        } else {
+            let baseRate = (playbackRate > 0) ? playbackRate : 1.0
+            if isPlaying && !isPausedByUser {
+                player?.rate = baseRate
+            }
+        }
+    }
+
     func setSubtitle(_ subtitle: PlaybackSubtitle?) {
         currentSubtitle = subtitle
         logDebug("setSubtitle: user selected '\(subtitle?.label ?? "Выкл.")'")

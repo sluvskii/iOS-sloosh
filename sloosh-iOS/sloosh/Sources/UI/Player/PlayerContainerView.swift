@@ -23,8 +23,25 @@ struct PlayerContainerView: View {
     @State private var activeTapSide: TapSide? = nil
     @State private var multiSeekSeconds: Int? = nil
     @State private var initialSeekTime: Double = 0
+    @State private var showStandaloneBuffering = false
+    @State private var bufferingDebounceTask: Task<Void, Never>?
+    @State private var isHoldSpeedActive = false
+    @State private var holdSpeedEndedAt: Date = .distantPast
+    @State private var zoomFeedbackText: String? = nil
+    @State private var zoomFeedbackIcon: String = "arrow.up.left.and.arrow.down.right"
+    @State private var zoomFeedbackTask: Task<Void, Never>?
+    @Namespace private var errorGlassNS
 
     enum TapSide { case left, right }
+
+    private var shouldShowStandaloneBuffering: Bool {
+        guard vm.error == nil, !vm.isClipMode else { return false }
+        guard vm.isLoading || vm.isBuffering else { return false }
+        guard !isInteracting, multiSeekSeconds == nil else { return false }
+        // Когда центр контролов виден — спиннер уже крутится внутри кнопки Play/Pause
+        let centerControlsVisible = showControls && !vm.isInterfaceLocked
+        return !centerControlsVisible
+    }
 
     private let showAnimation: Animation = .easeInOut(duration: 0.24)
     private let hideAnimation: Animation = .easeInOut(duration: 0.22)
@@ -40,7 +57,12 @@ struct PlayerContainerView: View {
                 .onAppear { vm.pipController = pipController }
                 .onChange(of: pipController) { _, newVal in vm.pipController = newVal }
 
-            // 3. (Буферизация перенесена в саму кнопку Play)
+            // 3. Индикатор буферизации при скрытом интерфейсе или блокировке экрана (точно совпадает по размеру и стилю с кнопкой Play)
+            if showStandaloneBuffering {
+                standaloneBufferingView
+                    .zIndex(9)
+                    .transition(.blurFade)
+            }
 
             // 4. Ошибка (показываем поверх видео, скрываем всё остальное)
             if let error = vm.error {
@@ -95,9 +117,51 @@ struct PlayerContainerView: View {
                                 resetHideTimer()
                             }
                         )
-                        .allowsHitTesting(showControls)
                         .zIndex(6)
                     }
+                }
+
+                // 8b. Плашка удержания 2.0x или смены масштаба (Liquid Glass)
+                if isHoldSpeedActive {
+                    VStack {
+                        HStack(spacing: 6) {
+                            Image(systemName: "forward.fill")
+                                .font(.system(size: 13, weight: .semibold))
+                            Text("2.0x")
+                                .font(.system(size: 14, weight: .semibold).monospacedDigit())
+                        }
+                        .foregroundStyle(.white)
+                        .glassForeground()
+                        .padding(.horizontal, 16)
+                        .frame(height: 36)
+                        .glassEffect(.regular, in: .capsule)
+                        .padding(.top, 24)
+                        Spacer()
+                    }
+                    .ignoresSafeArea(edges: .vertical)
+                    .allowsHitTesting(false)
+                    .zIndex(19)
+                    .transition(.move(edge: .top).combined(with: .opacity))
+                } else if let zoomText = zoomFeedbackText {
+                    VStack {
+                        HStack(spacing: 7) {
+                            Image(systemName: zoomFeedbackIcon)
+                                .font(.system(size: 13, weight: .semibold))
+                            Text(zoomText)
+                                .font(.system(size: 14, weight: .semibold))
+                        }
+                        .foregroundStyle(.white)
+                        .glassForeground()
+                        .padding(.horizontal, 16)
+                        .frame(height: 36)
+                        .glassEffect(.regular, in: .capsule)
+                        .padding(.top, 24)
+                        Spacer()
+                    }
+                    .ignoresSafeArea(edges: .vertical)
+                    .allowsHitTesting(false)
+                    .zIndex(19)
+                    .transition(.move(edge: .top).combined(with: .opacity))
                 }
 
                 // 9. Оверлей статуса совместного просмотра или переключения источника (Liquid Glass Toast)
@@ -122,14 +186,28 @@ struct PlayerContainerView: View {
         .onAppear {
             scheduleAutoHide()
             setupWatchPartySync()
+            syncStandaloneBuffering(immediate: true)
         }
         .onDisappear {
             hideTask?.cancel()
             lockHideTask?.cancel()
+            bufferingDebounceTask?.cancel()
+            zoomFeedbackTask?.cancel()
             cancelDoubleTapState()
+            endHoldSpeedIfNeeded()
             isInteracting = false
             if !(vm.pipController?.isPictureInPictureActive == true) {
                 watchPartyRepo.leaveSession()
+            }
+        }
+        .onChange(of: shouldShowStandaloneBuffering) { _, shouldShow in
+            // Если контролы только что скрылись во время уже идущей буферизации или это начальная загрузка — показываем сразу без мигания
+            syncStandaloneBuffering(immediate: !shouldShow || vm.isLoading || !showControls && showStandaloneBuffering)
+        }
+        .onChange(of: showControls) { oldShown, newShown in
+            // Бесшовная передача эстафеты спиннера: если скрываем контролы прямо во время буферизации — не ждём 260мс
+            if oldShown && !newShown && shouldShowStandaloneBuffering {
+                syncStandaloneBuffering(immediate: true)
             }
         }
         .onChange(of: vm.isPlaying) { _, playing in
@@ -139,11 +217,13 @@ struct PlayerContainerView: View {
                 }
             } else {
                 hideTask?.cancel()
+                endHoldSpeedIfNeeded()
             }
         }
         .onChange(of: isInteracting) { _, interacting in
             if interacting {
                 hideTask?.cancel()
+                endHoldSpeedIfNeeded()
             } else if showControls && !vm.isInterfaceLocked && multiSeekSeconds == nil {
                 scheduleAutoHide()
             }
@@ -152,6 +232,7 @@ struct PlayerContainerView: View {
             if locked {
                 hideTask?.cancel()
                 cancelDoubleTapState()
+                endHoldSpeedIfNeeded()
                 isInteracting = false
                 showControls = false
                 showLockOverlay = true
@@ -165,6 +246,7 @@ struct PlayerContainerView: View {
             if clipMode {
                 hideTask?.cancel()
                 cancelDoubleTapState()
+                endHoldSpeedIfNeeded()
                 isInteracting = false
             }
         }
@@ -176,9 +258,11 @@ struct PlayerContainerView: View {
                     if !isZoomedToFill && scale > 1.2 {
                         withAnimation(showAnimation) { isZoomedToFill = true }
                         UIImpactFeedbackGenerator(style: .medium).impactOccurred()
+                        presentZoomFeedback(filled: true)
                     } else if isZoomedToFill && scale < 0.85 {
                         withAnimation(showAnimation) { isZoomedToFill = false }
                         UIImpactFeedbackGenerator(style: .medium).impactOccurred()
+                        presentZoomFeedback(filled: false)
                     }
                 }
         )
@@ -208,6 +292,113 @@ struct PlayerContainerView: View {
                         isInteracting = false
                     }
                 )
+                .simultaneousGesture(
+                    LongPressGesture(minimumDuration: 0.38, maximumDistance: 10)
+                        .sequenced(before: DragGesture(minimumDistance: 0))
+                        .onChanged { value in
+                            switch value {
+                            case .second(true, _):
+                                beginHoldSpeedIfPossible()
+                            default:
+                                break
+                            }
+                        }
+                        .onEnded { _ in
+                            endHoldSpeedIfNeeded()
+                        }
+                )
+            }
+        }
+    }
+
+    // MARK: - Standalone buffering, hold-to-2x & zoom feedback helpers
+
+    private var standaloneBufferingView: some View {
+        ProgressView()
+            .progressViewStyle(.circular)
+            .tint(.white.opacity(0.65))
+            .blendMode(.plusLighter)
+            .scaleEffect(1.6)
+            .frame(width: 80, height: 80)
+            .glassEffect(.regular, in: .circle)
+            .allowsHitTesting(false)
+            .ignoresSafeArea()
+    }
+
+    private func syncStandaloneBuffering(immediate: Bool) {
+        bufferingDebounceTask?.cancel()
+        bufferingDebounceTask = nil
+
+        guard shouldShowStandaloneBuffering else {
+            if showStandaloneBuffering {
+                withAnimation(.easeOut(duration: 0.18)) {
+                    showStandaloneBuffering = false
+                }
+            }
+            return
+        }
+
+        if immediate {
+            if !showStandaloneBuffering {
+                withAnimation(.easeInOut(duration: 0.2)) {
+                    showStandaloneBuffering = true
+                }
+            }
+            return
+        }
+
+        // Небольшая задержка отсекает короткие (<260мс) микро-стыки сегментов HLS
+        bufferingDebounceTask = Task { @MainActor in
+            try? await Task.sleep(for: .milliseconds(260))
+            guard !Task.isCancelled, self.shouldShowStandaloneBuffering else { return }
+            withAnimation(.easeInOut(duration: 0.22)) {
+                self.showStandaloneBuffering = true
+            }
+        }
+    }
+
+    private func beginHoldSpeedIfPossible() {
+        guard !isHoldSpeedActive,
+              !isInteracting,
+              !vm.isInterfaceLocked,
+              !vm.isClipMode,
+              !watchPartyRepo.isConnected,
+              vm.isPlaying,
+              vm.playbackRate < 2.0 else {
+            return
+        }
+        tapTask?.cancel()
+        tapTask = nil
+        consecutiveTaps = 0
+        activeTapSide = nil
+        UIImpactFeedbackGenerator(style: .light).impactOccurred()
+        vm.setTemporaryHoldSpeed(true)
+        withAnimation(.spring(response: 0.26, dampingFraction: 0.8)) {
+            isHoldSpeedActive = true
+        }
+    }
+
+    private func endHoldSpeedIfNeeded() {
+        guard isHoldSpeedActive else { return }
+        holdSpeedEndedAt = Date()
+        vm.setTemporaryHoldSpeed(false)
+        UIImpactFeedbackGenerator(style: .soft).impactOccurred()
+        withAnimation(.easeOut(duration: 0.18)) {
+            isHoldSpeedActive = false
+        }
+    }
+
+    private func presentZoomFeedback(filled: Bool) {
+        zoomFeedbackTask?.cancel()
+        zoomFeedbackIcon = filled ? "arrow.up.left.and.arrow.down.right" : "arrow.down.right.and.arrow.up.left"
+        withAnimation(.spring(response: 0.28, dampingFraction: 0.82)) {
+            zoomFeedbackText = filled ? "Заполнение экрана" : "Исходный формат"
+        }
+        zoomFeedbackTask = Task { @MainActor in
+            try? await Task.sleep(for: .milliseconds(1200))
+            guard !Task.isCancelled else { return }
+            withAnimation(.easeOut(duration: 0.22)) {
+                self.zoomFeedbackText = nil
             }
         }
     }
@@ -246,6 +437,7 @@ struct PlayerContainerView: View {
     }
 
     private func handleTap(side: TapSide) {
+        guard !isHoldSpeedActive, Date().timeIntervalSince(holdSpeedEndedAt) > 0.35 else { return }
         if activeTapSide != side {
             cancelDoubleTapState(commitPendingSeek: multiSeekSeconds != nil)
             activeTapSide = side
@@ -346,38 +538,55 @@ struct PlayerContainerView: View {
                     .multilineTextAlignment(.center)
                     .padding(.horizontal, 32)
                 
-                HStack(spacing: 12) {
-                    Button("Закрыть") {
-                        onDismiss()
-                    }
-                    .font(.system(size: 15, weight: .semibold))
-                    .foregroundStyle(.white.opacity(0.75))
-                    .padding(.horizontal, 20)
-                    .padding(.vertical, 10)
-                    .glassEffect(.regular.interactive(), in: .capsule)
-                    .buttonStyle(.glassPress)
-                    
-                    Button("Попробовать снова") {
-                        vm.retryPlayback()
-                    }
-                    .font(.system(size: 15, weight: .semibold))
-                    .foregroundStyle(.white)
-                    .padding(.horizontal, 20)
-                    .padding(.vertical, 10)
-                    .glassEffect(.regular.interactive(), in: .capsule)
-                    .buttonStyle(.glassPress)
-
-                    if vm.canSwitchStreamSource {
-                        let targetSource: MediaStreamSource = (vm.streamSource == .source1) ? .source2 : .source1
-                        Button(targetSource.title) {
-                            vm.switchStreamSource(to: targetSource, automatic: false)
+                GlassEffectContainer(spacing: 12) {
+                    HStack(spacing: 12) {
+                        Button {
+                            onDismiss()
+                        } label: {
+                            Text("Закрыть")
+                                .font(.system(size: 15, weight: .semibold))
+                                .foregroundStyle(.white.opacity(0.75))
+                                .glassForeground()
+                                .padding(.horizontal, 20)
+                                .padding(.vertical, 10)
+                                .contentShape(Capsule())
                         }
-                        .font(.system(size: 15, weight: .semibold))
-                        .foregroundStyle(.white)
-                        .padding(.horizontal, 20)
-                        .padding(.vertical, 10)
-                        .glassEffect(.regular.interactive(), in: .capsule)
                         .buttonStyle(.glassPress)
+                        .glassEffect(.regular.interactive(), in: .capsule)
+                        .glassEffectID("errorClose", in: errorGlassNS)
+                        
+                        Button {
+                            vm.retryPlayback()
+                        } label: {
+                            Text("Попробовать снова")
+                                .font(.system(size: 15, weight: .semibold))
+                                .foregroundStyle(.white)
+                                .glassForeground()
+                                .padding(.horizontal, 20)
+                                .padding(.vertical, 10)
+                                .contentShape(Capsule())
+                        }
+                        .buttonStyle(.glassPress)
+                        .glassEffect(.regular.interactive(), in: .capsule)
+                        .glassEffectID("errorRetry", in: errorGlassNS)
+
+                        if vm.canSwitchStreamSource {
+                            let targetSource: MediaStreamSource = (vm.streamSource == .source1) ? .source2 : .source1
+                            Button {
+                                vm.switchStreamSource(to: targetSource, automatic: false)
+                            } label: {
+                                Text(targetSource.title)
+                                    .font(.system(size: 15, weight: .semibold))
+                                    .foregroundStyle(.white)
+                                    .glassForeground()
+                                    .padding(.horizontal, 20)
+                                    .padding(.vertical, 10)
+                                    .contentShape(Capsule())
+                            }
+                            .buttonStyle(.glassPress)
+                            .glassEffect(.regular.interactive(), in: .capsule)
+                            .glassEffectID("errorSource", in: errorGlassNS)
+                        }
                     }
                 }
             }

@@ -4,13 +4,16 @@ import AVKit
 import MediaPlayer
 import TipKit
 
-// MARK: - Верхняя панель: [X | PiP | AirPlay]    [Логотип / Сезон]      [Ножницы] [Замок]
+// MARK: - Верхняя панель: [X] [PiP] [AirPlay]    [Логотип / Сезон]      [WatchParty] [Ножницы] [Замок]
 
 struct TopBarView: View {
     @ObservedObject var vm: PlayerViewModel
     let onDismiss: () -> Void
     @Binding var isInteracting: Bool
     var onInteraction: (() -> Void)? = nil
+
+    @Namespace private var leftGlassNS
+    @Namespace private var rightGlassNS
 
     var body: some View {
         VStack(spacing: 4) {
@@ -25,14 +28,27 @@ struct TopBarView: View {
                 .padding(.horizontal, 168)
                 .allowsHitTesting(false)
 
-                // Левая группа: закрыть + (PiP | AirPlay) и правая группа: смотреть вместе + момент + блокировка (высота 44)
+                // Левая и правая группы в собственных GlassEffectContainer для нативного Liquid Glass слипания
                 HStack(alignment: .center, spacing: 8) {
-                    closeButton
-                    dualActionsGroup
+                    GlassEffectContainer(spacing: 8) {
+                        HStack(alignment: .center, spacing: 8) {
+                            closeButton
+                            if AVPictureInPictureController.isPictureInPictureSupported() {
+                                pipButton
+                            }
+                            airPlayButton
+                        }
+                    }
+
                     Spacer()
-                    TopBarWatchPartyButton(vm: vm)
-                    clipButton
-                    lockButton
+
+                    GlassEffectContainer(spacing: 8) {
+                        HStack(alignment: .center, spacing: 8) {
+                            TopBarWatchPartyButton(vm: vm, glassNamespace: rightGlassNS)
+                            clipButton
+                            lockButton
+                        }
+                    }
                 }
                 .padding(.horizontal, 8)
             }
@@ -54,7 +70,7 @@ struct TopBarView: View {
         }
     }
 
-    // MARK: - Отдельная кнопка «Закрыть» (нативная круглая иконка как в окне шеринга)
+    // MARK: - Отдельная кнопка «Закрыть»
 
     private var closeButton: some View {
         Button {
@@ -62,7 +78,7 @@ struct TopBarView: View {
             onDismiss()
         } label: {
             Image(systemName: "xmark")
-                .font(.system(size: 20, weight: .semibold))
+                .font(.system(size: 19, weight: .semibold))
                 .foregroundStyle(.white)
                 .glassForeground()
                 .frame(width: 44, height: 44)
@@ -70,35 +86,41 @@ struct TopBarView: View {
         }
         .buttonStyle(.glassPress)
         .glassEffect(.regular.interactive(), in: .circle)
+        .glassEffectID("close", in: leftGlassNS)
         .accessibilityLabel("Закрыть плеер")
     }
 
-    // MARK: - Двойная капсула: PiP + AirPlay
+    // MARK: - Картинка в картинке (PiP)
 
-    private var dualActionsGroup: some View {
-        HStack(spacing: 0) {
-            // PiP
-            if AVPictureInPictureController.isPictureInPictureSupported() {
-                Button { vm.togglePiP() } label: {
-                    Image(systemName: vm.isPiPActive ? "pip.exit" : "pip.enter")
-                        .font(.system(size: 17, weight: .medium))
-                        .foregroundStyle(.white.opacity(0.85))
-                        .glassForeground()
-                        .frame(width: 44, height: 44)
-                        .contentShape(Rectangle())
-                }
-                .buttonStyle(.glassPress)
-                .accessibilityLabel(vm.isPiPActive ? "Выйти из режима картинка в картинке" : "Картинка в картинке")
-            }
-
-            // AirPlay (системная кнопка Apple)
-            AirPlayButton()
+    private var pipButton: some View {
+        Button {
+            UIImpactFeedbackGenerator(style: .light).impactOccurred()
+            vm.togglePiP()
+            onInteraction?()
+        } label: {
+            Image(systemName: vm.isPiPActive ? "pip.exit" : "pip.enter")
+                .font(.system(size: 17, weight: .medium))
+                .foregroundStyle(.white.opacity(0.9))
+                .glassForeground()
                 .frame(width: 44, height: 44)
-                .colorMultiply(.white.opacity(0.85))
+                .contentShape(Circle())
         }
-        .padding(.horizontal, 2)
-        .frame(height: 44)
-        .glassEffect(.regular.interactive(), in: .capsule)
+        .buttonStyle(.glassPress)
+        .glassEffect(.regular.interactive(), in: .circle)
+        .glassEffectID("pip", in: leftGlassNS)
+        .accessibilityLabel(vm.isPiPActive ? "Выйти из режима картинка в картинке" : "Картинка в картинке")
+    }
+
+    // MARK: - AirPlay (системная кнопка Apple в индивидуальной Liquid Glass сфере)
+
+    private var airPlayButton: some View {
+        AirPlayButton()
+            .frame(width: 44, height: 44)
+            .colorMultiply(.white.opacity(0.9))
+            .contentShape(Circle())
+            .glassEffect(.regular.interactive(), in: .circle)
+            .glassEffectID("airplay", in: leftGlassNS)
+            .accessibilityLabel("AirPlay")
     }
 
     // MARK: - Создать момент (вырезать клип)
@@ -119,6 +141,7 @@ struct TopBarView: View {
         }
         .buttonStyle(.glassPress)
         .glassEffect(.regular.interactive(), in: .circle)
+        .glassEffectID("clip", in: rightGlassNS)
         .accessibilityLabel("Создать момент")
     }
 
@@ -140,6 +163,7 @@ struct TopBarView: View {
         }
         .buttonStyle(.glassPress)
         .glassEffect(.regular.interactive(), in: .circle)
+        .glassEffectID("lock", in: rightGlassNS)
         .accessibilityLabel("Заблокировать экран")
     }
 }
@@ -266,14 +290,15 @@ private struct PlayerEpisodeMenuButton: View, Equatable {
                     .glassForeground()
             }
         }
-        .padding(.horizontal, 9)
-        .frame(height: 24)
+        .padding(.horizontal, 11)
+        .frame(height: 28)
         .glassEffect(.regular.interactive(), in: .capsule)
     }
 }
 
 private struct TopBarWatchPartyButton: View {
     let vm: PlayerViewModel
+    let glassNamespace: Namespace.ID
     @ObservedObject private var watchPartyRepo = WatchPartyRepository.shared
     @State private var showFriendPicker = false
 
@@ -316,6 +341,7 @@ private struct TopBarWatchPartyButton: View {
             }
             .buttonStyle(.glassPress)
             .glassEffect(.regular.interactive(), in: .capsule)
+            .glassEffectID("watchParty", in: glassNamespace)
             .accessibilityLabel("Управление совместным просмотром: \(peer.displayTitle)")
         } else {
             Button {
@@ -331,6 +357,7 @@ private struct TopBarWatchPartyButton: View {
             }
             .buttonStyle(.glassPress)
             .glassEffect(.regular.interactive(), in: .circle)
+            .glassEffectID("watchParty", in: glassNamespace)
             .accessibilityLabel("Смотреть вместе")
             .sheet(isPresented: $showFriendPicker) {
                 WatchPartyFriendPickerSheet { friend in

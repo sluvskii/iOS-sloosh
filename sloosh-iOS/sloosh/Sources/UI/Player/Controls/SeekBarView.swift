@@ -14,6 +14,23 @@ struct SeekBarView: View {
     @State private var scrubStartLocationX: CGFloat = 0
     @State private var sliderWidth: CGFloat = 260
     @State private var sliderOriginX: CGFloat = 56
+    @State private var showEndClockTime = false
+
+    private static let endClockFormatter: DateFormatter = {
+        let df = DateFormatter()
+        df.dateFormat = "HH:mm"
+        return df
+    }()
+
+    private var rightTimeText: String {
+        let remaining = max(0, timeTracker.currentDuration - displayTime)
+        if showEndClockTime && timeTracker.currentDuration > 0 {
+            let speed = max(Double(vm.playbackRate), 0.25)
+            let finishDate = Date().addingTimeInterval(remaining / speed)
+            return "до \(Self.endClockFormatter.string(from: finishDate))"
+        }
+        return "-" + formatTime(remaining)
+    }
 
     private var progress: Double {
         guard timeTracker.currentDuration > 0 else { return 0 }
@@ -27,9 +44,7 @@ struct SeekBarView: View {
     }
 
     var body: some View {
-        VStack(spacing: 12) {
-            sliderBar
-        }
+        sliderBar
     }
 
     // MARK: - Subviews for compiler optimization
@@ -74,15 +89,22 @@ struct SeekBarView: View {
                 }
             )
 
-            Text("-" + formatTime(max(0, timeTracker.currentDuration - displayTime)))
+            Text(rightTimeText)
                 .font(.system(size: 13, weight: .medium).monospacedDigit())
                 .foregroundStyle(.white.opacity(0.92))
                 .glassForeground()
+                .contentTransition(.numericText())
+                .animation(.easeInOut(duration: 0.18), value: showEndClockTime)
+                .contentShape(Rectangle())
+                .onTapGesture {
+                    UIImpactFeedbackGenerator(style: .light).impactOccurred()
+                    showEndClockTime.toggle()
+                    onInteraction?()
+                }
         }
         .padding(.horizontal, 16)
         .padding(.vertical, 12)
-        .clipShape(Capsule())
-        .glassEffect(.regular, in: .capsule)
+        .glassEffect(.regular.interactive(), in: .capsule)
         .coordinateSpace(name: "seekBarCapsule")
         .accessibilityElement(children: .combine)
         .accessibilityLabel("Прогресс воспроизведения")

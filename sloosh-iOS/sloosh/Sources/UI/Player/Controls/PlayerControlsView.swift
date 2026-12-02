@@ -13,6 +13,7 @@ struct PlayerControlsView: View {
     var onInteraction: (() -> Void)? = nil
 
     @ObservedObject private var subtitleSettings = SubtitleSettings.shared
+    @Namespace private var bottomGlassNS
 
     var body: some View {
         ZStack {
@@ -40,95 +41,62 @@ struct PlayerControlsView: View {
 
                     Spacer()
 
-                    // ── Нижний блок: инфо слева + правые кнопки + seek bar ───────
-                    VStack(alignment: .trailing, spacing: 8) {
-                        HStack(alignment: .bottom) {
-                            PlayerTitleInfoView(
-                                vm: vm,
-                                currentTranslationName: vm.currentTranslationName,
-                                availableVoiceovers: vm.availableVoiceovers,
-                                onInteraction: onInteraction
-                            )
-                            .equatable()
-                            .layoutPriority(1)
-                            .padding(.leading, 8)
-                            
-                            Spacer(minLength: 10)
-                            
-                            VStack(alignment: .trailing, spacing: 8) {
-                                if vm.showSkipIntro {
-                                    Button {
-                                        UIImpactFeedbackGenerator(style: .medium).impactOccurred()
-                                        if let range = vm.introRange {
-                                            vm.seek(to: range.upperBound + 0.5)
-                                            vm.showSkipIntro = false
-                                            vm.introRange = nil
-                                        }
-                                    } label: {
-                                        HStack(spacing: 6) {
-                                            Image(systemName: "forward.end.fill")
-                                                .font(.system(size: 13, weight: .semibold))
-                                            Text("Пропустить заставку")
-                                                .font(.system(size: 14, weight: .semibold))
-                                        }
-                                        .foregroundStyle(.white)
-                                        .padding(.horizontal, 18)
-                                        .frame(height: 44)
-                                        .clipShape(Capsule())
-                                        .glassEffect(.regular.interactive(), in: .capsule)
-                                    }
-                                    .buttonStyle(.glassPress)
-                                    .transition(.move(edge: .trailing).combined(with: .opacity))
-                                }
-                                
-                                if vm.showSkipOutro {
-                                    Button {
-                                        UIImpactFeedbackGenerator(style: .medium).impactOccurred()
-                                        if let range = vm.outroRange {
-                                            vm.seek(to: range.upperBound + 0.5)
-                                            vm.showSkipOutro = false
-                                            vm.outroRange = nil
-                                        }
-                                    } label: {
-                                        HStack(spacing: 6) {
-                                            Image(systemName: "forward.end.fill")
-                                                .font(.system(size: 13, weight: .semibold))
-                                            Text("Пропустить титры")
-                                                .font(.system(size: 14, weight: .semibold))
-                                        }
-                                        .foregroundStyle(.white)
-                                        .padding(.horizontal, 18)
-                                        .frame(height: 44)
-                                        .clipShape(Capsule())
-                                        .glassEffect(.regular.interactive(), in: .capsule)
-                                    }
-                                    .buttonStyle(.glassPress)
-                                    .transition(.move(edge: .trailing).combined(with: .opacity))
-                                }
-                                
-                                BottomRowView(
+                    // ── Нижний блок в едином GlassEffectContainer для нативного Liquid Glass слипания ───────
+                    GlassEffectContainer(spacing: 8) {
+                        VStack(alignment: .trailing, spacing: 8) {
+                            HStack(alignment: .bottom) {
+                                PlayerTitleInfoView(
                                     vm: vm,
-                                    playbackRate: vm.playbackRate,
-                                    availableQualities: vm.availableQualities,
-                                    currentQualityKey: vm.currentQualityKey,
-                                    availableSubtitles: vm.availableSubtitles,
-                                    currentSubtitleUrl: vm.currentSubtitle?.url,
-                                    subtitleFontSize: subtitleSettings.fontSize,
-                                    streamSource: vm.streamSource,
-                                    canSwitchSource: vm.canSwitchStreamSource,
-                                    isSwitchingSource: vm.isSwitchingSource,
+                                    currentTranslationName: vm.currentTranslationName,
+                                    availableVoiceovers: vm.availableVoiceovers,
                                     onInteraction: onInteraction
                                 )
                                 .equatable()
+                                .glassEffectID("voiceover", in: bottomGlassNS)
+                                .layoutPriority(1)
+                                .padding(.leading, 8)
+                                
+                                Spacer(minLength: 10)
+                                
+                                VStack(alignment: .trailing, spacing: 8) {
+                                    if vm.showSkipIntro {
+                                        skipIntroButton
+                                            .glassEffectID("skipIntro", in: bottomGlassNS)
+                                            .transition(.move(edge: .trailing).combined(with: .opacity))
+                                    }
+                                    
+                                    if vm.showSkipOutro {
+                                        skipOutroButton
+                                            .glassEffectID("skipOutro", in: bottomGlassNS)
+                                            .transition(.move(edge: .trailing).combined(with: .opacity))
+                                    }
+                                    
+                                    BottomRowView(
+                                        vm: vm,
+                                        playbackRate: vm.playbackRate,
+                                        availableQualities: vm.availableQualities,
+                                        currentQualityKey: vm.currentQualityKey,
+                                        availableSubtitles: vm.availableSubtitles,
+                                        currentSubtitleUrl: vm.currentSubtitle?.url,
+                                        subtitleFontSize: subtitleSettings.fontSize,
+                                        streamSource: vm.streamSource,
+                                        canSwitchSource: vm.canSwitchStreamSource,
+                                        isSwitchingSource: vm.isSwitchingSource,
+                                        onInteraction: onInteraction
+                                    )
+                                    .equatable()
+                                    .glassEffectID("bottomActions", in: bottomGlassNS)
+                                }
+                                .padding(.trailing, 8)
                             }
-                            .padding(.trailing, 8)
-                        }
-                        .opacity(isSeeking ? 0 : 1)
-                        .animation(.easeInOut(duration: 0.2), value: isSeeking)
+                            .opacity(isSeeking ? 0 : 1)
+                            .animation(.easeInOut(duration: 0.2), value: isSeeking)
 
-                        SeekBarView(vm: vm, timeTracker: vm.timeTracker, isInteracting: $isInteracting, onInteraction: onInteraction)
-                            .padding(.horizontal, 8)
-                            .padding(.bottom, 24) // Увеличенный отступ
+                            SeekBarView(vm: vm, timeTracker: vm.timeTracker, isInteracting: $isInteracting, onInteraction: onInteraction)
+                                .glassEffectID("seekBar", in: bottomGlassNS)
+                                .padding(.horizontal, 8)
+                                .padding(.bottom, 24) // Увеличенный отступ
+                        }
                     }
                     .offset(y: showControls ? 0 : 8)
                 }
@@ -144,8 +112,83 @@ struct PlayerControlsView: View {
             .opacity(showControls ? 1 : 0)
             .blur(radius: showControls ? 0 : 16)
             .animation(.easeInOut(duration: 0.24), value: showControls)
+            .allowsHitTesting(showControls)
             .tint(.white)
+
+            // ── Плавающая кнопка «Пропустить заставку / титры» при скрытом интерфейсе ──
+            if !showControls && !isSeeking && (vm.showSkipIntro || vm.showSkipOutro) {
+                VStack {
+                    Spacer()
+                    HStack {
+                        Spacer()
+                        VStack(alignment: .trailing, spacing: 8) {
+                            if vm.showSkipIntro {
+                                skipIntroButton
+                            }
+                            if vm.showSkipOutro {
+                                skipOutroButton
+                            }
+                        }
+                        .padding(.trailing, 16)
+                        .padding(.bottom, 28)
+                    }
+                }
+                .ignoresSafeArea(edges: .vertical)
+                .transition(.move(edge: .trailing).combined(with: .opacity))
+            }
         }
+        .animation(.spring(response: 0.3, dampingFraction: 0.82), value: vm.showSkipIntro)
+        .animation(.spring(response: 0.3, dampingFraction: 0.82), value: vm.showSkipOutro)
+    }
+
+    private var skipIntroButton: some View {
+        Button {
+            UIImpactFeedbackGenerator(style: .medium).impactOccurred()
+            if let range = vm.introRange {
+                vm.seek(to: range.upperBound + 0.5)
+                vm.showSkipIntro = false
+                vm.introRange = nil
+            }
+        } label: {
+            HStack(spacing: 6) {
+                Image(systemName: "forward.end.fill")
+                    .font(.system(size: 13, weight: .semibold))
+                Text("Пропустить заставку")
+                    .font(.system(size: 14, weight: .semibold))
+            }
+            .foregroundStyle(.white)
+            .glassForeground()
+            .padding(.horizontal, 18)
+            .frame(height: 44)
+            .contentShape(Capsule())
+        }
+        .buttonStyle(.glassPress)
+        .glassEffect(.regular.interactive(), in: .capsule)
+    }
+
+    private var skipOutroButton: some View {
+        Button {
+            UIImpactFeedbackGenerator(style: .medium).impactOccurred()
+            if let range = vm.outroRange {
+                vm.seek(to: range.upperBound + 0.5)
+                vm.showSkipOutro = false
+                vm.outroRange = nil
+            }
+        } label: {
+            HStack(spacing: 6) {
+                Image(systemName: "forward.end.fill")
+                    .font(.system(size: 13, weight: .semibold))
+                Text("Пропустить титры")
+                    .font(.system(size: 14, weight: .semibold))
+            }
+            .foregroundStyle(.white)
+            .glassForeground()
+            .padding(.horizontal, 18)
+            .frame(height: 44)
+            .contentShape(Capsule())
+        }
+        .buttonStyle(.glassPress)
+        .glassEffect(.regular.interactive(), in: .capsule)
     }
 }
 
