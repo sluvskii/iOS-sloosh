@@ -502,6 +502,7 @@ class PlayerViewModel: ObservableObject {
     private var legibleOutput: AVPlayerItemLegibleOutput?
     /// Выход кадров декодера для захвата кадров плёнки триммера.
     private var videoOutput: AVPlayerItemVideoOutput?
+    private weak var videoOutputItem: AVPlayerItem?
 
     // MARK: - PiP
     @Published var isPiPActive = false
@@ -1907,21 +1908,34 @@ class PlayerViewModel: ObservableObject {
     // MARK: - Динамическое подключение VideoOutput (только на время создания момента)
 
     func attachVideoOutputIfNeeded() {
-        guard videoOutput == nil, let item = player?.currentItem else { return }
+        guard let item = player?.currentItem else { return }
+        if let existing = videoOutput, videoOutputItem === item {
+            return
+        }
+        detachVideoOutput()
         let pixelBufferAttributes: [String: Any] = [
-            kCVPixelBufferPixelFormatTypeKey as String: Int(kCVPixelFormatType_32BGRA)
+            kCVPixelBufferPixelFormatTypeKey as String: Int(kCVPixelFormatType_32BGRA),
+            kCVPixelBufferMetalCompatibilityKey as String: true
         ]
         let vOutput = AVPlayerItemVideoOutput(pixelBufferAttributes: pixelBufferAttributes)
         item.add(vOutput)
         self.videoOutput = vOutput
+        self.videoOutputItem = item
+    }
+
+    /// Возвращает активный `AVPlayerItemVideoOutput` с поддержкой Metal для zero-copy рендеринга в мини-плеере.
+    func ensureMetalVideoOutput() -> AVPlayerItemVideoOutput? {
+        attachVideoOutputIfNeeded()
+        return videoOutput
     }
 
     func detachVideoOutput() {
-        guard let vOutput = videoOutput else { return }
-        if let item = player?.currentItem {
-            item.remove(vOutput)
+        if let vOutput = videoOutput {
+            videoOutputItem?.remove(vOutput)
+            player?.currentItem?.remove(vOutput)
         }
         self.videoOutput = nil
+        self.videoOutputItem = nil
     }
 
     // MARK: - Превью выбранного момента (детерминированное, в обход неоднозначного togglePlayPause)
