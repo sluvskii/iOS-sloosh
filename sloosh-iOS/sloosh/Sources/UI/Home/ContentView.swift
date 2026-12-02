@@ -183,7 +183,7 @@ struct ContentView: View {
                             PlayerPresenter(
                                 vm: vm,
                                 onDismiss: {
-                                    miniPlayer.close()
+                                    miniPlayer.close(leaveWatchParty: true)
                                 },
                                 onMinimize: {
                                     miniPlayer.collapseFromExpanded()
@@ -233,7 +233,7 @@ struct ContentView: View {
             }
             .onChange(of: authRepo.isAuthenticated) { _, isAuth in
                 if !isAuth {
-                    miniPlayer.close()
+                    miniPlayer.close(leaveWatchParty: true)
                     loadedAvatarImage = nil
                     messengerRepo.stopConversationsPolling()
                 } else {

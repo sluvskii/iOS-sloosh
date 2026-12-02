@@ -4,7 +4,7 @@ import AVKit
 import MediaPlayer
 import TipKit
 
-// MARK: - Верхняя панель: [X] [Свернуть | PiP | AirPlay]    [Логотип / Сезон]    [WatchParty | Ножницы] [Замок]
+// MARK: - Верхняя панель: [Свернуть] [PiP | AirPlay]    [Логотип / Сезон]    [WatchParty | Ножницы] [Замок]
 
 struct TopBarView: View {
     @ObservedObject var vm: PlayerViewModel
@@ -26,14 +26,18 @@ struct TopBarView: View {
                 )
                 .equatable()
                 .frame(height: 44)
-                .padding(.horizontal, 204)
+                .padding(.horizontal, 168)
                 .allowsHitTesting(false)
 
                 // Зеркальные левая и правая группы в GlassEffectContainer для нативного Liquid Glass слипания
                 HStack(alignment: .center, spacing: 8) {
                     GlassEffectContainer(spacing: 8) {
                         HStack(alignment: .center, spacing: 8) {
-                            closeButton
+                            if let onMinimize {
+                                minimizeButton(onMinimize)
+                            } else {
+                                closeButton
+                            }
                             leftDualActionsGroup
                         }
                     }
@@ -87,26 +91,46 @@ struct TopBarView: View {
         .accessibilityLabel("Закрыть плеер")
     }
 
-    // MARK: - Левая капсула: Свернуть в мини-плеер + PiP + AirPlay
+    // MARK: - Свернуть в мини-плеер (тап) / закрыть просмотр (долгое нажатие)
+
+    /// Единственная основная кнопка выхода: фильм не теряется, а уезжает в плавающее окно.
+    /// Полное закрытие доступно в самом мини-плеере и в меню по долгому нажатию.
+    private func minimizeButton(_ onMinimize: @escaping () -> Void) -> some View {
+        Menu {
+            Button {
+                UIImpactFeedbackGenerator(style: .light).impactOccurred()
+                onMinimize()
+            } label: {
+                Label("Свернуть", systemImage: "arrow.down.right.and.arrow.up.left")
+            }
+            Button(role: .destructive) {
+                UIImpactFeedbackGenerator(style: .medium).impactOccurred()
+                onDismiss()
+            } label: {
+                Label("Закрыть просмотр", systemImage: "xmark")
+            }
+        } label: {
+            Image(systemName: "arrow.down.right.and.arrow.up.left")
+                .font(.system(size: 18, weight: .semibold))
+                .foregroundStyle(.white)
+                .glassForeground()
+                .frame(width: 44, height: 44)
+                .contentShape(Circle())
+        } primaryAction: {
+            UIImpactFeedbackGenerator(style: .light).impactOccurred()
+            onMinimize()
+        }
+        .buttonStyle(.glassPress)
+        .glassEffect(.regular.interactive(), in: .circle)
+        .glassEffectID("close", in: leftGlassNS)
+        .accessibilityLabel("Свернуть плеер")
+        .accessibilityHint("Долгое нажатие — закрыть просмотр")
+    }
+
+    // MARK: - Левая капсула: PiP + AirPlay
 
     private var leftDualActionsGroup: some View {
         HStack(spacing: 0) {
-            if let onMinimize {
-                Button {
-                    UIImpactFeedbackGenerator(style: .light).impactOccurred()
-                    onMinimize()
-                } label: {
-                    Image(systemName: "chevron.down")
-                        .font(.system(size: 17, weight: .semibold))
-                        .foregroundStyle(.white.opacity(0.9))
-                        .glassForeground()
-                        .frame(width: 44, height: 44)
-                        .contentShape(Rectangle())
-                }
-                .buttonStyle(.glassPress)
-                .accessibilityLabel("Свернуть в мини-плеер")
-            }
-
             if AVPictureInPictureController.isPictureInPictureSupported() {
                 Button {
                     UIImpactFeedbackGenerator(style: .light).impactOccurred()
