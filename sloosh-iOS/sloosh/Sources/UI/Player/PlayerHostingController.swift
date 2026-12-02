@@ -2,15 +2,23 @@ import SwiftUI
 import UIKit
 
 // MARK: - UIHostingController, который принудительно держит landscape
-// и при закрытии возвращает портрет через AppDelegate.orientationLock.
+// и при закрытии/сворачивании возвращает портрет без конфликта с переходом модального окна.
 
 final class PlayerHostingController<Content: View>: UIHostingController<Content> {
 
     var onDismissed: (() -> Void)?
     var isDismissingOrMinimizing: Bool = false
+    var startsFromMiniPlayer: Bool = false
+    private var hasAppearedFromMiniPlayer: Bool = false
 
     override var supportedInterfaceOrientations: UIInterfaceOrientationMask {
-        (isDismissingOrMinimizing || AppDelegate.orientationLock == .portrait) ? .portrait : .landscape
+        if isDismissingOrMinimizing || AppDelegate.orientationLock == .portrait {
+            return .portrait
+        }
+        if startsFromMiniPlayer && !hasAppearedFromMiniPlayer {
+            return .portrait
+        }
+        return .landscape
     }
 
     private var isLeavingHierarchy: Bool {
@@ -23,7 +31,7 @@ final class PlayerHostingController<Content: View>: UIHostingController<Content>
     }
 
     override var preferredInterfaceOrientationForPresentation: UIInterfaceOrientation {
-        .landscapeRight
+        startsFromMiniPlayer ? .portrait : .landscapeRight
     }
 
     override var shouldAutorotate: Bool { true }
@@ -48,26 +56,22 @@ final class PlayerHostingController<Content: View>: UIHostingController<Content>
         view.tintColor = .white
     }
 
-    override func didMove(toParent parent: UIViewController?) {
-        super.didMove(toParent: parent)
-        prepareCrossDissolvePresentation()
-    }
-
-    func prepareCrossDissolvePresentation() {
-        var current: UIViewController = self
-        while let parentVC = current.parent, current.presentingViewController == nil {
-            current = parentVC
-        }
-        current.modalTransitionStyle = .crossDissolve
-    }
-
     override func viewWillAppear(_ animated: Bool) {
         super.viewWillAppear(animated)
         isDismissingOrMinimizing = false
         overrideUserInterfaceStyle = .dark
         view.tintColor = .white
-        prepareCrossDissolvePresentation()
-        AppDelegate.lockToLandscape()
+        if !startsFromMiniPlayer {
+            AppDelegate.lockToLandscape()
+        }
+    }
+
+    override func viewDidAppear(_ animated: Bool) {
+        super.viewDidAppear(animated)
+        if startsFromMiniPlayer && !hasAppearedFromMiniPlayer {
+            hasAppearedFromMiniPlayer = true
+            AppDelegate.lockToLandscape()
+        }
     }
 
     override func viewWillDisappear(_ animated: Bool) {

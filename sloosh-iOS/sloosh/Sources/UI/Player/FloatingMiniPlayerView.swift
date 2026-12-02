@@ -12,14 +12,8 @@ final class PlayerMiniSessionManager: ObservableObject {
 
     @Published private(set) var activeViewModel: PlayerViewModel?
     @Published var isExpandedPresented: Bool = false
-    @Published private(set) var isSettlingPortrait: Bool = false
-    @Published private(set) var portraitFailsafeElapsed: Bool = false
-    @Published private(set) var expandBackdropOpacity: Double = 0.0
 
     private var portraitRestoreTask: Task<Void, Never>?
-    private var portraitSettleTask: Task<Void, Never>?
-    private var portraitFailsafeTask: Task<Void, Never>?
-    private var expandTask: Task<Void, Never>?
 
     private init() {}
 
@@ -33,10 +27,6 @@ final class PlayerMiniSessionManager: ObservableObject {
 
     /// Сворачивает активный плеер в плавающий мини-плеер поверх интерфейса приложения.
     func minimize(vm: PlayerViewModel) {
-        expandTask?.cancel()
-        expandTask = nil
-        expandBackdropOpacity = 0.0
-
         if let existing = activeViewModel, existing !== vm {
             existing.prepareForDismiss()
             existing.cleanup(preserveSharedServices: true)
@@ -56,57 +46,24 @@ final class PlayerMiniSessionManager: ObservableObject {
     /// Сворачивает плеер обратно в миниатюру из развёрнутого состояния.
     func collapseFromExpanded() {
         guard activeViewModel != nil else { return }
-        expandTask?.cancel()
-        expandTask = nil
-        expandBackdropOpacity = 0.0
-
-        var tx = Transaction()
-        tx.disablesAnimations = false
-        withTransaction(tx) {
-            isExpandedPresented = false
-        }
+        isExpandedPresented = false
         restorePortraitAfterMinimize()
     }
 
-    /// Разворачивает мини-плеер на весь экран через плавную тёмную вуаль без вертящегося слайда.
-    func beginExpand() {
-        guard activeViewModel != nil else { return }
-        cancelPortraitTasks()
-        isSettlingPortrait = false
-        portraitFailsafeElapsed = false
-
-        expandTask?.cancel()
-        withAnimation(.easeInOut(duration: 0.16)) {
-            expandBackdropOpacity = 1.0
-        }
-        expandTask = Task { @MainActor [weak self] in
-            try? await Task.sleep(for: .milliseconds(165))
-            guard let self, !Task.isCancelled, self.activeViewModel != nil else { return }
-            var tx = Transaction()
-            tx.disablesAnimations = true
-            withTransaction(tx) {
-                self.isExpandedPresented = true
-            }
-            try? await Task.sleep(for: .milliseconds(220))
-            guard !Task.isCancelled else { return }
-            self.expandBackdropOpacity = 0.0
-        }
-    }
-
+    /// Разворачивает мини-плеер обратно в полноэкранный режим без перебуферизации.
     func expand() {
-        beginExpand()
+        guard activeViewModel != nil else { return }
+        portraitRestoreTask?.cancel()
+        portraitRestoreTask = nil
+        isExpandedPresented = true
     }
 
     /// Полностью закрывает мини-плеер и освобождает ресурсы.
     /// - Parameter leaveWatchParty: явное закрытие пользователем завершает совместный просмотр,
     ///   а служебная замена сессии (переход в новую WatchParty) — нет.
     func close(preserveSharedServices: Bool = false, leaveWatchParty: Bool = false) {
-        cancelPortraitTasks()
-        expandTask?.cancel()
-        expandTask = nil
-        isSettlingPortrait = false
-        portraitFailsafeElapsed = false
-        expandBackdropOpacity = 0.0
+        portraitRestoreTask?.cancel()
+        portraitRestoreTask = nil
 
         guard let vm = activeViewModel else {
             isExpandedPresented = false
@@ -128,33 +85,10 @@ final class PlayerMiniSessionManager: ObservableObject {
         close(preserveSharedServices: true)
     }
 
-    private func cancelPortraitTasks() {
-        portraitRestoreTask?.cancel()
-        portraitRestoreTask = nil
-        portraitSettleTask?.cancel()
-        portraitSettleTask = nil
-        portraitFailsafeTask?.cancel()
-        portraitFailsafeTask = nil
-    }
-
-    /// Ждёт завершения поворота в портрет (~220мс), чтобы мини-плеер появлялся сразу в своём углу без рывков.
+    /// Гарантирует возврат портретной ориентации после сворачивания fullScreenCover.
     private func restorePortraitAfterMinimize() {
-        cancelPortraitTasks()
-        isSettlingPortrait = true
-        portraitFailsafeElapsed = false
+        portraitRestoreTask?.cancel()
         AppDelegate.lockToPortrait()
-
-        portraitSettleTask = Task { @MainActor [weak self] in
-            try? await Task.sleep(for: .milliseconds(210))
-            guard let self, !Task.isCancelled, !self.isExpandedPresented else { return }
-            self.isSettlingPortrait = false
-        }
-        portraitFailsafeTask = Task { @MainActor [weak self] in
-            try? await Task.sleep(for: .milliseconds(420))
-            guard let self, !Task.isCancelled, !self.isExpandedPresented else { return }
-            self.isSettlingPortrait = false
-            self.portraitFailsafeElapsed = true
-        }
         portraitRestoreTask = Task { @MainActor [weak self] in
             try? await Task.sleep(for: .milliseconds(360))
             guard let self, !Task.isCancelled, !self.isExpandedPresented else { return }
@@ -199,16 +133,11 @@ struct FloatingMiniPlayerView: View {
     let containerSize: CGSize
     var safeAreaInsets: EdgeInsets = EdgeInsets()
 
-    private var orientationReady: Bool {
-        !manager.isSettlingPortrait && (containerSize.height >= containerSize.width || manager.portraitFailsafeElapsed)
-    }
-
     var body: some View {
         if let vm = manager.activeViewModel,
            manager.isMiniVisible,
            containerSize.width > 1,
-           containerSize.height > 1,
-           orientationReady {
+           containerSize.height > 1 {
             FloatingMiniPlayerOverlay(
                 vm: vm,
                 manager: manager,
@@ -247,10 +176,8 @@ private struct FloatingMiniPlayerOverlay: View {
     @State private var isOverCloseTarget = false
     @State private var isClosing = false
     @State private var closingIntoOrb = false
-    @State private var isExpanding = false
     @State private var appearProgress: CGFloat = 0
     @State private var buttonCloseProgress: CGFloat = 0
-    @State private var expandProgress: CGFloat = 0
     @State private var orbPullOffset: CGSize = .zero
     @State private var orbKickOffset: CGSize = .zero
     @State private var orbSwallowScale: CGFloat = 1.0
@@ -432,7 +359,7 @@ private struct FloatingMiniPlayerOverlay: View {
     }
 
     private var isControlsVisible: Bool {
-        showControls && stashedSide == nil && !isDragging && !isPinching && !isClosing && !isExpanding
+        showControls && stashedSide == nil && !isDragging && !isPinching && !isClosing
     }
 
     private var episodeSubtitle: String? {
@@ -446,13 +373,13 @@ private struct FloatingMiniPlayerOverlay: View {
     }
 
     private var shouldShowStandaloneBuffering: Bool {
-        !isControlsVisible && stashedSide == nil && !isPinching && !genieDirector.isMetalVisible && !isClosing && !isExpanding && (vm.isLoading || vm.isBuffering) && vm.error == nil
+        !isControlsVisible && stashedSide == nil && !isPinching && !genieDirector.isMetalVisible && !isClosing && (vm.isLoading || vm.isBuffering) && vm.error == nil
     }
 
-    /// Плавное гашение тени при появлении, уходе в Metal, закрытии и развороте.
+    /// Плавное гашение тени при появлении, уходе в Metal и закрытии.
     private var cardShadowFade: Double {
-        if genieDirector.isMetalVisible || genieDirector.didFinishSuctionClose || isClosing || isExpanding { return 0 }
-        let lifecycleFade = Double(appearProgress) * (1.0 - Double(buttonCloseProgress)) * (1.0 - Double(expandProgress))
+        if genieDirector.isMetalVisible || genieDirector.didFinishSuctionClose || isClosing { return 0 }
+        let lifecycleFade = Double(appearProgress) * (1.0 - Double(buttonCloseProgress))
         guard showsCloseTarget else { return lifecycleFade }
         let dragTravel = hypot(dragTranslation.width, dragTranslation.height)
         return lifecycleFade * Double(min(1, max(0, 1.0 - (dragTravel - 18.0) / 28.0)))
@@ -465,7 +392,6 @@ private struct FloatingMiniPlayerOverlay: View {
         let hideCardForMetal = genieDirector.isMetalVisible
             || genieDirector.didFinishSuctionClose
             || buttonCloseProgress >= 0.99
-            || expandProgress >= 0.99
 
         ZStack(alignment: .top) {
             // 1. Живая карточка плеера (при работе Metal-воронки скрывается и остаётся 0.0 после закрытия без вспышки)
@@ -473,11 +399,10 @@ private struct FloatingMiniPlayerOverlay: View {
                 .modifier(MiniPlayerLifecycleBlurModifier(
                     appearProgress: appearProgress,
                     closeProgress: buttonCloseProgress,
-                    expandProgress: expandProgress,
                     cornerRadius: cardCornerRadius
                 ))
-                .opacity(hideCardForMetal ? (isClosing || isExpanding ? 0.0 : 0.001) : 1.0)
-                .allowsHitTesting(!isClosing && !isExpanding)
+                .opacity(hideCardForMetal ? (isClosing ? 0.0 : 0.001) : 1.0)
+                .allowsHitTesting(!isClosing)
                 .offset(
                     x: currentCenter.x - containerSize.width / 2,
                     y: currentCenter.y - cardSize.height / 2
@@ -913,7 +838,7 @@ private struct FloatingMiniPlayerOverlay: View {
     // MARK: Действия
 
     private func handleTap() {
-        guard !isClosing, !isExpanding, !isPinching else { return }
+        guard !isClosing, !isPinching else { return }
         if let side = stashedSide {
             unstash(toLeading: side == .leading)
             return
@@ -933,23 +858,16 @@ private struct FloatingMiniPlayerOverlay: View {
     }
 
     private func expand() {
-        guard !isClosing, !isExpanding else { return }
-        isExpanding = true
+        guard !isClosing else { return }
         hideControlsTask?.cancel()
         genieDirector.stopImmediately(detachVideoOutput: !vm.isClipMode)
         UIImpactFeedbackGenerator(style: .light).impactOccurred()
-        withAnimation(.easeOut(duration: 0.10)) {
-            showControls = false
-        }
-        withAnimation(.easeInOut(duration: 0.18)) {
-            expandProgress = 1.0
-        }
-        manager.beginExpand()
+        manager.expand()
     }
 
     /// Закрытие по кнопке «×» в углу мини-плеера: мягкое расфокусирование с матовым блюром и растворением.
     private func closeFromButton() {
-        guard !isClosing, !isExpanding else { return }
+        guard !isClosing else { return }
         hideControlsTask?.cancel()
         UIImpactFeedbackGenerator(style: .light).impactOccurred()
         genieDirector.stopImmediately(detachVideoOutput: !vm.isClipMode)
@@ -1047,7 +965,7 @@ private struct FloatingMiniPlayerOverlay: View {
                 state = true
             }
             .onChanged { value in
-                guard !isClosing, !isExpanding, !isPinching else { return }
+                guard !isClosing, !isPinching else { return }
 
                 if !isDragging {
                     hideControlsTask?.cancel()
@@ -1148,7 +1066,7 @@ private struct FloatingMiniPlayerOverlay: View {
                 }
             }
             .onEnded { value in
-                guard !isClosing, !isExpanding, !isPinching else { return }
+                guard !isClosing, !isPinching else { return }
                 handleDragEnd(value)
             }
     }
@@ -1282,7 +1200,7 @@ private struct FloatingMiniPlayerOverlay: View {
     private var magnifyGesture: some Gesture {
         MagnifyGesture()
             .onChanged { value in
-                guard stashedSide == nil, !isClosing, !isExpanding else { return }
+                guard stashedSide == nil, !isClosing else { return }
                 if !isPinching {
                     isPinching = true
                     genieDirector.stopImmediately(detachVideoOutput: !vm.isClipMode)
@@ -1312,7 +1230,7 @@ private struct FloatingMiniPlayerOverlay: View {
                 hitPinchBoundary = atBoundary
             }
             .onEnded { value in
-                guard !isClosing, !isExpanding else { return }
+                guard !isClosing else { return }
                 let finalWidth = min(maxCardWidth, max(minCardWidth, clampedStoredWidth * value.magnification))
                 hitPinchBoundary = false
                 withAnimation(.spring(duration: 0.44, bounce: 0.14)) {
@@ -1412,33 +1330,29 @@ private struct MiniPlayerStashGlassOverlayModifier: ViewModifier, Animatable {
 private struct MiniPlayerLifecycleBlurModifier: ViewModifier, Animatable {
     var appearProgress: CGFloat
     var closeProgress: CGFloat
-    var expandProgress: CGFloat
     let cornerRadius: CGFloat
 
-    var animatableData: AnimatablePair<CGFloat, AnimatablePair<CGFloat, CGFloat>> {
-        get { AnimatablePair(appearProgress, AnimatablePair(closeProgress, expandProgress)) }
+    var animatableData: AnimatablePair<CGFloat, CGFloat> {
+        get { AnimatablePair(appearProgress, closeProgress) }
         set {
             appearProgress = newValue.first
-            closeProgress = newValue.second.first
-            expandProgress = newValue.second.second
+            closeProgress = newValue.second
         }
     }
 
     func body(content: Content) -> some View {
         let a = min(1, max(0, appearProgress))
         let c = min(1, max(0, closeProgress))
-        let e = min(1, max(0, expandProgress))
 
-        if a >= 0.998 && c <= 0.002 && e <= 0.002 {
+        if a >= 0.998 && c <= 0.002 {
             content
         } else {
             let appearBlur = (1.0 - a) * 10.0
             let closeBlur = c * 22.0
-            let expandBlur = e * 16.0
-            let totalBlur = max(appearBlur, max(closeBlur, expandBlur))
+            let totalBlur = max(appearBlur, closeBlur)
 
-            let scale = (0.88 + 0.12 * a) * (1.0 - 0.16 * c) * (1.0 + 0.12 * e)
-            let alpha = Double(a) * Double(max(0, 1.0 - pow(c, 1.25))) * Double(max(0, 1.0 - e))
+            let scale = (0.88 + 0.12 * a) * (1.0 - 0.16 * c)
+            let alpha = Double(a) * Double(max(0, 1.0 - pow(c, 1.25)))
             let shape = RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
 
             content

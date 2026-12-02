@@ -272,22 +272,14 @@ struct ContentView: View {
         }
         .overlay {
             GeometryReader { fullProxy in
-                ZStack {
-                    if miniPlayer.expandBackdropOpacity > 0.001 {
-                        Color.black
-                            .opacity(miniPlayer.expandBackdropOpacity)
-                            .ignoresSafeArea()
-                    }
-
-                    FloatingMiniPlayerView(
-                        manager: miniPlayer,
-                        containerSize: fullProxy.size,
-                        safeAreaInsets: contentSafeAreaInsets
-                    )
-                }
+                FloatingMiniPlayerView(
+                    manager: miniPlayer,
+                    containerSize: fullProxy.size,
+                    safeAreaInsets: contentSafeAreaInsets
+                )
             }
             .ignoresSafeArea()
-            .allowsHitTesting((miniPlayer.activeViewModel != nil && miniPlayer.isMiniVisible) || miniPlayer.expandBackdropOpacity > 0.01)
+            .allowsHitTesting(miniPlayer.activeViewModel != nil && miniPlayer.isMiniVisible)
         }
     }
 

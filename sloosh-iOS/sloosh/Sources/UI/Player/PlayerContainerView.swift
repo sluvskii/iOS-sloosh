@@ -6,29 +6,13 @@ import AVKit
 struct PlayerContainerView: View {
     @ObservedObject var vm: PlayerViewModel
     let onDismiss: () -> Void
+    var onPrepareMinimize: (() -> Void)? = nil
     var onMinimize: (() -> Void)? = nil
-    var startsFromMiniPlayer: Bool = false
 
     @ObservedObject private var watchPartyRepo = WatchPartyRepository.shared
 
     @State private var showControls = true
-    @State private var contentRevealOpacity: Double
-    @State private var contentRevealScale: CGFloat
     @State private var isTransitioningMinimize = false
-
-    init(
-        vm: PlayerViewModel,
-        onDismiss: @escaping () -> Void,
-        onMinimize: (() -> Void)? = nil,
-        startsFromMiniPlayer: Bool = false
-    ) {
-        self.vm = vm
-        self.onDismiss = onDismiss
-        self.onMinimize = onMinimize
-        self.startsFromMiniPlayer = startsFromMiniPlayer
-        _contentRevealOpacity = State(initialValue: startsFromMiniPlayer ? 0.0 : 1.0)
-        _contentRevealScale = State(initialValue: startsFromMiniPlayer ? 0.96 : 1.0)
-    }
     @State private var showLockOverlay = false
     @State private var lockHideTask: Task<Void, Never>?
     @State private var pipController: AVPictureInPictureController?
@@ -69,13 +53,15 @@ struct PlayerContainerView: View {
         guard let onMinimize else { return nil }
         return {
             guard !isTransitioningMinimize else { return }
+            isTransitioningMinimize = true
             hideTask?.cancel()
             withAnimation(.easeOut(duration: 0.14)) {
                 showControls = false
-                isTransitioningMinimize = true
             }
+            // Сначала выполняем обычный поворот экрана в портрет, и только затем закрываем fullScreenCover
+            onPrepareMinimize?()
             Task { @MainActor in
-                try? await Task.sleep(for: .milliseconds(125))
+                try? await Task.sleep(for: .milliseconds(280))
                 onMinimize()
             }
         }
@@ -86,13 +72,11 @@ struct PlayerContainerView: View {
             // 1. Чёрный фон
             Color.black.ignoresSafeArea()
 
-            // Контент плеера (плавно проявляется после разворота из мини-плеера и мягко уходит при сворачивании)
-            ZStack {
-                // 2. Видеослой
-                VideoLayerView(player: vm.player, pipController: $pipController, videoGravity: isZoomedToFill ? .resizeAspectFill : .resizeAspect)
-                    .ignoresSafeArea(edges: isZoomedToFill ? .all : .vertical)
-                    .onAppear { vm.pipController = pipController }
-                    .onChange(of: pipController) { _, newVal in vm.pipController = newVal }
+            // 2. Видеослой
+            VideoLayerView(player: vm.player, pipController: $pipController, videoGravity: isZoomedToFill ? .resizeAspectFill : .resizeAspect)
+                .ignoresSafeArea(edges: isZoomedToFill ? .all : .vertical)
+                .onAppear { vm.pipController = pipController }
+                .onChange(of: pipController) { _, newVal in vm.pipController = newVal }
 
             // 3. Индикатор буферизации при скрытом интерфейсе или блокировке экрана (точно совпадает по размеру и стилю с кнопкой Play)
             if showStandaloneBuffering {
@@ -217,9 +201,6 @@ struct PlayerContainerView: View {
                     .transition(.move(edge: .top).combined(with: .opacity).combined(with: .scale(scale: 0.94)))
                 }
             }
-            }
-            .scaleEffect(isTransitioningMinimize ? 0.94 : contentRevealScale)
-            .opacity(isTransitioningMinimize ? 0.0 : contentRevealOpacity)
         }
         .environment(\.colorScheme, .dark)
         .preferredColorScheme(.dark)
@@ -228,15 +209,6 @@ struct PlayerContainerView: View {
             scheduleAutoHide()
             setupWatchPartySync()
             syncStandaloneBuffering(immediate: true)
-            if startsFromMiniPlayer {
-                Task { @MainActor in
-                    try? await Task.sleep(for: .milliseconds(180))
-                    withAnimation(.spring(duration: 0.30, bounce: 0.04)) {
-                        contentRevealOpacity = 1.0
-                        contentRevealScale = 1.0
-                    }
-                }
-            }
         }
         .onDisappear {
             hideTask?.cancel()
