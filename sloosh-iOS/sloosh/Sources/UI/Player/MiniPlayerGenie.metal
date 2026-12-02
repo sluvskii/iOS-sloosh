@@ -28,11 +28,11 @@ struct GenieVertexOut {
     float curveIntensity;    // степень сжатия в воронке для мягкого оптического блика
 };
 
-/// Безсингулярная 2D Genie-деформация на базе C∞-гладкого направления к цели `sinkPos`:
-/// - При подходе с любой стороны (сверху, сбоку от углов, по диагонали) обращённый к цели
-///   край вытягивается и сужается плавной кубической S-кривой в сторону сферы `×`.
-/// - При совпадении центров (`dist -> 0`) сужение без единого переворота или скачка переходит
-///   в симметричное втягивание в точку `sinkPos`.
+/// Безсингулярная и строго монотонная 2D Genie-деформация (принцип Apple BCGenieEffect):
+/// - Продольная проекция на ось `cardCenter -> sinkPos` гарантирует `zTail <= zNose` на любом
+///   расстоянии (включая полное перекрытие карты со сферой `×`): треугольники никогда не выворачиваются
+///   и не складываются гармошкой.
+/// - Поперечное сужение вдоль кубической S-кривой всегда остаётся строго положительным (`perpScale >= 0.05`).
 vertex GenieVertexOut miniPlayerGenieVertex(
     GenieVertexIn in [[stage_in]],
     constant GenieUniforms &u [[buffer(1)]]
@@ -46,40 +46,50 @@ vertex GenieVertexOut miniPlayerGenieVertex(
 
     float2 delta = u.sinkPos - u.cardCenter;
     float distSq = dot(delta, delta);
-    // Мягкая регуляризация (+ 1600 = 40pt²): обнуляет направленность ровно без разрывов в центре ×
+    float dist = sqrt(distSq);
+    // Мягкая регуляризация (+ 1600 = 40pt²): обнуляет направленность без скачков в центре цели
     float2 dir = delta * rsqrt(distSq + 1600.0);
     float dLen = clamp(length(dir), 0.0, 1.0);
     float2 unitDir = (dLen > 1e-4) ? (dir / dLen) : float2(0.0, 1.0);
     float2 unitPerp = float2(-unitDir.y, unitDir.x);
 
-    // Проекция точки карточки на ось к сфере ×: 0 — дальний хвост, 1 — передняя кромка у ×
     float maxExtent = scaledHalf.x * abs(unitDir.x) + scaledHalf.y * abs(unitDir.y);
-    float alongCoord = dot(localPt, unitDir) / max(1.0, maxExtent);
-    float edgeT = clamp(0.5 + 0.5 * alongCoord * dLen, 0.0, 1.0);
+    float localLong = dot(localPt, unitDir);
+    float localPerp = dot(localPt, unitPerp);
+
+    // Строго возрастающий параметр [0, 1]: 0 — дальний хвост, 1 — нос у сферы ×
+    float tRaw = clamp(0.5 + 0.5 * (localLong / max(1.0, maxExtent)), 0.0, 1.0);
+    float edgeT = mix(0.5, tRaw, dLen);
     float sCurve = edgeT * edgeT * (3.0 - 2.0 * edgeT);
 
     float curveP = clamp(u.curveProgress, 0.0, 1.0);
     float slideP = clamp(u.slideProgress, 0.0, 1.0);
 
-    // 1. Поперечное сужение горлышка вдоль кубической S-кривой (аналог BCGenieEffect)
+    // 1. Поперечное сужение горлышка вдоль кубической S-кривой (строго > 0, без выворота сетки)
     float minNeckFactor = clamp(u.sinkWidth / max(1.0, min(u.cardSize.x, u.cardSize.y)), 0.05, 0.35);
-    float neckCompress = clamp(curveP * (0.64 * (1.0 - minNeckFactor)) + slideP * 0.36, 0.0, 0.96);
-    float perpScale = 1.0 - neckCompress * sCurve;
+    float neckCompress = clamp(curveP * (0.66 * (1.0 - minNeckFactor)) + slideP * 0.31, 0.0, 0.94);
+    float perpScale = max(0.04, 1.0 - neckCompress * sCurve);
 
-    // 2. Продольное сжатие и перетекание всех слоёв к точке sinkPos
-    float trailReach = pow(slideP, 1.75);
-    float leadReach = min(1.0, slideP * 1.42 + curveP * 0.16);
-    float flow = mix(trailReach, leadReach, sCurve);
+    // 2. Монотонный поток к sinkPos: dot(cardCenter - sinkPos, unitDir) == -dist <= 0 всегда,
+    //    поэтому zTail = (-dist - maxExtent) * (1 - trailFlow) <= zNose = (-dist + maxExtent) * (1 - leadFlow)
+    float trailFlowDir = pow(slideP, 1.75);
+    float leadFlowDir = min(1.0, slideP * 1.38 + curveP * 0.14);
+    float centerFlow = slideP;
+    float trailFlow = mix(centerFlow, trailFlowDir, dLen);
+    float leadFlow = mix(centerFlow, leadFlowDir, dLen);
 
-    // Симметричное дожатие при совпадении центров (dLen -> 0)
-    float radialShrink = 1.0 - (curveP * 0.22 + slideP * 0.74) * (1.0 - dLen);
-    float2 collapsedLocal = (unitDir * (dot(localPt, unitDir) * (1.0 - flow * 0.92)) + unitPerp * (dot(localPt, unitPerp) * perpScale)) * radialShrink;
+    float zTail = (-dist - maxExtent) * (1.0 - trailFlow);
+    float zNose = (-dist + maxExtent) * (1.0 - leadFlow);
+    float warpedLong = mix(zTail, zNose, tRaw);
 
-    // Исходная точка на плоскости и точка цели
-    float2 warpedPoint = mix(u.cardCenter + collapsedLocal, u.sinkPos, flow);
+    float radialShrink = 1.0 - (curveP * 0.18 + slideP * 0.72) * (1.0 - dLen);
+    float tailTighten = 1.0 - trailFlow * 0.45;
+    float warpedPerp = localPerp * perpScale * radialShrink * tailTighten;
 
-    // Инерция широкого хвоста: затухает к переднему краю и к завершению всасывания
-    float tailWeight = (1.0 - sCurve) * (1.0 - trailReach);
+    float2 warpedPoint = u.sinkPos + unitDir * warpedLong + unitPerp * warpedPerp;
+
+    // Инерция широкого хвоста: затухает к передней кромке и к концу всасывания
+    float tailWeight = (1.0 - sCurve) * (1.0 - trailFlowDir);
     warpedPoint += u.topInertiaOffset * tailWeight;
 
     float2 ndc = float2(
@@ -108,7 +118,8 @@ fragment half4 miniPlayerGenieFragment(
     float2 halfBox = u.cardSize * 0.5;
     float2 p = (in.localUV - 0.5) * u.cardSize;
     float sd = sdRoundedBox(p, halfBox, u.cornerRadius);
-    float aa = max(1.0, fwidth(sd));
+    // Ограничиваем fwidth сверху (<= 2.25pt), чтобы сильное сжатие горлышка не "съедало" края
+    float aa = clamp(fwidth(sd), 0.75, 2.25);
     float mask = 1.0 - smoothstep(-aa, aa, sd);
 
     if (mask <= 0.001) {
@@ -122,7 +133,7 @@ fragment half4 miniPlayerGenieFragment(
     }
 
     // Деликатный светлый блик преломления по кромке горлышка
-    float edgeHighlight = (1.0 - smoothstep(0.0, max(2.0, aa * 2.5), abs(sd))) * in.curveIntensity * 0.16;
+    float edgeHighlight = (1.0 - smoothstep(0.0, clamp(aa * 2.2, 2.0, 4.5), abs(sd))) * in.curveIntensity * 0.14;
     rgb = min(rgb + half3(half(edgeHighlight)), half3(1.0h));
 
     // Лёгкая глубина по мере входа в сферу закрытия

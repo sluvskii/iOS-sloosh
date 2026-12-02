@@ -21,6 +21,7 @@ struct ContentView: View {
     @State private var loadedAvatarImage: UIImage? = resolveInitialAvatar(for: AuthRepository.shared.currentUser)
     @State private var avatarVersion: Int = 0
     @State private var activePlayerConfig: PlayerConfig? = nil
+    @State private var contentSafeAreaInsets: EdgeInsets = EdgeInsets()
     @Environment(\.colorScheme) private var colorScheme
     private static let renderedTabAvatarCache: NSCache<NSString, UIImage> = {
         let cache = NSCache<NSString, UIImage>()
@@ -188,12 +189,10 @@ struct ContentView: View {
                         }
                     }
             }
-            .overlay(alignment: .top) {
-                FloatingMiniPlayerView(
-                    manager: miniPlayer,
-                    containerSize: proxy.size
-                )
-                .animation(.spring(duration: 0.46, bounce: 0.14), value: miniPlayer.isMiniVisible)
+            .onChange(of: proxy.safeAreaInsets, initial: true) { _, newInsets in
+                if contentSafeAreaInsets != newInsets {
+                    contentSafeAreaInsets = newInsets
+                }
             }
             .withToasts()
             .fullScreenCover(item: $activePlayerConfig, onDismiss: {
@@ -269,6 +268,18 @@ struct ContentView: View {
                     selectedTab = .profile
                 }
             }
+        }
+        .overlay {
+            GeometryReader { fullProxy in
+                FloatingMiniPlayerView(
+                    manager: miniPlayer,
+                    containerSize: fullProxy.size,
+                    safeAreaInsets: contentSafeAreaInsets
+                )
+            }
+            .ignoresSafeArea()
+            .allowsHitTesting(miniPlayer.activeViewModel != nil && miniPlayer.isMiniVisible)
+            .animation(.spring(duration: 0.46, bounce: 0.14), value: miniPlayer.isMiniVisible)
         }
     }
 

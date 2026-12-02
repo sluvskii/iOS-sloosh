@@ -141,13 +141,15 @@ private struct MiniPlayerControlsTransitionModifier: ViewModifier {
 struct FloatingMiniPlayerView: View {
     @ObservedObject var manager: PlayerMiniSessionManager
     let containerSize: CGSize
+    var safeAreaInsets: EdgeInsets = EdgeInsets()
 
     var body: some View {
-        if let vm = manager.activeViewModel, manager.isMiniVisible {
+        if let vm = manager.activeViewModel, manager.isMiniVisible, containerSize.width > 1, containerSize.height > 1 {
             FloatingMiniPlayerOverlay(
                 vm: vm,
                 manager: manager,
-                containerSize: containerSize
+                containerSize: containerSize,
+                safeAreaInsets: safeAreaInsets
             )
             .transition(.asymmetric(
                 insertion: .modifier(
@@ -169,11 +171,13 @@ private struct FloatingMiniPlayerOverlay: View {
     @ObservedObject private var watchPartyRepo = WatchPartyRepository.shared
 
     let containerSize: CGSize
+    let safeAreaInsets: EdgeInsets
 
     @AppStorage("miniPlayerCorner") private var storedCorner: String = MiniPlayerCorner.bottomTrailing.rawValue
     @AppStorage("miniPlayerWidth") private var storedWidth: Double = 228
 
     @StateObject private var genieDirector = MiniPlayerGenieDirector()
+    @GestureState private var isGestureActive = false
 
     @State private var stashedSide: HorizontalEdge?
     @State private var dragBaseOffset: CGSize = .zero
@@ -198,15 +202,21 @@ private struct FloatingMiniPlayerOverlay: View {
     @State private var miniPipController: AVPictureInPictureController?
     @Namespace private var miniGlassNS
 
-    // MARK: Геометрия и пропорции
+    // MARK: Геометрия и пропорции (в полноэкранных координатах без обрезаний safe area)
 
     private let horizontalInset: CGFloat = 12
-    private let topReserved: CGFloat = 56
-    private let bottomReserved: CGFloat = 78
     private let stashPeek: CGFloat = 42
     private let closeTargetSize: CGFloat = 58
     private let closeTargetRadius: CGFloat = 76
-    private let approachOuterRadius: CGFloat = 235
+    private let approachOuterRadius: CGFloat = 172
+
+    private var topReserved: CGFloat {
+        max(safeAreaInsets.top + 8, 56)
+    }
+
+    private var bottomReserved: CGFloat {
+        max(safeAreaInsets.bottom + 76, 86)
+    }
 
     private var minCardWidth: CGFloat { 164 }
 
@@ -257,7 +267,7 @@ private struct FloatingMiniPlayerOverlay: View {
     private var closeTargetCenter: CGPoint {
         CGPoint(
             x: containerSize.width / 2,
-            y: max(topBound + 48, containerSize.height - 110)
+            y: max(topBound + 48, containerSize.height - max(safeAreaInsets.bottom + 76, 98))
         )
     }
 
@@ -293,7 +303,7 @@ private struct FloatingMiniPlayerOverlay: View {
         if y < topBound {
             y = topBound - rubberBand(topBound - y, limit: 52)
         }
-        let maxY = containerSize.height - cardSize.height * 0.20
+        let maxY = containerSize.height - safeAreaInsets.bottom * 0.35 - cardSize.height * 0.25
         if y > maxY {
             y = maxY + rubberBand(y - maxY, limit: 34)
         }
@@ -364,11 +374,12 @@ private struct FloatingMiniPlayerOverlay: View {
         !isControlsVisible && stashedSide == nil && !isPinching && !genieDirector.isMetalVisible && !isClosing && (vm.isLoading || vm.isBuffering) && vm.error == nil
     }
 
-    /// Плавное гашение тени ровно к моменту включения Metal Genie, чтобы передача была бесшовной.
+    /// Плавное гашение тени ровно к моменту включения Metal Genie (0 GPU-нагрузки на тень после передачи).
     private var cardShadowFade: Double {
-        guard showsCloseTarget else { return isClosing ? 0 : 1 }
+        if genieDirector.isMetalVisible || isClosing { return 0 }
+        guard showsCloseTarget else { return 1 }
         let dist = hypot(fingerClampedCenter.x - closeTargetCenter.x, fingerClampedCenter.y - closeTargetCenter.y)
-        return Double(min(1, max(0, (dist - approachOuterRadius) / 36)))
+        return Double(min(1, max(0, (dist - approachOuterRadius) / 30)))
     }
 
     // MARK: Body
@@ -377,7 +388,7 @@ private struct FloatingMiniPlayerOverlay: View {
         let currentCenter = fingerClampedCenter
 
         ZStack(alignment: .top) {
-            // 1. Живая карточка плеера (при работе Metal-воронки остаётся в дереве на 0.001, сохраняя AVPlayer/PiP/жест)
+            // 1. Живая карточка плеера (при работе Metal-воронки скрывается до 0.001 с сохранением жеста и AVPlayer)
             card
                 .opacity(genieDirector.isMetalVisible ? 0.001 : 1.0)
                 .allowsHitTesting(!isClosing)
@@ -386,7 +397,7 @@ private struct FloatingMiniPlayerOverlay: View {
                     y: currentCenter.y - cardSize.height / 2
                 )
 
-            // 2. Zero-Copy Metal MTKView (32×44 сетка вершинной деформации Apple Genie на 120fps)
+            // 2. Лёгкий неблокирующий CAMetalLayer (32×44 сетка Apple Genie до 120fps)
             MiniPlayerGenieCanvasView(
                 director: genieDirector,
                 containerSize: containerSize
@@ -410,7 +421,7 @@ private struct FloatingMiniPlayerOverlay: View {
         }
         .frame(width: containerSize.width, height: containerSize.height, alignment: .top)
         .onAppear {
-            vm.attachVideoOutputIfNeeded()
+            MiniPlayerGenieGPUContext.shared.warmUp()
             if !vm.isPlaying {
                 withAnimation(.spring(duration: 0.34, bounce: 0.08)) {
                     showControls = true
@@ -419,25 +430,23 @@ private struct FloatingMiniPlayerOverlay: View {
         }
         .onDisappear {
             hideControlsTask?.cancel()
-            genieDirector.stopImmediately()
-            if !vm.isClipMode {
-                vm.detachVideoOutput()
+            genieDirector.stopImmediately(detachVideoOutput: !vm.isClipMode)
+        }
+        .onChange(of: isGestureActive) { _, active in
+            guard !active else { return }
+            Task { @MainActor in
+                await Task.yield()
+                if !isGestureActive && isDragging && !isClosing {
+                    handleInterruptedDrag()
+                }
             }
         }
     }
 
-    // MARK: Сфера закрытия «×» (чистый Liquid Glass + отдача от удара броска)
+    // MARK: Сфера закрытия «×» (фиксированный Liquid Glass без 120Hz перерисовки блюра)
 
     private var closeTargetOrb: some View {
-        let orbScale: CGFloat = {
-            if isOverCloseTarget { return 1.18 }
-            if showsCloseTarget {
-                let d = hypot(fingerClampedCenter.x - closeTargetCenter.x, fingerClampedCenter.y - closeTargetCenter.y)
-                let t = max(0, min(1, (approachOuterRadius - d) / (approachOuterRadius - closeTargetRadius)))
-                return 1.0 + t * 0.08
-            }
-            return 1.0
-        }()
+        let orbScale: CGFloat = isOverCloseTarget ? 1.18 : 1.0
 
         return Image(systemName: "xmark")
             .font(.system(size: isOverCloseTarget ? 21 : 18, weight: .semibold))
@@ -538,8 +547,12 @@ private struct FloatingMiniPlayerOverlay: View {
         }
         .frame(width: cardSize.width, height: cardSize.height)
         .clipShape(shape)
-        .shadow(color: .black.opacity(shadowAlpha), radius: 18, x: 0, y: 10)
-        .shadow(color: .black.opacity(shadowAlpha * 0.5), radius: 4, x: 0, y: 2)
+        .shadow(
+            color: shadowAlpha > 0.01 ? .black.opacity(shadowAlpha) : .clear,
+            radius: shadowAlpha > 0.01 ? 14 : 0,
+            x: 0,
+            y: shadowAlpha > 0.01 ? 8 : 0
+        )
         .environment(\.colorScheme, .dark)
         .contentShape(shape)
         .onTapGesture {
@@ -830,7 +843,7 @@ private struct FloatingMiniPlayerOverlay: View {
 
     private func expand() {
         hideControlsTask?.cancel()
-        genieDirector.stopImmediately()
+        genieDirector.stopImmediately(detachVideoOutput: !vm.isClipMode)
         UIImpactFeedbackGenerator(style: .light).impactOccurred()
         manager.expand()
     }
@@ -840,6 +853,7 @@ private struct FloatingMiniPlayerOverlay: View {
         guard !isClosing else { return }
         hideControlsTask?.cancel()
         UIImpactFeedbackGenerator(style: .light).impactOccurred()
+        vm.attachVideoOutputIfNeeded()
 
         isClosing = true
         closingIntoOrb = false
@@ -941,6 +955,9 @@ private struct FloatingMiniPlayerOverlay: View {
 
     private var dragGesture: some Gesture {
         DragGesture(minimumDistance: 6, coordinateSpace: .global)
+            .updating($isGestureActive) { _, state, _ in
+                state = true
+            }
             .onChanged { value in
                 guard !isClosing, !isPinching else { return }
 
@@ -951,10 +968,12 @@ private struct FloatingMiniPlayerOverlay: View {
                             showControls = false
                         }
                     }
+                    // Ленивое подключение захвата кадра только на время жеста — в простое 0% нагрузки на декодер
+                    vm.attachVideoOutputIfNeeded()
                     if genieDirector.mode == .springReturn {
                         // Перехват окна на лету при новом касании во время возврата в угол
                         let activeCenter = genieDirector.cardCenter
-                        genieDirector.stopImmediately()
+                        genieDirector.stopImmediately(detachVideoOutput: false)
                         dragBaseOffset = CGSize(
                             width: activeCenter.x - restingCenter.x - value.translation.width,
                             height: activeCenter.y - restingCenter.y - value.translation.height
@@ -978,15 +997,17 @@ private struct FloatingMiniPlayerOverlay: View {
 
                 guard stashedSide == nil else {
                     if genieDirector.mode == .trackingDrag {
-                        genieDirector.stopImmediately()
+                        genieDirector.stopImmediately(detachVideoOutput: false)
                     }
                     return
                 }
 
                 let current = fingerClampedCenter
                 let distance = hypot(current.x - closeTargetCenter.x, current.y - closeTargetCenter.y)
+                let dragTravel = hypot(dragTranslation.width, dragTranslation.height)
+                let stashingHorizontally = liveStashState.side != nil
 
-                if distance < approachOuterRadius {
+                if showsCloseTarget && distance < approachOuterRadius && !stashingHorizontally {
                     genieDirector.activateApproachIfNeeded(
                         vm: vm,
                         viewportSize: containerSize,
@@ -994,25 +1015,29 @@ private struct FloatingMiniPlayerOverlay: View {
                         cardSize: cardSize,
                         cornerRadius: cardCornerRadius,
                         sinkPos: closeTargetCenter,
+                        dragTravel: dragTravel,
+                        outerRadius: approachOuterRadius,
                         velocity: dragVelocity
                     )
                 } else if genieDirector.mode == .trackingDrag {
-                    // Продолжаем обновлять центр за пальцем до полного выпрямления кривой воронки (0 скачков)
+                    // Плавно распрямляем воронку обратно к прямоугольнику перед возвратом к VideoLayerView
                     genieDirector.updateDrag(
                         cardCenter: current,
                         cardSize: cardSize,
                         cornerRadius: cardCornerRadius,
                         sinkPos: closeTargetCenter,
+                        dragTravel: stashingHorizontally ? 0 : dragTravel,
+                        outerRadius: approachOuterRadius,
                         velocity: dragVelocity
                     )
-                    if distance > approachOuterRadius + 24 && genieDirector.curveProgress < 0.008 && genieDirector.slideProgress < 0.008 {
-                        genieDirector.stopImmediately()
+                    if (distance > approachOuterRadius + 24 || stashingHorizontally) && genieDirector.curveProgress < 0.008 && genieDirector.slideProgress < 0.008 {
+                        genieDirector.stopImmediately(detachVideoOutput: false)
                     }
                 }
 
                 // Лёгкий тактильный щелчок и пульс сферы «×» (размер самой карточки вообще не скачет!)
                 let threshold = isOverCloseTarget ? closeTargetRadius + 20 : closeTargetRadius
-                let over = distance < threshold
+                let over = !stashingHorizontally && distance < threshold
                 if over != isOverCloseTarget {
                     if over {
                         UIImpactFeedbackGenerator(style: .rigid).impactOccurred()
@@ -1026,6 +1051,28 @@ private struct FloatingMiniPlayerOverlay: View {
                 guard !isClosing, !isPinching else { return }
                 handleDragEnd(value)
             }
+    }
+
+    /// Страховка от зависания при системной отмене жеста (например, скриншот или шторка уведомлений).
+    private func handleInterruptedDrag() {
+        let speed = dragVelocity
+        dragBaseOffset = .zero
+        dragVelocity = .zero
+        isOverCloseTarget = false
+
+        if stashedSide == nil && genieDirector.mode == .trackingDrag {
+            let targetCenter = centerPoint(for: corner)
+            isDragging = false
+            dragTranslation = .zero
+            genieDirector.beginSpringReturn(to: targetCenter, velocity: speed) {}
+            return
+        }
+
+        genieDirector.stopImmediately(detachVideoOutput: !vm.isClipMode)
+        withAnimation(.spring(duration: 0.42, bounce: 0.12)) {
+            isDragging = false
+            dragTranslation = .zero
+        }
     }
 
     private func handleDragEnd(_ value: DragGesture.Value) {
@@ -1104,7 +1151,7 @@ private struct FloatingMiniPlayerOverlay: View {
             return
         }
 
-        genieDirector.stopImmediately()
+        genieDirector.stopImmediately(detachVideoOutput: !vm.isClipMode)
         let speed = hypot(vx, vy)
         let settleDuration: Double = speed > 1000 ? 0.42 : 0.50
         let settleBounce: Double = speed > 1000 ? 0.14 : 0.10
@@ -1132,7 +1179,7 @@ private struct FloatingMiniPlayerOverlay: View {
                 guard stashedSide == nil, !isClosing else { return }
                 if !isPinching {
                     isPinching = true
-                    genieDirector.stopImmediately()
+                    genieDirector.stopImmediately(detachVideoOutput: !vm.isClipMode)
                     dragVelocity = .zero
                     hideControlsTask?.cancel()
                     if showControls {

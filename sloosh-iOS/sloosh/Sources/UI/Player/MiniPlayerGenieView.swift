@@ -1,7 +1,9 @@
 import SwiftUI
-import MetalKit
+import Metal
+import QuartzCore
 import AVFoundation
 import CoreVideo
+import os
 
 // MARK: - Uniform-буфер (1:1 побайтово совпадает с GenieUniforms в MiniPlayerGenie.metal)
 
@@ -24,6 +26,140 @@ private struct MiniPlayerGenieUniforms {
 
 private struct MiniPlayerMeshVertex {
     var gridUV: SIMD2<Float>
+}
+
+// MARK: - Предпрогретый GPU-контекст (ноль компиляции шейдеров во время жеста)
+
+@MainActor
+final class MiniPlayerGenieGPUContext {
+    static let shared = MiniPlayerGenieGPUContext()
+
+    let device: MTLDevice?
+    let commandQueue: MTLCommandQueue?
+    let vertexBuffer: MTLBuffer?
+    let indexBuffer: MTLBuffer?
+    let indexCount: Int
+    let textureCache: CVMetalTextureCache?
+
+    private(set) var pipelineState: MTLRenderPipelineState?
+    private var pipelineDescriptor: MTLRenderPipelineDescriptor?
+    private var isWarmingUp = false
+
+    private static let cols = 32
+    private static let rows = 44
+
+    private init() {
+        let dev = MTLCreateSystemDefaultDevice()
+        self.device = dev
+        self.commandQueue = dev?.makeCommandQueue()
+
+        if let dev {
+            var cache: CVMetalTextureCache?
+            CVMetalTextureCacheCreate(kCFAllocatorDefault, nil, dev, nil, &cache)
+            self.textureCache = cache
+
+            let (vBuf, iBuf, iCount) = Self.buildMesh(device: dev, cols: Self.cols, rows: Self.rows)
+            self.vertexBuffer = vBuf
+            self.indexBuffer = iBuf
+            self.indexCount = iCount
+            self.pipelineDescriptor = Self.makePipelineDescriptor(device: dev)
+        } else {
+            self.textureCache = nil
+            self.vertexBuffer = nil
+            self.indexBuffer = nil
+            self.indexCount = 0
+            self.pipelineDescriptor = nil
+        }
+    }
+
+    func warmUp() {
+        guard pipelineState == nil, !isWarmingUp, let device, let desc = pipelineDescriptor else { return }
+        isWarmingUp = true
+        device.makeRenderPipelineState(descriptor: desc) { [weak self] state, _ in
+            Task { @MainActor [weak self] in
+                guard let self else { return }
+                if let state {
+                    self.pipelineState = state
+                }
+                self.isWarmingUp = false
+            }
+        }
+    }
+
+    func ensurePipelineSync() -> MTLRenderPipelineState? {
+        if let pipelineState { return pipelineState }
+        guard let device, let desc = pipelineDescriptor else { return nil }
+        let built = try? device.makeRenderPipelineState(descriptor: desc)
+        self.pipelineState = built
+        self.isWarmingUp = false
+        return built
+    }
+
+    private static func buildMesh(device: MTLDevice, cols: Int, rows: Int) -> (MTLBuffer?, MTLBuffer?, Int) {
+        var vertices: [MiniPlayerMeshVertex] = []
+        vertices.reserveCapacity((cols + 1) * (rows + 1))
+
+        for r in 0...rows {
+            let v = Float(r) / Float(rows)
+            for c in 0...cols {
+                let u = Float(c) / Float(cols)
+                vertices.append(MiniPlayerMeshVertex(gridUV: SIMD2<Float>(u, v)))
+            }
+        }
+
+        var indices: [UInt16] = []
+        indices.reserveCapacity(cols * rows * 6)
+        let strideCount = cols + 1
+        for r in 0..<rows {
+            for c in 0..<cols {
+                let tl = UInt16(r * strideCount + c)
+                let tr = tl + 1
+                let bl = tl + UInt16(strideCount)
+                let br = bl + 1
+                indices.append(contentsOf: [tl, bl, tr, tr, bl, br])
+            }
+        }
+
+        let vBuf = device.makeBuffer(
+            bytes: vertices,
+            length: vertices.count * MemoryLayout<MiniPlayerMeshVertex>.stride,
+            options: .storageModeShared
+        )
+        let iBuf = device.makeBuffer(
+            bytes: indices,
+            length: indices.count * MemoryLayout<UInt16>.stride,
+            options: .storageModeShared
+        )
+        return (vBuf, iBuf, indices.count)
+    }
+
+    private static func makePipelineDescriptor(device: MTLDevice) -> MTLRenderPipelineDescriptor? {
+        guard let library = device.makeDefaultLibrary(),
+              let vFunc = library.makeFunction(name: "miniPlayerGenieVertex"),
+              let fFunc = library.makeFunction(name: "miniPlayerGenieFragment") else {
+            return nil
+        }
+
+        let vertexDesc = MTLVertexDescriptor()
+        vertexDesc.attributes[0].format = .float2
+        vertexDesc.attributes[0].offset = 0
+        vertexDesc.attributes[0].bufferIndex = 0
+        vertexDesc.layouts[0].stride = MemoryLayout<MiniPlayerMeshVertex>.stride
+
+        let desc = MTLRenderPipelineDescriptor()
+        desc.vertexFunction = vFunc
+        desc.fragmentFunction = fFunc
+        desc.vertexDescriptor = vertexDesc
+        desc.colorAttachments[0].pixelFormat = .bgra8Unorm
+        desc.colorAttachments[0].isBlendingEnabled = true
+        desc.colorAttachments[0].rgbBlendOperation = .add
+        desc.colorAttachments[0].alphaBlendOperation = .add
+        desc.colorAttachments[0].sourceRGBBlendFactor = .one
+        desc.colorAttachments[0].destinationRGBBlendFactor = .oneMinusSourceAlpha
+        desc.colorAttachments[0].sourceAlphaBlendFactor = .one
+        desc.colorAttachments[0].destinationAlphaBlendFactor = .oneMinusSourceAlpha
+        return desc
+    }
 }
 
 // MARK: - 120Hz Физический контроллер и координатор Metal Genie
@@ -92,6 +228,8 @@ final class MiniPlayerGenieDirector: ObservableObject {
         cardSize: CGSize,
         cornerRadius: CGFloat,
         sinkPos: CGPoint,
+        dragTravel: CGFloat,
+        outerRadius: CGFloat,
         velocity: CGSize
     ) {
         self.viewModel = vm
@@ -102,6 +240,7 @@ final class MiniPlayerGenieDirector: ObservableObject {
         self.isTopSink = false
 
         if mode == .idle {
+            _ = vm.ensureMetalVideoOutput()
             self.cardCenter = cardCenter
             self.curveProgress = 0
             self.slideProgress = 0
@@ -113,7 +252,15 @@ final class MiniPlayerGenieDirector: ObservableObject {
         }
 
         mode = .trackingDrag
-        updateDrag(cardCenter: cardCenter, cardSize: cardSize, cornerRadius: cornerRadius, sinkPos: sinkPos, velocity: velocity)
+        updateDrag(
+            cardCenter: cardCenter,
+            cardSize: cardSize,
+            cornerRadius: cornerRadius,
+            sinkPos: sinkPos,
+            dragTravel: dragTravel,
+            outerRadius: outerRadius,
+            velocity: velocity
+        )
         ensureDisplayLinkRunning()
     }
 
@@ -122,6 +269,8 @@ final class MiniPlayerGenieDirector: ObservableObject {
         cardSize: CGSize,
         cornerRadius: CGFloat,
         sinkPos: CGPoint,
+        dragTravel: CGFloat,
+        outerRadius: CGFloat,
         velocity: CGSize
     ) {
         guard mode == .trackingDrag else { return }
@@ -131,15 +280,17 @@ final class MiniPlayerGenieDirector: ObservableObject {
         self.sinkPos = sinkPos
 
         let d = hypot(cardCenter.x - sinkPos.x, cardCenter.y - sinkPos.y)
-        let outer: CGFloat = 235
-        let inner: CGFloat = 28
-        let rawT = max(0, min(1, (outer - d) / (outer - inner)))
+        let inner: CGFloat = 24
+        let rawProx = max(0, min(1, (outerRadius - d) / max(1, outerRadius - inner)))
         // C² smoothstep: полное отсутствие резких порогов по мере приближения к крестику
-        let p = rawT * rawT * rawT * (rawT * (rawT * 6 - 15) + 10)
+        let smoothProx = rawProx * rawProx * rawProx * (rawProx * (rawProx * 6 - 15) + 10)
+        // Плавный вход от 18pt до 54pt пути пальца, чтобы нижний угол не прыгал в деформацию с первого пикселя
+        let travelRamp = max(0, min(1, (dragTravel - 18.0) / 36.0))
+        let p = smoothProx * travelRamp
 
-        targetCurve = min(1.0, p * 1.35)
-        targetSlide = p * 0.28
-        targetScale = 1.0 - p * 0.22
+        targetCurve = min(1.0, p * 1.25)
+        targetSlide = p * 0.24
+        targetScale = 1.0 - p * 0.18
 
         // Лёгкий инерционный хвост на широком крае при быстром перемещении рядом со сферой
         let clampVx = max(-1400, min(1400, velocity.width))
@@ -171,6 +322,7 @@ final class MiniPlayerGenieDirector: ObservableObject {
         self.isTopSink = isTopSink
         self.suctionDuration = max(0.22, duration)
         self.completionHandler = completion
+        _ = vm.ensureMetalVideoOutput()
 
         if mode == .idle {
             self.cardCenter = cardCenter
@@ -213,7 +365,7 @@ final class MiniPlayerGenieDirector: ObservableObject {
         ensureDisplayLinkRunning()
     }
 
-    func stopImmediately() {
+    func stopImmediately(detachVideoOutput: Bool = false) {
         displayLink?.invalidate()
         displayLink = nil
         mode = .idle
@@ -225,8 +377,11 @@ final class MiniPlayerGenieDirector: ObservableObject {
         slideProgress = 0
         globalScale = 1
         topInertiaOffset = .zero
-        renderer?.mtkView?.isHidden = true
+        renderer?.layerView?.isHidden = true
         renderer?.releaseCachedTexture()
+        if detachVideoOutput, let vm = viewModel, !vm.isClipMode {
+            vm.detachVideoOutput()
+        }
         if isMetalVisible {
             isMetalVisible = false
         }
@@ -256,7 +411,7 @@ final class MiniPlayerGenieDirector: ObservableObject {
     fileprivate func shouldDeferUntexturedReveal() -> Bool {
         guard !frameConfirmed else { return false }
         untexturedWaitTicks += 1
-        return untexturedWaitTicks <= 4
+        return untexturedWaitTicks <= 8
     }
 
     fileprivate func notifyFirstFrameReady() {
@@ -293,7 +448,7 @@ final class MiniPlayerGenieDirector: ObservableObject {
             let curveFollow = 1.0 - exp(-28.0 * dtF)
             curveProgress += (1.0 - curveProgress) * curveFollow
             slideProgress = suctionStartSlide + (1.0 - suctionStartSlide) * easedSlide
-            globalScale += (0.76 - globalScale) * (1.0 - exp(-12.0 * dtF))
+            globalScale += (0.78 - globalScale) * (1.0 - exp(-12.0 * dtF))
 
             // Инерционный полёт верхнего края с вязким затуханием, затем стягивание в ось горлышка
             let dragDecay = exp(-6.8 * dtF)
@@ -320,7 +475,7 @@ final class MiniPlayerGenieDirector: ObservableObject {
 
             if u >= 1.0 {
                 let finish = completionHandler
-                stopImmediately()
+                stopImmediately(detachVideoOutput: true)
                 finish?()
             }
 
@@ -348,187 +503,169 @@ final class MiniPlayerGenieDirector: ObservableObject {
             let speed = hypot(cardVelocity.x, cardVelocity.y)
             if remainingDist < 0.8 && speed < 14.0 && curveProgress < 0.008 && slideProgress < 0.008 {
                 let finish = completionHandler
-                stopImmediately()
+                stopImmediately(detachVideoOutput: true)
                 finish?()
             }
         }
     }
 }
 
-// MARK: - Zero-Copy Metal MTKView & CVMetalTextureCache Рендерер
+// MARK: - Лёгкий неблокирующий CAMetalLayer (без 120Hz SwiftUI ре-диффинга)
 
 struct MiniPlayerGenieCanvasView: UIViewRepresentable {
-    @ObservedObject var director: MiniPlayerGenieDirector
+    let director: MiniPlayerGenieDirector
     let containerSize: CGSize
 
     func makeCoordinator() -> MiniPlayerGenieRenderer {
         MiniPlayerGenieRenderer()
     }
 
-    func makeUIView(context: Context) -> MTKView {
-        let view = MTKView(frame: CGRect(origin: .zero, size: containerSize), device: context.coordinator.device)
-        view.isOpaque = false
-        view.backgroundColor = .clear
-        view.layer.isOpaque = false
-        view.clearColor = MTLClearColor(red: 0, green: 0, blue: 0, alpha: 0)
-        view.colorPixelFormat = .bgra8Unorm
-        view.framebufferOnly = true
-        view.isPaused = true
-        view.enableSetNeedsDisplay = false
-        view.isUserInteractionEnabled = false
-        view.isHidden = true
-        view.autoResizeDrawable = true
-        view.delegate = context.coordinator
-
-        context.coordinator.mtkView = view
+    func makeUIView(context: Context) -> MiniPlayerGenieLayerView {
+        let view = MiniPlayerGenieLayerView(frame: CGRect(origin: .zero, size: containerSize))
+        context.coordinator.layerView = view
         director.renderer = context.coordinator
         return view
     }
 
-    func updateUIView(_ uiView: MTKView, context: Context) {
+    func updateUIView(_ uiView: MiniPlayerGenieLayerView, context: Context) {
         director.renderer = context.coordinator
         if uiView.frame.size != containerSize {
             uiView.frame = CGRect(origin: .zero, size: containerSize)
         }
-        let shouldShow = director.isMetalVisible && director.mode != .idle
-        uiView.isHidden = !shouldShow
+        if director.mode == .idle && !uiView.isHidden {
+            uiView.isHidden = true
+        }
     }
 }
 
-final class MiniPlayerGenieRenderer: NSObject, MTKViewDelegate {
-    let device: MTLDevice?
-    private let commandQueue: MTLCommandQueue?
-    private let pipelineState: MTLRenderPipelineState?
-    private let vertexBuffer: MTLBuffer?
-    private let indexBuffer: MTLBuffer?
-    private let indexCount: Int
-    private var textureCache: CVMetalTextureCache?
+final class MiniPlayerGenieLayerView: UIView {
+    override class var layerClass: AnyClass { CAMetalLayer.self }
 
-    weak var mtkView: MTKView?
+    var metalLayer: CAMetalLayer {
+        guard let metal = layer as? CAMetalLayer else {
+            fatalError("MiniPlayerGenieLayerView: expected CAMetalLayer")
+        }
+        return metal
+    }
 
-    // Кэш последнего валидного GPU-кадра, чтобы видео на паузе или 24fps рендерилось плавно на 120Hz
+    override init(frame: CGRect) {
+        super.init(frame: frame)
+        configureLayer()
+    }
+
+    required init?(coder: NSCoder) {
+        super.init(coder: coder)
+        configureLayer()
+    }
+
+    private func configureLayer() {
+        isOpaque = false
+        backgroundColor = .clear
+        isUserInteractionEnabled = false
+        isHidden = true
+
+        let metal = metalLayer
+        metal.device = MiniPlayerGenieGPUContext.shared.device
+        metal.pixelFormat = .bgra8Unorm
+        metal.isOpaque = false
+        metal.framebufferOnly = true
+        metal.maximumDrawableCount = 3
+        metal.presentsWithTransaction = false
+        metal.allowsNextDrawableTimeout = true
+        updateDrawableGeometry()
+    }
+
+    override func didMoveToWindow() {
+        super.didMoveToWindow()
+        updateDrawableGeometry()
+    }
+
+    override func layoutSubviews() {
+        super.layoutSubviews()
+        updateDrawableGeometry()
+    }
+
+    private func updateDrawableGeometry() {
+        let displayScale = window?.windowScene?.screen.scale ?? max(1.0, traitCollection.displayScale)
+        // Ограничиваем 2.0x: экономия 56% пропускной способности GPU на ProMotion без потери чёткости
+        let targetScale = min(max(1.0, displayScale), 2.0)
+        let metal = metalLayer
+        if abs(metal.contentsScale - targetScale) > 0.01 {
+            metal.contentsScale = targetScale
+        }
+        let targetSize = CGSize(
+            width: max(1, (bounds.width * targetScale).rounded()),
+            height: max(1, (bounds.height * targetScale).rounded())
+        )
+        if metal.drawableSize != targetSize {
+            metal.drawableSize = targetSize
+        }
+    }
+}
+
+// MARK: - Zero-Copy CoreVideo -> Metal Рендерер с контролем буферов декодера
+
+final class MiniPlayerGenieRenderer: NSObject {
+    weak var layerView: MiniPlayerGenieLayerView?
+
+    // Кэш последнего валидного GPU-кадра для плавных 120Hz при 24fps/паузе
     private var cachedCVTexture: CVMetalTexture?
     private var cachedMetalTexture: MTLTexture?
 
-    private static let cols = 32
-    private static let rows = 44
+    // Не даём главному потоку блокироваться на nextDrawable(), максимум 2 кадра в полёте GPU
+    private let inFlightCounter = OSAllocatedUnfairLock(initialState: 0)
 
-    override init() {
-        let dev = MTLCreateSystemDefaultDevice()
-        self.device = dev
-        self.commandQueue = dev?.makeCommandQueue()
-
-        if let dev {
-            var cache: CVMetalTextureCache?
-            CVMetalTextureCacheCreate(kCFAllocatorDefault, nil, dev, nil, &cache)
-            self.textureCache = cache
-
-            let (vBuf, iBuf, iCount) = Self.buildMesh(device: dev, cols: Self.cols, rows: Self.rows)
-            self.vertexBuffer = vBuf
-            self.indexBuffer = iBuf
-            self.indexCount = iCount
-            self.pipelineState = Self.buildPipeline(device: dev)
-        } else {
-            self.vertexBuffer = nil
-            self.indexBuffer = nil
-            self.indexCount = 0
-            self.pipelineState = nil
-        }
-
-        super.init()
-    }
-
-    private static func buildMesh(device: MTLDevice, cols: Int, rows: Int) -> (MTLBuffer?, MTLBuffer?, Int) {
-        var vertices: [MiniPlayerMeshVertex] = []
-        vertices.reserveCapacity((cols + 1) * (rows + 1))
-
-        for r in 0...rows {
-            let v = Float(r) / Float(rows)
-            for c in 0...cols {
-                let u = Float(c) / Float(cols)
-                vertices.append(MiniPlayerMeshVertex(gridUV: SIMD2<Float>(u, v)))
-            }
-        }
-
-        var indices: [UInt16] = []
-        indices.reserveCapacity(cols * rows * 6)
-        let strideCount = cols + 1
-        for r in 0..<rows {
-            for c in 0..<cols {
-                let tl = UInt16(r * strideCount + c)
-                let tr = tl + 1
-                let bl = tl + UInt16(strideCount)
-                let br = bl + 1
-                indices.append(contentsOf: [tl, bl, tr, tr, bl, br])
-            }
-        }
-
-        let vBuf = device.makeBuffer(bytes: vertices, length: vertices.count * MemoryLayout<MiniPlayerMeshVertex>.stride, options: .storageModeShared)
-        let iBuf = device.makeBuffer(bytes: indices, length: indices.count * MemoryLayout<UInt16>.stride, options: .storageModeShared)
-        return (vBuf, iBuf, indices.count)
-    }
-
-    private static func buildPipeline(device: MTLDevice) -> MTLRenderPipelineState? {
-        guard let library = device.makeDefaultLibrary(),
-              let vFunc = library.makeFunction(name: "miniPlayerGenieVertex"),
-              let fFunc = library.makeFunction(name: "miniPlayerGenieFragment") else {
-            return nil
-        }
-
-        let vertexDesc = MTLVertexDescriptor()
-        vertexDesc.attributes[0].format = .float2
-        vertexDesc.attributes[0].offset = 0
-        vertexDesc.attributes[0].bufferIndex = 0
-        vertexDesc.layouts[0].stride = MemoryLayout<MiniPlayerMeshVertex>.stride
-
-        let desc = MTLRenderPipelineDescriptor()
-        desc.vertexFunction = vFunc
-        desc.fragmentFunction = fFunc
-        desc.vertexDescriptor = vertexDesc
-        desc.colorAttachments[0].pixelFormat = .bgra8Unorm
-        desc.colorAttachments[0].isBlendingEnabled = true
-        desc.colorAttachments[0].rgbBlendOperation = .add
-        desc.colorAttachments[0].alphaBlendOperation = .add
-        // Предумноженная альфа для абсолютно чистых границ скругления
-        desc.colorAttachments[0].sourceRGBBlendFactor = .one
-        desc.colorAttachments[0].destinationRGBBlendFactor = .oneMinusSourceAlpha
-        desc.colorAttachments[0].sourceAlphaBlendFactor = .one
-        desc.colorAttachments[0].destinationAlphaBlendFactor = .oneMinusSourceAlpha
-
-        return try? device.makeRenderPipelineState(descriptor: desc)
-    }
-
+    @MainActor
     func releaseCachedTexture() {
         cachedCVTexture = nil
         cachedMetalTexture = nil
+        if let cache = MiniPlayerGenieGPUContext.shared.textureCache {
+            CVMetalTextureCacheFlush(cache, 0)
+        }
     }
 
     @MainActor
     func renderFrame(director: MiniPlayerGenieDirector) {
+        let gpu = MiniPlayerGenieGPUContext.shared
         guard director.mode != .idle,
-              let view = mtkView,
-              let pipelineState,
-              let commandQueue,
-              let vertexBuffer,
-              let indexBuffer,
-              indexCount > 0 else {
+              let view = layerView,
+              let pipelineState = gpu.ensurePipelineSync(),
+              let commandQueue = gpu.commandQueue,
+              let vertexBuffer = gpu.vertexBuffer,
+              let indexBuffer = gpu.indexBuffer,
+              gpu.indexCount > 0 else {
             return
         }
 
-        // Zero-copy захват свежего кадра из IOSurface прямо в GPU MTLTexture
-        pullLatestVideoTexture(from: director.viewModel)
+        // Zero-copy захват свежего кадра + обязательный Flush CoreVideo кэша (иначе декодер фризит)
+        pullLatestVideoTexture(from: director.viewModel, cache: gpu.textureCache)
         if cachedMetalTexture == nil && director.shouldDeferUntexturedReveal() {
             return
         }
 
-        guard let drawable = view.currentDrawable,
-              let passDesc = view.currentRenderPassDescriptor else {
+        let acquired = inFlightCounter.withLock { count -> Bool in
+            guard count < 2 else { return false }
+            count += 1
+            return true
+        }
+        guard acquired else { return }
+
+        guard let drawable = view.metalLayer.nextDrawable(),
+              let cmdBuf = commandQueue.makeCommandBuffer() else {
+            inFlightCounter.withLock { $0 = max(0, $0 - 1) }
             return
         }
 
+        let passDesc = MTLRenderPassDescriptor()
+        passDesc.colorAttachments[0].texture = drawable.texture
         passDesc.colorAttachments[0].loadAction = .clear
         passDesc.colorAttachments[0].clearColor = MTLClearColor(red: 0, green: 0, blue: 0, alpha: 0)
         passDesc.colorAttachments[0].storeAction = .store
+
+        guard let encoder = cmdBuf.makeRenderCommandEncoder(descriptor: passDesc) else {
+            inFlightCounter.withLock { $0 = max(0, $0 - 1) }
+            return
+        }
 
         let texW = Float(cachedMetalTexture?.width ?? 16)
         let texH = Float(cachedMetalTexture?.height ?? 9)
@@ -551,11 +688,6 @@ final class MiniPlayerGenieRenderer: NSObject, MTKViewDelegate {
             isTopSink: director.isTopSink ? 1.0 : 0.0
         )
 
-        guard let cmdBuf = commandQueue.makeCommandBuffer(),
-              let encoder = cmdBuf.makeRenderCommandEncoder(descriptor: passDesc) else {
-            return
-        }
-
         encoder.setRenderPipelineState(pipelineState)
         encoder.setVertexBuffer(vertexBuffer, offset: 0, index: 0)
         encoder.setVertexBytes(&uniforms, length: MemoryLayout<MiniPlayerGenieUniforms>.stride, index: 1)
@@ -565,17 +697,18 @@ final class MiniPlayerGenieRenderer: NSObject, MTKViewDelegate {
         }
         encoder.drawIndexedPrimitives(
             type: .triangle,
-            indexCount: indexCount,
+            indexCount: gpu.indexCount,
             indexType: .uint16,
             indexBuffer: indexBuffer,
             indexBufferOffset: 0
         )
         encoder.endEncoding()
 
-        // Удерживаем CVMetalTexture до завершения GPU-коммандбуфера (требование CoreVideo для стабильных 120fps)
         let frameRetain = cachedCVTexture
+        let gate = inFlightCounter
         cmdBuf.addCompletedHandler { _ in
             withExtendedLifetime(frameRetain) {}
+            gate.withLock { $0 = max(0, $0 - 1) }
         }
 
         cmdBuf.present(drawable)
@@ -588,9 +721,9 @@ final class MiniPlayerGenieRenderer: NSObject, MTKViewDelegate {
     }
 
     @MainActor
-    private func pullLatestVideoTexture(from vm: PlayerViewModel?) {
+    private func pullLatestVideoTexture(from vm: PlayerViewModel?, cache: CVMetalTextureCache?) {
         guard let vm,
-              let cache = textureCache,
+              let cache,
               let output = vm.ensureMetalVideoOutput(),
               let item = vm.player?.currentItem else {
             return
@@ -602,7 +735,6 @@ final class MiniPlayerGenieRenderer: NSObject, MTKViewDelegate {
         if output.hasNewPixelBuffer(forItemTime: hostTime) {
             pixelBuffer = output.copyPixelBuffer(forItemTime: hostTime, itemTimeForDisplay: nil)
         } else if cachedMetalTexture == nil {
-            // Первый захват даже если фильм сейчас на паузе
             pixelBuffer = output.copyPixelBuffer(forItemTime: item.currentTime(), itemTimeForDisplay: nil)
         }
 
@@ -625,6 +757,7 @@ final class MiniPlayerGenieRenderer: NSObject, MTKViewDelegate {
         if status == kCVReturnSuccess, let unwrapped = cvTex, let mtlTex = CVMetalTextureGetTexture(unwrapped) {
             self.cachedCVTexture = unwrapped
             self.cachedMetalTexture = mtlTex
+            CVMetalTextureCacheFlush(cache, 0)
         }
     }
 
@@ -646,7 +779,4 @@ final class MiniPlayerGenieRenderer: NSObject, MTKViewDelegate {
             return SIMD4<Float>(0, offsetY, 1, scaleH)
         }
     }
-
-    func mtkView(_ view: MTKView, drawableSizeWillChange size: CGSize) {}
-    func draw(in view: MTKView) {}
 }
