@@ -910,12 +910,13 @@ private struct FloatingMiniPlayerOverlay: View {
             }
         }
 
-        let fadeDelayMs = max(120, Int((duration * 460).rounded()))
+        let fadeDelayMs = max(90, Int((duration * 440).rounded()))
+        let fadeDuration = max(0.14, duration * 0.52)
         Task { @MainActor in
             try? await Task.sleep(for: .milliseconds(fadeDelayMs))
-            withAnimation(.spring(response: 0.24, dampingFraction: 0.82)) {
+            withAnimation(.easeInOut(duration: fadeDuration)) {
                 orbKickOffset = .zero
-                orbSwallowScale = 0.45
+                orbSwallowScale = 0.42
                 orbOpacity = 0
             }
         }

@@ -77,6 +77,7 @@ final class MiniPlayerGenieDirector: ObservableObject {
     private weak var displayLink: CADisplayLink?
     private var lastTimestamp: CFTimeInterval = 0
     private var frameConfirmed = false
+    private var untexturedWaitTicks = 0
 
     deinit {
         displayLink?.invalidate()
@@ -108,6 +109,7 @@ final class MiniPlayerGenieDirector: ObservableObject {
             self.alpha = 1
             self.topInertiaOffset = .zero
             self.frameConfirmed = false
+            self.untexturedWaitTicks = 0
         }
 
         mode = .trackingDrag
@@ -177,6 +179,7 @@ final class MiniPlayerGenieDirector: ObservableObject {
             self.globalScale = 1.0
             self.topInertiaOffset = .zero
             self.frameConfirmed = false
+            self.untexturedWaitTicks = 0
         }
 
         // Сохраняем реальную скорость пальца: широкая часть миниатюры по инерции долетает по дуге в воронку
@@ -216,6 +219,7 @@ final class MiniPlayerGenieDirector: ObservableObject {
         mode = .idle
         completionHandler = nil
         frameConfirmed = false
+        untexturedWaitTicks = 0
         alpha = 1
         curveProgress = 0
         slideProgress = 0
@@ -247,6 +251,12 @@ final class MiniPlayerGenieDirector: ObservableObject {
 
         stepPhysics(dt: dt, now: now)
         renderer?.renderFrame(director: self)
+    }
+
+    fileprivate func shouldDeferUntexturedReveal() -> Bool {
+        guard !frameConfirmed else { return false }
+        untexturedWaitTicks += 1
+        return untexturedWaitTicks <= 4
     }
 
     fileprivate func notifyFirstFrameReady() {
@@ -507,6 +517,9 @@ final class MiniPlayerGenieRenderer: NSObject, MTKViewDelegate {
 
         // Zero-copy захват свежего кадра из IOSurface прямо в GPU MTLTexture
         pullLatestVideoTexture(from: director.viewModel)
+        if cachedMetalTexture == nil && director.shouldDeferUntexturedReveal() {
+            return
+        }
 
         guard let drawable = view.currentDrawable,
               let passDesc = view.currentRenderPassDescriptor else {
