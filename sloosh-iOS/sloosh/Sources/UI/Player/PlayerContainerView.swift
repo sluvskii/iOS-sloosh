@@ -7,10 +7,28 @@ struct PlayerContainerView: View {
     @ObservedObject var vm: PlayerViewModel
     let onDismiss: () -> Void
     var onMinimize: (() -> Void)? = nil
+    var startsFromMiniPlayer: Bool = false
 
     @ObservedObject private var watchPartyRepo = WatchPartyRepository.shared
 
     @State private var showControls = true
+    @State private var contentRevealOpacity: Double
+    @State private var contentRevealScale: CGFloat
+    @State private var isTransitioningMinimize = false
+
+    init(
+        vm: PlayerViewModel,
+        onDismiss: @escaping () -> Void,
+        onMinimize: (() -> Void)? = nil,
+        startsFromMiniPlayer: Bool = false
+    ) {
+        self.vm = vm
+        self.onDismiss = onDismiss
+        self.onMinimize = onMinimize
+        self.startsFromMiniPlayer = startsFromMiniPlayer
+        _contentRevealOpacity = State(initialValue: startsFromMiniPlayer ? 0.0 : 1.0)
+        _contentRevealScale = State(initialValue: startsFromMiniPlayer ? 0.96 : 1.0)
+    }
     @State private var showLockOverlay = false
     @State private var lockHideTask: Task<Void, Never>?
     @State private var pipController: AVPictureInPictureController?
@@ -47,16 +65,34 @@ struct PlayerContainerView: View {
     private let showAnimation: Animation = .spring(duration: 0.38, bounce: 0.08)
     private let hideAnimation: Animation = .easeOut(duration: 0.26)
 
+    private var animatedMinimizeCallback: (() -> Void)? {
+        guard let onMinimize else { return nil }
+        return {
+            guard !isTransitioningMinimize else { return }
+            hideTask?.cancel()
+            withAnimation(.easeOut(duration: 0.14)) {
+                showControls = false
+                isTransitioningMinimize = true
+            }
+            Task { @MainActor in
+                try? await Task.sleep(for: .milliseconds(125))
+                onMinimize()
+            }
+        }
+    }
+
     var body: some View {
         ZStack {
             // 1. Чёрный фон
             Color.black.ignoresSafeArea()
 
-            // 2. Видеослой
-            VideoLayerView(player: vm.player, pipController: $pipController, videoGravity: isZoomedToFill ? .resizeAspectFill : .resizeAspect)
-                .ignoresSafeArea(edges: isZoomedToFill ? .all : .vertical)
-                .onAppear { vm.pipController = pipController }
-                .onChange(of: pipController) { _, newVal in vm.pipController = newVal }
+            // Контент плеера (плавно проявляется после разворота из мини-плеера и мягко уходит при сворачивании)
+            ZStack {
+                // 2. Видеослой
+                VideoLayerView(player: vm.player, pipController: $pipController, videoGravity: isZoomedToFill ? .resizeAspectFill : .resizeAspect)
+                    .ignoresSafeArea(edges: isZoomedToFill ? .all : .vertical)
+                    .onAppear { vm.pipController = pipController }
+                    .onChange(of: pipController) { _, newVal in vm.pipController = newVal }
 
             // 3. Индикатор буферизации при скрытом интерфейсе или блокировке экрана (точно совпадает по размеру и стилю с кнопкой Play)
             if showStandaloneBuffering {
@@ -105,7 +141,7 @@ struct PlayerContainerView: View {
                         PlayerControlsView(
                             vm: vm,
                             onDismiss: onDismiss,
-                            onMinimize: onMinimize,
+                            onMinimize: animatedMinimizeCallback,
                             onBackgroundTap: {
                                 withAnimation(hideAnimation) {
                                     showControls = false
@@ -181,6 +217,9 @@ struct PlayerContainerView: View {
                     .transition(.move(edge: .top).combined(with: .opacity).combined(with: .scale(scale: 0.94)))
                 }
             }
+            }
+            .scaleEffect(isTransitioningMinimize ? 0.94 : contentRevealScale)
+            .opacity(isTransitioningMinimize ? 0.0 : contentRevealOpacity)
         }
         .environment(\.colorScheme, .dark)
         .preferredColorScheme(.dark)
@@ -189,6 +228,15 @@ struct PlayerContainerView: View {
             scheduleAutoHide()
             setupWatchPartySync()
             syncStandaloneBuffering(immediate: true)
+            if startsFromMiniPlayer {
+                Task { @MainActor in
+                    try? await Task.sleep(for: .milliseconds(180))
+                    withAnimation(.spring(duration: 0.30, bounce: 0.04)) {
+                        contentRevealOpacity = 1.0
+                        contentRevealScale = 1.0
+                    }
+                }
+            }
         }
         .onDisappear {
             hideTask?.cancel()

@@ -48,11 +48,25 @@ final class PlayerHostingController<Content: View>: UIHostingController<Content>
         view.tintColor = .white
     }
 
+    override func didMove(toParent parent: UIViewController?) {
+        super.didMove(toParent: parent)
+        prepareCrossDissolvePresentation()
+    }
+
+    func prepareCrossDissolvePresentation() {
+        var current: UIViewController = self
+        while let parentVC = current.parent, current.presentingViewController == nil {
+            current = parentVC
+        }
+        current.modalTransitionStyle = .crossDissolve
+    }
+
     override func viewWillAppear(_ animated: Bool) {
         super.viewWillAppear(animated)
         isDismissingOrMinimizing = false
         overrideUserInterfaceStyle = .dark
         view.tintColor = .white
+        prepareCrossDissolvePresentation()
         AppDelegate.lockToLandscape()
     }
 

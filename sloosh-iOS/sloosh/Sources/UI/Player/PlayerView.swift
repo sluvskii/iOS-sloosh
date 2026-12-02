@@ -11,6 +11,7 @@ struct PlayerPresenter: UIViewControllerRepresentable {
     @ObservedObject var vm: PlayerViewModel
     var onDismiss: () -> Void
     var onMinimize: (() -> Void)? = nil
+    var startsFromMiniPlayer: Bool = false
 
     func makeUIViewController(context: Context) -> PlayerHostingController<PlayerContainerView> {
         vm.acquirePlaybackFocus()
@@ -21,7 +22,8 @@ struct PlayerPresenter: UIViewControllerRepresentable {
             },
             onMinimize: {
                 context.coordinator.minimizePlayer()
-            }
+            },
+            startsFromMiniPlayer: startsFromMiniPlayer
         )
         let hc = PlayerHostingController(rootView: container)
         hc.overrideUserInterfaceStyle = .dark
@@ -68,6 +70,7 @@ struct PlayerPresenter: UIViewControllerRepresentable {
             dismissCalled = true
             if Thread.isMainThread {
                 MainActor.assumeIsolated {
+                    hostingController?.prepareCrossDissolvePresentation()
                     hostingController?.isDismissingOrMinimizing = true
                     AppDelegate.lockToPortrait()
                     vm.prepareForDismiss()
@@ -75,6 +78,7 @@ struct PlayerPresenter: UIViewControllerRepresentable {
                 }
             } else {
                 Task { @MainActor in
+                    self.hostingController?.prepareCrossDissolvePresentation()
                     self.hostingController?.isDismissingOrMinimizing = true
                     AppDelegate.lockToPortrait()
                     self.vm.prepareForDismiss()
@@ -88,6 +92,7 @@ struct PlayerPresenter: UIViewControllerRepresentable {
             isMinimizing = true
             if Thread.isMainThread {
                 MainActor.assumeIsolated {
+                    hostingController?.prepareCrossDissolvePresentation()
                     hostingController?.isDismissingOrMinimizing = true
                     PlayerMiniSessionManager.shared.minimize(vm: vm)
                     if let onMinimize {
@@ -98,6 +103,7 @@ struct PlayerPresenter: UIViewControllerRepresentable {
                 }
             } else {
                 Task { @MainActor in
+                    self.hostingController?.prepareCrossDissolvePresentation()
                     self.hostingController?.isDismissingOrMinimizing = true
                     PlayerMiniSessionManager.shared.minimize(vm: self.vm)
                     if let onMinimize = self.onMinimize {

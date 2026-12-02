@@ -181,7 +181,8 @@ struct ContentView: View {
                                 },
                                 onMinimize: {
                                     miniPlayer.collapseFromExpanded()
-                                }
+                                },
+                                startsFromMiniPlayer: true
                             )
                             .ignoresSafeArea()
                             .preferredColorScheme(.dark)
@@ -271,15 +272,22 @@ struct ContentView: View {
         }
         .overlay {
             GeometryReader { fullProxy in
-                FloatingMiniPlayerView(
-                    manager: miniPlayer,
-                    containerSize: fullProxy.size,
-                    safeAreaInsets: contentSafeAreaInsets
-                )
+                ZStack {
+                    if miniPlayer.expandBackdropOpacity > 0.001 {
+                        Color.black
+                            .opacity(miniPlayer.expandBackdropOpacity)
+                            .ignoresSafeArea()
+                    }
+
+                    FloatingMiniPlayerView(
+                        manager: miniPlayer,
+                        containerSize: fullProxy.size,
+                        safeAreaInsets: contentSafeAreaInsets
+                    )
+                }
             }
             .ignoresSafeArea()
-            .allowsHitTesting(miniPlayer.activeViewModel != nil && miniPlayer.isMiniVisible)
-            .animation(.spring(duration: 0.46, bounce: 0.14), value: miniPlayer.isMiniVisible)
+            .allowsHitTesting((miniPlayer.activeViewModel != nil && miniPlayer.isMiniVisible) || miniPlayer.expandBackdropOpacity > 0.01)
         }
     }
 
