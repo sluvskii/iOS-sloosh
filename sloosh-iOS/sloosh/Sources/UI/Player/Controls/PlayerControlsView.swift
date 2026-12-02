@@ -16,6 +16,12 @@ struct PlayerControlsView: View {
     @ObservedObject private var subtitleSettings = SubtitleSettings.shared
     @Namespace private var bottomGlassNS
 
+    private var hudAnimation: Animation {
+        showControls
+            ? .spring(duration: 0.38, bounce: 0.08)
+            : .easeOut(duration: 0.26)
+    }
+
     var body: some View {
         ZStack {
             // Лёгкое затемнение фона, когда контролы видны (не перехватывает касания, чтобы жесты и дабл-тап работали поверх открытого UI)
@@ -26,11 +32,11 @@ struct PlayerControlsView: View {
             )
             .allowsHitTesting(false)
             .opacity(showControls && !isSeeking ? 1 : 0)
-            .animation(.easeInOut(duration: 0.24), value: showControls)
-            .animation(.easeInOut(duration: 0.2), value: isSeeking)
+            .animation(hudAnimation, value: showControls)
+            .animation(.easeInOut(duration: 0.22), value: isSeeking)
             .ignoresSafeArea()
 
-            // ── Элементы управления с мягким нативным блюром ──
+            // ── Элементы управления с мягким нативным блюром и пространственной анимацией ──
             ZStack {
                 // ── Верхний и нижний блоки ───────────────────────
                 VStack {
@@ -42,9 +48,11 @@ struct PlayerControlsView: View {
                         onInteraction: onInteraction
                     )
                         .padding(.top, 24) // Увеличенный отступ
-                        .offset(y: showControls ? 0 : -8)
+                        .offset(y: showControls ? 0 : -16)
+                        .scaleEffect(showControls ? 1.0 : 0.96, anchor: .top)
                         .opacity(isSeeking ? 0 : 1)
-                        .animation(.easeInOut(duration: 0.2), value: isSeeking)
+                        .blur(radius: isSeeking ? 8 : 0)
+                        .animation(.easeInOut(duration: 0.22), value: isSeeking)
 
                     Spacer()
 
@@ -69,13 +77,13 @@ struct PlayerControlsView: View {
                                     if vm.showSkipIntro {
                                         skipIntroButton
                                             .glassEffectID("skipIntro", in: bottomGlassNS)
-                                            .transition(.move(edge: .trailing).combined(with: .opacity))
+                                            .transition(.move(edge: .trailing).combined(with: .opacity).combined(with: .scale(scale: 0.92)))
                                     }
                                     
                                     if vm.showSkipOutro {
                                         skipOutroButton
                                             .glassEffectID("skipOutro", in: bottomGlassNS)
-                                            .transition(.move(edge: .trailing).combined(with: .opacity))
+                                            .transition(.move(edge: .trailing).combined(with: .opacity).combined(with: .scale(scale: 0.92)))
                                     }
                                     
                                     BottomRowView(
@@ -97,7 +105,8 @@ struct PlayerControlsView: View {
                                 .padding(.trailing, 8)
                             }
                             .opacity(isSeeking ? 0 : 1)
-                            .animation(.easeInOut(duration: 0.2), value: isSeeking)
+                            .blur(radius: isSeeking ? 8 : 0)
+                            .animation(.easeInOut(duration: 0.22), value: isSeeking)
 
                             SeekBarView(vm: vm, timeTracker: vm.timeTracker, isInteracting: $isInteracting, onInteraction: onInteraction)
                                 .glassEffectID("seekBar", in: bottomGlassNS)
@@ -105,20 +114,23 @@ struct PlayerControlsView: View {
                                 .padding(.bottom, 24) // Увеличенный отступ
                         }
                     }
-                    .offset(y: showControls ? 0 : 8)
+                    .offset(y: showControls ? 0 : 18)
+                    .scaleEffect(showControls ? 1.0 : 0.97, anchor: .bottom)
                 }
                 .ignoresSafeArea(edges: .vertical) // Игнорируем safe area для идеальной симметрии
 
                 // ── Центральные кнопки (ровно по центру экрана) ───
                 CenterControlsView(vm: vm)
-                    .scaleEffect(showControls ? 1.0 : 0.90)
+                    .scaleEffect(showControls ? 1.0 : 0.84)
                     .opacity(isSeeking ? 0 : 1)
-                    .animation(.easeInOut(duration: 0.2), value: isSeeking)
+                    .blur(radius: isSeeking ? 10 : 0)
+                    .scaleEffect(isSeeking ? 0.92 : 1.0)
+                    .animation(.easeInOut(duration: 0.22), value: isSeeking)
                     .ignoresSafeArea()
             }
             .opacity(showControls ? 1 : 0)
-            .blur(radius: showControls ? 0 : 16)
-            .animation(.easeInOut(duration: 0.24), value: showControls)
+            .blur(radius: showControls ? 0 : 14)
+            .animation(hudAnimation, value: showControls)
             .allowsHitTesting(showControls)
             .tint(.white)
 
@@ -141,11 +153,15 @@ struct PlayerControlsView: View {
                     }
                 }
                 .ignoresSafeArea(edges: .vertical)
-                .transition(.move(edge: .trailing).combined(with: .opacity))
+                .transition(.asymmetric(
+                    insertion: .move(edge: .trailing).combined(with: .opacity).combined(with: .scale(scale: 0.92)),
+                    removal: .opacity.combined(with: .scale(scale: 0.94))
+                ))
             }
         }
-        .animation(.spring(response: 0.3, dampingFraction: 0.82), value: vm.showSkipIntro)
-        .animation(.spring(response: 0.3, dampingFraction: 0.82), value: vm.showSkipOutro)
+        .animation(.spring(duration: 0.36, bounce: 0.14), value: vm.showSkipIntro)
+        .animation(.spring(duration: 0.36, bounce: 0.14), value: vm.showSkipOutro)
+        .animation(.spring(duration: 0.32, bounce: 0.12), value: showControls)
     }
 
     private var skipIntroButton: some View {

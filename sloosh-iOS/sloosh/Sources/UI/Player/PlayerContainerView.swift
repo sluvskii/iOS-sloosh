@@ -44,8 +44,8 @@ struct PlayerContainerView: View {
         return !centerControlsVisible
     }
 
-    private let showAnimation: Animation = .easeInOut(duration: 0.24)
-    private let hideAnimation: Animation = .easeInOut(duration: 0.22)
+    private let showAnimation: Animation = .spring(duration: 0.38, bounce: 0.08)
+    private let hideAnimation: Animation = .easeOut(duration: 0.26)
 
     var body: some View {
         ZStack {
@@ -143,7 +143,7 @@ struct PlayerContainerView: View {
                     .ignoresSafeArea(edges: .vertical)
                     .allowsHitTesting(false)
                     .zIndex(19)
-                    .transition(.move(edge: .top).combined(with: .opacity))
+                    .transition(.move(edge: .top).combined(with: .opacity).combined(with: .scale(scale: 0.92)))
                 } else if let zoomText = zoomFeedbackText {
                     VStack {
                         HStack(spacing: 7) {
@@ -163,7 +163,7 @@ struct PlayerContainerView: View {
                     .ignoresSafeArea(edges: .vertical)
                     .allowsHitTesting(false)
                     .zIndex(19)
-                    .transition(.move(edge: .top).combined(with: .opacity))
+                    .transition(.move(edge: .top).combined(with: .opacity).combined(with: .scale(scale: 0.92)))
                 }
 
                 // 9. Оверлей статуса совместного просмотра или переключения источника (Liquid Glass Toast)
@@ -178,7 +178,7 @@ struct PlayerContainerView: View {
                     }
                     .zIndex(20)
                     .allowsHitTesting(false)
-                    .transition(.move(edge: .top).combined(with: .opacity))
+                    .transition(.move(edge: .top).combined(with: .opacity).combined(with: .scale(scale: 0.94)))
                 }
             }
         }

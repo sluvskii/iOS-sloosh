@@ -172,7 +172,7 @@ struct ContentView: View {
                     containerSize: proxy.size
                 )
                 .zIndex(50)
-                .animation(.spring(response: 0.36, dampingFraction: 0.84), value: miniPlayer.isMiniVisible)
+                .animation(.spring(duration: 0.46, bounce: 0.14), value: miniPlayer.isMiniVisible)
 
                 // Отдельный узел для fullScreenCover развёрнутого мини-плеера (без конфликта с activePlayerConfig)
                 Color.clear
