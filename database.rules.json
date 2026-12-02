@@ -14,29 +14,48 @@
     "user_profiles": {
       ".read": "auth != null",
       "$uid": {
-        ".write": "auth != null && (auth.uid == $uid || root.child('admins').child(auth.uid).val() == true)"
+        ".write": "auth != null && ((auth.uid == $uid && root.child('users').child(auth.uid).child('isBanned').val() != true) || root.child('admins').child(auth.uid).val() == true)",
+        "displayName": {
+          ".validate": "newData.isString() && newData.val().length <= 120"
+        },
+        "tag": {
+          ".validate": "newData.isString() && newData.val().length <= 64"
+        },
+        "avatarUrl": {
+          ".validate": "newData.isString() && newData.val().length <= 2048"
+        },
+        "isOnline": {
+          ".validate": "newData.isBoolean()"
+        },
+        "lastSeenMs": {
+          ".validate": "newData.isNumber()"
+        }
       }
     },
 
     "userTags": {
       ".read": "auth != null",
       "$tag": {
-        ".write": "auth != null && ((!data.exists() && newData.val() == auth.uid) || (data.exists() && (data.val() == auth.uid || root.child('admins').child(auth.uid).val() == true)))"
+        ".write": "auth != null && ((root.child('users').child(auth.uid).child('isBanned').val() != true && ((!data.exists() && newData.val() == auth.uid) || (data.exists() && data.val() == auth.uid))) || root.child('admins').child(auth.uid).val() == true)",
+        ".validate": "newData.isString() && newData.val().length <= 128"
       }
     },
 
     "channels": {
       ".read": "auth != null",
       "$channelId": {
-        ".write": "auth != null && ((!data.exists() && newData.child('ownerId').val() == auth.uid) || (data.exists() && (data.child('ownerId').val() == auth.uid || root.child('admins').child(auth.uid).val() == true)))",
+        ".write": "auth != null && ((root.child('users').child(auth.uid).child('isBanned').val() != true && ((!data.exists() && newData.child('ownerId').val() == auth.uid) || (data.exists() && data.child('ownerId').val() == auth.uid))) || root.child('admins').child(auth.uid).val() == true)",
         "subscriberCount": {
-          ".write": "auth != null && data.parent().exists()"
+          ".write": "auth != null && data.parent().exists() && root.child('users').child(auth.uid).child('isBanned').val() != true",
+          ".validate": "newData.isNumber() && newData.val() >= 0"
         },
         "lastPostText": {
-          ".write": "auth != null && (data.parent().child('ownerId').val() == auth.uid || root.child('admins').child(auth.uid).val() == true)"
+          ".write": "auth != null && ((data.parent().child('ownerId').val() == auth.uid && root.child('users').child(auth.uid).child('isBanned').val() != true) || root.child('admins').child(auth.uid).val() == true)",
+          ".validate": "newData.isString() && newData.val().length <= 1000"
         },
         "lastPostTimestampMs": {
-          ".write": "auth != null && (data.parent().child('ownerId').val() == auth.uid || root.child('admins').child(auth.uid).val() == true)"
+          ".write": "auth != null && ((data.parent().child('ownerId').val() == auth.uid && root.child('users').child(auth.uid).child('isBanned').val() != true) || root.child('admins').child(auth.uid).val() == true)",
+          ".validate": "newData.isNumber()"
         }
       }
     },
@@ -44,25 +63,30 @@
     "public_channels": {
       ".read": "auth != null",
       "$channelId": {
-        ".write": "auth != null && ((!data.exists() && (root.child('channels').child($channelId).child('ownerId').val() == auth.uid || newData.child('ownerId').val() == auth.uid)) || (data.exists() && (root.child('channels').child($channelId).child('ownerId').val() == auth.uid || data.child('ownerId').val() == auth.uid || root.child('admins').child(auth.uid).val() == true)))",
+        ".write": "auth != null && ((root.child('users').child(auth.uid).child('isBanned').val() != true && ((!data.exists() && (root.child('channels').child($channelId).child('ownerId').val() == auth.uid || newData.child('ownerId').val() == auth.uid)) || (data.exists() && (root.child('channels').child($channelId).child('ownerId').val() == auth.uid || data.child('ownerId').val() == auth.uid)))) || root.child('admins').child(auth.uid).val() == true)",
         "subscriberCount": {
-          ".write": "auth != null && data.parent().exists()"
+          ".write": "auth != null && data.parent().exists() && root.child('users').child(auth.uid).child('isBanned').val() != true",
+          ".validate": "newData.isNumber() && newData.val() >= 0"
         },
         "lastPostText": {
-          ".write": "auth != null && (data.parent().child('ownerId').val() == auth.uid || root.child('admins').child(auth.uid).val() == true)"
+          ".write": "auth != null && ((data.parent().child('ownerId').val() == auth.uid && root.child('users').child(auth.uid).child('isBanned').val() != true) || root.child('admins').child(auth.uid).val() == true)",
+          ".validate": "newData.isString() && newData.val().length <= 1000"
         },
         "lastPostTimestampMs": {
-          ".write": "auth != null && (data.parent().child('ownerId').val() == auth.uid || root.child('admins').child(auth.uid).val() == true)"
+          ".write": "auth != null && ((data.parent().child('ownerId').val() == auth.uid && root.child('users').child(auth.uid).child('isBanned').val() != true) || root.child('admins').child(auth.uid).val() == true)",
+          ".validate": "newData.isNumber()"
         },
         "posts": {
           "$postId": {
-            ".write": "auth != null && (root.child('channels').child($channelId).child('ownerId').val() == auth.uid || root.child('admins').child(auth.uid).val() == true)",
+            ".write": "auth != null && ((root.child('channels').child($channelId).child('ownerId').val() == auth.uid && root.child('users').child(auth.uid).child('isBanned').val() != true) || root.child('admins').child(auth.uid).val() == true)",
             "viewsCount": {
-              ".write": "auth != null && data.parent().exists()"
+              ".write": "auth != null && data.parent().exists() && root.child('users').child(auth.uid).child('isBanned').val() != true",
+              ".validate": "newData.isNumber() && newData.val() >= 0"
             },
             "reactions": {
               "$uid": {
-                ".write": "auth != null && ($uid == auth.uid || root.child('admins').child(auth.uid).val() == true)"
+                ".write": "auth != null && (($uid == auth.uid && root.child('users').child(auth.uid).child('isBanned').val() != true) || root.child('admins').child(auth.uid).val() == true)",
+                ".validate": "newData.isString() && newData.val().length <= 32"
               }
             }
           }
@@ -73,21 +97,24 @@
     "channelTags": {
       ".read": "auth != null",
       "$tag": {
-        ".write": "auth != null && ((!data.exists() && root.child('channels').child(newData.val()).child('ownerId').val() == auth.uid) || (data.exists() && (root.child('channels').child(data.val()).child('ownerId').val() == auth.uid || root.child('admins').child(auth.uid).val() == true)))"
+        ".write": "auth != null && ((root.child('users').child(auth.uid).child('isBanned').val() != true && ((!data.exists() && root.child('channels').child(newData.val()).child('ownerId').val() == auth.uid) || (data.exists() && root.child('channels').child(data.val()).child('ownerId').val() == auth.uid))) || root.child('admins').child(auth.uid).val() == true)",
+        ".validate": "newData.isString() && newData.val().length <= 128"
       }
     },
 
     "channel_posts": {
       "$channelId": {
         ".read": "auth != null",
-        ".write": "auth != null && (root.child('channels').child($channelId).child('ownerId').val() == auth.uid || root.child('admins').child(auth.uid).val() == true)",
+        ".write": "auth != null && ((root.child('channels').child($channelId).child('ownerId').val() == auth.uid && root.child('users').child(auth.uid).child('isBanned').val() != true) || root.child('admins').child(auth.uid).val() == true)",
         "$postId": {
           "viewsCount": {
-            ".write": "auth != null && data.parent().exists()"
+            ".write": "auth != null && data.parent().exists() && root.child('users').child(auth.uid).child('isBanned').val() != true",
+            ".validate": "newData.isNumber() && newData.val() >= 0"
           },
           "reactions": {
             "$uid": {
-              ".write": "auth != null && ($uid == auth.uid || root.child('admins').child(auth.uid).val() == true)"
+              ".write": "auth != null && (($uid == auth.uid && root.child('users').child(auth.uid).child('isBanned').val() != true) || root.child('admins').child(auth.uid).val() == true)",
+              ".validate": "newData.isString() && newData.val().length <= 32"
             }
           }
         }
@@ -98,7 +125,7 @@
       "$channelId": {
         ".read": "auth != null",
         "$uid": {
-          ".write": "auth != null && (auth.uid == $uid || root.child('admins').child(auth.uid).val() == true)"
+          ".write": "auth != null && ((auth.uid == $uid && root.child('users').child(auth.uid).child('isBanned').val() != true) || root.child('admins').child(auth.uid).val() == true)"
         }
       }
     },
@@ -113,7 +140,25 @@
     "chats": {
       "$chatId": {
         ".read": "auth != null && ($chatId.contains(auth.uid) || root.child('admins').child(auth.uid).val() == true)",
-        ".write": "auth != null && ($chatId.contains(auth.uid) || root.child('admins').child(auth.uid).val() == true)"
+        ".write": "auth != null && (($chatId.contains(auth.uid) && root.child('users').child(auth.uid).child('isBanned').val() != true) || root.child('admins').child(auth.uid).val() == true)",
+        "messages": {
+          "$messageId": {
+            ".validate": "(!data.exists() && newData.child('senderId').val() == auth.uid) || (data.exists() && newData.child('senderId').val() == data.child('senderId').val())",
+            "text": {
+              ".validate": "newData.isString() && newData.val().length <= 4000"
+            },
+            "reactions": {
+              "$uid": {
+                ".validate": "newData.isString() && newData.val().length <= 32"
+              }
+            }
+          }
+        },
+        "typing": {
+          "$uid": {
+            ".validate": "newData.isNumber()"
+          }
+        }
       }
     },
 
@@ -121,7 +166,7 @@
       "$uid": {
         ".read": "auth != null && (auth.uid == $uid || root.child('admins').child(auth.uid).val() == true)",
         "$chatId": {
-          ".write": "auth != null && ($uid == auth.uid || $chatId.contains(auth.uid) || root.child('admins').child(auth.uid).val() == true)"
+          ".write": "auth != null && ((root.child('users').child(auth.uid).child('isBanned').val() != true && ($uid == auth.uid || $chatId.contains(auth.uid))) || root.child('admins').child(auth.uid).val() == true)"
         }
       }
     },
@@ -129,7 +174,34 @@
     "active_sessions": {
       ".read": "auth != null && root.child('admins').child(auth.uid).val() == true",
       "$sessionId": {
-        ".write": "(auth != null && ($sessionId == 'usr_' + auth.uid || root.child('admins').child(auth.uid).val() == true)) || ($sessionId.beginsWith('guest_') && newData.child('userId').val() == null)"
+        ".write": "(auth != null && ($sessionId == 'usr_' + auth.uid || root.child('admins').child(auth.uid).val() == true)) || ($sessionId.beginsWith('guest_') && $sessionId.length <= 48 && newData.child('userId').val() == null)",
+        "sessionId": {
+          ".validate": "newData.isString() && newData.val().length <= 160"
+        },
+        "userId": {
+          ".validate": "newData.isString() && newData.val().length <= 128"
+        },
+        "displayName": {
+          ".validate": "newData.isString() && newData.val().length <= 120"
+        },
+        "tag": {
+          ".validate": "newData.isString() && newData.val().length <= 64"
+        },
+        "avatarUrl": {
+          ".validate": "newData.isString() && newData.val().length <= 2048"
+        },
+        "platform": {
+          ".validate": "newData.isString() && newData.val().length <= 32"
+        },
+        "appVersion": {
+          ".validate": "newData.isString() && newData.val().length <= 32"
+        },
+        "lastSeenMs": {
+          ".validate": "newData.isNumber()"
+        },
+        "isOnline": {
+          ".validate": "newData.isBoolean()"
+        }
       }
     },
 
@@ -170,48 +242,54 @@
       "clips": {
         ".read": true,
         "$clipId": {
-          ".write": "auth != null && ((!data.exists() && newData.child('authorId').val() == auth.uid) || (data.exists() && (data.child('authorId').val() == auth.uid || root.child('admins').child(auth.uid).val() == true)))",
+          ".write": "auth != null && ((root.child('users').child(auth.uid).child('isBanned').val() != true && ((!data.exists() && newData.child('authorId').val() == auth.uid) || (data.exists() && data.child('authorId').val() == auth.uid))) || root.child('admins').child(auth.uid).val() == true)",
           "likesCount": {
-            ".write": "auth != null && data.parent().exists()"
+            ".write": "auth != null && data.parent().exists() && root.child('users').child(auth.uid).child('isBanned').val() != true",
+            ".validate": "newData.isNumber() && newData.val() >= 0"
           },
           "viewsCount": {
-            ".write": "auth != null && data.parent().exists()"
+            ".write": "auth != null && data.parent().exists() && root.child('users').child(auth.uid).child('isBanned').val() != true",
+            ".validate": "newData.isNumber() && newData.val() >= 0"
           },
           "commentsCount": {
-            ".write": "auth != null && data.parent().exists()"
+            ".write": "auth != null && data.parent().exists() && root.child('users').child(auth.uid).child('isBanned').val() != true",
+            ".validate": "newData.isNumber() && newData.val() >= 0"
           }
         }
       },
       "clips_likes": {
         ".read": true,
         "$clipId": {
-          ".write": "auth != null && (root.child('media_stats').child('clips').child($clipId).child('authorId').val() == auth.uid || root.child('admins').child(auth.uid).val() == true || !root.child('media_stats').child('clips').child($clipId).exists())",
+          ".write": "auth != null && (root.child('media_stats').child('clips').child($clipId).child('authorId').val() == auth.uid || root.child('admins').child(auth.uid).val() == true || (!newData.exists() && !root.child('media_stats').child('clips').child($clipId).exists()))",
           "$userId": {
-            ".write": "auth != null && ($userId == auth.uid || root.child('admins').child(auth.uid).val() == true)"
+            ".write": "auth != null && (($userId == auth.uid && root.child('users').child(auth.uid).child('isBanned').val() != true) || root.child('admins').child(auth.uid).val() == true)",
+            ".validate": "newData.isBoolean()"
           }
         }
       },
       "clips_views": {
         ".read": true,
         "$clipId": {
-          ".write": "auth != null && (root.child('media_stats').child('clips').child($clipId).child('authorId').val() == auth.uid || root.child('admins').child(auth.uid).val() == true || !root.child('media_stats').child('clips').child($clipId).exists())",
+          ".write": "auth != null && (root.child('media_stats').child('clips').child($clipId).child('authorId').val() == auth.uid || root.child('admins').child(auth.uid).val() == true || (!newData.exists() && !root.child('media_stats').child('clips').child($clipId).exists()))",
           "$userId": {
-            ".write": "auth != null && ($userId == auth.uid || root.child('admins').child(auth.uid).val() == true)"
+            ".write": "auth != null && (($userId == auth.uid && root.child('users').child(auth.uid).child('isBanned').val() != true) || root.child('admins').child(auth.uid).val() == true)",
+            ".validate": "newData.isNumber()"
           }
         }
       },
       "clips_comments": {
         ".read": true,
         "$clipId": {
-          ".write": "auth != null && (root.child('media_stats').child('clips').child($clipId).child('authorId').val() == auth.uid || root.child('admins').child(auth.uid).val() == true || !root.child('media_stats').child('clips').child($clipId).exists())",
+          ".write": "auth != null && (root.child('media_stats').child('clips').child($clipId).child('authorId').val() == auth.uid || root.child('admins').child(auth.uid).val() == true || (!newData.exists() && !root.child('media_stats').child('clips').child($clipId).exists()))",
           "$commentId": {
-            ".write": "auth != null && ((!data.exists() && newData.child('authorId').val() == auth.uid) || (data.exists() && (data.child('authorId').val() == auth.uid || root.child('admins').child(auth.uid).val() == true)))"
+            ".write": "auth != null && ((root.child('users').child(auth.uid).child('isBanned').val() != true && ((!data.exists() && newData.child('authorId').val() == auth.uid) || (data.exists() && data.child('authorId').val() == auth.uid))) || root.child('admins').child(auth.uid).val() == true)",
+            ".validate": "newData.hasChildren(['authorId', 'text']) && newData.child('text').isString() && newData.child('text').val().length <= 2000"
           }
         }
       },
       "$mediaKey": {
         ".read": "$mediaKey != 'pairing'",
-        ".write": "auth != null && $mediaKey != 'pairing' && $mediaKey != 'media_artwork_overrides' && $mediaKey != 'clips' && $mediaKey != 'clips_likes' && $mediaKey != 'clips_views' && $mediaKey != 'clips_comments'",
+        ".write": "auth != null && (newData.exists() || root.child('admins').child(auth.uid).val() == true) && $mediaKey != 'pairing' && $mediaKey != 'media_artwork_overrides' && $mediaKey != 'clips' && $mediaKey != 'clips_likes' && $mediaKey != 'clips_views' && $mediaKey != 'clips_comments'",
         "title": { ".validate": "newData.isString() && newData.val().length <= 300" },
         "posterUrl": { ".validate": "newData.isString() && newData.val().length <= 2048" },
         "totalPlays": { ".validate": "newData.isNumber() && newData.val() >= 0" },
@@ -225,12 +303,18 @@
     "tier_lists": {
       ".read": true,
       "$listId": {
-        ".write": "auth != null && ((!data.exists() && newData.child('authorId').val() == auth.uid) || (data.exists() && (data.child('authorId').val() == auth.uid || root.child('admins').child(auth.uid).val() == true)))",
+        ".write": "auth != null && ((root.child('users').child(auth.uid).child('isBanned').val() != true && ((!data.exists() && newData.child('authorId').val() == auth.uid) || (data.exists() && data.child('authorId').val() == auth.uid))) || root.child('admins').child(auth.uid).val() == true)",
         ".validate": "newData.hasChildren(['title', 'authorId', 'createdAtMs']) && newData.child('title').isString() && newData.child('title').val().length <= 120 && newData.child('authorId').isString()",
         "title": { ".validate": "newData.isString() && newData.val().length <= 120" },
         "subtitle": { ".validate": "newData.isString() && newData.val().length <= 300" },
-        "viewsCount": { ".write": "auth != null && data.parent().exists()" },
-        "likesCount": { ".write": "auth != null && data.parent().exists()" },
+        "viewsCount": {
+          ".write": "auth != null && data.parent().exists() && root.child('users').child(auth.uid).child('isBanned').val() != true",
+          ".validate": "newData.isNumber() && newData.val() >= 0"
+        },
+        "likesCount": {
+          ".write": "auth != null && data.parent().exists() && root.child('users').child(auth.uid).child('isBanned').val() != true",
+          ".validate": "newData.isNumber() && newData.val() >= 0"
+        },
         "rows": { ".validate": "newData.hasChildren()" }
       }
     },
@@ -238,7 +322,7 @@
     "tier_lists_likes": {
       "$listId": {
         "$uid": {
-          ".write": "auth != null && auth.uid == $uid"
+          ".write": "auth != null && auth.uid == $uid && root.child('users').child(auth.uid).child('isBanned').val() != true"
         }
       }
     },
@@ -246,7 +330,7 @@
     "tier_lists_views": {
       "$listId": {
         "$uid": {
-          ".write": "auth != null && auth.uid == $uid"
+          ".write": "auth != null && auth.uid == $uid && root.child('users').child(auth.uid).child('isBanned').val() != true"
         }
       }
     },
@@ -270,11 +354,11 @@
       "$mediaKey": {
         ".indexOn": ["createdAtMs"],
         "$commentId": {
-          ".write": "auth != null && ((!data.exists() && newData.child('authorId').val() == auth.uid) || (data.exists() && (data.child('authorId').val() == auth.uid || root.child('admins').child(auth.uid).val() == true)))",
+          ".write": "auth != null && ((root.child('users').child(auth.uid).child('isBanned').val() != true && ((!data.exists() && newData.child('authorId').val() == auth.uid) || (data.exists() && data.child('authorId').val() == auth.uid))) || root.child('admins').child(auth.uid).val() == true)",
           ".validate": "newData.hasChildren(['authorId', 'authorName', 'text', 'createdAtMs']) && newData.child('text').isString() && newData.child('text').val().length <= 4000 && newData.child('authorName').isString() && newData.child('authorName').val().length <= 200",
           "likedBy": {
             "$uid": {
-              ".write": "auth != null && auth.uid == $uid",
+              ".write": "auth != null && auth.uid == $uid && root.child('users').child(auth.uid).child('isBanned').val() != true",
               ".validate": "newData.isBoolean()"
             }
           }
@@ -287,7 +371,7 @@
       "$commentId": {
         ".write": "auth != null && root.child('admins').child(auth.uid).val() == true",
         "$uid": {
-          ".write": "auth != null && auth.uid == $uid"
+          ".write": "auth != null && auth.uid == $uid && root.child('users').child(auth.uid).child('isBanned').val() != true"
         }
       }
     },
@@ -295,14 +379,14 @@
     "watch_parties": {
       "$partyId": {
         ".read": "auth != null",
-        ".write": "auth != null && ((!data.exists() && newData.child('hostUid').val() == auth.uid) || (data.exists() && (data.child('hostUid').val() == auth.uid || data.child('guestUid').val() == auth.uid || (!data.child('guestUid').exists() && newData.child('guestUid').val() == auth.uid))))"
+        ".write": "auth != null && root.child('users').child(auth.uid).child('isBanned').val() != true && ((!data.exists() && newData.child('hostUid').val() == auth.uid) || (data.exists() && (data.child('hostUid').val() == auth.uid || data.child('guestUid').val() == auth.uid || (!data.child('guestUid').exists() && newData.child('guestUid').val() == auth.uid))))"
       }
     },
 
     "global_stats": {
       ".read": true,
       "translations": {
-        ".write": "auth != null",
+        ".write": "auth != null && (newData.exists() || root.child('admins').child(auth.uid).val() == true)",
         "$voice": { ".validate": "newData.isNumber() && newData.val() >= 0" }
       }
     }

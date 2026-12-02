@@ -672,6 +672,72 @@ class MoviesApi {
         return try await performRequest(endpoint: "api/v1/media/\(cleanType)/\(cleanId)/related/cast", queryItems: queryItems)
     }
 
+    enum AllohaProxyLookupResult: Sendable {
+        case success(Data)
+        case notFound
+        case unavailable
+    }
+
+    /// Прокси-запрос каталога Alloha через sloosh-api: клиент вообще не получает и не хранит токены балансера.
+    func lookupAllohaCatalog(params: [String: String], allowAuthRetry: Bool = true) async -> AllohaProxyLookupResult {
+        let allCandidates = [MoviesApi.activeBaseURL] + MoviesApi.fallbackBaseURLs.filter { $0 != MoviesApi.activeBaseURL }
+        let healthy = allCandidates.filter { MoviesApi.isHostHealthy($0) }
+        let baseCandidates = healthy.isEmpty ? allCandidates : healthy
+        let queryItems = params.map { URLQueryItem(name: $0.key, value: $0.value) }
+
+        var sawAuthError = false
+
+        for currentBase in baseCandidates {
+            guard var components = URLComponents(string: "\(currentBase)/api/v1/streams/alloha") else { continue }
+            components.queryItems = queryItems
+            guard let url = components.url else { continue }
+
+            var request = URLRequest(url: url)
+            request.httpMethod = "GET"
+            request.timeoutInterval = 8.0
+            if let token = await AuthRepository.shared.ensureFreshToken(), !token.isEmpty {
+                request.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
+            }
+
+            do {
+                let (data, response) = try await session.data(for: request)
+                guard let http = response as? HTTPURLResponse else { continue }
+
+                if http.statusCode == 200 {
+                    MoviesApi.markHostHealthy(currentBase)
+                    return .success(data)
+                }
+                if http.statusCode == 404 {
+                    if let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+                       let msg = json["message"] as? String,
+                       msg.contains("Route ") {
+                        return .unavailable
+                    }
+                    return .notFound
+                }
+                if http.statusCode == 401 || http.statusCode == 403 {
+                    sawAuthError = true
+                    break
+                }
+                if http.statusCode == 400 || http.statusCode == 429 {
+                    return .unavailable
+                }
+            } catch let urlError as URLError {
+                if urlError.code == .cancelled { return .unavailable }
+                MoviesApi.markHostFailed(currentBase)
+            } catch {
+                continue
+            }
+        }
+
+        if sawAuthError && allowAuthRetry {
+            _ = await AuthRepository.shared.ensureFreshToken(force: true)
+            return await lookupAllohaCatalog(params: params, allowAuthRetry: false)
+        }
+
+        return .unavailable
+    }
+
     func getStreamTokens() async throws -> [String] {
         let envelope: ApiEnvelope<StreamConfigDto> = try await performRequest(endpoint: "api/v1/config/streams")
         return envelope.data?.tokens ?? []

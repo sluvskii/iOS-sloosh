@@ -86,10 +86,8 @@ final class AllohaRepository: @unchecked Sendable {
     private let tokenCooldownDuration: TimeInterval = 5 * 60 // 5 minutes cooldown
     private let tokenQueue = DispatchQueue(label: "ru.sloosh.alloharepo.tokens", attributes: .concurrent)
 
-    /// Background prefetch of streaming tokens upon app launch
-    func warmup() async {
-        _ = await ensureTokensLoaded()
-    }
+    /// Warmup no longer eagerly downloads balancer tokens — catalog lookup goes through sloosh-api proxy.
+    func warmup() async {}
 
     /// Ensures stream tokens are loaded from backend and up to date
     func ensureTokensLoaded() async -> [String] {
@@ -452,6 +450,20 @@ final class AllohaRepository: @unchecked Sendable {
     }
 
     private func performAllohaQuery(params: [String: String]) async throws -> AllohaApiResult {
+        // 1. Primary path: server-side proxy on sloosh-api (no balancer tokens ever sent to client).
+        switch await MoviesApi.shared.lookupAllohaCatalog(params: params) {
+        case .success(let data):
+            if let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+               let dataObj = json["data"] as? [String: Any] {
+                return try await parseAllohaData(dataObj)
+            }
+        case .notFound:
+            throw URLError(.resourceUnavailable)
+        case .unavailable:
+            break
+        }
+
+        // 2. Legacy fallback: only used if backend proxy route is not yet deployed or unreachable.
         let candidates = await ensureTokensLoaded()
         guard !candidates.isEmpty else {
             throw URLError(.userAuthenticationRequired)

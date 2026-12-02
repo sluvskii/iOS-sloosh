@@ -136,7 +136,8 @@ final class ScraperEngine: @unchecked Sendable {
 
         let kpVal = kpId ?? 0
         let imdbVal = imdbId ?? ""
-        let evalCode = "SlooshCollapsScraper.getEmbedUrls({ kpId: \(kpVal), imdbId: '\(imdbVal)' })"
+        context.setObject(imdbVal, forKeyedSubscript: "__imdb_id" as NSString)
+        let evalCode = "SlooshCollapsScraper.getEmbedUrls({ kpId: \(kpVal), imdbId: __imdb_id })"
         guard let result = context.evaluateScript(evalCode), !result.isUndefined, !result.isNull else {
             return defaultEmbedConfig(kpId: kpId, imdbId: imdbId)
         }
@@ -170,12 +171,12 @@ final class ScraperEngine: @unchecked Sendable {
         guard let context = JSContext() else { return nil }
         context.evaluateScript(script)
 
-        // Передаем HTML безопасно через глобальную переменную JSContext, чтобы не сломать экранирование
+        // Передаем HTML и title безопасно через глобальные переменные JSContext, чтобы исключить JS-инъекцию и поломку экранирования
         context.setObject(html, forKeyedSubscript: "__raw_html" as NSString)
-        
+        context.setObject(title, forKeyedSubscript: "__title" as NSString)
+
         let isTvParam = isTv.map { $0 ? "true" : "false" } ?? "undefined"
-        let sanitizedTitle = title.replacingOccurrences(of: "'", with: "\\'")
-        let evalCode = "SlooshCollapsScraper.parse(__raw_html, { title: '\(sanitizedTitle)', isTv: \(isTvParam) })"
+        let evalCode = "SlooshCollapsScraper.parse(__raw_html, { title: __title, isTv: \(isTvParam) })"
 
         guard let result = context.evaluateScript(evalCode), !result.isUndefined, !result.isNull else {
             return nil

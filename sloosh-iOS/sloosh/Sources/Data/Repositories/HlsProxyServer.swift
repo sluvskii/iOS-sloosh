@@ -279,7 +279,8 @@ class HlsProxyServer {
         do {
             let parameters = NWParameters.tcp
             parameters.allowLocalEndpointReuse = true
-            let newListener = try NWListener(using: parameters, on: port)
+            parameters.requiredLocalEndpoint = NWEndpoint.hostPort(host: .ipv4(.loopback), port: port)
+            let newListener = try NWListener(using: parameters)
             newListener.newConnectionHandler = { [weak self] connection in
                 self?.handleConnection(connection)
             }
