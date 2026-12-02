@@ -96,7 +96,7 @@ final class PlayerMiniSessionManager: ObservableObject {
     }
 }
 
-// MARK: - Плавающий мини-плеер (нативная физика iOS PiP + Liquid Glass + Metal-воронка)
+// MARK: - Плавающий мини-плеер (iOS PiP + Liquid Glass + Metal Genie и физическая инерция)
 
 private enum MiniPlayerCorner: String, CaseIterable {
     case topLeading
@@ -141,7 +141,40 @@ private struct MiniPlayerControlsTransitionModifier: ViewModifier {
     }
 }
 
-/// Зафиксированное состояние геометрии и кадра для 120fps Metal-схлопывания.
+/// Аналитическая 2D-пружина с реальной начальной скоростью броска (120Hz без дискретизации).
+private struct MiniPlayerInertialSpring {
+    let start: CGPoint
+    let target: CGPoint
+    let initialVelocity: CGSize
+    let omega: Double
+    let zeta: Double
+
+    func evaluate(at t: Double) -> (position: CGPoint, velocity: CGSize) {
+        let dt = max(0, t)
+        let omegaD = omega * sqrt(max(0.01, 1.0 - zeta * zeta))
+        let decay = exp(-zeta * omega * dt)
+        let cosT = cos(omegaD * dt)
+        let sinT = sin(omegaD * dt)
+
+        let dx = Double(start.x - target.x)
+        let dy = Double(start.y - target.y)
+        let vx0 = Double(initialVelocity.width)
+        let vy0 = Double(initialVelocity.height)
+
+        let bx = (vx0 + zeta * omega * dx) / omegaD
+        let by = (vy0 + zeta * omega * dy) / omegaD
+
+        let x = Double(target.x) + decay * (dx * cosT + bx * sinT)
+        let y = Double(target.y) + decay * (dy * cosT + by * sinT)
+
+        let vx = decay * ((-zeta * omega * dx + omegaD * bx) * cosT + (-zeta * omega * bx - omegaD * dx) * sinT)
+        let vy = decay * ((-zeta * omega * dy + omegaD * by) * cosT + (-zeta * omega * by - omegaD * dy) * sinT)
+
+        return (CGPoint(x: x, y: y), CGSize(width: vx, height: vy))
+    }
+}
+
+/// Зафиксированное состояние геометрии, скорости броска и кадра для 120fps Metal-схлопывания.
 private struct MiniPlayerClosingSnapshot {
     let frame: UIImage?
     let cardCenter: CGPoint
@@ -149,10 +182,20 @@ private struct MiniPlayerClosingSnapshot {
     let cornerRadius: CGFloat
     let sinkPos: CGPoint
     let initialPull: CGFloat
-    let swirlDir: Float
+    let releaseVelocity: CGSize
     let startDate: Date
     let duration: TimeInterval
     let showBottomOrb: Bool
+
+    var spring: MiniPlayerInertialSpring {
+        MiniPlayerInertialSpring(
+            start: cardCenter,
+            target: sinkPos,
+            initialVelocity: releaseVelocity,
+            omega: 14.2,
+            zeta: 0.72
+        )
+    }
 }
 
 struct FloatingMiniPlayerView: View {
@@ -192,15 +235,15 @@ private struct FloatingMiniPlayerOverlay: View {
 
     @State private var stashedSide: HorizontalEdge?
     @State private var dragTranslation: CGSize = .zero
+    @State private var dragVelocity: CGSize = .zero
     @State private var isDragging = false
     @State private var pinchScale: CGFloat = 1.0
     @State private var isPinching = false
     @State private var hitPinchBoundary = false
     @State private var isOverCloseTarget = false
-    @State private var swirlDir: Float = 1.0
+    @State private var reboundScale: CGFloat = 1.0
     @State private var liveVideoFrame: UIImage?
     @State private var closingSnapshot: MiniPlayerClosingSnapshot?
-    @State private var vortexReferenceDate = Date()
     @State private var showControls = false
     @State private var seekBackPulse = false
     @State private var seekForwardPulse = false
@@ -298,21 +341,21 @@ private struct FloatingMiniPlayerOverlay: View {
         CGPoint(x: restingCenter.x + translation.width, y: restingCenter.y + translation.height)
     }
 
-    /// Непрерывная сила гравитационного притяжения `0...1` для Metal-шейдера во время перетаскивания.
-    private var liveVortexPull: CGFloat {
+    /// Непрерывная сила Genie-искажения и уменьшения `0...1` по мере приближения к крестику.
+    private var liveGeniePull: CGFloat {
         guard showsCloseTarget else { return 0 }
         let raw = rawCenter(dragTranslation)
         let dist = hypot(raw.x - closeTargetCenter.x, raw.y - closeTargetCenter.y)
-        let outer = closeTargetRadius * 2.45
+        let outer = closeTargetRadius * 2.6
         guard dist < outer else { return 0 }
-        let linear = max(0, min(1, (outer - dist) / max(1, outer - closeTargetRadius * 0.55)))
+        let linear = max(0, min(1, (outer - dist) / max(1, outer - closeTargetRadius * 0.45)))
         let smooth = linear * linear * (3 - 2 * linear)
-        return isOverCloseTarget ? max(0.76, smooth) : smooth * 0.72
+        return isOverCloseTarget ? max(0.82, smooth) : smooth * 0.78
     }
 
-    /// Пока карточка находится в зоне Metal-искажения или схлопывается, её рисует GPU-шейдер.
+    /// Пока карточка в зоне Genie-притяжения, её рисует GPU Metal-шейдер (уменьшение + сужение к крестику).
     private var isLiveMetalWarpActive: Bool {
-        !isClosing && liveVortexPull > 0.02 && liveVideoFrame != nil
+        !isClosing && liveGeniePull > 0.015 && liveVideoFrame != nil
     }
 
     private var displayCenter: CGPoint {
@@ -335,9 +378,8 @@ private struct FloatingMiniPlayerOverlay: View {
         }
 
         let clamped = CGPoint(x: x, y: y)
-        // Деликатная магнитная тяга к сфере (18%), чтобы окно не перекрывало сферу, а красиво тянулось к ней воронкой
-        if liveVortexPull > 0 {
-            let tug = liveVortexPull * 0.18
+        if liveGeniePull > 0 {
+            let tug = liveGeniePull * 0.24
             return CGPoint(
                 x: clamped.x + (closeTargetCenter.x - clamped.x) * tug,
                 y: clamped.y + (closeTargetCenter.y - clamped.y) * tug
@@ -356,7 +398,7 @@ private struct FloatingMiniPlayerOverlay: View {
             return (side, progress)
         }
 
-        guard isDragging, !isOverCloseTarget, !isPinching, liveVortexPull < 0.05 else { return (nil, 0) }
+        guard isDragging, !isOverCloseTarget, !isPinching, liveGeniePull < 0.05 else { return (nil, 0) }
         let raw = rawCenter(dragTranslation)
         let offLeft = max(0, leadingBound - raw.x)
         let offRight = max(0, raw.x - trailingBound)
@@ -402,8 +444,9 @@ private struct FloatingMiniPlayerOverlay: View {
 
     var body: some View {
         ZStack(alignment: .top) {
-            // 1. Обычная живая карточка (остаётся в иерархии с opacity 0.001 во время Metal-искажения, чтобы AVPlayer/PiP не рвались)
+            // 1. Обычная карточка (при активном Metal-слое остаётся в дереве с opacity 0.001, чтобы не рвать AVPlayer/PiP и жест)
             card
+                .scaleEffect(reboundScale)
                 .opacity((isLiveMetalWarpActive || isClosing) ? 0.001 : 1.0)
                 .allowsHitTesting(!isClosing)
                 .offset(
@@ -411,26 +454,26 @@ private struct FloatingMiniPlayerOverlay: View {
                     y: displayCenter.y - cardSize.height / 2
                 )
 
-            // 2. Живой GPU Metal-слой искажения при приближении к сфере закрытия
+            // 2. Живой GPU Metal-слой Genie-искажения и уменьшения при подведении к крестику (без вращения)
             if isLiveMetalWarpActive, let frame = liveVideoFrame {
-                MiniPlayerLiveVortexCanvas(
+                MiniPlayerGenieSurface(
                     frame: frame,
                     fallbackLogoUrl: vm.displayLogoUrl,
                     containerSize: containerSize,
-                    cardCenter: displayCenter,
+                    renderCenter: displayCenter,
                     cardSize: cardSize,
                     cornerRadius: cardCornerRadius,
                     sinkPos: closeTargetCenter,
-                    pull: liveVortexPull,
-                    swirlDir: swirlDir,
-                    referenceDate: vortexReferenceDate
+                    pull: Float(liveGeniePull),
+                    progress: 0,
+                    velocity: dragVelocity
                 )
                 .allowsHitTesting(false)
             }
 
-            // 3. Финальное 120fps Metal-затягивание при отпускании в сферу или нажатии «×»
+            // 3. Финальное 120fps инерционное Metal-втягивание с сохранением реальной скорости броска
             if let snapshot = closingSnapshot {
-                MiniPlayerImplosionVortexCanvas(
+                MiniPlayerInertialCloseCanvas(
                     snapshot: snapshot,
                     fallbackLogoUrl: vm.displayLogoUrl,
                     containerSize: containerSize
@@ -438,7 +481,7 @@ private struct FloatingMiniPlayerOverlay: View {
                 .allowsHitTesting(false)
             }
 
-            // 4. Чистая Liquid Glass сфера «×» поверх таб-бара (без плоского красного круга и без текста)
+            // 4. Чистая Liquid Glass сфера «×» с физической отдачей от удара брошенной миниатюры
             ZStack {
                 if showsCloseTarget || (closingSnapshot?.showBottomOrb == true) {
                     closeTargetView
@@ -470,7 +513,7 @@ private struct FloatingMiniPlayerOverlay: View {
         }
     }
 
-    // MARK: Чистая Liquid Glass сфера закрытия
+    // MARK: Чистая Liquid Glass сфера закрытия с инерционной отдачей
 
     @ViewBuilder
     private var closeTargetView: some View {
@@ -478,18 +521,24 @@ private struct FloatingMiniPlayerOverlay: View {
             TimelineView(.animation) { timeline in
                 let elapsed = timeline.date.timeIntervalSince(snapshot.startDate)
                 let p = min(1.0, max(0.0, elapsed / max(0.01, snapshot.duration)))
-                // Лёгкий тактильный импульс при втягивании последнего кадра и плавное растворение
-                let pulse = sin(min(1.0, p / 0.72) * .pi) * 0.14
-                let fade = 1.0 - smoothstep(0.68, 1.0, p)
+
+                // Сфера принимает импульс броска: мягкий сдвиг по вектору скорости + пружинный возврат
+                let impactWave = sin(min(1.0, p / 0.58) * .pi) * exp(-p * 2.0)
+                let kickX = max(-10.0, min(10.0, Double(snapshot.releaseVelocity.width) * 0.012)) * impactWave
+                let kickY = max(-8.0, min(12.0, Double(snapshot.releaseVelocity.height) * 0.012 + 3.0)) * impactWave
+
+                let pulse = sin(min(1.0, p / 0.68) * .pi) * 0.16
+                let fade = 1.0 - smoothstep(0.64, 1.0, p)
                 let scale = (1.06 + pulse) * (0.55 + 0.45 * fade)
 
                 liquidGlassCloseOrb(isCaptured: true)
                     .scaleEffect(scale)
+                    .offset(x: kickX, y: kickY)
                     .opacity(fade)
-                    .blur(radius: (1.0 - fade) * 8)
+                    .blur(radius: (1.0 - fade) * 7)
             }
         } else {
-            let scale: CGFloat = isOverCloseTarget ? 1.14 : (1.0 + liveVortexPull * 0.08)
+            let scale: CGFloat = isOverCloseTarget ? 1.14 : (1.0 + liveGeniePull * 0.08)
             liquidGlassCloseOrb(isCaptured: isOverCloseTarget)
                 .scaleEffect(scale)
                 .animation(.spring(duration: 0.30, bounce: 0.22), value: isOverCloseTarget)
@@ -873,7 +922,6 @@ private struct FloatingMiniPlayerOverlay: View {
         if liveVideoFrame == nil {
             liveVideoFrame = vm.captureCurrentFrame(targetWidth: 640) ?? vm.latestCapturedFrame
         }
-        vortexReferenceDate = Date()
         frameRefreshTask = Task { @MainActor in
             while !Task.isCancelled {
                 if let captured = vm.captureCurrentFrame(targetWidth: 640) {
@@ -918,7 +966,7 @@ private struct FloatingMiniPlayerOverlay: View {
         manager.expand()
     }
 
-    /// Закрытие по кнопке «×» в углу мини-плеера — аккуратная Metal-воронка прямо в угол кнопки «×».
+    /// Закрытие по кнопке «×» в углу мини-плеера — чистое Genie-схлопывание в кнопку без вращения.
     private func closeFromButton() {
         guard !isClosing else { return }
         let topEdgeInset = (7 + 5 * sizeRatio).rounded()
@@ -928,31 +976,37 @@ private struct FloatingMiniPlayerOverlay: View {
             x: center.x + cardSize.width / 2 - topEdgeInset - topBtnSize / 2,
             y: center.y - cardSize.height / 2 + topEdgeInset + topBtnSize / 2
         )
-        triggerMetalImplosion(
+        triggerInertialMetalClose(
             sinkPos: cornerButtonSink,
-            initialPull: 0.14,
-            swirl: -1.0,
-            duration: 0.34,
+            initialPull: 0.12,
+            releaseVelocity: CGSize(width: 240, height: -180),
+            duration: 0.32,
             showBottomOrb: false
         )
     }
 
-    /// Закрытие перетаскиванием в нижнюю сферу — полноценная Metal-воронка прямо в центр сферы.
-    private func closeIntoBottomOrb() {
+    /// Закрытие перетаскиванием или броском в нижнюю сферу с сохранением реальной скорости.
+    private func closeIntoBottomOrb(velocity: CGSize) {
         guard !isClosing else { return }
-        triggerMetalImplosion(
+        let clampedVel = CGSize(
+            width: max(-1600, min(1600, velocity.width)),
+            height: max(-1200, min(1800, velocity.height))
+        )
+        let speed = hypot(clampedVel.width, clampedVel.height)
+        let duration: TimeInterval = speed > 850 ? 0.34 : 0.40
+        triggerInertialMetalClose(
             sinkPos: closeTargetCenter,
-            initialPull: max(0.76, liveVortexPull),
-            swirl: swirlDir,
-            duration: 0.44,
+            initialPull: max(0.76, liveGeniePull),
+            releaseVelocity: clampedVel,
+            duration: duration,
             showBottomOrb: true
         )
     }
 
-    private func triggerMetalImplosion(
+    private func triggerInertialMetalClose(
         sinkPos: CGPoint,
         initialPull: CGFloat,
-        swirl: Float,
+        releaseVelocity: CGSize,
         duration: TimeInterval,
         showBottomOrb: Bool
     ) {
@@ -965,6 +1019,7 @@ private struct FloatingMiniPlayerOverlay: View {
         showControls = false
         isDragging = false
         isOverCloseTarget = false
+        dragVelocity = .zero
 
         closingSnapshot = MiniPlayerClosingSnapshot(
             frame: captured,
@@ -973,7 +1028,7 @@ private struct FloatingMiniPlayerOverlay: View {
             cornerRadius: cardCornerRadius,
             sinkPos: sinkPos,
             initialPull: initialPull,
-            swirlDir: swirl,
+            releaseVelocity: releaseVelocity,
             startDate: Date(),
             duration: duration,
             showBottomOrb: showBottomOrb
@@ -1003,7 +1058,7 @@ private struct FloatingMiniPlayerOverlay: View {
         }
     }
 
-    // MARK: Жесты (плавное 120fps перетаскивание + свободный ресайз щипком)
+    // MARK: Жесты (плавное 120fps перетаскивание + инерционный бросок + свободный ресайз щипком)
 
     private var dragGesture: some Gesture {
         DragGesture(minimumDistance: 6, coordinateSpace: .global)
@@ -1019,11 +1074,17 @@ private struct FloatingMiniPlayerOverlay: View {
                     isDragging = true
                 }
                 dragTranslation = value.translation
+                let vx = max(-1800, min(1800, value.velocity.width))
+                let vy = max(-1800, min(1800, value.velocity.height))
+                dragVelocity = CGSize(
+                    width: dragVelocity.width * 0.5 + vx * 0.5,
+                    height: dragVelocity.height * 0.5 + vy * 0.5
+                )
 
                 guard stashedSide == nil else { return }
                 let raw = rawCenter(value.translation)
                 let distance = hypot(raw.x - closeTargetCenter.x, raw.y - closeTargetCenter.y)
-                let outerZone = closeTargetRadius * 2.45
+                let outerZone = closeTargetRadius * 2.6
 
                 if distance < outerZone {
                     startLiveFrameRefreshIfNeeded()
@@ -1035,7 +1096,6 @@ private struct FloatingMiniPlayerOverlay: View {
                 let over = distance < threshold
                 if over != isOverCloseTarget {
                     if over {
-                        swirlDir = raw.x <= closeTargetCenter.x ? -1.0 : 1.0
                         UIImpactFeedbackGenerator(style: .rigid).impactOccurred()
                     } else {
                         UISelectionFeedbackGenerator().selectionChanged()
@@ -1057,12 +1117,22 @@ private struct FloatingMiniPlayerOverlay: View {
         let vy = max(-1800, min(1800, value.velocity.height))
         let raw = rawCenter(translation)
 
-        if isOverCloseTarget {
-            closeIntoBottomOrb()
+        // Закрываем либо при отпускании внутри сферы, либо при чётком инерционном броске прямо в неё
+        let tossedIntoOrb: Bool = {
+            guard stashedSide == nil, vy > 480, raw.y > containerSize.height * 0.52 else { return false }
+            let projected = CGPoint(x: raw.x + vx * 0.13, y: raw.y + vy * 0.13)
+            return hypot(projected.x - closeTargetCenter.x, projected.y - closeTargetCenter.y) < closeTargetRadius * 1.15
+        }()
+
+        if isOverCloseTarget || tossedIntoOrb {
+            closeIntoBottomOrb(velocity: CGSize(width: vx, height: vy))
             return
         }
 
+        // Если отпустили в зоне притяжения (отмена закрытия) — плавно отпружиниваем масштаб обратно к 1.0
+        let prevPull = liveGeniePull
         stopLiveFrameRefresh()
+        dragVelocity = .zero
 
         let projected = CGPoint(
             x: raw.x + vx * 0.15,
@@ -1101,15 +1171,20 @@ private struct FloatingMiniPlayerOverlay: View {
         let changedStash = newStash != stashedSide
         let speed = hypot(vx, vy)
         let settleDuration: Double = speed > 1000 ? 0.42 : 0.50
-        let settleBounce: Double = speed > 1000 ? 0.14 : 0.10
+        let settleBounce: Double = prevPull > 0.05 ? 0.18 : (speed > 1000 ? 0.14 : 0.10)
 
         if changedStash || newCorner != corner {
             UIImpactFeedbackGenerator(style: .soft).impactOccurred()
         }
 
+        if prevPull > 0.05 {
+            reboundScale = max(0.58, 1.0 - prevPull * 0.42)
+        }
+
         withAnimation(.spring(duration: settleDuration, bounce: settleBounce)) {
             isDragging = false
             isOverCloseTarget = false
+            reboundScale = 1.0
             stashedSide = newStash
             storedCorner = newCorner.rawValue
             dragTranslation = .zero
@@ -1131,6 +1206,7 @@ private struct FloatingMiniPlayerOverlay: View {
                 if !isPinching {
                     isPinching = true
                     stopLiveFrameRefresh()
+                    dragVelocity = .zero
                     hideControlsTask?.cancel()
                     if showControls {
                         withAnimation(.easeOut(duration: 0.16)) {
@@ -1183,41 +1259,9 @@ private struct FloatingMiniPlayerOverlay: View {
     }
 }
 
-// MARK: - GPU Metal-холсты (живое искажение при приближении + 120fps воронка при закрытии)
+// MARK: - GPU Metal-холсты (живое Genie-искажение + 120fps инерционное втягивание)
 
-private struct MiniPlayerLiveVortexCanvas: View {
-    let frame: UIImage?
-    let fallbackLogoUrl: URL?
-    let containerSize: CGSize
-    let cardCenter: CGPoint
-    let cardSize: CGSize
-    let cornerRadius: CGFloat
-    let sinkPos: CGPoint
-    let pull: CGFloat
-    let swirlDir: Float
-    let referenceDate: Date
-
-    var body: some View {
-        TimelineView(.animation) { timeline in
-            let elapsed = Float(timeline.date.timeIntervalSince(referenceDate))
-            MiniPlayerVortexSurface(
-                frame: frame,
-                fallbackLogoUrl: fallbackLogoUrl,
-                containerSize: containerSize,
-                cardCenter: cardCenter,
-                cardSize: cardSize,
-                cornerRadius: cornerRadius,
-                sinkPos: sinkPos,
-                pull: Float(pull),
-                progress: 0,
-                time: elapsed,
-                swirlDir: swirlDir
-            )
-        }
-    }
-}
-
-private struct MiniPlayerImplosionVortexCanvas: View {
+private struct MiniPlayerInertialCloseCanvas: View {
     let snapshot: MiniPlayerClosingSnapshot
     let fallbackLogoUrl: URL?
     let containerSize: CGSize
@@ -1226,51 +1270,46 @@ private struct MiniPlayerImplosionVortexCanvas: View {
         TimelineView(.animation) { timeline in
             let elapsed = max(0, timeline.date.timeIntervalSince(snapshot.startDate))
             let rawProgress = min(1.0, elapsed / max(0.01, snapshot.duration))
-            // Плавный ускоряющийся разгон затягивания (кубический ease-in-out)
-            let eased = rawProgress < 0.5
-                ? 2.0 * rawProgress * rawProgress
-                : 1.0 - pow(-2.0 * rawProgress + 2.0, 2.0) / 2.0
+            let state = snapshot.spring.evaluate(at: elapsed)
 
-            MiniPlayerVortexSurface(
+            MiniPlayerGenieSurface(
                 frame: snapshot.frame,
                 fallbackLogoUrl: fallbackLogoUrl,
                 containerSize: containerSize,
-                cardCenter: snapshot.cardCenter,
+                renderCenter: state.position,
                 cardSize: snapshot.cardSize,
                 cornerRadius: snapshot.cornerRadius,
                 sinkPos: snapshot.sinkPos,
                 pull: Float(snapshot.initialPull),
-                progress: Float(eased),
-                time: Float(elapsed),
-                swirlDir: snapshot.swirlDir
+                progress: Float(rawProgress),
+                velocity: state.velocity
             )
         }
     }
 }
 
-private struct MiniPlayerVortexSurface: View {
+private struct MiniPlayerGenieSurface: View {
     let frame: UIImage?
     let fallbackLogoUrl: URL?
     let containerSize: CGSize
-    let cardCenter: CGPoint
+    let renderCenter: CGPoint
     let cardSize: CGSize
     let cornerRadius: CGFloat
     let sinkPos: CGPoint
     let pull: Float
     let progress: Float
-    let time: Float
-    let swirlDir: Float
+    let velocity: CGSize
 
     var body: some View {
-        let shader = ShaderLibrary.miniPlayerVortexEffect(
-            .float2(cardCenter),
+        let shader = ShaderLibrary.miniPlayerGenieEffect(
+            .float2(renderCenter),
+            .float2(renderCenter),
             .float2(cardSize),
             .float2(sinkPos),
             .float(Float(cornerRadius)),
             .float(pull),
             .float(progress),
-            .float(time),
-            .float(swirlDir)
+            .float2(velocity)
         )
 
         ZStack(alignment: .topLeading) {
@@ -1303,12 +1342,12 @@ private struct MiniPlayerVortexSurface: View {
             .frame(width: cardSize.width, height: cardSize.height)
             .clipped()
             .offset(
-                x: cardCenter.x - cardSize.width / 2,
-                y: cardCenter.y - cardSize.height / 2
+                x: renderCenter.x - cardSize.width / 2,
+                y: renderCenter.y - cardSize.height / 2
             )
         }
         .frame(width: containerSize.width, height: containerSize.height, alignment: .topLeading)
-        .layerEffect(shader, maxSampleOffset: CGSize(width: 200, height: 200))
+        .layerEffect(shader, maxSampleOffset: CGSize(width: 190, height: 190))
         .shadow(color: .black.opacity(0.32 * Double(1.0 - progress)), radius: 14, x: 0, y: 8)
     }
 }
