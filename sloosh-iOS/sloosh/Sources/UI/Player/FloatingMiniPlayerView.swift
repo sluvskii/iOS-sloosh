@@ -386,7 +386,7 @@ private struct FloatingMiniPlayerOverlay: View {
                     y: currentCenter.y - cardSize.height / 2
                 )
 
-            // 2. Zero-Copy Metal MTKView (44x32 сетка вершинной деформации Apple Genie на 120fps)
+            // 2. Zero-Copy Metal MTKView (32×44 сетка вершинной деформации Apple Genie на 120fps)
             MiniPlayerGenieCanvasView(
                 director: genieDirector,
                 containerSize: containerSize
