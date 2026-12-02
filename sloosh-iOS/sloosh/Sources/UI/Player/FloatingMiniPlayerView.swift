@@ -452,6 +452,7 @@ private struct FloatingMiniPlayerOverlay: View {
             .animation(.spring(duration: 0.30, bounce: 0.14), value: showsCloseTarget)
             .allowsHitTesting(false)
         }
+        .frame(width: containerSize.width, height: containerSize.height, alignment: .top)
         .onAppear {
             vm.attachVideoOutputIfNeeded()
             if !vm.isPlaying {
@@ -1261,23 +1262,10 @@ private struct MiniPlayerVortexSurface: View {
     let swirlDir: Float
 
     var body: some View {
-        let cardRect = CGRect(
-            x: cardCenter.x - cardSize.width / 2,
-            y: cardCenter.y - cardSize.height / 2,
-            width: cardSize.width,
-            height: cardSize.height
-        )
-        let sinkRect = CGRect(x: sinkPos.x - 42, y: sinkPos.y - 42, width: 84, height: 84)
-        let screenBounds = CGRect(origin: .zero, size: containerSize).insetBy(dx: -40, dy: -40)
-        let canvasRect = cardRect.union(sinkRect).insetBy(dx: -32, dy: -32).intersection(screenBounds)
-        let localCardCenter = CGPoint(x: cardCenter.x - canvasRect.minX, y: cardCenter.y - canvasRect.minY)
-        let localSinkPos = CGPoint(x: sinkPos.x - canvasRect.minX, y: sinkPos.y - canvasRect.minY)
-        let maxSample = min(260, max(canvasRect.width, canvasRect.height) * 0.65)
-
         let shader = ShaderLibrary.miniPlayerVortexEffect(
-            .float2(localCardCenter),
+            .float2(cardCenter),
             .float2(cardSize),
-            .float2(localSinkPos),
+            .float2(sinkPos),
             .float(Float(cornerRadius)),
             .float(pull),
             .float(progress),
@@ -1315,17 +1303,13 @@ private struct MiniPlayerVortexSurface: View {
             .frame(width: cardSize.width, height: cardSize.height)
             .clipped()
             .offset(
-                x: localCardCenter.x - cardSize.width / 2,
-                y: localCardCenter.y - cardSize.height / 2
+                x: cardCenter.x - cardSize.width / 2,
+                y: cardCenter.y - cardSize.height / 2
             )
         }
-        .frame(width: canvasRect.width, height: canvasRect.height, alignment: .topLeading)
-        .layerEffect(shader, maxSampleOffset: CGSize(width: maxSample, height: maxSample))
+        .frame(width: containerSize.width, height: containerSize.height, alignment: .topLeading)
+        .layerEffect(shader, maxSampleOffset: CGSize(width: 200, height: 200))
         .shadow(color: .black.opacity(0.32 * Double(1.0 - progress)), radius: 14, x: 0, y: 8)
-        .offset(
-            x: canvasRect.midX - containerSize.width / 2,
-            y: canvasRect.minY
-        )
     }
 }
 

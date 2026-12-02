@@ -167,13 +167,6 @@ struct ContentView: View {
                         .allowsHitTesting(false)
                 }
 
-                FloatingMiniPlayerView(
-                    manager: miniPlayer,
-                    containerSize: proxy.size
-                )
-                .zIndex(50)
-                .animation(.spring(duration: 0.46, bounce: 0.14), value: miniPlayer.isMiniVisible)
-
                 // Отдельный узел для fullScreenCover развёрнутого мини-плеера (без конфликта с activePlayerConfig)
                 Color.clear
                     .frame(width: 0, height: 0)
@@ -194,6 +187,13 @@ struct ContentView: View {
                             .environment(\.colorScheme, .dark)
                         }
                     }
+            }
+            .overlay(alignment: .top) {
+                FloatingMiniPlayerView(
+                    manager: miniPlayer,
+                    containerSize: proxy.size
+                )
+                .animation(.spring(duration: 0.46, bounce: 0.14), value: miniPlayer.isMiniVisible)
             }
             .withToasts()
             .fullScreenCover(item: $activePlayerConfig, onDismiss: {
