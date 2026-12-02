@@ -12,7 +12,9 @@ final class PlayerMiniSessionManager: ObservableObject {
 
     @Published private(set) var activeViewModel: PlayerViewModel?
     @Published var isExpandedPresented: Bool = false
+    @Published private(set) var isPortalMorphHidingCard: Bool = false
 
+    private var skipNextAppearAnimation: Bool = false
     private var portraitRestoreTask: Task<Void, Never>?
 
     private init() {}
@@ -25,29 +27,63 @@ final class PlayerMiniSessionManager: ObservableObject {
         activeViewModel === vm
     }
 
+    func consumeSkipAppearAnimation() -> Bool {
+        let shouldSkip = skipNextAppearAnimation
+        skipNextAppearAnimation = false
+        return shouldSkip
+    }
+
     /// Сворачивает активный плеер в плавающий мини-плеер поверх интерфейса приложения.
     func minimize(vm: PlayerViewModel) {
-        if let existing = activeViewModel, existing !== vm {
-            existing.prepareForDismiss()
-            existing.cleanup(preserveSharedServices: true)
-        }
-        if vm.isPiPActive {
-            vm.pipController?.stopPictureInPicture()
-        }
-        vm.isInterfaceLocked = false
-        if vm.isClipMode {
-            vm.isClipMode = false
-        }
-        activeViewModel = vm
+        prepareMiniSession(vm: vm)
         isExpandedPresented = false
         restorePortraitAfterMinimize()
+    }
+
+    /// Бесшовно перетягивает единый видеослой из портретного плеера в угол мини-плеера.
+    func minimizeWithMorph(
+        vm: PlayerViewModel,
+        isZoomedToFill: Bool,
+        onHideSourceModal: @escaping @MainActor () -> Void
+    ) {
+        portraitRestoreTask?.cancel()
+        portraitRestoreTask = nil
+
+        let cornerRaw = UserDefaults.standard.string(forKey: "miniPlayerCorner") ?? MiniPlayerCorner.bottomTrailing.rawValue
+        let storedW = UserDefaults.standard.object(forKey: "miniPlayerWidth") as? Double ?? FloatingMiniPlayerGeometry.defaultWidth
+        let safeW = storedW > 0 ? storedW : FloatingMiniPlayerGeometry.defaultWidth
+
+        MiniPlayerMorphCoordinator.shared.morphFromFullscreenToMini(
+            player: vm.player,
+            isZoomedToFill: isZoomedToFill,
+            cornerRaw: cornerRaw,
+            storedWidth: safeW,
+            onPortalVisible: { [weak self] in
+                guard let self else { return }
+                self.skipNextAppearAnimation = true
+                self.isPortalMorphHidingCard = true
+                self.prepareMiniSession(vm: vm)
+                var tx = Transaction()
+                tx.disablesAnimations = true
+                withTransaction(tx) {
+                    self.isExpandedPresented = false
+                    onHideSourceModal()
+                }
+            },
+            onCompleted: { [weak self] in
+                self?.isPortalMorphHidingCard = false
+                AppDelegate.lockToPortrait()
+            }
+        )
     }
 
     /// Сворачивает плеер обратно в миниатюру из развёрнутого состояния.
     func collapseFromExpanded() {
         guard activeViewModel != nil else { return }
-        isExpandedPresented = false
-        restorePortraitAfterMinimize()
+        if isExpandedPresented {
+            isExpandedPresented = false
+            restorePortraitAfterMinimize()
+        }
     }
 
     /// Разворачивает мини-плеер обратно в полноэкранный режим без перебуферизации.
@@ -58,12 +94,47 @@ final class PlayerMiniSessionManager: ObservableObject {
         isExpandedPresented = true
     }
 
+    /// Бесшовно разворачивает живой мини-плеер из его текущего прямоугольника в полный экран.
+    func expandWithMorph(fromRect: CGRect, fromCornerRadius: CGFloat) {
+        guard let vm = activeViewModel, !MiniPlayerMorphCoordinator.shared.isMorphing else { return }
+        portraitRestoreTask?.cancel()
+        portraitRestoreTask = nil
+
+        MiniPlayerMorphCoordinator.shared.morphFromMiniToFullscreen(
+            player: vm.player,
+            fromRect: fromRect,
+            fromCornerRadius: fromCornerRadius,
+            onPortalVisible: { [weak self] in
+                self?.isPortalMorphHidingCard = true
+            },
+            onReadyForFullscreenCover: { [weak self] in
+                guard let self, self.activeViewModel === vm else {
+                    MiniPlayerMorphCoordinator.shared.finishExpandPortal()
+                    return
+                }
+                var tx = Transaction()
+                tx.disablesAnimations = true
+                withTransaction(tx) {
+                    self.isExpandedPresented = true
+                }
+            }
+        )
+    }
+
+    func finishExpandHandoff() {
+        isPortalMorphHidingCard = false
+        MiniPlayerMorphCoordinator.shared.finishExpandPortal()
+    }
+
     /// Полностью закрывает мини-плеер и освобождает ресурсы.
     /// - Parameter leaveWatchParty: явное закрытие пользователем завершает совместный просмотр,
     ///   а служебная замена сессии (переход в новую WatchParty) — нет.
     func close(preserveSharedServices: Bool = false, leaveWatchParty: Bool = false) {
         portraitRestoreTask?.cancel()
         portraitRestoreTask = nil
+        skipNextAppearAnimation = false
+        isPortalMorphHidingCard = false
+        MiniPlayerMorphCoordinator.shared.cancelImmediately()
 
         guard let vm = activeViewModel else {
             isExpandedPresented = false
@@ -83,6 +154,21 @@ final class PlayerMiniSessionManager: ObservableObject {
     func closeForReplacement(except incoming: PlayerViewModel) {
         guard let existing = activeViewModel, existing !== incoming else { return }
         close(preserveSharedServices: true)
+    }
+
+    private func prepareMiniSession(vm: PlayerViewModel) {
+        if let existing = activeViewModel, existing !== vm {
+            existing.prepareForDismiss()
+            existing.cleanup(preserveSharedServices: true)
+        }
+        if vm.isPiPActive {
+            vm.pipController?.stopPictureInPicture()
+        }
+        vm.isInterfaceLocked = false
+        if vm.isClipMode {
+            vm.isClipMode = false
+        }
+        activeViewModel = vm
     }
 
     /// Гарантирует возврат портретной ориентации после сворачивания fullScreenCover.
@@ -192,28 +278,28 @@ private struct FloatingMiniPlayerOverlay: View {
 
     // MARK: Геометрия и пропорции (в полноэкранных координатах без обрезаний safe area)
 
-    private let horizontalInset: CGFloat = 12
+    private var horizontalInset: CGFloat { FloatingMiniPlayerGeometry.horizontalInset }
     private let stashPeek: CGFloat = 42
     private let closeTargetSize: CGFloat = 60
     private let closeTargetRadius: CGFloat = 64
     private let approachOuterRadius: CGFloat = 172
 
     private var topReserved: CGFloat {
-        max(safeAreaInsets.top + 8, 56)
+        FloatingMiniPlayerGeometry.topReserved(safeTop: safeAreaInsets.top)
     }
 
     private var bottomReserved: CGFloat {
-        max(safeAreaInsets.bottom + 76, 86)
+        FloatingMiniPlayerGeometry.bottomReserved(safeBottom: safeAreaInsets.bottom)
     }
 
-    private var minCardWidth: CGFloat { 164 }
+    private var minCardWidth: CGFloat { FloatingMiniPlayerGeometry.minCardWidth }
 
     private var maxCardWidth: CGFloat {
         max(minCardWidth, containerSize.width - horizontalInset * 2)
     }
 
     private var clampedStoredWidth: CGFloat {
-        min(maxCardWidth, max(minCardWidth, CGFloat(storedWidth)))
+        FloatingMiniPlayerGeometry.clampedWidth(storedWidth: storedWidth, containerWidth: containerSize.width)
     }
 
     /// Текущая ширина карточки в реальном времени (свободный ресайз + резиновое сопротивление на краях).
@@ -234,12 +320,11 @@ private struct FloatingMiniPlayerOverlay: View {
 
     /// Нормализованный коэффициент размера `0...1` для пропорциональной адаптации всех элементов.
     private var sizeRatio: CGFloat {
-        let span = max(1, maxCardWidth - minCardWidth)
-        return min(1, max(0, (liveCardWidth - minCardWidth) / span))
+        FloatingMiniPlayerGeometry.sizeRatio(cardWidth: liveCardWidth, containerWidth: containerSize.width)
     }
 
     private var cardCornerRadius: CGFloat {
-        16 + 8 * sizeRatio
+        FloatingMiniPlayerGeometry.cornerRadius(cardWidth: liveCardWidth, containerWidth: containerSize.width)
     }
 
     private var corner: MiniPlayerCorner {
@@ -376,9 +461,9 @@ private struct FloatingMiniPlayerOverlay: View {
         !isControlsVisible && stashedSide == nil && !isPinching && !genieDirector.isMetalVisible && !isClosing && (vm.isLoading || vm.isBuffering) && vm.error == nil
     }
 
-    /// Плавное гашение тени при появлении, уходе в Metal и закрытии.
+    /// Плавное гашение тени при появлении, уходе в Metal, портал морфинга и закрытии.
     private var cardShadowFade: Double {
-        if genieDirector.isMetalVisible || genieDirector.didFinishSuctionClose || isClosing { return 0 }
+        if genieDirector.isMetalVisible || genieDirector.didFinishSuctionClose || isClosing || manager.isPortalMorphHidingCard { return 0 }
         let lifecycleFade = Double(appearProgress) * (1.0 - Double(buttonCloseProgress))
         guard showsCloseTarget else { return lifecycleFade }
         let dragTravel = hypot(dragTranslation.width, dragTranslation.height)
@@ -389,20 +474,21 @@ private struct FloatingMiniPlayerOverlay: View {
 
     var body: some View {
         let currentCenter = fingerClampedCenter
+        let hideForPortal = manager.isPortalMorphHidingCard
         let hideCardForMetal = genieDirector.isMetalVisible
             || genieDirector.didFinishSuctionClose
             || buttonCloseProgress >= 0.99
 
         ZStack(alignment: .top) {
-            // 1. Живая карточка плеера (при работе Metal-воронки скрывается и остаётся 0.0 после закрытия без вспышки)
+            // 1. Живая карточка плеера (при работе морфинг-портала и после закрытия скрыта без вспышки)
             card
                 .modifier(MiniPlayerLifecycleBlurModifier(
                     appearProgress: appearProgress,
                     closeProgress: buttonCloseProgress,
                     cornerRadius: cardCornerRadius
                 ))
-                .opacity(hideCardForMetal ? (isClosing ? 0.0 : 0.001) : 1.0)
-                .allowsHitTesting(!isClosing)
+                .opacity((hideForPortal || hideCardForMetal) ? ((isClosing || hideForPortal) ? 0.0 : 0.001) : 1.0)
+                .allowsHitTesting(!isClosing && !hideForPortal)
                 .offset(
                     x: currentCenter.x - containerSize.width / 2,
                     y: currentCenter.y - cardSize.height / 2
@@ -439,8 +525,12 @@ private struct FloatingMiniPlayerOverlay: View {
         .frame(width: containerSize.width, height: containerSize.height, alignment: .top)
         .onAppear {
             MiniPlayerGenieGPUContext.shared.warmUp()
-            withAnimation(.spring(duration: 0.36, bounce: 0.12)) {
+            if manager.consumeSkipAppearAnimation() {
                 appearProgress = 1.0
+            } else {
+                withAnimation(.spring(duration: 0.36, bounce: 0.12)) {
+                    appearProgress = 1.0
+                }
             }
             if !vm.isPlaying {
                 withAnimation(.spring(duration: 0.34, bounce: 0.08)) {
@@ -858,11 +948,20 @@ private struct FloatingMiniPlayerOverlay: View {
     }
 
     private func expand() {
-        guard !isClosing else { return }
+        guard !isClosing, !manager.isPortalMorphHidingCard else { return }
         hideControlsTask?.cancel()
         genieDirector.stopImmediately(detachVideoOutput: !vm.isClipMode)
         UIImpactFeedbackGenerator(style: .light).impactOccurred()
-        manager.expand()
+        showControls = false
+
+        let center = fingerClampedCenter
+        let currentRect = CGRect(
+            x: center.x - cardSize.width / 2,
+            y: center.y - cardSize.height / 2,
+            width: cardSize.width,
+            height: cardSize.height
+        )
+        manager.expandWithMorph(fromRect: currentRect, fromCornerRadius: cardCornerRadius)
     }
 
     /// Закрытие по кнопке «×» в углу мини-плеера: мягкое расфокусирование с матовым блюром и растворением.

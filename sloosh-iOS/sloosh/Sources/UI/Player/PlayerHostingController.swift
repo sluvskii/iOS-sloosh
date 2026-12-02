@@ -66,11 +66,24 @@ final class PlayerHostingController<Content: View>: UIHostingController<Content>
         }
     }
 
+    func hideTopModalForMorph() {
+        var current: UIViewController = self
+        while let parentVC = current.parent, current.presentingViewController == nil {
+            current = parentVC
+        }
+        if current.presentingViewController != nil {
+            current.view.isHidden = true
+        }
+    }
+
     override func viewDidAppear(_ animated: Bool) {
         super.viewDidAppear(animated)
         if startsFromMiniPlayer && !hasAppearedFromMiniPlayer {
             hasAppearedFromMiniPlayer = true
-            AppDelegate.lockToLandscape()
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.045) {
+                PlayerMiniSessionManager.shared.finishExpandHandoff()
+                AppDelegate.lockToLandscape()
+            }
         }
     }
 

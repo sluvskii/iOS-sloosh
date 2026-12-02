@@ -7,7 +7,7 @@ struct PlayerContainerView: View {
     @ObservedObject var vm: PlayerViewModel
     let onDismiss: () -> Void
     var onPrepareMinimize: (() -> Void)? = nil
-    var onMinimize: (() -> Void)? = nil
+    var onMinimize: ((Bool) -> Void)? = nil
 
     @ObservedObject private var watchPartyRepo = WatchPartyRepository.shared
 
@@ -58,11 +58,11 @@ struct PlayerContainerView: View {
             withAnimation(.easeOut(duration: 0.14)) {
                 showControls = false
             }
-            // Сначала выполняем обычный поворот экрана в портрет, и только затем закрываем fullScreenCover
+            // Сначала выполняем штатный поворот экрана в портрет, затем запускаем морфинг в угол
             onPrepareMinimize?()
             Task { @MainActor in
                 try? await Task.sleep(for: .milliseconds(280))
-                onMinimize()
+                onMinimize(isZoomedToFill)
             }
         }
     }

@@ -23,8 +23,8 @@ struct PlayerPresenter: UIViewControllerRepresentable {
             onPrepareMinimize: {
                 context.coordinator.prepareMinimizeOrientation()
             },
-            onMinimize: {
-                context.coordinator.minimizePlayer()
+            onMinimize: { isZoomedToFill in
+                context.coordinator.minimizePlayer(isZoomedToFill: isZoomedToFill)
             }
         )
         let hc = PlayerHostingController(rootView: container)
@@ -103,29 +103,33 @@ struct PlayerPresenter: UIViewControllerRepresentable {
             }
         }
 
-        func minimizePlayer() {
+        func minimizePlayer(isZoomedToFill: Bool) {
             guard !dismissCalled, !isMinimizing else { return }
             isMinimizing = true
+            let run: @MainActor () -> Void = { [weak self] in
+                guard let self else { return }
+                self.hostingController?.isDismissingOrMinimizing = true
+                PlayerMiniSessionManager.shared.minimizeWithMorph(
+                    vm: self.vm,
+                    isZoomedToFill: isZoomedToFill
+                ) { [weak self] in
+                    guard let self else { return }
+                    self.hostingController?.hideTopModalForMorph()
+                    var tx = Transaction()
+                    tx.disablesAnimations = true
+                    withTransaction(tx) {
+                        if let onMinimize = self.onMinimize {
+                            onMinimize()
+                        } else {
+                            self.onDismiss()
+                        }
+                    }
+                }
+            }
             if Thread.isMainThread {
-                MainActor.assumeIsolated {
-                    hostingController?.isDismissingOrMinimizing = true
-                    PlayerMiniSessionManager.shared.minimize(vm: vm)
-                    if let onMinimize {
-                        onMinimize()
-                    } else {
-                        onDismiss()
-                    }
-                }
+                MainActor.assumeIsolated(run)
             } else {
-                Task { @MainActor in
-                    self.hostingController?.isDismissingOrMinimizing = true
-                    PlayerMiniSessionManager.shared.minimize(vm: self.vm)
-                    if let onMinimize = self.onMinimize {
-                        onMinimize()
-                    } else {
-                        self.onDismiss()
-                    }
-                }
+                Task { @MainActor in run() }
             }
         }
 
