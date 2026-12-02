@@ -43,15 +43,15 @@ final class MiniPlayerGenieDirector: ObservableObject {
 
     // Параметры текущей геометрии (points)
     fileprivate var viewportSize: CGSize = .zero
-    fileprivate var cardCenter: CGPoint = .zero
+    private(set) var cardCenter: CGPoint = .zero
     fileprivate var cardSize: CGSize = CGSize(width: 228, height: 128)
     fileprivate var cornerRadius: CGFloat = 18
     fileprivate var sinkPos: CGPoint = .zero
     fileprivate var isTopSink: Bool = false
 
     // Плавные анимируемые состояния воронки
-    fileprivate var curveProgress: CGFloat = 0
-    fileprivate var slideProgress: CGFloat = 0
+    private(set) var curveProgress: CGFloat = 0
+    private(set) var slideProgress: CGFloat = 0
     fileprivate var globalScale: CGFloat = 1
     fileprivate var alpha: CGFloat = 1
     fileprivate var topInertiaOffset: CGPoint = .zero

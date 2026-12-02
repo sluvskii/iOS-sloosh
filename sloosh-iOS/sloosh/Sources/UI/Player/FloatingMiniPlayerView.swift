@@ -176,6 +176,7 @@ private struct FloatingMiniPlayerOverlay: View {
     @StateObject private var genieDirector = MiniPlayerGenieDirector()
 
     @State private var stashedSide: HorizontalEdge?
+    @State private var dragBaseOffset: CGSize = .zero
     @State private var dragTranslation: CGSize = .zero
     @State private var dragVelocity: CGSize = .zero
     @State private var isDragging = false
@@ -925,6 +926,7 @@ private struct FloatingMiniPlayerOverlay: View {
         withAnimation(.spring(duration: 0.46, bounce: 0.14)) {
             storedCorner = MiniPlayerCorner.make(top: corner.isTop, leading: toLeading).rawValue
             stashedSide = nil
+            dragBaseOffset = .zero
             dragTranslation = .zero
         }
         if !vm.isPlaying {
@@ -940,15 +942,6 @@ private struct FloatingMiniPlayerOverlay: View {
         DragGesture(minimumDistance: 6, coordinateSpace: .global)
             .onChanged { value in
                 guard !isClosing, !isPinching else { return }
-                if genieDirector.mode == .springReturn {
-                    // Перехват окна на лету при новом касании во время возврата в угол
-                    let activeCenter = genieDirector.cardCenter
-                    genieDirector.stopImmediately()
-                    dragTranslation = CGSize(
-                        width: activeCenter.x - restingCenter.x,
-                        height: activeCenter.y - restingCenter.y
-                    )
-                }
 
                 if !isDragging {
                     hideControlsTask?.cancel()
@@ -957,10 +950,24 @@ private struct FloatingMiniPlayerOverlay: View {
                             showControls = false
                         }
                     }
+                    if genieDirector.mode == .springReturn {
+                        // Перехват окна на лету при новом касании во время возврата в угол
+                        let activeCenter = genieDirector.cardCenter
+                        genieDirector.stopImmediately()
+                        dragBaseOffset = CGSize(
+                            width: activeCenter.x - restingCenter.x - value.translation.width,
+                            height: activeCenter.y - restingCenter.y - value.translation.height
+                        )
+                    } else {
+                        dragBaseOffset = .zero
+                    }
                     isDragging = true
                 }
 
-                dragTranslation = value.translation
+                dragTranslation = CGSize(
+                    width: dragBaseOffset.width + value.translation.width,
+                    height: dragBaseOffset.height + value.translation.height
+                )
                 let vx = max(-1800, min(1800, value.velocity.width))
                 let vy = max(-1800, min(1800, value.velocity.height))
                 dragVelocity = CGSize(
@@ -1021,10 +1028,11 @@ private struct FloatingMiniPlayerOverlay: View {
     }
 
     private func handleDragEnd(_ value: DragGesture.Value) {
-        let translation = value.translation
+        let translation = dragTranslation
         let vx = max(-1800, min(1800, value.velocity.width))
         let vy = max(-1800, min(1800, value.velocity.height))
         let raw = rawCenter(translation)
+        dragBaseOffset = .zero
         dragVelocity = .zero
 
         // Закрываем при отпускании внутри сферы либо при чётком броске прямо в неё
@@ -1135,6 +1143,7 @@ private struct FloatingMiniPlayerOverlay: View {
                         withAnimation(.spring(duration: 0.28, bounce: 0.12)) {
                             isDragging = false
                             isOverCloseTarget = false
+                            dragBaseOffset = .zero
                             dragTranslation = .zero
                         }
                     }
