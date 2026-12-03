@@ -61,12 +61,72 @@ private enum BoardGridSlot: Identifiable {
     }
 }
 
-/// Флагманская доска тир-листа в стиле Apple TV+ / Liquid Glass:
+// MARK: - Единый чип уровня в стиле Apple Tinted Liquid Glass
+
+/// Минималистичная стеклянная плитка уровня с деликатным цветным тинтом и контрастной буквой цвета уровня.
+/// Выглядит едино и дорого для всех цветов палитры (включая жёлтый) в тёмной и светлой темах.
+struct TierChipBadge: View {
+    let label: String
+    let colorHex: String
+    var fontSize: CGFloat = 19
+    var cornerRadius: CGFloat = 11
+    var horizontalPadding: CGFloat = 4
+    var isEmphasized: Bool = false
+
+    @Environment(\.colorScheme) private var colorScheme
+
+    static func accentColor(hex: String, scheme: ColorScheme) -> Color {
+        guard let base = UIColor(hex: hex) else { return .secondary }
+        if scheme == .dark {
+            return Color(base)
+        }
+        var h: CGFloat = 0
+        var s: CGFloat = 0
+        var b: CGFloat = 0
+        var a: CGFloat = 0
+        if base.getHue(&h, saturation: &s, brightness: &b, alpha: &a) {
+            let adjustedBrightness = min(b, 0.62)
+            let adjustedSaturation = min(1.0, s * 1.15)
+            return Color(UIColor(hue: h, saturation: adjustedSaturation, brightness: adjustedBrightness, alpha: a))
+        }
+        return Color(base)
+    }
+
+    var body: some View {
+        let accent = Self.accentColor(hex: colorHex, scheme: colorScheme)
+        let shape = RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
+        let tintOpacity: Double = colorScheme == .dark
+            ? (isEmphasized ? 0.24 : 0.16)
+            : (isEmphasized ? 0.18 : 0.12)
+        let borderOpacity: Double = colorScheme == .dark
+            ? (isEmphasized ? 0.42 : 0.28)
+            : (isEmphasized ? 0.38 : 0.24)
+
+        ZStack {
+            shape
+                .fill(accent.opacity(tintOpacity))
+                .glassEffect(.regular, in: shape)
+
+            shape
+                .strokeBorder(accent.opacity(borderOpacity), lineWidth: 0.75)
+
+            Text(label)
+                .font(.system(size: fontSize, weight: .bold))
+                .foregroundStyle(accent)
+                .minimumScaleFactor(0.38)
+                .lineLimit(2)
+                .multilineTextAlignment(.center)
+                .padding(.horizontal, horizontalPadding)
+        }
+    }
+}
+
+/// Минималистичная доска тир-листа в стиле Apple:
 /// - Адаптивная 4-колоночная сетка без пустых зазоров на любом iPhone.
 /// - Единый UIKit-распознаватель перетаскивания (0.18 с): скролл и тапы не конфликтуют,
 ///   а перестановка слотов внутри ForEach никогда не обрывает жест.
-/// - Живое расступание соседних карточек (live gap shifting) с 0% дрожания по детерминированной сетке.
-/// - Плавный аппаратный автоскролл (CADisplayLink) и пружинное приземление карточки точно в слот.
+/// - Плавное расступание соседних карточек, чистый матовый слот без свечений и шума.
+/// - Инерционное упругое приземление карточки прямо в целевой слот.
 struct TierListBoardView: View {
     enum Mode { case edit, view }
     @ObservedObject private var artwork = MediaOverridesRepository.shared
@@ -105,7 +165,7 @@ struct TierListBoardView: View {
         self.onScrollRequest = onScrollRequest
     }
 
-    // MARK: - Состояние перетаскивания
+    // MARK: - Состояние перетаскивания и инерционной усадки
 
     @State private var rowGeometries: [BoardRowGeometry] = []
     @State private var gridGeometries: [BoardGridGeometry] = []
@@ -125,6 +185,8 @@ struct TierListBoardView: View {
     @State private var isDragging = false
     @State private var isLanding = false
     @State private var landingTask: Task<Void, Never>?
+    @State private var settledMediaId: String?
+    @State private var settlePulseTask: Task<Void, Never>?
 
     // MARK: - Адаптивные пропорции доски (единые 16pt отступы и ровные 4 колонки)
 
@@ -220,19 +282,19 @@ struct TierListBoardView: View {
             }
         }
         .padding(.horizontal, outerHorizontalPadding)
+        .animation(reduceMotion ? nil : .spring(response: 0.36, dampingFraction: 0.80), value: targetRowId)
     }
 
-    // MARK: - Строка уровня
+    // MARK: - Строка уровня (чистый Apple-стиль без цветных свечений)
 
     @ViewBuilder
     private func tierRow(_ row: TierRow) -> some View {
-        let isHighlighted = isDragging && targetRowId == row.id
-        let tierColor = row.color
+        let isTargeted = isDragging && targetRowId == row.id
         let slots = displayedSlots(for: row.id, sourceItems: row.items)
 
         HStack(alignment: .top, spacing: chipToGridSpacing) {
-            chip(row: row, isHighlighted: isHighlighted)
-            itemsGrid(rowId: row.id, slots: slots, accentColor: tierColor)
+            chip(row: row, isTargeted: isTargeted)
+            itemsGrid(rowId: row.id, slots: slots)
         }
         .padding(rowInnerPadding)
         .frame(maxWidth: .infinity, alignment: .topLeading)
@@ -241,17 +303,17 @@ struct TierListBoardView: View {
                 .fill(Color(UIColor.secondarySystemGroupedBackground))
                 .overlay(
                     RoundedRectangle(cornerRadius: 16, style: .continuous)
-                        .fill(isHighlighted ? tierColor.opacity(0.08) : .clear)
+                        .fill(isTargeted ? Color.primary.opacity(0.035) : .clear)
                 )
         )
         .overlay(
             RoundedRectangle(cornerRadius: 16, style: .continuous)
                 .strokeBorder(
-                    isHighlighted ? tierColor.opacity(0.6) : Color(UIColor.separator).opacity(0.28),
-                    lineWidth: isHighlighted ? 1.5 : 0.5
+                    isTargeted ? Color.primary.opacity(0.14) : Color(UIColor.separator).opacity(0.24),
+                    lineWidth: isTargeted ? 0.75 : 0.5
                 )
         )
-        .animation(.easeOut(duration: 0.18), value: isHighlighted)
+        .animation(.easeOut(duration: 0.18), value: isTargeted)
         .id(row.id)
         .background(
             GeometryReader { geo in
@@ -263,42 +325,23 @@ struct TierListBoardView: View {
         )
     }
 
-    // MARK: - Бейдж уровня
+    // MARK: - Чип уровня
 
-    private func chip(row: TierRow, isHighlighted: Bool) -> some View {
-        let tierColor = row.color
-        let textColor: Color = row.isLightColor ? Color.black.opacity(0.84) : .white
-
-        return Button {
+    private func chip(row: TierRow, isTargeted: Bool) -> some View {
+        Button {
             if mode == .edit {
                 UIImpactFeedbackGenerator(style: .light).impactOccurred()
                 onTapRow?(row)
             }
         } label: {
-            ZStack {
-                RoundedRectangle(cornerRadius: 11, style: .continuous)
-                    .fill(
-                        LinearGradient(
-                            colors: [tierColor, tierColor.opacity(0.86)],
-                            startPoint: .topLeading,
-                            endPoint: .bottomTrailing
-                        )
-                    )
-
-                RoundedRectangle(cornerRadius: 11, style: .continuous)
-                    .strokeBorder(Color.white.opacity(row.isLightColor ? 0.25 : 0.16), lineWidth: 0.5)
-
-                Text(row.label)
-                    .font(.system(size: 19, weight: .heavy))
-                    .foregroundStyle(textColor)
-                    .minimumScaleFactor(0.38)
-                    .lineLimit(2)
-                    .multilineTextAlignment(.center)
-                    .padding(.horizontal, 4)
-            }
+            TierChipBadge(
+                label: row.label,
+                colorHex: row.colorHex,
+                fontSize: 19,
+                cornerRadius: 11,
+                isEmphasized: isTargeted
+            )
             .frame(width: chipWidth, height: posterHeight)
-            .scaleEffect(isHighlighted ? 1.03 : 1.0)
-            .shadow(color: tierColor.opacity(isHighlighted ? 0.35 : 0.16), radius: isHighlighted ? 6 : 2, x: 0, y: 1)
         }
         .buttonStyle(.plain)
         .disabled(mode != .edit)
@@ -306,7 +349,7 @@ struct TierListBoardView: View {
         .accessibilityHint(mode == .edit ? "Настроить название, цвет и порядок" : "")
     }
 
-    // MARK: - Сетка постеров с живым сдвигом
+    // MARK: - Сетка постеров с шёлковым расступанием
 
     private func displayedSlots(for rowId: String, sourceItems: [TierListItem]) -> [BoardGridSlot] {
         guard isInteracting, let dragged = activeDraggedItem else {
@@ -323,7 +366,7 @@ struct TierListBoardView: View {
     }
 
     @ViewBuilder
-    private func itemsGrid(rowId: String, slots: [BoardGridSlot], accentColor: Color) -> some View {
+    private func itemsGrid(rowId: String, slots: [BoardGridSlot]) -> some View {
         TierFlowLayout(horizontalSpacing: itemSpacing, verticalSpacing: itemSpacing, minHeight: posterHeight) {
             if slots.isEmpty {
                 Color.clear
@@ -334,14 +377,15 @@ struct TierListBoardView: View {
                     switch slot {
                     case .item(let item):
                         itemCell(item: item, sourceRowId: rowId, index: index)
+                            .transition(.scale(scale: 0.90).combined(with: .opacity))
                     case .placeholder:
-                        dropSlotPlaceholder(accentColor: accentColor)
+                        dropSlotPlaceholder
                     }
                 }
             }
         }
         .frame(maxWidth: .infinity, minHeight: posterHeight, alignment: .topLeading)
-        .animation(reduceMotion ? nil : .spring(response: 0.28, dampingFraction: 0.80), value: slots.map(\.id))
+        .animation(reduceMotion ? nil : .spring(response: 0.36, dampingFraction: 0.80), value: slots.map(\.id))
         .background(
             GeometryReader { geo in
                 Color.clear.preference(
@@ -352,17 +396,10 @@ struct TierListBoardView: View {
         )
     }
 
-    @ViewBuilder
-    private func dropSlotPlaceholder(accentColor: Color) -> some View {
+    /// Чистый нейтральный слот-углубление без пунктира и цветного свечения.
+    private var dropSlotPlaceholder: some View {
         RoundedRectangle(cornerRadius: 9, style: .continuous)
-            .fill(accentColor.opacity(isLanding ? 0.04 : 0.14))
-            .overlay(
-                RoundedRectangle(cornerRadius: 9, style: .continuous)
-                    .strokeBorder(
-                        accentColor.opacity(isLanding ? 0.15 : 0.65),
-                        style: StrokeStyle(lineWidth: 1.5, dash: [5, 4])
-                    )
-            )
+            .fill(Color.primary.opacity(isLanding ? 0.02 : 0.065))
             .frame(width: posterWidth, height: posterHeight)
             .background(
                 GeometryReader { geo in
@@ -373,14 +410,18 @@ struct TierListBoardView: View {
                 }
             )
             .allowsHitTesting(false)
-            .transition(.scale(scale: 0.86).combined(with: .opacity))
+            .transition(.scale(scale: 0.88).combined(with: .opacity))
     }
 
     // MARK: - Ячейка постера
 
     @ViewBuilder
     private func itemCell(item: TierListItem, sourceRowId: String, index: Int) -> some View {
+        let isJustSettled = settledMediaId == item.mediaId
+
         itemCard(item: item, isLifted: false)
+            .scaleEffect(isJustSettled ? 1.03 : 1.0)
+            .animation(reduceMotion ? nil : .spring(response: 0.30, dampingFraction: 0.64), value: isJustSettled)
             .frame(width: posterWidth, height: posterHeight)
             .background(
                 GeometryReader { geo in
@@ -445,22 +486,22 @@ struct TierListBoardView: View {
         .overlay(
             RoundedRectangle(cornerRadius: 9, style: .continuous)
                 .strokeBorder(
-                    isLifted ? Color.white.opacity(0.45) : Color.white.opacity(0.08),
-                    lineWidth: isLifted ? 1.2 : 0.5
+                    Color.white.opacity(isLifted ? 0.22 : 0.08),
+                    lineWidth: 0.5
                 )
         )
         .shadow(
-            color: Color.black.opacity(isLifted ? 0.36 : 0.14),
-            radius: isLifted ? 16 : 3,
+            color: Color.black.opacity(isLifted ? 0.34 : 0.12),
+            radius: isLifted ? 18 : 2,
             x: 0,
             y: isLifted ? 10 : 1
         )
     }
 
-    // MARK: - Пул «Не распределено» (без дублирования кнопок добавления)
+    // MARK: - Пул «Не распределено»
 
     private var poolRow: some View {
-        let isHighlighted = isDragging && targetRowId == TierBoardPolicy.pool
+        let isTargeted = isDragging && targetRowId == TierBoardPolicy.pool
         let slots = displayedSlots(for: TierBoardPolicy.pool, sourceItems: unranked)
 
         return VStack(alignment: .leading, spacing: 10) {
@@ -482,8 +523,6 @@ struct TierListBoardView: View {
 
                 Spacer()
 
-                // Кнопка «Добавить» в заголовке показывается только когда в пуле уже есть фильмы —
-                // при пустом пуле единственной кнопкой выступает карточка приглашения ниже.
                 if mode == .edit && !unranked.isEmpty {
                     Button {
                         UIImpactFeedbackGenerator(style: .light).impactOccurred()
@@ -543,8 +582,8 @@ struct TierListBoardView: View {
                     .overlay(
                         RoundedRectangle(cornerRadius: 16, style: .continuous)
                             .strokeBorder(
-                                isHighlighted ? Color.slooshAccent.opacity(0.6) : Color(UIColor.separator).opacity(0.32),
-                                style: StrokeStyle(lineWidth: isHighlighted ? 1.5 : 1, dash: isHighlighted ? [] : [5, 4])
+                                isTargeted ? Color.primary.opacity(0.16) : Color(UIColor.separator).opacity(0.24),
+                                lineWidth: isTargeted ? 0.75 : 0.5
                             )
                     )
                 }
@@ -559,31 +598,35 @@ struct TierListBoardView: View {
                 )
             } else {
                 HStack(alignment: .top, spacing: chipToGridSpacing) {
-                    ZStack {
-                        RoundedRectangle(cornerRadius: 11, style: .continuous)
-                            .fill(Color(UIColor.tertiarySystemFill))
-                        Text("?")
-                            .font(.system(size: 19, weight: .heavy))
-                            .foregroundStyle(.secondary)
-                    }
+                    TierChipBadge(
+                        label: "?",
+                        colorHex: "8E8E93",
+                        fontSize: 19,
+                        cornerRadius: 11,
+                        isEmphasized: isTargeted
+                    )
                     .frame(width: chipWidth, height: posterHeight)
 
-                    itemsGrid(rowId: TierBoardPolicy.pool, slots: slots, accentColor: .secondary)
+                    itemsGrid(rowId: TierBoardPolicy.pool, slots: slots)
                 }
                 .padding(rowInnerPadding)
                 .frame(maxWidth: .infinity, alignment: .topLeading)
                 .background(
                     RoundedRectangle(cornerRadius: 16, style: .continuous)
                         .fill(Color(UIColor.secondarySystemGroupedBackground).opacity(0.75))
+                        .overlay(
+                            RoundedRectangle(cornerRadius: 16, style: .continuous)
+                                .fill(isTargeted ? Color.primary.opacity(0.035) : .clear)
+                        )
                 )
                 .overlay(
                     RoundedRectangle(cornerRadius: 16, style: .continuous)
                         .strokeBorder(
-                            isHighlighted ? Color.primary.opacity(0.45) : Color(UIColor.separator).opacity(0.28),
-                            lineWidth: isHighlighted ? 1.5 : 0.5
+                            isTargeted ? Color.primary.opacity(0.14) : Color(UIColor.separator).opacity(0.24),
+                            lineWidth: isTargeted ? 0.75 : 0.5
                         )
                 )
-                .animation(.easeOut(duration: 0.18), value: isHighlighted)
+                .animation(.easeOut(duration: 0.18), value: isTargeted)
                 .id(TierBoardPolicy.pool)
             }
         }
@@ -597,59 +640,21 @@ struct TierListBoardView: View {
         )
     }
 
-    // MARK: - Поднятая карточка под пальцем (0° наклон, плавное приземление, Liquid Glass-индикатор сверху)
+    // MARK: - Поднятая карточка под пальцем (чистая, без мешающей плашки и свечений)
 
     @ViewBuilder
     private var draggedCardOverlay: some View {
         if isInteracting, let item = activeDraggedItem {
-            let liftedScale: CGFloat = isLanding ? 1.0 : (reduceMotion ? 1.0 : 1.08)
-            let liftYOffset: CGFloat = isLanding ? 0 : -16
+            let liftedScale: CGFloat = isLanding ? 1.0 : (reduceMotion ? 1.0 : 1.07)
+            let liftYOffset: CGFloat = isLanding ? 0 : -14
 
             itemCard(item: item, isLifted: !isLanding)
                 .scaleEffect(liftedScale)
-                .overlay(alignment: .top) {
-                    if !isLanding {
-                        dragTargetPill
-                            .offset(y: -36)
-                            .transition(.opacity.combined(with: .scale(scale: 0.9)))
-                    }
-                }
                 .position(x: dragLocation.x, y: dragLocation.y + liftYOffset)
                 .transition(.identity)
                 .zIndex(999)
                 .allowsHitTesting(false)
         }
-    }
-
-    @ViewBuilder
-    private var dragTargetPill: some View {
-        let targetRow = targetRowId.flatMap { id in rows.first(where: { $0.id == id }) }
-        let dotColor: Color? = targetRow?.color ?? (targetRowId == TierBoardPolicy.pool ? .secondary : nil)
-        let text: String = {
-            guard let id = targetRowId else { return "Отмена" }
-            if id == TierBoardPolicy.pool { return "В пул · \(targetIndex + 1)" }
-            let label = targetRow?.label ?? ""
-            return "\(label) · \(targetIndex + 1)"
-        }()
-
-        HStack(spacing: 5) {
-            if let dotColor {
-                Circle()
-                    .fill(dotColor)
-                    .frame(width: 7, height: 7)
-            }
-            Text(text)
-                .font(.caption2.weight(.semibold))
-                .monospacedDigit()
-                .foregroundStyle(.primary)
-                .glassForeground()
-                .lineLimit(1)
-                .fixedSize()
-        }
-        .padding(.horizontal, 10)
-        .frame(height: 26)
-        .glassEffect(.regular, in: .capsule)
-        .shadow(color: .black.opacity(0.22), radius: 8, y: 3)
     }
 
     // MARK: - Логика перетаскивания
@@ -673,6 +678,9 @@ struct TierListBoardView: View {
     private func startDragging(item: TierListItem, sourceRowId: String, windowPoint: CGPoint) {
         landingTask?.cancel()
         landingTask = nil
+        settlePulseTask?.cancel()
+        settledMediaId = nil
+
         UIApplication.shared.sendAction(#selector(UIResponder.resignFirstResponder), to: nil, from: nil, for: nil)
         UIImpactFeedbackGenerator(style: .medium).impactOccurred()
 
@@ -694,7 +702,7 @@ struct TierListBoardView: View {
         draggedFromRowId = sourceRowId
         draggedFromIndex = startIndex
 
-        withAnimation(reduceMotion ? nil : .spring(response: 0.24, dampingFraction: 0.78)) {
+        withAnimation(reduceMotion ? nil : .spring(response: 0.28, dampingFraction: 0.74)) {
             targetRowId = sourceRowId
             targetIndex = startIndex
             isLanding = false
@@ -713,15 +721,14 @@ struct TierListBoardView: View {
         )
         dragLocation = localPoint
 
-        // Точка прицеливания совпадает с приподнятым центром карточки
         let aimPoint = CGPoint(
             x: windowPoint.x - grabOffset.x,
-            y: windowPoint.y - grabOffset.y - 12
+            y: windowPoint.y - grabOffset.y - 10
         )
 
         guard let newTargetRowId = findTargetRow(at: aimPoint) else {
             if targetRowId != nil {
-                withAnimation(reduceMotion ? nil : .spring(response: 0.26, dampingFraction: 0.82)) {
+                withAnimation(reduceMotion ? nil : .spring(response: 0.34, dampingFraction: 0.80)) {
                     targetRowId = nil
                 }
             }
@@ -731,7 +738,7 @@ struct TierListBoardView: View {
         let newTargetIndex = findTargetIndex(in: newTargetRowId, at: aimPoint)
 
         if newTargetRowId != targetRowId || newTargetIndex != targetIndex {
-            withAnimation(reduceMotion ? nil : .spring(response: 0.28, dampingFraction: 0.80)) {
+            withAnimation(reduceMotion ? nil : .spring(response: 0.34, dampingFraction: 0.80)) {
                 targetRowId = newTargetRowId
                 targetIndex = newTargetIndex
             }
@@ -739,7 +746,7 @@ struct TierListBoardView: View {
         }
     }
 
-    // MARK: - Плавное приземление карточки точно в освободившийся слот
+    // MARK: - Упругое инерционное приземление карточки точно в целевой слот
 
     private func commitMove() {
         guard isDragging, let dragged = activeDraggedItem else {
@@ -756,18 +763,15 @@ struct TierListBoardView: View {
         }
 
         if targetRowId == nil {
-            // Отпустили за пределами доски — возвращаем слот на исходное место перед приземлением
-            withAnimation(reduceMotion ? nil : .spring(response: 0.24, dampingFraction: 0.82)) {
+            withAnimation(reduceMotion ? nil : .spring(response: 0.30, dampingFraction: 0.80)) {
                 targetRowId = draggedFromRowId
                 targetIndex = draggedFromIndex
             }
         }
 
-        UIImpactFeedbackGenerator(style: .light).impactOccurred()
-
-        // Если Reduce Motion или слот вне экрана — фиксируем сразу
         if reduceMotion || placeholderGlobalFrame == .zero || targetRowId == nil {
-            finishCommitImmediately(mediaId: dragged.mediaId, destinationRow: destinationRow, index: finalIndex)
+            UIImpactFeedbackGenerator(style: .soft).impactOccurred(intensity: 0.8)
+            finishCommitImmediately(mediaId: dragged.mediaId, destinationRow: destinationRow, index: finalIndex, pulse: false)
             return
         }
 
@@ -777,20 +781,21 @@ struct TierListBoardView: View {
         )
 
         isDragging = false
-        withAnimation(.spring(response: 0.24, dampingFraction: 0.86)) {
+        withAnimation(.spring(response: 0.34, dampingFraction: 0.74)) {
             isLanding = true
             dragLocation = targetLocalCenter
         }
 
         landingTask?.cancel()
         landingTask = Task { @MainActor in
-            try? await Task.sleep(nanoseconds: 210_000_000)
+            try? await Task.sleep(nanoseconds: 255_000_000)
             guard !Task.isCancelled else { return }
-            finishCommitImmediately(mediaId: dragged.mediaId, destinationRow: destinationRow, index: finalIndex)
+            UIImpactFeedbackGenerator(style: .soft).impactOccurred(intensity: 0.75)
+            finishCommitImmediately(mediaId: dragged.mediaId, destinationRow: destinationRow, index: finalIndex, pulse: true)
         }
     }
 
-    private func finishCommitImmediately(mediaId: String, destinationRow: String, index: Int) {
+    private func finishCommitImmediately(mediaId: String, destinationRow: String, index: Int, pulse: Bool) {
         var tx = Transaction()
         tx.disablesAnimations = isLanding
         withTransaction(tx) {
@@ -803,6 +808,22 @@ struct TierListBoardView: View {
             isLanding = false
             isDraggingActive = false
         }
+
+        if pulse && !reduceMotion {
+            triggerSettleImpulse(for: mediaId)
+        }
+    }
+
+    private func triggerSettleImpulse(for mediaId: String) {
+        settlePulseTask?.cancel()
+        settledMediaId = mediaId
+        settlePulseTask = Task { @MainActor in
+            try? await Task.sleep(nanoseconds: 70_000_000)
+            guard !Task.isCancelled else { return }
+            if settledMediaId == mediaId {
+                settledMediaId = nil
+            }
+        }
     }
 
     private func cancelDrag() {
@@ -811,7 +832,7 @@ struct TierListBoardView: View {
             return
         }
         if let originRow = draggedFromRowId {
-            withAnimation(reduceMotion ? nil : .spring(response: 0.26, dampingFraction: 0.82)) {
+            withAnimation(reduceMotion ? nil : .spring(response: 0.30, dampingFraction: 0.80)) {
                 targetRowId = originRow
                 targetIndex = draggedFromIndex
             }
@@ -822,8 +843,10 @@ struct TierListBoardView: View {
     private func cancelDragImmediately() {
         landingTask?.cancel()
         landingTask = nil
+        settlePulseTask?.cancel()
+        settledMediaId = nil
         guard isDragging || isLanding || activeDraggedItem != nil else { return }
-        withAnimation(reduceMotion ? nil : .spring(response: 0.24, dampingFraction: 0.84)) {
+        withAnimation(reduceMotion ? nil : .spring(response: 0.28, dampingFraction: 0.82)) {
             activeDraggedItem = nil
             draggedFromRowId = nil
             targetRowId = nil
@@ -848,7 +871,6 @@ struct TierListBoardView: View {
             return nil
         }
 
-        // Гистерезис 6pt для текущей активной строки исключает мелькание на стыке двух тиров
         if let currentId = targetRowId,
            let currentRow = rowGeometries.first(where: { $0.rowId == currentId }),
            aimPoint.y >= currentRow.frame.minY - 6,
@@ -1054,9 +1076,6 @@ final class TierListAutoScroller {
 
 // MARK: - Единый UIKit-распознаватель перетаскивания на уровне ScrollView доски
 
-/// Вешает ровно один UILongPressGestureRecognizer на родительский UIScrollView,
-/// благодаря чему живое удаление/вставка слотов в ForEach никогда не обрывает перетаскивание,
-/// а обычные тапы и вертикальный скролл работают без единого миллисекундного лага.
 private struct BoardDragGestureHost: UIViewRepresentable {
     var onHitTestItem: (CGPoint) -> (TierListItem, String)?
     var onLift: (TierListItem, String, CGPoint) -> Void

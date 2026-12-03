@@ -9,19 +9,13 @@ enum TierExportFormat: String, CaseIterable, Identifiable {
     case stories = "Сторис"
 
     var id: String { rawValue }
-
-    var subtitle: String {
-        switch self {
-        case .square: return "1:1 для постов и чатов"
-        case .stories: return "9:16 для историй"
-        }
-    }
 }
 
-/// Экспорт тир-листа картинкой для соцсетей с умной адаптивной сеткой:
-/// автоматически подбирает число колонок (до 12) и размер постеров так,
-/// чтобы весь тир-лист целиком и без обрезания помещался в аккуратный квадрат 1440×1440
-/// или вертикальный формат сторис 1080×1920.
+/// Экспорт тир-листа в минималистичном стиле Apple:
+/// - Плоский глубокий фон без градиентов и артефактов.
+/// - Чистый логотип sloosh без капсульной подложки.
+/// - Единая сетка отступов и дорогие тонированные чипы уровней с цветными буквами.
+/// - Адаптивный подбор числа колонок и размера постеров под квадрат 1440×1440 или сторис 1080×1920.
 enum TierListImageExporter {
 
     static func loadPosters(for list: TierList, progress: @escaping (Double) -> Void) async -> [String: UIImage] {
@@ -103,7 +97,7 @@ enum TierListImageExporter {
         )
     }
 
-    // MARK: - Единый адаптивный рендерер (Квадрат 1:1 / Сторис 9:16)
+    // MARK: - Единый минималистичный рендерер (Квадрат 1:1 / Сторис 9:16)
 
     static func renderImage(
         list: TierList,
@@ -115,21 +109,28 @@ enum TierListImageExporter {
         var displayRows = list.rows
         if includeUnranked && !list.unranked.isEmpty {
             displayRows.append(
-                TierRow(id: "__pool__", label: "?", colorHex: "636366", items: list.unranked)
+                TierRow(id: "__pool__", label: "?", colorHex: "8E8E93", items: list.unranked)
             )
         }
 
         let isStories = format == .stories
         let canvasWidth: CGFloat = isStories ? 1080 : 1440
         let baseCanvasHeight: CGFloat = isStories ? 1920 : 1440
-        let horizontalMargin: CGFloat = isStories ? 48 : 56
-        let topMargin: CGFloat = isStories ? 148 : 54
-        let bottomMargin: CGFloat = isStories ? 132 : 44
-        let footerHeight: CGFloat = 56
-        let sectionGap: CGFloat = isStories ? 32 : 28
+        let horizontalMargin: CGFloat = isStories ? 52 : 60
+        let topMargin: CGFloat = isStories ? 140 : 56
+        let bottomMargin: CGFloat = isStories ? 124 : 48
+        let footerHeight: CGFloat = 44
+        let sectionGap: CGFloat = 32
 
+        let displayedCount = displayRows.reduce(0) { $0 + $1.items.count }
         let contentWidth = canvasWidth - horizontalMargin * 2
-        let headerMetrics = measureHeader(list: list, authorName: authorName, width: contentWidth, isStories: isStories)
+        let headerMetrics = measureHeader(
+            list: list,
+            authorName: authorName,
+            displayedCount: displayedCount,
+            width: contentWidth,
+            isStories: isStories
+        )
 
         let availableBoardHeight = max(
             420,
@@ -143,7 +144,6 @@ enum TierListImageExporter {
             isStories: isStories
         )
 
-        // Для экстремально огромных списков (80+ фильмов) мягко расширяем высоту квадрата, чтобы постеры оставались узнаваемыми.
         let canvasHeight: CGFloat = {
             if isStories {
                 return baseCanvasHeight
@@ -160,10 +160,11 @@ enum TierListImageExporter {
         return renderer.image { context in
             let cg = context.cgContext
 
-            // 1. Кинематографичный фон с тонким радиальным отблеском
-            drawBackground(cg: cg, width: canvasWidth, height: canvasHeight)
+            // 1. Абсолютно чистый, ровный тёмный фон без градиентов, свечений и артефактов
+            UIColor(red: 0.047, green: 0.047, blue: 0.055, alpha: 1.0).setFill()
+            cg.fill(CGRect(x: 0, y: 0, width: canvasWidth, height: canvasHeight))
 
-            // 2. Шапка: заголовок, подзаголовок, автор + фирменная плашка sloosh
+            // 2. Шапка: заголовок, подзаголовок, автор + чистый белый логотип sloosh без капсулы
             drawHeader(
                 cg: cg,
                 origin: CGPoint(x: horizontalMargin, y: topMargin),
@@ -171,10 +172,11 @@ enum TierListImageExporter {
                 metrics: headerMetrics,
                 list: list,
                 authorName: authorName,
+                displayedCount: displayedCount,
                 isStories: isStories
             )
 
-            // 3. Центрируем доску по вертикали внутри доступной зоны между шапкой и подвалом
+            // 3. Доска, центрированная по вертикали между шапкой и подвалом
             let boardZoneTop = topMargin + headerMetrics.totalHeight + sectionGap
             let boardZoneBottom = canvasHeight - bottomMargin - footerHeight - sectionGap
             let boardZoneHeight = max(solution.totalHeight, boardZoneBottom - boardZoneTop)
@@ -189,20 +191,19 @@ enum TierListImageExporter {
                 posters: posters
             )
 
-            // 4. Аккуратный минималистичный подвал
+            // 4. Минималистичный подвал с едиными отступами
             let footerY = canvasHeight - bottomMargin - footerHeight
             drawFooter(
                 cg: cg,
                 origin: CGPoint(x: horizontalMargin, y: footerY),
                 width: contentWidth,
                 height: footerHeight,
-                list: list,
-                includeUnranked: includeUnranked
+                list: list
             )
         }
     }
 
-    // MARK: - Адаптивный расчёт оптимальной сетки постеров
+    // MARK: - Адаптивный расчёт сетки постеров (ровные строки и полное заполнение ширины)
 
     private struct BoardLayoutSolution {
         let columns: Int
@@ -215,6 +216,7 @@ enum TierListImageExporter {
         let chipSpacing: CGFloat
         let rowHeights: [CGFloat]
         let totalHeight: CGFloat
+        let widthFillRatio: CGFloat
     }
 
     private static func solveBoardLayout(
@@ -224,18 +226,23 @@ enum TierListImageExporter {
         isStories: Bool
     ) -> BoardLayoutSolution {
         let rowCount = max(1, rows.count)
-        let rowSpacing: CGFloat = rowCount >= 7 ? 10 : 14
-        let rowPadding: CGFloat = rowCount >= 7 ? 10 : 14
-        let chipSpacing: CGFloat = 14
+        let rowSpacing: CGFloat = rowCount >= 7 ? 10 : 12
+        let rowPadding: CGFloat = rowCount >= 7 ? 10 : 12
+        let chipSpacing: CGFloat = 12
         let minCols = isStories ? 4 : 5
         let maxCols = isStories ? 9 : 14
-        let maxComfortablePosterW: CGFloat = isStories ? 148 : 162
-        let minReadablePosterW: CGFloat = isStories ? 68 : 66
+        let maxComfortablePosterW: CGFloat = isStories ? 144 : 158
+        let minReadablePosterW: CGFloat = isStories ? 64 : 64
         let aspect: CGFloat = 1.48
+
+        let totalItems = rows.reduce(0) { $0 + $1.items.count }
+        let maxRowItems = rows.map { $0.items.count }.max() ?? 0
+        // Если карточек немного — оставляем пустые строки ровной одинаковой высоты со всеми остальными.
+        let compactEmptyFactor: CGFloat = (totalItems <= 14 && rowCount <= 6) ? 1.0 : 0.66
 
         func evaluate(cols: Int, allowOverflow: Bool) -> BoardLayoutSolution {
             let itemSpacing: CGFloat = cols >= 10 ? 7 : (cols >= 7 ? 9 : 11)
-            let chipWidth: CGFloat = isStories ? (cols >= 7 ? 104 : 118) : (cols >= 10 ? 112 : 132)
+            let chipWidth: CGFloat = isStories ? (cols >= 7 ? 96 : 110) : (cols >= 10 ? 106 : 122)
             let gridWidth = max(120, boardWidth - rowPadding * 2 - chipWidth - chipSpacing)
 
             let maxWByWidth = floor((gridWidth - itemSpacing * CGFloat(cols - 1)) / CGFloat(cols))
@@ -249,7 +256,7 @@ enum TierListImageExporter {
                 if row.items.isEmpty {
                     lineCounts.append(0)
                     emptyFlags.append(true)
-                    totalPosterUnits += 0.68
+                    totalPosterUnits += compactEmptyFactor
                 } else {
                     let lines = Int(ceil(Double(row.items.count) / Double(cols)))
                     lineCounts.append(lines)
@@ -271,7 +278,7 @@ enum TierListImageExporter {
             }
             let posterW = max(36, chosenW)
             let posterH = round(posterW * aspect)
-            let emptyH = max(56, round(posterH * 0.68))
+            let emptyH = max(56, round(posterH * compactEmptyFactor))
 
             var heights: [CGFloat] = []
             var totalH: CGFloat = 0
@@ -289,6 +296,10 @@ enum TierListImageExporter {
             }
             totalH += CGFloat(max(0, rowCount - 1)) * rowSpacing
 
+            let usedCols = min(cols, max(1, maxRowItems))
+            let usedWidth = CGFloat(usedCols) * posterW + CGFloat(max(0, usedCols - 1)) * itemSpacing
+            let fillRatio = min(1.0, usedWidth / max(1, gridWidth))
+
             return BoardLayoutSolution(
                 columns: cols,
                 chipWidth: chipWidth,
@@ -299,17 +310,21 @@ enum TierListImageExporter {
                 rowSpacing: rowSpacing,
                 chipSpacing: chipSpacing,
                 rowHeights: heights,
-                totalHeight: totalH
+                totalHeight: totalH,
+                widthFillRatio: fillRatio
             )
         }
 
-        // 1. Ищем число колонок с максимальной шириной постера, полностью помещающееся в целевой холст
+        // Выбираем число колонок с наибольшим размером постера; при равном размере — лучшим заполнением ширины
         var best: BoardLayoutSolution?
         for cols in minCols...maxCols {
             let candidate = evaluate(cols: cols, allowOverflow: false)
             guard candidate.totalHeight <= availableHeight + 2 else { continue }
             if let currentBest = best {
-                if candidate.posterWidth > currentBest.posterWidth + 1 {
+                if candidate.posterWidth > currentBest.posterWidth + 2 {
+                    best = candidate
+                } else if abs(candidate.posterWidth - currentBest.posterWidth) <= 2,
+                          candidate.widthFillRatio > currentBest.widthFillRatio + 0.02 {
                     best = candidate
                 }
             } else {
@@ -321,7 +336,6 @@ enum TierListImageExporter {
             return best
         }
 
-        // 2. Если список экстремально большой для квадрата — берём плотную сетку с читаемыми постерами
         return evaluate(cols: maxCols, allowOverflow: !isStories)
     }
 
@@ -335,22 +349,28 @@ enum TierListImageExporter {
         let titleFont: UIFont
         let subtitleFont: UIFont
         let metaFont: UIFont
-        let brandWidth: CGFloat
+        let logoReservedWidth: CGFloat
     }
 
-    private static func measureHeader(list: TierList, authorName: String?, width: CGFloat, isStories: Bool) -> HeaderMetrics {
-        let brandWidth: CGFloat = isStories ? 148 : 168
-        let textWidth = width - brandWidth - 28
+    private static func measureHeader(
+        list: TierList,
+        authorName: String?,
+        displayedCount: Int,
+        width: CGFloat,
+        isStories: Bool
+    ) -> HeaderMetrics {
+        let logoReservedWidth: CGFloat = isStories ? 136 : 156
+        let textWidth = width - logoReservedWidth - 28
 
-        let titleFont = UIFont.systemFont(ofSize: isStories ? 44 : 50, weight: .bold)
+        let titleFont = UIFont.systemFont(ofSize: isStories ? 42 : 48, weight: .bold)
         let subtitleFont = UIFont.systemFont(ofSize: isStories ? 22 : 24, weight: .regular)
-        let metaFont = UIFont.systemFont(ofSize: isStories ? 22 : 24, weight: .semibold)
+        let metaFont = UIFont.systemFont(ofSize: isStories ? 20 : 22, weight: .medium)
 
         let titlePara = NSMutableParagraphStyle()
         titlePara.lineBreakMode = .byTruncatingTail
         titlePara.lineSpacing = 2
         let titleBounds = (list.title as NSString).boundingRect(
-            with: CGSize(width: textWidth, height: titleFont.lineHeight * 2.2),
+            with: CGSize(width: textWidth, height: titleFont.lineHeight * 2.15),
             options: [.usesLineFragmentOrigin, .usesFontLeading],
             attributes: [.font: titleFont, .paragraphStyle: titlePara],
             context: nil
@@ -361,20 +381,22 @@ enum TierListImageExporter {
         var cursorY = titleH
         var subtitleRect: CGRect?
         if let sub = list.subtitle?.trimmingCharacters(in: .whitespacesAndNewlines), !sub.isEmpty {
+            let subPara = NSMutableParagraphStyle()
+            subPara.lineBreakMode = .byTruncatingTail
             let subBounds = (sub as NSString).boundingRect(
-                with: CGSize(width: textWidth, height: subtitleFont.lineHeight * 2.1),
+                with: CGSize(width: textWidth, height: subtitleFont.lineHeight * 2.05),
                 options: [.usesLineFragmentOrigin, .usesFontLeading],
-                attributes: [.font: subtitleFont],
+                attributes: [.font: subtitleFont, .paragraphStyle: subPara],
                 context: nil
             )
-            let subH = ceil(min(subBounds.height, subtitleFont.lineHeight * 2.1))
+            let subH = ceil(min(subBounds.height, subtitleFont.lineHeight * 2.05))
             cursorY += 8
             subtitleRect = CGRect(x: 0, y: cursorY, width: textWidth, height: subH)
             cursorY += subH
         }
 
         let metaY = cursorY + 10
-        let totalHeight = max(72, metaY + ceil(metaFont.lineHeight))
+        let totalHeight = max(56, metaY + ceil(metaFont.lineHeight))
 
         return HeaderMetrics(
             titleRect: titleRect,
@@ -384,48 +406,8 @@ enum TierListImageExporter {
             titleFont: titleFont,
             subtitleFont: subtitleFont,
             metaFont: metaFont,
-            brandWidth: brandWidth
+            logoReservedWidth: logoReservedWidth
         )
-    }
-
-    // MARK: - Отрисовка примитивов
-
-    private static func drawBackground(cg: CGContext, width: CGFloat, height: CGFloat) {
-        let baseColors = [
-            UIColor(red: 0.055, green: 0.060, blue: 0.075, alpha: 1).cgColor,
-            UIColor(red: 0.075, green: 0.082, blue: 0.102, alpha: 1).cgColor,
-            UIColor(red: 0.048, green: 0.052, blue: 0.065, alpha: 1).cgColor
-        ]
-        if let gradient = CGGradient(
-            colorsSpace: CGColorSpaceCreateDeviceRGB(),
-            colors: baseColors as CFArray,
-            locations: [0, 0.55, 1]
-        ) {
-            cg.drawLinearGradient(gradient, start: .zero, end: CGPoint(x: width * 0.25, y: height), options: [])
-        } else {
-            UIColor(red: 0.06, green: 0.065, blue: 0.08, alpha: 1).setFill()
-            cg.fill(CGRect(x: 0, y: 0, width: width, height: height))
-        }
-
-        // Тонкое верхнее фирменное свечение
-        let glowColors = [
-            UIColor.slooshAccent.withAlphaComponent(0.08).cgColor,
-            UIColor.clear.cgColor
-        ]
-        if let glow = CGGradient(
-            colorsSpace: CGColorSpaceCreateDeviceRGB(),
-            colors: glowColors as CFArray,
-            locations: [0, 1]
-        ) {
-            cg.drawRadialGradient(
-                glow,
-                startCenter: CGPoint(x: width * 0.85, y: height * 0.06),
-                startRadius: 20,
-                endCenter: CGPoint(x: width * 0.85, y: height * 0.06),
-                endRadius: width * 0.65,
-                options: []
-            )
-        }
     }
 
     private static func drawHeader(
@@ -435,6 +417,7 @@ enum TierListImageExporter {
         metrics: HeaderMetrics,
         list: TierList,
         authorName: String?,
+        displayedCount: Int,
         isStories: Bool
     ) {
         let titlePara = NSMutableParagraphStyle()
@@ -459,7 +442,7 @@ enum TierListImageExporter {
                 in: subRect.offsetBy(dx: origin.x, dy: origin.y),
                 withAttributes: [
                     .font: metrics.subtitleFont,
-                    .foregroundColor: UIColor.white.withAlphaComponent(0.62),
+                    .foregroundColor: UIColor.white.withAlphaComponent(0.58),
                     .paragraphStyle: subPara
                 ]
             )
@@ -471,82 +454,53 @@ enum TierListImageExporter {
         } else if let author = authorName, !author.isEmpty {
             metaParts.append(author)
         }
-        let rankedCount = list.rows.reduce(0) { $0 + $1.items.count }
-        metaParts.append(TierTextFormatter.titlesCount(rankedCount > 0 ? rankedCount : list.itemsCount))
-        let metaLine = metaParts.joined(separator: "  ·  ")
+        metaParts.append(TierTextFormatter.titlesCount(displayedCount))
+        let metaLine = metaParts.joined(separator: " · ")
 
         (metaLine as NSString).draw(
             at: CGPoint(x: origin.x, y: origin.y + metrics.metaY),
             withAttributes: [
                 .font: metrics.metaFont,
-                .foregroundColor: UIColor.white.withAlphaComponent(0.48)
+                .foregroundColor: UIColor.white.withAlphaComponent(0.42)
             ]
         )
 
-        // Фирменная капсула sloosh в правом верхнем углу шапки
-        let pillHeight: CGFloat = isStories ? 52 : 56
-        let pillRect = CGRect(
-            x: origin.x + width - metrics.brandWidth,
-            y: origin.y + 4,
-            width: metrics.brandWidth,
-            height: pillHeight
+        // Чистый минималистичный логотип sloosh без капсульной подложки, выровненный по правой границе сетки
+        let logoHeight: CGFloat = isStories ? 22 : 25
+        let logoTopY = origin.y + max(0, (metrics.titleFont.lineHeight - logoHeight) / 2)
+        drawCleanWordmark(
+            rightX: origin.x + width,
+            topY: logoTopY,
+            maxWidth: metrics.logoReservedWidth,
+            targetHeight: logoHeight
         )
-        drawBrandBadge(cg: cg, rect: pillRect)
     }
 
-    private static func drawBrandBadge(cg: CGContext, rect: CGRect) {
-        let path = UIBezierPath(roundedRect: rect, cornerRadius: rect.height / 2)
-        cg.saveGState()
-        path.addClip()
-
-        let accent = UIColor.slooshAccent
-        let colors = [
-            UIColor.white.cgColor,
-            accent.cgColor
-        ]
-        if let gradient = CGGradient(
-            colorsSpace: CGColorSpaceCreateDeviceRGB(),
-            colors: colors as CFArray,
-            locations: [0.0, 0.78]
-        ) {
-            cg.drawRadialGradient(
-                gradient,
-                startCenter: CGPoint(x: rect.midX, y: rect.midY),
-                startRadius: 2,
-                endCenter: CGPoint(x: rect.midX, y: rect.midY),
-                endRadius: rect.width * 0.62,
-                options: [.drawsAfterEndLocation]
-            )
-        } else {
-            accent.setFill()
-            path.fill()
-        }
-        cg.restoreGState()
-
+    private static func drawCleanWordmark(rightX: CGFloat, topY: CGFloat, maxWidth: CGFloat, targetHeight: CGFloat) {
         if let logo = UIImage(named: "LogoText")?.withRenderingMode(.alwaysTemplate) {
-            let maxH = rect.height * 0.44
-            let maxW = rect.width * 0.72
-            let scale = min(maxW / max(1, logo.size.width), maxH / max(1, logo.size.height))
+            let scale = min(maxWidth / max(1, logo.size.width), targetHeight / max(1, logo.size.height))
             let drawSize = CGSize(width: logo.size.width * scale, height: logo.size.height * scale)
             let drawRect = CGRect(
-                x: rect.midX - drawSize.width / 2,
-                y: rect.midY - drawSize.height / 2,
+                x: rightX - drawSize.width,
+                y: topY,
                 width: drawSize.width,
                 height: drawSize.height
             )
-            let tinted = logo.withTintColor(.black, renderingMode: .alwaysOriginal)
+            let tinted = logo.withTintColor(UIColor.white.withAlphaComponent(0.88), renderingMode: .alwaysOriginal)
             tinted.draw(in: drawRect)
         } else {
-            let font = UIFont.systemFont(ofSize: rect.height * 0.46, weight: .black)
+            let font = UIFont.systemFont(ofSize: targetHeight * 1.1, weight: .bold)
             let attrs: [NSAttributedString.Key: Any] = [
                 .font: font,
-                .foregroundColor: UIColor.black
+                .foregroundColor: UIColor.white.withAlphaComponent(0.88)
             ]
-            let text = "SLOOSH" as NSString
+            let text = "sloosh" as NSString
             let size = text.size(withAttributes: attrs)
-            text.draw(at: CGPoint(x: rect.midX - size.width / 2, y: rect.midY - size.height / 2), withAttributes: attrs)
+            text.draw(at: CGPoint(x: rightX - size.width, y: topY), withAttributes: attrs)
         }
     }
+
+    // MARK: - Доска и тонированные чипы уровней (единый стиль без чёрно-белого разнобоя)
 
     private static func drawBoard(
         cg: CGContext,
@@ -561,15 +515,15 @@ enum TierListImageExporter {
             let rowHeight = solution.rowHeights[index]
             let rowRect = CGRect(x: origin.x, y: y, width: width, height: rowHeight)
 
-            // Карточка строки уровня
-            let cardPath = UIBezierPath(roundedRect: rowRect, cornerRadius: 20)
-            UIColor.white.withAlphaComponent(0.045).setFill()
+            // Чистая плоская поверхность строки (Apple elevated surface)
+            let cardPath = UIBezierPath(roundedRect: rowRect, cornerRadius: 18)
+            UIColor(red: 0.095, green: 0.095, blue: 0.106, alpha: 1.0).setFill()
             cardPath.fill()
-            UIColor.white.withAlphaComponent(0.085).setStroke()
-            cardPath.lineWidth = 1.2
+            UIColor.white.withAlphaComponent(0.065).setStroke()
+            cardPath.lineWidth = 1.0
             cardPath.stroke()
 
-            // Чип уровня слева (растягивается на всю внутреннюю высоту строки)
+            // Тонированный стеклянный чип уровня с буквой цвета этого уровня
             let chipRect = CGRect(
                 x: rowRect.minX + solution.rowPadding,
                 y: rowRect.minY + solution.rowPadding,
@@ -594,49 +548,35 @@ enum TierListImageExporter {
     }
 
     private static func drawChip(cg: CGContext, rect: CGRect, row: TierRow) {
-        let baseColor = UIColor(hex: row.colorHex) ?? .systemGray
-        let radius = min(16, rect.width * 0.16)
+        let accent = UIColor(hex: row.colorHex) ?? UIColor.systemGray
+        let radius = min(14, rect.width * 0.14)
         let path = UIBezierPath(roundedRect: rect, cornerRadius: radius)
 
-        cg.saveGState()
-        path.addClip()
-        let colors = [
-            baseColor.cgColor,
-            baseColor.withAlphaComponent(0.84).cgColor
-        ]
-        if let gradient = CGGradient(colorsSpace: CGColorSpaceCreateDeviceRGB(), colors: colors as CFArray, locations: [0, 1]) {
-            cg.drawLinearGradient(
-                gradient,
-                start: CGPoint(x: rect.minX, y: rect.minY),
-                end: CGPoint(x: rect.maxX, y: rect.maxY),
-                options: []
-            )
-        } else {
-            baseColor.setFill()
-            path.fill()
-        }
-        cg.restoreGState()
+        // Глубокая матовая база + деликатный тинт цвета уровня (без градиентов и без чёрных букв)
+        UIColor(red: 0.075, green: 0.075, blue: 0.085, alpha: 1.0).setFill()
+        path.fill()
+        accent.withAlphaComponent(0.18).setFill()
+        path.fill()
 
-        UIColor.white.withAlphaComponent(row.isLightColor ? 0.28 : 0.16).setStroke()
-        path.lineWidth = 1
+        accent.withAlphaComponent(0.36).setStroke()
+        path.lineWidth = 1.25
         path.stroke()
 
-        // Адаптивный размер шрифта под длину названия уровня (и «S», и «Шедевры» всегда влезают чисто)
-        let textColor: UIColor = row.isLightColor ? UIColor.black.withAlphaComponent(0.84) : .white
+        // Контрастная буква цвета уровня — идеально читается на всех 12 цветах, включая жёлтый B
         let label = row.label.trimmingCharacters(in: .whitespacesAndNewlines)
         let insetRect = rect.insetBy(dx: 10, dy: 8)
-        let maxFontSize: CGFloat = label.count <= 2 ? min(52, rect.height * 0.52) : min(30, rect.height * 0.34)
-        let minFontSize: CGFloat = 15
+        let maxFontSize: CGFloat = label.count <= 2 ? min(48, rect.height * 0.50) : min(28, rect.height * 0.34)
+        let minFontSize: CGFloat = 14
 
         let para = NSMutableParagraphStyle()
         para.alignment = .center
         para.lineBreakMode = .byWordWrapping
 
-        var chosenFont = UIFont.systemFont(ofSize: minFontSize, weight: .heavy)
+        var chosenFont = UIFont.systemFont(ofSize: minFontSize, weight: .bold)
         var measuredHeight: CGFloat = minFontSize
         var sizeCandidate = maxFontSize
         while sizeCandidate >= minFontSize {
-            let font = UIFont.systemFont(ofSize: sizeCandidate, weight: .heavy)
+            let font = UIFont.systemFont(ofSize: sizeCandidate, weight: .bold)
             let bounds = (label as NSString).boundingRect(
                 with: CGSize(width: insetRect.width, height: CGFloat.greatestFiniteMagnitude),
                 options: [.usesLineFragmentOrigin, .usesFontLeading],
@@ -661,7 +601,7 @@ enum TierListImageExporter {
             in: drawRect,
             withAttributes: [
                 .font: chosenFont,
-                .foregroundColor: textColor,
+                .foregroundColor: accent,
                 .paragraphStyle: para
             ]
         )
@@ -674,7 +614,7 @@ enum TierListImageExporter {
         solution: BoardLayoutSolution,
         posters: [String: UIImage]
     ) {
-        let cornerRadius = max(8, min(14, solution.posterWidth * 0.11))
+        let cornerRadius = max(8, min(13, solution.posterWidth * 0.10))
 
         for (index, item) in items.enumerated() {
             let col = index % solution.columns
@@ -703,7 +643,7 @@ enum TierListImageExporter {
                 )
                 cg.restoreGState()
             } else {
-                UIColor.white.withAlphaComponent(0.08).setFill()
+                UIColor.white.withAlphaComponent(0.06).setFill()
                 path.fill()
                 let para = NSMutableParagraphStyle()
                 para.alignment = .center
@@ -714,13 +654,13 @@ enum TierListImageExporter {
                     in: textRect,
                     withAttributes: [
                         .font: font,
-                        .foregroundColor: UIColor.white.withAlphaComponent(0.55),
+                        .foregroundColor: UIColor.white.withAlphaComponent(0.5),
                         .paragraphStyle: para
                     ]
                 )
             }
 
-            UIColor.white.withAlphaComponent(0.12).setStroke()
+            UIColor.white.withAlphaComponent(0.08).setStroke()
             path.lineWidth = 1
             path.stroke()
         }
@@ -731,30 +671,29 @@ enum TierListImageExporter {
         origin: CGPoint,
         width: CGFloat,
         height: CGFloat,
-        list: TierList,
-        includeUnranked: Bool
+        list: TierList
     ) {
         let separator = CGRect(x: origin.x, y: origin.y, width: width, height: 1)
         UIColor.white.withAlphaComponent(0.08).setFill()
         cg.fill(separator)
 
-        let leftFont = UIFont.systemFont(ofSize: 22, weight: .medium)
-        let leftAttrs: [NSAttributedString.Key: Any] = [
-            .font: leftFont,
-            .foregroundColor: UIColor.white.withAlphaComponent(0.42)
+        let font = UIFont.systemFont(ofSize: 20, weight: .medium)
+        let attrs: [NSAttributedString.Key: Any] = [
+            .font: font,
+            .foregroundColor: UIColor.white.withAlphaComponent(0.36)
         ]
+        let textY = origin.y + (height - font.lineHeight) / 2 + 4
+
         ("Создано в sloosh" as NSString).draw(
-            at: CGPoint(x: origin.x, y: origin.y + (height - leftFont.lineHeight) / 2 + 4),
-            withAttributes: leftAttrs
+            at: CGPoint(x: origin.x, y: textY),
+            withAttributes: attrs
         )
 
-        let total = includeUnranked ? list.itemsCount : list.rows.reduce(0) { $0 + $1.items.count }
-        let rightText = "\(list.rows.count) ур. · \(TierTextFormatter.titlesCount(total))" as NSString
-        let rightSize = rightText.size(withAttributes: leftAttrs)
-        rightText.draw(
-            at: CGPoint(x: origin.x + width - rightSize.width, y: origin.y + (height - leftFont.lineHeight) / 2 + 4),
-            withAttributes: leftAttrs
-        )
+        if list.createdAtMs > 0 {
+            let dateStr = list.dateText as NSString
+            let size = dateStr.size(withAttributes: attrs)
+            dateStr.draw(at: CGPoint(x: origin.x + width - size.width, y: textY), withAttributes: attrs)
+        }
     }
 }
 
@@ -787,7 +726,6 @@ struct TierListExportSheet: View {
                 .padding(.horizontal, 16)
                 .padding(.top, 8)
 
-                // Живое превью готовой картинки
                 ZStack {
                     RoundedRectangle(cornerRadius: 18, style: .continuous)
                         .fill(Color(UIColor.secondarySystemGroupedBackground))
@@ -796,10 +734,13 @@ struct TierListExportSheet: View {
                         Image(uiImage: previewImage)
                             .resizable()
                             .aspectRatio(contentMode: .fit)
-                            .clipShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
-                            .shadow(color: .black.opacity(0.28), radius: 14, y: 6)
-                            .padding(12)
-                            .transition(.opacity.combined(with: .scale(scale: 0.98)))
+                            .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
+                            .overlay(
+                                RoundedRectangle(cornerRadius: 12, style: .continuous)
+                                    .strokeBorder(Color.white.opacity(0.08), lineWidth: 0.5)
+                            )
+                            .padding(14)
+                            .transition(.opacity.combined(with: .scale(scale: 0.985)))
                     } else {
                         VStack(spacing: 12) {
                             ProgressView(value: loadProgress)
@@ -819,10 +760,9 @@ struct TierListExportSheet: View {
                     Toggle("Показать нераспределённые (\(list.unranked.count))", isOn: $includeUnranked)
                         .font(.subheadline)
                         .tint(Color.slooshAccent)
-                        .padding(.horizontal, 20)
+                        .padding(.horizontal, 16)
                 }
 
-                // Кнопки действий
                 HStack(spacing: 12) {
                     Button {
                         Task { await saveToPhotos() }
@@ -918,17 +858,12 @@ struct TierListExportSheet: View {
 
     private func rerender() {
         guard !isLoadingPosters else { return }
-        let currentList = list
-        let currentAuthor = authorName
-        let currentPosters = posters
-        let currentFormat = format
-        let currentUnranked = includeUnranked
         let rendered = TierListImageExporter.renderImage(
-            list: currentList,
-            authorName: currentAuthor,
-            posters: currentPosters,
-            format: currentFormat,
-            includeUnranked: currentUnranked
+            list: list,
+            authorName: authorName,
+            posters: posters,
+            format: format,
+            includeUnranked: includeUnranked
         )
         withAnimation(.easeInOut(duration: 0.18)) {
             previewImage = rendered

@@ -75,6 +75,7 @@ struct TierListEditorView: View {
             .disabled(isPublishing)
             .navigationTitle("")
             .navigationBarTitleDisplayMode(.inline)
+            .toolbar(.hidden, for: .tabBar)
             .tint(.primary)
             .toolbar {
                 ToolbarItem(placement: .principal) {
@@ -435,18 +436,18 @@ struct TierListEditorView: View {
     }
 
     private func moveItem(_ item: TierListItem, toRowId: String) {
-        withAnimation(.spring(response: 0.32, dampingFraction: 0.82)) {
+        withAnimation(.spring(response: 0.38, dampingFraction: 0.76)) {
             let destinationCount = rows.first(where: { $0.id == toRowId })?.items.count ?? 0
             TierBoardPolicy.move(item.mediaId, to: toRowId, at: destinationCount, rows: &rows, unranked: &unranked)
         }
-        UIImpactFeedbackGenerator(style: .medium).impactOccurred()
+        UIImpactFeedbackGenerator(style: .soft).impactOccurred(intensity: 0.85)
     }
 
     private func moveItemToPool(_ item: TierListItem) {
-        withAnimation(.spring(response: 0.32, dampingFraction: 0.82)) {
+        withAnimation(.spring(response: 0.38, dampingFraction: 0.76)) {
             TierBoardPolicy.move(item.mediaId, to: TierBoardPolicy.pool, at: unranked.count, rows: &rows, unranked: &unranked)
         }
-        UIImpactFeedbackGenerator(style: .medium).impactOccurred()
+        UIImpactFeedbackGenerator(style: .soft).impactOccurred(intensity: 0.85)
     }
 
     private func removeItem(_ item: TierListItem) {
@@ -601,28 +602,22 @@ private struct TierItemQuickActionSheet: View {
                     HStack(spacing: 8) {
                         ForEach(rows) { row in
                             let isCurrent = row.id == currentRowId
-                            let textColor: Color = row.isLightColor ? Color.black.opacity(0.84) : .white
                             Button {
                                 guard !isCurrent else { return }
                                 onMoveToRow(row.id)
                             } label: {
-                                HStack(spacing: 5) {
-                                    Text(row.label)
-                                        .font(.subheadline.weight(.bold))
-                                        .foregroundStyle(textColor)
-                                        .lineLimit(1)
-                                    if isCurrent {
-                                        Image(systemName: "checkmark")
-                                            .font(.caption2.weight(.bold))
-                                            .foregroundStyle(textColor)
-                                    }
-                                }
-                                .padding(.horizontal, 16)
-                                .frame(minWidth: 48, minHeight: 42)
-                                .background(row.color, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+                                TierChipBadge(
+                                    label: row.label,
+                                    colorHex: row.colorHex,
+                                    fontSize: 15,
+                                    cornerRadius: 12,
+                                    horizontalPadding: 12,
+                                    isEmphasized: isCurrent
+                                )
+                                .frame(minWidth: 52, minHeight: 42)
                                 .overlay(
                                     RoundedRectangle(cornerRadius: 12, style: .continuous)
-                                        .strokeBorder(isCurrent ? Color.primary : .clear, lineWidth: 2)
+                                        .strokeBorder(isCurrent ? Color.primary.opacity(0.65) : .clear, lineWidth: 1.5)
                                 )
                             }
                             .buttonStyle(.plain)
@@ -718,19 +713,13 @@ struct TierRowEditSheet: View {
             Form {
                 Section {
                     HStack(spacing: 14) {
-                        let chipColor = previewRow.color
-                        let textColor: Color = previewRow.isLightColor ? Color.black.opacity(0.84) : .white
-                        ZStack {
-                            RoundedRectangle(cornerRadius: 11, style: .continuous)
-                                .fill(chipColor)
-                            Text(previewRow.label)
-                                .font(.system(size: 19, weight: .heavy))
-                                .foregroundStyle(textColor)
-                                .minimumScaleFactor(0.38)
-                                .lineLimit(2)
-                                .multilineTextAlignment(.center)
-                                .padding(.horizontal, 4)
-                        }
+                        TierChipBadge(
+                            label: previewRow.label,
+                            colorHex: previewRow.colorHex,
+                            fontSize: 19,
+                            cornerRadius: 11,
+                            isEmphasized: true
+                        )
                         .frame(width: 52, height: 64)
 
                         TextField("Например S, Шедевры, Провал", text: $label)
@@ -746,25 +735,22 @@ struct TierRowEditSheet: View {
                     LazyVGrid(columns: [GridItem(.adaptive(minimum: 48), spacing: 10)], spacing: 10) {
                         ForEach(TierRowPalette.colors, id: \.hex) { palette in
                             let isSelected = colorHex.uppercased() == palette.hex.uppercased()
-                            let sample = TierRow(id: "", label: "", colorHex: palette.hex, items: [])
                             Button {
                                 colorHex = palette.hex
                                 UIImpactFeedbackGenerator(style: .light).impactOccurred()
                             } label: {
-                                RoundedRectangle(cornerRadius: 11, style: .continuous)
-                                    .fill(sample.color)
-                                    .frame(height: 44)
-                                    .overlay {
-                                        if isSelected {
-                                            Image(systemName: "checkmark")
-                                                .font(.system(size: 15, weight: .bold))
-                                                .foregroundStyle(sample.isLightColor ? Color.black.opacity(0.84) : .white)
-                                        }
-                                    }
-                                    .overlay(
-                                        RoundedRectangle(cornerRadius: 11, style: .continuous)
-                                            .strokeBorder(isSelected ? Color.primary : .clear, lineWidth: 2)
-                                    )
+                                TierChipBadge(
+                                    label: isSelected ? "✓" : "",
+                                    colorHex: palette.hex,
+                                    fontSize: 16,
+                                    cornerRadius: 11,
+                                    isEmphasized: isSelected
+                                )
+                                .frame(height: 44)
+                                .overlay(
+                                    RoundedRectangle(cornerRadius: 11, style: .continuous)
+                                        .strokeBorder(isSelected ? Color.primary.opacity(0.65) : .clear, lineWidth: 1.5)
+                                )
                             }
                             .buttonStyle(.plain)
                         }

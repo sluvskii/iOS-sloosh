@@ -29,6 +29,7 @@ struct TierListViewerView: View {
         scrollSection
             .navigationTitle("")
             .navigationBarTitleDisplayMode(.inline)
+            .toolbar(.hidden, for: .tabBar)
             .tint(.primary)
             .toolbar {
                 ToolbarItem(placement: .principal) {
