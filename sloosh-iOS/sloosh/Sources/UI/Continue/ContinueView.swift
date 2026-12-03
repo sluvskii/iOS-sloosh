@@ -1,10 +1,21 @@
 // ContinueWatching Engine v2.2
 import SwiftUI
+import UIKit
 
 struct ContinueView: View {
     @StateObject private var viewModel = ContinueViewModel()
     @ObservedObject private var mediaOverrides = MediaOverridesRepository.shared
-    @State private var scrollOffset: CGFloat = 0
+    @State private var selectedCategory: MediaCollectionCategory = .all
+    @State private var requestedCategory: MediaCollectionCategory? = nil
+    @State private var headerCategory: MediaCollectionCategory? = nil
+
+    private var categoryCounts: [MediaCollectionCategory: Int] {
+        MediaCollectionCategory.counts(
+            for: viewModel.items,
+            mediaType: \.normalizedMediaType,
+            title: \.title
+        )
+    }
 
     var body: some View {
         NavigationStack {
@@ -12,73 +23,47 @@ struct ContinueView: View {
                 if viewModel.items.isEmpty && !viewModel.isLoading {
                     ContinueEmptyState()
                 } else {
-                    ScrollView {
-                        LazyVStack(spacing: 16) {
-                            ForEach(viewModel.items) { item in
-                                Button {
-                                    Task {
-                                        await viewModel.resume(item)
-                                    }
-                                } label: {
-                                    ContinueWatchingCard(item: item)
-                                }
-                                .buttonStyle(.cardPress)
-                                .disabled(viewModel.isLaunching)
-                                .contextMenu {
-                                    Group {
-                                        NavigationLink(destination: DetailsView(movieId: item.metadata?.detailsId ?? (item.kpId > 0 ? "kp_\(item.kpId)" : item.rootMediaKey), mediaType: item.metadata?.type, navigationTransitionID: nil, navigationTransitionNamespace: nil)) {
-                                            Label("Подробнее", systemImage: "info.circle")
-                                        }
-                                        if item.record.isEpisode {
-                                            Button {
-                                                viewModel.markCurrentEpisodeWatched(item)
-                                            } label: {
-                                                Label("Серия просмотрена", systemImage: "checkmark.circle")
-                                            }
-                                            Button {
-                                                viewModel.markEntireSeriesWatched(item)
-                                            } label: {
-                                                Label("Весь сериал просмотрен", systemImage: "eye")
-                                            }
-                                        } else {
-                                            Button {
-                                                viewModel.markAsWatched(item)
-                                            } label: {
-                                                Label("Отметить просмотренным", systemImage: "eye")
-                                            }
-                                        }
-                                        Button(role: .destructive) {
-                                            viewModel.removeFromHistory(item)
-                                        } label: {
-                                            Label("Удалить из истории", systemImage: "trash")
-                                        }
-                                    }
-                                    .tint(nil)
-                                }
-                            }
-                        }
-                        .padding(.horizontal, 16)
-                        .padding(.vertical, 12)
-                    }
-                    .scrollIndicators(.hidden)
-                    .scrollEdgeEffectStyle(.soft, for: .all)
-                    .refreshable {
-                        await CloudSyncService.shared.syncAllDataAsync(force: true)
-                        await viewModel.reload(forceMetadataRefresh: true)
-                    }
+                    ContinueCategoryContentView(
+                        selectedCategory: $selectedCategory,
+                        requestedCategory: $requestedCategory,
+                        headerCategory: $headerCategory,
+                        viewModel: viewModel
+                    )
                 }
             }
             .navigationTitle("")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItem(placement: .principal) {
-                    ToolbarScreenTitle("Продолжить")
+                    if !viewModel.items.isEmpty || selectedCategory != .all {
+                        let displayedCategory = headerCategory ?? selectedCategory
+                        ToolbarSectionMenu(
+                            options: MediaCollectionCategory.allCases,
+                            selection: selectedCategory,
+                            displayedOption: displayedCategory,
+                            counts: categoryCounts,
+                            style: .titled("Продолжить"),
+                            accessibilityLabelText: "Продолжить, раздел: \(displayedCategory.menuTitle)"
+                        ) { category in
+                            requestedCategory = category
+                        }
+                    } else {
+                        ToolbarScreenTitle("Продолжить")
+                    }
                 }
+                .sharedBackgroundVisibility(.hidden)
             }
+            .sensoryFeedback(.selection, trigger: selectedCategory)
             .overlay {
                 if viewModel.isLoading && viewModel.items.isEmpty {
                     ProgressView()
                         .controlSize(.large)
+                }
+            }
+            .onChange(of: viewModel.items.isEmpty) { _, isEmpty in
+                if isEmpty && !viewModel.isLoading && selectedCategory != .all {
+                    headerCategory = nil
+                    selectedCategory = .all
                 }
             }
             .onAppear {
@@ -151,6 +136,382 @@ struct ContinueView: View {
     }
 }
 
+private struct ContinueCategoryContentView: View {
+    @Binding var selectedCategory: MediaCollectionCategory
+    @Binding var requestedCategory: MediaCollectionCategory?
+    @Binding var headerCategory: MediaCollectionCategory?
+    @ObservedObject var viewModel: ContinueViewModel
+
+    @State private var metrics = HorizontalGalleryMetricsBox<MediaCollectionCategory>()
+
+    var body: some View {
+        ScrollViewReader { scrollProxy in
+            ScrollView {
+                Color.clear.frame(height: 0).id("continue-scroll-top")
+
+                ContinueGalleryStageView(
+                    selectedCategory: $selectedCategory,
+                    requestedCategory: $requestedCategory,
+                    headerCategory: $headerCategory,
+                    viewModel: viewModel,
+                    metrics: metrics,
+                    swipe: metrics.swipe,
+                    scrollProxy: scrollProxy
+                )
+                .padding(.vertical, 12)
+            }
+            .onScrollGeometryChange(for: HorizontalGalleryScrollMetrics.self) { geometry in
+                HorizontalGalleryScrollMetrics.from(geometry)
+            } action: { _, newMetrics in
+                metrics.apply(newMetrics)
+            }
+            .scrollIndicators(.hidden)
+            .scrollEdgeEffectStyle(.soft, for: .all)
+            .refreshable {
+                await CloudSyncService.shared.syncAllDataAsync(force: true)
+                await viewModel.reload(forceMetadataRefresh: true)
+            }
+        }
+    }
+}
+
+private struct ContinueGalleryStageView: View {
+    @Binding var selectedCategory: MediaCollectionCategory
+    @Binding var requestedCategory: MediaCollectionCategory?
+    @Binding var headerCategory: MediaCollectionCategory?
+    @ObservedObject var viewModel: ContinueViewModel
+    let metrics: HorizontalGalleryMetricsBox<MediaCollectionCategory>
+    @ObservedObject var swipe: HorizontalGallerySwipeController<MediaCollectionCategory>
+    let scrollProxy: ScrollViewProxy
+
+    var body: some View {
+        let all = MediaCollectionCategory.allCases
+        let activeCategory = selectedCategory
+        let pageWidth = max(1, metrics.width)
+        let fullPageHeight = max(UIScreen.main.bounds.height, metrics.fullHeight)
+        let stepStride = pageWidth + HorizontalGallerySwipeController<MediaCollectionCategory>.pageGap
+        let offset = swipe.effectiveOffset(current: activeCategory, in: all, pageWidth: pageWidth)
+
+        ZStack(alignment: .topLeading) {
+            ForEach(swipe.visibleCategories(current: activeCategory, in: all), id: \.self) { cat in
+                let isActive = cat == activeCategory
+                let catItems = cat.filter(viewModel.items, mediaType: \.normalizedMediaType, title: \.title)
+                let hasContent = !viewModel.items.isEmpty && !catItems.isEmpty
+                let rawSavedY = isActive ? 0 : (metrics.savedScrollOffsets[cat] ?? 0)
+                let savedY = hasContent ? rawSavedY : 0
+                let topBleed = metrics.topBleed(isActive: isActive, savedY: savedY, extraTopMargin: 12)
+                let xPos = isActive ? offset : (offset + (swipe.slideDirection > 0 ? stepStride : -stepStride))
+                let yPos = isActive ? 0 : (metrics.topOffset - topBleed)
+                let clipHeight: CGFloat? = isActive ? nil : (fullPageHeight + topBleed)
+
+                EquatableView(
+                    content: ContinueCategoryPageView(
+                        category: cat,
+                        hasAnyItems: !viewModel.items.isEmpty,
+                        items: catItems,
+                        isLaunching: viewModel.isLaunching,
+                        onResume: { item in
+                            Task {
+                                await viewModel.resume(item)
+                            }
+                        },
+                        onMarkCurrentEpisodeWatched: { item in
+                            viewModel.markCurrentEpisodeWatched(item)
+                        },
+                        onMarkEntireSeriesWatched: { item in
+                            viewModel.markEntireSeriesWatched(item)
+                        },
+                        onMarkAsWatched: { item in
+                            viewModel.markAsWatched(item)
+                        },
+                        onRemoveFromHistory: { item in
+                            viewModel.removeFromHistory(item)
+                        },
+                        onResetCategory: {
+                            requestedCategory = .all
+                        }
+                    )
+                )
+                .offset(y: isActive ? 0 : -(savedY - topBleed))
+                .frame(width: pageWidth, height: clipHeight, alignment: .top)
+                .clipped()
+                .allowsHitTesting(isActive)
+                .offset(x: xPos, y: yPos)
+            }
+        }
+        .background(
+            HorizontalGallerySwipeAttachment(
+                onBegan: { translationX in
+                    swipe.handlePanBegan(
+                        translationX,
+                        metrics: metrics,
+                        current: selectedCategory,
+                        in: all,
+                        pageWidth: pageWidth,
+                        onPreviewCandidate: { candidate, _ in
+                            if let candidate {
+                                if headerCategory != candidate {
+                                    withAnimation(.spring(response: 0.28, dampingFraction: 0.88)) {
+                                        headerCategory = candidate
+                                    }
+                                }
+                            } else if headerCategory != nil {
+                                withAnimation(.spring(response: 0.28, dampingFraction: 0.88)) {
+                                    headerCategory = nil
+                                }
+                            }
+                        },
+                        isStillCurrent: { target in
+                            selectedCategory == target
+                        },
+                        onCommitState: { target in
+                            headerCategory = nil
+                            selectedCategory = target
+                        }
+                    )
+                },
+                onChanged: { translationX in
+                    swipe.handlePanChanged(
+                        translationX,
+                        metrics: metrics,
+                        current: selectedCategory,
+                        in: all,
+                        pageWidth: pageWidth,
+                        onPreviewCandidate: { candidate, _ in
+                            if let candidate {
+                                if headerCategory != candidate {
+                                    withAnimation(.spring(response: 0.28, dampingFraction: 0.88)) {
+                                        headerCategory = candidate
+                                    }
+                                }
+                            } else if headerCategory != nil {
+                                withAnimation(.spring(response: 0.28, dampingFraction: 0.88)) {
+                                    headerCategory = nil
+                                }
+                            }
+                        },
+                        isStillCurrent: { target in
+                            selectedCategory == target
+                        },
+                        onCommitState: { target in
+                            headerCategory = nil
+                            selectedCategory = target
+                        }
+                    )
+                },
+                onEnded: { translationX, velocityX, didFinish in
+                    swipe.handlePanEnded(
+                        translationX,
+                        velocityX: velocityX,
+                        didFinish: didFinish,
+                        metrics: metrics,
+                        current: selectedCategory,
+                        in: all,
+                        pageWidth: pageWidth,
+                        onPrepareCommitHeader: { target in
+                            if headerCategory != target {
+                                withAnimation(.spring(response: 0.32, dampingFraction: 0.88)) {
+                                    headerCategory = target
+                                }
+                            }
+                        },
+                        onPrepareCancelHeader: {
+                            if headerCategory != nil {
+                                withAnimation(.spring(response: 0.28, dampingFraction: 0.88)) {
+                                    headerCategory = nil
+                                }
+                            }
+                        },
+                        isStillCurrent: { target in
+                            selectedCategory == target
+                        },
+                        onCommitState: { target in
+                            headerCategory = nil
+                            selectedCategory = target
+                        }
+                    )
+                },
+                onScrollViewFound: { sv in
+                    if swipe.attachedScrollView !== sv {
+                        swipe.attachedScrollView = sv
+                    }
+                },
+                onWindowDismiss: {
+                    if swipe.dragOffset != 0 || swipe.slideDirection != 0 {
+                        swipe.resetImmediately {
+                            headerCategory = nil
+                        }
+                    }
+                }
+            )
+        )
+        .onChange(of: requestedCategory) { _, target in
+            guard let target else { return }
+            requestedCategory = nil
+            swipe.handleRequestedCategoryChange(
+                to: target,
+                metrics: metrics,
+                current: selectedCategory,
+                in: all,
+                scrollToTop: {
+                    withAnimation(.easeOut(duration: 0.22)) {
+                        scrollProxy.scrollTo("continue-scroll-top", anchor: .top)
+                    }
+                },
+                onPrepareCommitHeader: { next in
+                    if headerCategory != next {
+                        withAnimation(.spring(response: 0.32, dampingFraction: 0.88)) {
+                            headerCategory = next
+                        }
+                    }
+                },
+                isStillCurrent: { next in
+                    selectedCategory == next
+                },
+                onCommitState: { next in
+                    headerCategory = nil
+                    selectedCategory = next
+                }
+            )
+        }
+    }
+}
+
+private struct ContinueCategoryPageView: View, Equatable {
+    private struct ItemSignature: Equatable {
+        let id: String
+        let positionSec: Double
+        let durationSec: Double
+        let season: Int?
+        let episode: Int?
+        let isNextEpisode: Bool
+        let title: String
+        let imageURL: URL?
+        let logoUrl: String?
+    }
+
+    let category: MediaCollectionCategory
+    let hasAnyItems: Bool
+    let items: [ContinueWatchingItem]
+    let isLaunching: Bool
+    let onResume: (ContinueWatchingItem) -> Void
+    let onMarkCurrentEpisodeWatched: (ContinueWatchingItem) -> Void
+    let onMarkEntireSeriesWatched: (ContinueWatchingItem) -> Void
+    let onMarkAsWatched: (ContinueWatchingItem) -> Void
+    let onRemoveFromHistory: (ContinueWatchingItem) -> Void
+    let onResetCategory: () -> Void
+
+    private let signatures: [ItemSignature]
+
+    init(
+        category: MediaCollectionCategory,
+        hasAnyItems: Bool,
+        items: [ContinueWatchingItem],
+        isLaunching: Bool,
+        onResume: @escaping (ContinueWatchingItem) -> Void,
+        onMarkCurrentEpisodeWatched: @escaping (ContinueWatchingItem) -> Void,
+        onMarkEntireSeriesWatched: @escaping (ContinueWatchingItem) -> Void,
+        onMarkAsWatched: @escaping (ContinueWatchingItem) -> Void,
+        onRemoveFromHistory: @escaping (ContinueWatchingItem) -> Void,
+        onResetCategory: @escaping () -> Void
+    ) {
+        self.category = category
+        self.hasAnyItems = hasAnyItems
+        self.items = items
+        self.isLaunching = isLaunching
+        self.onResume = onResume
+        self.onMarkCurrentEpisodeWatched = onMarkCurrentEpisodeWatched
+        self.onMarkEntireSeriesWatched = onMarkEntireSeriesWatched
+        self.onMarkAsWatched = onMarkAsWatched
+        self.onRemoveFromHistory = onRemoveFromHistory
+        self.onResetCategory = onResetCategory
+        self.signatures = items.map { item in
+            ItemSignature(
+                id: item.id,
+                positionSec: item.record.positionSec,
+                durationSec: item.record.durationSec,
+                season: item.record.season,
+                episode: item.record.episode,
+                isNextEpisode: item.isNextEpisode,
+                title: item.title,
+                imageURL: item.imageURL,
+                logoUrl: item.logoUrl
+            )
+        }
+    }
+
+    static func == (lhs: ContinueCategoryPageView, rhs: ContinueCategoryPageView) -> Bool {
+        lhs.category == rhs.category &&
+        lhs.hasAnyItems == rhs.hasAnyItems &&
+        lhs.isLaunching == rhs.isLaunching &&
+        lhs.signatures == rhs.signatures
+    }
+
+    var body: some View {
+        Group {
+            if !hasAnyItems {
+                Color.clear
+                    .frame(height: 1)
+            } else if items.isEmpty {
+                AppEmptyStateView(
+                    icon: category.menuIcon,
+                    title: "В разделе «\(category.menuTitle)» пусто",
+                    description: "Недосмотренные тайтлы из этой категории появятся здесь.",
+                    action: .init(label: "Показать все", style: .glass) {
+                        onResetCategory()
+                    }
+                )
+                .padding(.top, 72)
+                .padding(.bottom, 48)
+            } else {
+                LazyVStack(spacing: 16) {
+                    ForEach(items) { item in
+                        Button {
+                            onResume(item)
+                        } label: {
+                            ContinueWatchingCard(item: item)
+                        }
+                        .buttonStyle(.cardPress)
+                        .disabled(isLaunching)
+                        .contextMenu {
+                            Group {
+                                NavigationLink(destination: DetailsView(movieId: item.metadata?.detailsId ?? (item.kpId > 0 ? "kp_\(item.kpId)" : item.rootMediaKey), mediaType: item.metadata?.type, navigationTransitionID: nil, navigationTransitionNamespace: nil)) {
+                                    Label("Подробнее", systemImage: "info.circle")
+                                }
+                                if item.record.isEpisode {
+                                    Button {
+                                        onMarkCurrentEpisodeWatched(item)
+                                    } label: {
+                                        Label("Серия просмотрена", systemImage: "checkmark.circle")
+                                    }
+                                    Button {
+                                        onMarkEntireSeriesWatched(item)
+                                    } label: {
+                                        Label("Весь сериал просмотрен", systemImage: "eye")
+                                    }
+                                } else {
+                                    Button {
+                                        onMarkAsWatched(item)
+                                    } label: {
+                                        Label("Отметить просмотренным", systemImage: "eye")
+                                    }
+                                }
+                                Button(role: .destructive) {
+                                    onRemoveFromHistory(item)
+                                } label: {
+                                    Label("Удалить из истории", systemImage: "trash")
+                                }
+                            }
+                            .tint(nil)
+                        }
+                    }
+                }
+                .padding(.horizontal, 16)
+            }
+        }
+    }
+}
+
 private struct ContinueWatchingItem: Identifiable {
     let record: PlaybackProgressRecord
     let metadata: PlaybackMediaMetadata?
@@ -167,6 +528,21 @@ private struct ContinueWatchingItem: Identifiable {
 
     var title: String {
         metadata?.title ?? "Без названия"
+    }
+
+    var normalizedMediaType: String {
+        if record.isEpisode {
+            return "tv"
+        }
+        if let raw = metadata?.type?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() {
+            if raw == "tv" || raw == "serial" || raw == "series" {
+                return "tv"
+            }
+            if raw == "movie" || raw == "film" {
+                return "movie"
+            }
+        }
+        return "movie"
     }
 
     var posterUrl: String? {
