@@ -233,20 +233,31 @@ struct TierItemPickerSheet: View {
                     VStack(alignment: .leading, spacing: 2) {
                         Text(item.title)
                             .font(.body)
-                            .foregroundStyle(.primary)
+                            .foregroundStyle(isExisting ? Color.secondary : Color.primary)
                             .multilineTextAlignment(.leading)
                             .lineLimit(2)
-                        if let year = item.year {
-                            Text(String(year))
-                                .font(.caption)
-                                .foregroundStyle(.secondary)
+                        HStack(spacing: 6) {
+                            if let year = item.year {
+                                Text(String(year))
+                                    .font(.caption)
+                                    .foregroundStyle(.secondary)
+                            }
+                            if isExisting {
+                                Text("Уже добавлен")
+                                    .font(.caption)
+                                    .foregroundStyle(.tertiary)
+                            }
                         }
                     }
                     Spacer(minLength: 0)
 
                     Image(systemName: (isSelected || isExisting) ? "checkmark.circle.fill" : "circle")
-                        .font(.system(size: 20))
-                        .foregroundStyle(isSelected ? Color.primary : Color(UIColor.tertiaryLabel))
+                        .font(.system(size: 21))
+                        .foregroundStyle(
+                            isExisting ? Color(UIColor.tertiaryLabel)
+                            : (isSelected ? Color.slooshAccent : Color(UIColor.tertiaryLabel))
+                        )
+                        .contentTransition(.symbolEffect(.replace))
                 }
             }
             .buttonStyle(.plain)

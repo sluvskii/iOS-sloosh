@@ -20,7 +20,7 @@ struct TierTargetPickerSheet: View {
                 Section {
                     HStack(spacing: 12) {
                         AsyncCachedImage(
-                            url: item.posterUrl.flatMap { URL(string: $0) },
+                            url: item.resolvedPosterURL.flatMap { URL(string: $0) },
                             placeholder: { Rectangle().fill(Color(UIColor.tertiarySystemFill)) },
                             content: { image in
                                 Image(uiImage: image)
@@ -148,18 +148,18 @@ struct TierTargetPickerSheet: View {
                         .font(.subheadline.weight(.medium))
                         .foregroundStyle(.primary)
                         .lineLimit(1)
-                    Text("\(list.itemsCount) фильмов")
+                    Text(TierTextFormatter.titlesCount(list.itemsCount))
                         .font(.caption)
                         .foregroundStyle(.secondary)
                 }
                 Spacer(minLength: 0)
                 if let badge {
                     Text(badge)
-                        .font(.caption2.weight(.bold))
-                        .foregroundStyle(.white)
+                        .font(.system(size: 10.5, weight: .semibold))
+                        .foregroundStyle(.orange)
                         .padding(.horizontal, 7)
-                        .padding(.vertical, 3)
-                        .background(Color.orange, in: Capsule())
+                        .padding(.vertical, 2.5)
+                        .background(Color.orange.opacity(0.14), in: Capsule())
                 }
             }
         }

@@ -1,9 +1,7 @@
 import SwiftUI
-import Photos
 
-/// Публичный просмотрщик тир-листа: системный навбар (лайк + меню шаринга),
-/// доска read-only, тап постера открывает фильм. Body декомпозирован —
-/// иначе тайп-чекер Swift не справляется с длинной цепочкой модификаторов.
+/// Публичный просмотрщик тир-листа: чистая системная навигация (Back слева не перекрыт),
+/// лайк, экспорт картинки с предпросмотром и меню действий справа, единые 16pt отступы.
 struct TierListViewerView: View {
     let listId: String
     var initialList: TierList?
@@ -19,20 +17,24 @@ struct TierListViewerView: View {
     @State private var showDeleteConfirmation = false
     @State private var actionError: String?
     @State private var showFriendSheet = false
+    @State private var showExportSheet = false
     @State private var detailsItem: TierListItem?
-    @State private var shareImage: UIImage?
-    @State private var isExporting = false
-    @State private var exportProgress: Double = 0
-    @State private var exportError: String?
+
+    private var isAuthor: Bool {
+        guard let current = list, let uid = AuthRepository.shared.currentUser?.id else { return false }
+        return current.authorId == uid
+    }
 
     var body: some View {
         scrollSection
-            .navigationTitle(list?.title ?? "Тир-лист")
+            .navigationTitle("")
             .navigationBarTitleDisplayMode(.inline)
             .tint(.primary)
             .toolbar {
-                likeToolbarItem
-                menuToolbarItem
+                ToolbarItem(placement: .principal) {
+                    ToolbarScreenTitle("Тир-лист")
+                }
+                trailingToolbarItems
             }
             .task { await load() }
             .onChange(of: repo.publicLists) { _, updated in
@@ -45,121 +47,142 @@ struct TierListViewerView: View {
                 authorDestination
             }
             .navigationDestination(item: $editorList) { draft in
-                TierListEditorView(draft: draft, onPublished: { updated in if updated.id == listId { list = updated } }, onDismiss: {})
+                TierListEditorView(
+                    draft: draft,
+                    onPublished: { updated in
+                        if updated.id == listId { list = updated }
+                    },
+                    onDismiss: {}
+                )
             }
             .sheet(isPresented: $showFriendSheet) {
                 friendSheet
             }
-            .overlay {
-                exportOverlay
-            }
-            .sheet(isPresented: Binding(get: { shareImage != nil }, set: { if !$0 { shareImage = nil } })) {
-                if let image = shareImage { ShareSheet(items: [image]) }
+            .sheet(isPresented: $showExportSheet) {
+                if let current = list {
+                    TierListExportSheet(list: current, authorName: current.authorName)
+                }
             }
             .confirmationDialog("Удалить тир-лист?", isPresented: $showDeleteConfirmation, titleVisibility: .visible) {
                 Button("Удалить", role: .destructive) {
                     Task {
-                        do { try await repo.deleteList(id: listId); dismiss() }
-                        catch { actionError = "Не удалось удалить тир-лист. Повторите попытку." }
+                        do {
+                            try await repo.deleteList(id: listId)
+                            dismiss()
+                        } catch {
+                            actionError = "Не удалось удалить тир-лист. Повторите попытку."
+                        }
                     }
                 }
                 Button("Отмена", role: .cancel) {}
             }
             .alert("Не удалось выполнить действие", isPresented: Binding(get: { actionError != nil }, set: { if !$0 { actionError = nil } })) {
                 Button("Понятно", role: .cancel) {}
-            } message: { Text(actionError ?? "") }
-            .alert("Не удалось создать картинку", isPresented: exportAlertBinding) {
-                Button("Понятно", role: .cancel) {}
             } message: {
-                Text(exportError ?? "")
+                Text(actionError ?? "")
             }
     }
 
-    // MARK: Скролл-контент
+    // MARK: - Скролл-контент
 
     @ViewBuilder
     private var scrollSection: some View {
         ScrollView {
             if isLoading && list == nil {
                 ProgressView()
-                    .frame(maxWidth: .infinity, minHeight: 300)
+                    .controlSize(.large)
+                    .frame(maxWidth: .infinity, minHeight: 340)
             } else if let current = list {
                 listContent(current)
             } else {
-                Text("Тир-лист не найден — возможно, автор удалил его")
-                    .foregroundStyle(.secondary)
-                    .frame(maxWidth: .infinity, minHeight: 300)
+                AppEmptyStateView(
+                    icon: "list.star",
+                    title: "Тир-лист не найден",
+                    description: "Возможно, автор удалил его или ссылка устарела."
+                )
+                .frame(minHeight: 360)
             }
         }
+        .scrollIndicators(.hidden)
         .scrollEdgeEffectStyle(.soft, for: .all)
     }
 
     @ViewBuilder
     private func listContent(_ current: TierList) -> some View {
         VStack(alignment: .leading, spacing: 14) {
-            headerSection(current)
-            authorRow(current)
-            statsRow(current)
+            headerCard(current)
             boardSection(current)
-            if current.authorId == AuthRepository.shared.currentUser?.id {
-                deleteOwnListButton(current)
-            }
-            Spacer(minLength: 40)
         }
+        .padding(.top, 8)
+        .padding(.bottom, 32)
     }
 
     @ViewBuilder
-    private func headerSection(_ current: TierList) -> some View {
-        VStack(alignment: .leading, spacing: 6) {
-            if let subtitle = current.subtitle, !subtitle.isEmpty {
-                Text(subtitle)
-                    .font(.subheadline)
-                    .foregroundStyle(.secondary)
-                    .padding(.horizontal, 16)
-                    .padding(.top, 4)
-            }
-        }
-    }
+    private func headerCard(_ current: TierList) -> some View {
+        VStack(alignment: .leading, spacing: 12) {
+            VStack(alignment: .leading, spacing: 4) {
+                Text(current.title)
+                    .font(.title3.weight(.bold))
+                    .foregroundStyle(.primary)
 
-    @ViewBuilder
-    private func authorRow(_ current: TierList) -> some View {
-        Button {
-            showAuthorProfile = true
-        } label: {
-            HStack(spacing: 10) {
-                SlooshAvatarView(avatarSource: current.authorAvatar, fallbackText: current.authorName, size: 34)
-                VStack(alignment: .leading, spacing: 1) {
-                    Text(current.authorName)
-                        .font(.subheadline.weight(.semibold))
-                        .foregroundStyle(.primary)
-                    Text("\(current.dateText) · \(current.itemsCount) фильмов")
-                        .font(.caption)
+                if let subtitle = current.subtitle, !subtitle.isEmpty {
+                    Text(subtitle)
+                        .font(.subheadline)
                         .foregroundStyle(.secondary)
                 }
-                Spacer()
-                Image(systemName: "chevron.right")
-                    .font(.caption.weight(.semibold))
-                    .foregroundStyle(.tertiary)
             }
-            .padding(.horizontal, 16)
-        }
-        .buttonStyle(.plain)
-    }
 
-    private func statBadge(icon: String, value: Int) -> some View {
-        Label("\(value)", systemImage: icon)
-            .font(.caption.weight(.semibold))
-            .foregroundStyle(.secondary)
-    }
+            Divider()
+                .opacity(0.35)
 
-    @ViewBuilder
-    private func statsRow(_ current: TierList) -> some View {
-        HStack(spacing: 14) {
-            statBadge(icon: "heart.fill", value: current.likesCount ?? 0)
-            statBadge(icon: "eye", value: current.viewsCount ?? 0)
-            statBadge(icon: "film.stack", value: current.itemsCount)
+            Button {
+                showAuthorProfile = true
+            } label: {
+                HStack(spacing: 10) {
+                    SlooshAvatarView(avatarSource: current.authorAvatar, fallbackText: current.authorName, size: 34)
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text(current.authorName)
+                            .font(.subheadline.weight(.semibold))
+                            .foregroundStyle(.primary)
+                        Text("\(current.dateText) · \(TierTextFormatter.titlesCount(current.itemsCount))")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                    }
+                    Spacer(minLength: 8)
+                    HStack(spacing: 10) {
+                        statItem(icon: "heart.fill", value: current.likesCount ?? 0)
+                        statItem(icon: "eye", value: current.viewsCount ?? 0)
+                    }
+                    Image(systemName: "chevron.right")
+                        .font(.caption2.weight(.semibold))
+                        .foregroundStyle(.tertiary)
+                }
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
         }
         .padding(.horizontal, 16)
+        .padding(.vertical, 14)
+        .background(
+            RoundedRectangle(cornerRadius: 16, style: .continuous)
+                .fill(Color(UIColor.secondarySystemGroupedBackground))
+        )
+        .overlay(
+            RoundedRectangle(cornerRadius: 16, style: .continuous)
+                .strokeBorder(Color(UIColor.separator).opacity(0.28), lineWidth: 0.5)
+        )
+        .padding(.horizontal, 16)
+    }
+
+    private func statItem(icon: String, value: Int) -> some View {
+        HStack(spacing: 3) {
+            Image(systemName: icon)
+                .font(.system(size: 11, weight: .semibold))
+            Text("\(value)")
+                .font(.caption.weight(.semibold))
+                .monospacedDigit()
+        }
+        .foregroundStyle(.secondary)
     }
 
     @ViewBuilder
@@ -175,99 +198,77 @@ struct TierListViewerView: View {
         )
     }
 
-    @ViewBuilder
-    private func deleteOwnListButton(_ current: TierList) -> some View {
-        Button("Удалить тир-лист", role: .destructive) {
-            showDeleteConfirmation = true
-        }
-        .padding(.horizontal, 16)
-        .padding(.top, 4)
-    }
-
-    // MARK: Тулбар
+    // MARK: - Тулбар (без перекрытия системной кнопки Back)
 
     @ToolbarContentBuilder
-    private var likeToolbarItem: some ToolbarContent {
-        ToolbarItem(placement: .topBarLeading) {
+    private var trailingToolbarItems: some ToolbarContent {
+        ToolbarItem(placement: .topBarTrailing) {
             Button {
-                Task {
-                    guard !isLiking else { return }
-                    isLiking = true
-                    defer { isLiking = false }
-                    do {
-                        guard let current = list else { return }
-                        let (liked, count) = try await repo.toggleLike(current)
-                        isLiked = liked
-                        list?.likesCount = count
-                        UIImpactFeedbackGenerator(style: .light).impactOccurred()
-                    } catch { actionError = "Лайк не сохранён. Проверьте подключение и повторите попытку." }
-                }
+                Task { await toggleLike() }
             } label: {
                 Image(systemName: isLiked ? "heart.fill" : "heart")
-                    .foregroundStyle(isLiked ? .red : .primary)
+                    .font(.system(size: 16, weight: .semibold))
+                    .foregroundStyle(isLiked ? Color.red : Color.primary)
+                    .glassForeground(isEnabled: !isLiked)
+                    .symbolEffect(.bounce, value: isLiked)
             }
             .disabled(list == nil || isLiking)
             .accessibilityLabel(isLiked ? "Убрать лайк" : "Нравится")
         }
-    }
 
-    @ToolbarContentBuilder
-    private var menuToolbarItem: some ToolbarContent {
+        ToolbarItem(placement: .topBarTrailing) {
+            Button {
+                UIImpactFeedbackGenerator(style: .light).impactOccurred()
+                showExportSheet = true
+            } label: {
+                Image(systemName: "square.and.arrow.up")
+                    .font(.system(size: 16, weight: .semibold))
+                    .foregroundStyle(.primary)
+                    .glassForeground()
+            }
+            .disabled(list == nil)
+            .accessibilityLabel("Сохранить или поделиться картинкой")
+        }
+
         ToolbarItem(placement: .topBarTrailing) {
             Menu {
-                exportMenuItems
+                Button {
+                    showFriendSheet = true
+                } label: {
+                    Label("Отправить другу", systemImage: "paperplane")
+                }
+
+                Button {
+                    forkToNewDraft()
+                } label: {
+                    Label("Сделать свой на основе", systemImage: "square.and.pencil")
+                }
+
+                if isAuthor, let current = list {
+                    Divider()
+                    Button {
+                        editorList = current
+                    } label: {
+                        Label("Редактировать", systemImage: "pencil")
+                    }
+                    Button(role: .destructive) {
+                        showDeleteConfirmation = true
+                    } label: {
+                        Label("Удалить тир-лист", systemImage: "trash")
+                    }
+                }
             } label: {
                 Image(systemName: "ellipsis.circle")
+                    .font(.system(size: 16, weight: .semibold))
                     .foregroundStyle(.primary)
+                    .glassForeground()
             }
-            .disabled(list == nil || isExporting)
+            .disabled(list == nil)
+            .accessibilityLabel("Действия")
         }
     }
 
-    @ViewBuilder
-    private var exportMenuItems: some View {
-        Button {
-            Task { await exportToPhotos() }
-        } label: {
-            Label("Сохранить картинку", systemImage: "square.and.arrow.down")
-        }
-        Button {
-            Task { await exportStoriesImage() }
-        } label: {
-            Label("Картинка для сторис", systemImage: "rectangle.portrait.on.rectangle.portrait")
-        }
-        Button {
-            Task { await shareBoardImage() }
-        } label: {
-            Label("Поделиться картинкой", systemImage: "square.and.arrow.up")
-        }
-        Button {
-            showFriendSheet = true
-        } label: {
-            Label("Отправить друзьям", systemImage: "paperplane")
-        }
-        Divider()
-        if let current = list, current.authorId == AuthRepository.shared.currentUser?.id {
-            Button {
-                editorList = current
-            } label: { Label("Редактировать", systemImage: "pencil") }
-        }
-        Button {
-            if var copy = list {
-                copy.id = "draft_\(UUID().uuidString)"
-                copy.isDraft = true
-                copy.authorId = AuthRepository.shared.currentUser?.id ?? ""
-                copy.authorName = AuthRepository.shared.currentUser?.displayName ?? ""
-                copy.createdAtMs = 0; copy.updatedAtMs = 0
-                copy.likesCount = nil; copy.viewsCount = nil
-                editorList = copy
-            }
-        } label: {
-            Label("Сделать свой", systemImage: "square.and.pencil")
-        }
-    }
-
-    // MARK: Навигационные цели
+    // MARK: - Навигационные цели
 
     @ViewBuilder
     private func detailsDestination(_ item: TierListItem) -> some View {
@@ -296,29 +297,7 @@ struct TierListViewerView: View {
         }
     }
 
-    // MARK: Экспорт
-
-    @ViewBuilder
-    private var exportOverlay: some View {
-        if isExporting {
-            ZStack {
-                Color.black.opacity(0.55).ignoresSafeArea()
-                VStack(spacing: 14) {
-                    ProgressView(value: exportProgress)
-                        .frame(width: 240)
-                    Text("Собираем картинку…")
-                        .font(.subheadline.weight(.semibold))
-                }
-            }
-        }
-    }
-
-    private var exportAlertBinding: Binding<Bool> {
-        Binding(
-            get: { exportError != nil },
-            set: { if !$0 { exportError = nil } }
-        )
-    }
+    // MARK: - Логика
 
     private func load() async {
         list = initialList
@@ -338,54 +317,32 @@ struct TierListViewerView: View {
         }
     }
 
-    private func exportToPhotos() async {
-        guard !isExporting, let current = list else { return }
-        isExporting = true
-        exportProgress = 0
-        let posters = await loadPosters(for: current)
-        let image = TierListImageExporter.renderBoardImage(list: current, authorName: current.authorName, posters: posters)
-        await saveToPhotos(image)
-        isExporting = false
-    }
-
-    private func exportStoriesImage() async {
-        guard !isExporting, let current = list else { return }
-        isExporting = true
-        exportProgress = 0
-        let posters = await loadPosters(for: current)
-        let image = TierListImageExporter.renderStoriesImage(list: current, authorName: current.authorName, posters: posters)
-        await MainActor.run { shareImage = image }
-        isExporting = false
-    }
-
-    private func shareBoardImage() async {
-        guard !isExporting, let current = list else { return }
-        isExporting = true
-        exportProgress = 0
-        let posters = await loadPosters(for: current)
-        let image = TierListImageExporter.renderBoardImage(list: current, authorName: current.authorName, posters: posters)
-        await MainActor.run { shareImage = image }
-        isExporting = false
-    }
-
-    private func loadPosters(for current: TierList) async -> [String: UIImage] {
-        await TierListImageExporter.loadPosters(for: current) { fraction in
-            Task { @MainActor in exportProgress = fraction }
-        }
-    }
-
-    private func saveToPhotos(_ image: UIImage) async {
-        let status = await PHPhotoLibrary.requestAuthorization(for: .addOnly)
-        guard status == .authorized || status == .limited else {
-            await MainActor.run { exportError = "Нет доступа к медиатеке — разрешите его в Настройках" }
-            return
-        }
+    private func toggleLike() async {
+        guard !isLiking, let current = list else { return }
+        isLiking = true
+        defer { isLiking = false }
         do {
-            try await PHPhotoLibrary.shared().performChanges {
-                PHAssetChangeRequest.creationRequestForAsset(from: image)
-            }
+            let (liked, count) = try await repo.toggleLike(current)
+            isLiked = liked
+            list?.likesCount = count
+            UIImpactFeedbackGenerator(style: .light).impactOccurred()
         } catch {
-            await MainActor.run { exportError = error.localizedDescription }
+            actionError = "Лайк не сохранён. Проверьте подключение и повторите попытку."
         }
+    }
+
+    private func forkToNewDraft() {
+        guard var copy = list else { return }
+        copy.id = "draft_\(UUID().uuidString)"
+        copy.isDraft = true
+        copy.authorId = AuthRepository.shared.currentUser?.id ?? ""
+        copy.authorName = AuthRepository.shared.currentUser?.displayTitle ?? ""
+        copy.authorTag = AuthRepository.shared.currentUser?.tag
+        copy.authorAvatar = AuthRepository.shared.currentUser?.photoURL
+        copy.createdAtMs = 0
+        copy.updatedAtMs = 0
+        copy.likesCount = nil
+        copy.viewsCount = nil
+        editorList = copy
     }
 }

@@ -1,8 +1,14 @@
 import SwiftUI
 import UIKit
 
-/// Геометрия строк и ячеек в абсолютных оконных координатах.
+// MARK: - Геометрия доски в глобальных координатах окна
+
 struct BoardRowGeometry: Equatable {
+    let rowId: String
+    let frame: CGRect
+}
+
+struct BoardGridGeometry: Equatable {
     let rowId: String
     let frame: CGRect
 }
@@ -21,6 +27,13 @@ struct BoardRowGeometryKey: PreferenceKey {
     }
 }
 
+struct BoardGridGeometryKey: PreferenceKey {
+    static var defaultValue: [BoardGridGeometry] = []
+    static func reduce(value: inout [BoardGridGeometry], nextValue: () -> [BoardGridGeometry]) {
+        value.append(contentsOf: nextValue())
+    }
+}
+
 struct BoardItemGeometryKey: PreferenceKey {
     static var defaultValue: [BoardItemGeometry] = []
     static func reduce(value: inout [BoardItemGeometry], nextValue: () -> [BoardItemGeometry]) {
@@ -28,12 +41,32 @@ struct BoardItemGeometryKey: PreferenceKey {
     }
 }
 
-/// Флагманская доска тир-листа в стиле Apple TV+ / Liquid Glass.
-/// Полное разделение скролла и переноса:
-/// - Обычный свайп: мгновенный свободный скролл страницы по постерам.
-/// - Удержание 0.22 сек: тактильный щелчок, подъём карточки, полная заморозка ручного скролла.
-/// - Строго 0° наклон (никаких раскачиваний), непрерывный перенос без преждевременных сбросов.
-/// - Плавный аппаратный автоскролл экрана при подтягивании карточки к верхнему или нижнему краю (CADisplayLink).
+struct BoardPlaceholderFrameKey: PreferenceKey {
+    static var defaultValue: CGRect = .zero
+    static func reduce(value: inout CGRect, nextValue: () -> CGRect) {
+        let next = nextValue()
+        if next != .zero { value = next }
+    }
+}
+
+private enum BoardGridSlot: Identifiable {
+    case item(TierListItem)
+    case placeholder(String)
+
+    var id: String {
+        switch self {
+        case .item(let item): return item.mediaId
+        case .placeholder(let token): return "__placeholder_\(token)"
+        }
+    }
+}
+
+/// Флагманская доска тир-листа в стиле Apple TV+ / Liquid Glass:
+/// - Адаптивная 4-колоночная сетка без пустых зазоров на любом iPhone.
+/// - Единый UIKit-распознаватель перетаскивания (0.18 с): скролл и тапы не конфликтуют,
+///   а перестановка слотов внутри ForEach никогда не обрывает жест.
+/// - Живое расступание соседних карточек (live gap shifting) с 0% дрожания по детерминированной сетке.
+/// - Плавный аппаратный автоскролл (CADisplayLink) и пружинное приземление карточки точно в слот.
 struct TierListBoardView: View {
     enum Mode { case edit, view }
     @ObservedObject private var artwork = MediaOverridesRepository.shared
@@ -75,52 +108,102 @@ struct TierListBoardView: View {
     // MARK: - Состояние перетаскивания
 
     @State private var rowGeometries: [BoardRowGeometry] = []
+    @State private var gridGeometries: [BoardGridGeometry] = []
     @State private var itemGeometries: [BoardItemGeometry] = []
+    @State private var placeholderGlobalFrame: CGRect = .zero
     @State private var boardGlobalFrame: CGRect = .zero
+    @State private var boardWidth: CGFloat = UIScreen.main.bounds.width
+
     @State private var activeDraggedItem: TierListItem?
     @State private var draggedFromRowId: String?
+    @State private var draggedFromIndex: Int = 0
     @State private var targetRowId: String?
     @State private var targetIndex: Int = 0
     @State private var dragLocation: CGPoint = .zero
+    @State private var lastDragWindowPoint: CGPoint = .zero
     @State private var grabOffset: CGPoint = .zero
     @State private var isDragging = false
-    @State private var highlightedRowId: String?
-    @State private var dragStartBoardFrame: CGRect = .zero
-    @State private var dragStartRowGeometries: [BoardRowGeometry] = []
-    @State private var dragStartItemGeometries: [BoardItemGeometry] = []
+    @State private var isLanding = false
+    @State private var landingTask: Task<Void, Never>?
 
-    // Мобильные пропорции 2:3
-    private let posterWidth: CGFloat = 66
-    private let posterHeight: CGFloat = 98
-    private let chipWidth: CGFloat = 52
+    // MARK: - Адаптивные пропорции доски (единые 16pt отступы и ровные 4 колонки)
+
+    private let outerHorizontalPadding: CGFloat = 16
+    private let rowInnerPadding: CGFloat = 8
+    private let chipWidth: CGFloat = 48
+    private let chipToGridSpacing: CGFloat = 10
+    private let itemSpacing: CGFloat = 6
+    private let columnsCount: Int = 4
+
+    private var posterWidth: CGFloat {
+        let rowContentWidth = max(240, boardWidth - outerHorizontalPadding * 2 - rowInnerPadding * 2)
+        let gridWidth = max(180, rowContentWidth - chipWidth - chipToGridSpacing)
+        let raw = floor((gridWidth - itemSpacing * CGFloat(columnsCount - 1)) / CGFloat(columnsCount))
+        return min(84, max(54, raw))
+    }
+
+    private var posterHeight: CGFloat {
+        round(posterWidth * 1.48)
+    }
+
+    private var isInteracting: Bool {
+        isDragging || isLanding
+    }
 
     var body: some View {
         boardStack
-            .onPreferenceChange(BoardRowGeometryKey.self) { newGeos in
-                rowGeometries = newGeos
-                if !isDragging { dragStartRowGeometries = newGeos }
-            }
-            .onPreferenceChange(BoardItemGeometryKey.self) { newGeos in
-                itemGeometries = newGeos
-                if !isDragging { dragStartItemGeometries = newGeos }
-            }
+            .onPreferenceChange(BoardRowGeometryKey.self) { rowGeometries = $0 }
+            .onPreferenceChange(BoardGridGeometryKey.self) { gridGeometries = $0 }
+            .onPreferenceChange(BoardItemGeometryKey.self) { itemGeometries = $0 }
+            .onPreferenceChange(BoardPlaceholderFrameKey.self) { placeholderGlobalFrame = $0 }
             .overlay { draggedCardOverlay }
             .background(
                 GeometryReader { geo in
+                    let frame = geo.frame(in: .global)
                     Color.clear
                         .onAppear {
-                            boardGlobalFrame = geo.frame(in: .global)
-                            if !isDragging { dragStartBoardFrame = boardGlobalFrame }
+                            boardGlobalFrame = frame
+                            if frame.width > 100 { boardWidth = frame.width }
                         }
-                        .onChange(of: geo.frame(in: .global)) { _, newFrame in
+                        .onChange(of: frame) { _, newFrame in
                             boardGlobalFrame = newFrame
-                            if !isDragging { dragStartBoardFrame = newFrame }
+                            if newFrame.width > 100 { boardWidth = newFrame.width }
+                            if isDragging && lastDragWindowPoint != .zero {
+                                dragLocation = CGPoint(
+                                    x: lastDragWindowPoint.x - newFrame.minX - grabOffset.x,
+                                    y: lastDragWindowPoint.y - newFrame.minY - grabOffset.y
+                                )
+                            }
                         }
                 }
             )
+            .background {
+                if mode == .edit {
+                    BoardDragGestureHost(
+                        onHitTestItem: { windowPoint in
+                            hitTestItem(at: windowPoint)
+                        },
+                        onLift: { item, sourceRowId, windowPoint in
+                            startDragging(item: item, sourceRowId: sourceRowId, windowPoint: windowPoint)
+                        },
+                        onMove: { windowPoint in
+                            handleDragMoved(windowPoint: windowPoint)
+                        },
+                        onDrop: {
+                            commitMove()
+                        },
+                        onCancel: {
+                            cancelDrag()
+                        }
+                    )
+                    .allowsHitTesting(false)
+                }
+            }
             .tint(.primary)
-            .onChange(of: scenePhase) { _, phase in if phase != .active { cancelDrag() } }
-            .onDisappear { cancelDrag() }
+            .onChange(of: scenePhase) { _, phase in
+                if phase != .active { cancelDragImmediately() }
+            }
+            .onDisappear { cancelDragImmediately() }
     }
 
     // MARK: - Структура доски
@@ -129,51 +212,62 @@ struct TierListBoardView: View {
     private var boardStack: some View {
         VStack(alignment: .leading, spacing: 10) {
             ForEach($rows) { $row in
-                tierRow($row)
+                tierRow(row)
             }
             if mode == .edit || !unranked.isEmpty {
                 poolRow
+                    .padding(.top, 6)
             }
         }
-        .padding(.horizontal, 12)
+        .padding(.horizontal, outerHorizontalPadding)
     }
 
     // MARK: - Строка уровня
 
     @ViewBuilder
-    private func tierRow(_ row: Binding<TierRow>) -> some View {
-        HStack(alignment: .top, spacing: 10) {
-            chip(row: row.wrappedValue)
-            itemsGrid(rowId: row.wrappedValue.id, items: row.wrappedValue.items)
+    private func tierRow(_ row: TierRow) -> some View {
+        let isHighlighted = isDragging && targetRowId == row.id
+        let tierColor = row.color
+        let slots = displayedSlots(for: row.id, sourceItems: row.items)
+
+        HStack(alignment: .top, spacing: chipToGridSpacing) {
+            chip(row: row, isHighlighted: isHighlighted)
+            itemsGrid(rowId: row.id, slots: slots, accentColor: tierColor)
         }
-        .padding(8)
+        .padding(rowInnerPadding)
         .frame(maxWidth: .infinity, alignment: .topLeading)
         .background(
-            RoundedRectangle(cornerRadius: 14, style: .continuous)
-                .fill(Color(UIColor.secondarySystemGroupedBackground).opacity(0.65))
-        )
-        .overlay(
-            RoundedRectangle(cornerRadius: 14, style: .continuous)
-                .strokeBorder(
-                    highlightedRowId == row.wrappedValue.id ? Color.white.opacity(0.4) : Color.white.opacity(0.06),
-                    lineWidth: highlightedRowId == row.wrappedValue.id ? 1.5 : 0.5
+            RoundedRectangle(cornerRadius: 16, style: .continuous)
+                .fill(Color(UIColor.secondarySystemGroupedBackground))
+                .overlay(
+                    RoundedRectangle(cornerRadius: 16, style: .continuous)
+                        .fill(isHighlighted ? tierColor.opacity(0.08) : .clear)
                 )
         )
-        .id(row.wrappedValue.id)
+        .overlay(
+            RoundedRectangle(cornerRadius: 16, style: .continuous)
+                .strokeBorder(
+                    isHighlighted ? tierColor.opacity(0.6) : Color(UIColor.separator).opacity(0.28),
+                    lineWidth: isHighlighted ? 1.5 : 0.5
+                )
+        )
+        .animation(.easeOut(duration: 0.18), value: isHighlighted)
+        .id(row.id)
         .background(
             GeometryReader { geo in
                 Color.clear.preference(
                     key: BoardRowGeometryKey.self,
-                    value: [BoardRowGeometry(rowId: row.wrappedValue.id, frame: geo.frame(in: .global))]
+                    value: [BoardRowGeometry(rowId: row.id, frame: geo.frame(in: .global))]
                 )
             }
         )
     }
 
-    // MARK: - Бейдж уровня (Apple Design)
+    // MARK: - Бейдж уровня
 
-    private func chip(row: TierRow) -> some View {
-        let tierColor = Color(UIColor(hex: row.colorHex) ?? .systemGray)
+    private func chip(row: TierRow, isHighlighted: Bool) -> some View {
+        let tierColor = row.color
+        let textColor: Color = row.isLightColor ? Color.black.opacity(0.84) : .white
 
         return Button {
             if mode == .edit {
@@ -182,59 +276,111 @@ struct TierListBoardView: View {
             }
         } label: {
             ZStack {
-                RoundedRectangle(cornerRadius: 10, style: .continuous)
-                    .fill(tierColor)
+                RoundedRectangle(cornerRadius: 11, style: .continuous)
+                    .fill(
+                        LinearGradient(
+                            colors: [tierColor, tierColor.opacity(0.86)],
+                            startPoint: .topLeading,
+                            endPoint: .bottomTrailing
+                        )
+                    )
 
-                RoundedRectangle(cornerRadius: 10, style: .continuous)
-                    .strokeBorder(Color.white.opacity(0.16), lineWidth: 0.5)
+                RoundedRectangle(cornerRadius: 11, style: .continuous)
+                    .strokeBorder(Color.white.opacity(row.isLightColor ? 0.25 : 0.16), lineWidth: 0.5)
 
                 Text(row.label)
-                    .font(.system(size: 20, weight: .heavy, design: .default))
-                    .foregroundStyle(.white)
-                    .minimumScaleFactor(0.35)
+                    .font(.system(size: 19, weight: .heavy))
+                    .foregroundStyle(textColor)
+                    .minimumScaleFactor(0.38)
                     .lineLimit(2)
                     .multilineTextAlignment(.center)
                     .padding(.horizontal, 4)
             }
             .frame(width: chipWidth, height: posterHeight)
-            .shadow(color: Color.black.opacity(0.12), radius: 2, x: 0, y: 1)
+            .scaleEffect(isHighlighted ? 1.03 : 1.0)
+            .shadow(color: tierColor.opacity(isHighlighted ? 0.35 : 0.16), radius: isHighlighted ? 6 : 2, x: 0, y: 1)
         }
         .buttonStyle(.plain)
         .disabled(mode != .edit)
+        .accessibilityLabel("Уровень \(row.label)")
+        .accessibilityHint(mode == .edit ? "Настроить название, цвет и порядок" : "")
     }
 
-    // MARK: - Сетка постеров
+    // MARK: - Сетка постеров с живым сдвигом
+
+    private func displayedSlots(for rowId: String, sourceItems: [TierListItem]) -> [BoardGridSlot] {
+        guard isInteracting, let dragged = activeDraggedItem else {
+            return sourceItems.map { .item($0) }
+        }
+        var slots: [BoardGridSlot] = sourceItems
+            .filter { $0.mediaId != dragged.mediaId }
+            .map { .item($0) }
+        if targetRowId == rowId {
+            let safeIdx = min(max(0, targetIndex), slots.count)
+            slots.insert(.placeholder(dragged.mediaId), at: safeIdx)
+        }
+        return slots
+    }
 
     @ViewBuilder
-    private func itemsGrid(rowId: String, items: [TierListItem]) -> some View {
-        TierFlowLayout(horizontalSpacing: 6, verticalSpacing: 6) {
-            if items.isEmpty {
-                ZStack {
-                    if mode == .edit {
-                        Image(systemName: "arrow.down.to.line")
-                            .font(.body.weight(.medium))
-                            .foregroundStyle(.tertiary)
-                    }
-                }
-                .frame(maxWidth: .infinity, minHeight: posterHeight)
-                .contentShape(Rectangle())
+    private func itemsGrid(rowId: String, slots: [BoardGridSlot], accentColor: Color) -> some View {
+        TierFlowLayout(horizontalSpacing: itemSpacing, verticalSpacing: itemSpacing, minHeight: posterHeight) {
+            if slots.isEmpty {
+                Color.clear
+                    .frame(maxWidth: .infinity, minHeight: posterHeight)
+                    .contentShape(Rectangle())
             } else {
-                ForEach(Array(items.enumerated()), id: \.element.mediaId) { index, item in
-                    itemCell(item: item, sourceRowId: rowId, index: index)
+                ForEach(Array(slots.enumerated()), id: \.element.id) { index, slot in
+                    switch slot {
+                    case .item(let item):
+                        itemCell(item: item, sourceRowId: rowId, index: index)
+                    case .placeholder:
+                        dropSlotPlaceholder(accentColor: accentColor)
+                    }
                 }
             }
         }
         .frame(maxWidth: .infinity, minHeight: posterHeight, alignment: .topLeading)
+        .animation(reduceMotion ? nil : .spring(response: 0.28, dampingFraction: 0.80), value: slots.map(\.id))
+        .background(
+            GeometryReader { geo in
+                Color.clear.preference(
+                    key: BoardGridGeometryKey.self,
+                    value: [BoardGridGeometry(rowId: rowId, frame: geo.frame(in: .global))]
+                )
+            }
+        )
+    }
+
+    @ViewBuilder
+    private func dropSlotPlaceholder(accentColor: Color) -> some View {
+        RoundedRectangle(cornerRadius: 9, style: .continuous)
+            .fill(accentColor.opacity(isLanding ? 0.04 : 0.14))
+            .overlay(
+                RoundedRectangle(cornerRadius: 9, style: .continuous)
+                    .strokeBorder(
+                        accentColor.opacity(isLanding ? 0.15 : 0.65),
+                        style: StrokeStyle(lineWidth: 1.5, dash: [5, 4])
+                    )
+            )
+            .frame(width: posterWidth, height: posterHeight)
+            .background(
+                GeometryReader { geo in
+                    Color.clear.preference(
+                        key: BoardPlaceholderFrameKey.self,
+                        value: geo.frame(in: .global)
+                    )
+                }
+            )
+            .allowsHitTesting(false)
+            .transition(.scale(scale: 0.86).combined(with: .opacity))
     }
 
     // MARK: - Ячейка постера
 
     @ViewBuilder
     private func itemCell(item: TierListItem, sourceRowId: String, index: Int) -> some View {
-        let isBeingDragged = isDragging && activeDraggedItem?.mediaId == item.mediaId
-
-        let card = itemCard(item: item, isLifted: false)
-            .opacity(isBeingDragged ? 0.25 : 1.0)
+        itemCard(item: item, isLifted: false)
             .frame(width: posterWidth, height: posterHeight)
             .background(
                 GeometryReader { geo in
@@ -250,54 +396,22 @@ struct TierListBoardView: View {
                 }
             )
             .contentShape(Rectangle())
-            .overlay(alignment: .leading) {
-                if isDragging, targetRowId == sourceRowId, !isBeingDragged,
-                   insertionAnchor(items: sourceRowId == TierBoardPolicy.pool ? unranked : (rows.first { $0.id == sourceRowId }?.items ?? [])) == item.mediaId {
-                    Capsule().fill(Color.primary).frame(width: 3, height: posterHeight - 8).offset(x: -5)
-                        .allowsHitTesting(false)
-                }
-            }
-            .overlay(alignment: .trailing) {
-                let remaining = (sourceRowId == TierBoardPolicy.pool ? unranked : (rows.first { $0.id == sourceRowId }?.items ?? [])).filter { $0.mediaId != activeDraggedItem?.mediaId }
-                if isDragging, targetRowId == sourceRowId, remaining.last?.mediaId == item.mediaId, targetIndex >= remaining.count {
-                    Capsule().fill(Color.primary).frame(width: 3, height: posterHeight - 8).offset(x: 5)
-                        .allowsHitTesting(false)
+            .onTapGesture {
+                guard !isInteracting else { return }
+                if mode == .edit {
+                    UIImpactFeedbackGenerator(style: .light).impactOccurred()
+                    onTapItem?(item)
+                } else {
+                    onOpenDetails?(item)
                 }
             }
             .accessibilityElement(children: .ignore)
             .accessibilityLabel(item.title)
-            .accessibilityHint(mode == .edit ? "Действия и выбор уровня" : "Открыть фильм")
+            .accessibilityHint(mode == .edit ? "Выбрать уровень или удержать для переноса" : "Открыть фильм")
             .accessibilityAddTraits(.isButton)
-            .accessibilityAction { if mode == .edit { onTapItem?(item) } else { onOpenDetails?(item) } }
-
-        if mode == .edit {
-            card
-                .onTapGesture {
-                    onTapItem?(item)
-                }
-                .modifier(
-                    InteractiveDragCardModifier(
-                        isEnabled: true,
-                        onLift: { windowPoint in
-                            startDragging(item: item, sourceRowId: sourceRowId, windowPoint: windowPoint)
-                        },
-                        onMove: { windowPoint, scrollDelta in
-                            handleDragMoved(windowPoint: windowPoint, scrollDelta: scrollDelta)
-                        },
-                        onDrop: {
-                            commitMove()
-                        },
-                        onCancel: {
-                            cancelDrag()
-                        }
-                    )
-                )
-        } else {
-            card
-                .onTapGesture {
-                    onOpenDetails?(item)
-                }
-        }
+            .accessibilityAction {
+                if mode == .edit { onTapItem?(item) } else { onOpenDetails?(item) }
+            }
     }
 
     // MARK: - Карточка фильма
@@ -317,9 +431,12 @@ struct TierListBoardView: View {
             fallback: {
                 ZStack {
                     Rectangle().fill(Color(UIColor.tertiarySystemFill))
-                    Text(String(item.title.prefix(1)))
-                        .font(.system(size: 16, weight: .bold))
+                    Text(item.title)
+                        .font(.system(size: 10, weight: .semibold))
                         .foregroundStyle(.secondary)
+                        .multilineTextAlignment(.center)
+                        .lineLimit(3)
+                        .padding(4)
                 }
             }
         )
@@ -327,41 +444,75 @@ struct TierListBoardView: View {
         .clipShape(RoundedRectangle(cornerRadius: 9, style: .continuous))
         .overlay(
             RoundedRectangle(cornerRadius: 9, style: .continuous)
-                .strokeBorder(isLifted ? Color.white.opacity(0.35) : Color.white.opacity(0.08), lineWidth: isLifted ? 1.0 : 0.5)
+                .strokeBorder(
+                    isLifted ? Color.white.opacity(0.45) : Color.white.opacity(0.08),
+                    lineWidth: isLifted ? 1.2 : 0.5
+                )
         )
-        .shadow(color: Color.black.opacity(isLifted ? 0.3 : 0.12), radius: isLifted ? 12 : 2, y: isLifted ? 6 : 1)
+        .shadow(
+            color: Color.black.opacity(isLifted ? 0.36 : 0.14),
+            radius: isLifted ? 16 : 3,
+            x: 0,
+            y: isLifted ? 10 : 1
+        )
     }
 
-    // MARK: - Пул «Не распределено»
+    // MARK: - Пул «Не распределено» (без дублирования кнопок добавления)
 
     private var poolRow: some View {
-        VStack(alignment: .leading, spacing: 8) {
+        let isHighlighted = isDragging && targetRowId == TierBoardPolicy.pool
+        let slots = displayedSlots(for: TierBoardPolicy.pool, sourceItems: unranked)
+
+        return VStack(alignment: .leading, spacing: 10) {
             HStack(spacing: 8) {
-                Label("Не распределено (\(unranked.count))", systemImage: "tray.full")
-                    .font(.footnote.weight(.semibold))
-                    .foregroundStyle(.secondary)
+                HStack(spacing: 6) {
+                    Text("Не распределено")
+                        .font(.subheadline.weight(.semibold))
+                        .foregroundStyle(.primary)
+                    if !unranked.isEmpty {
+                        Text("\(unranked.count)")
+                            .font(.caption.weight(.semibold))
+                            .monospacedDigit()
+                            .foregroundStyle(.secondary)
+                            .padding(.horizontal, 7)
+                            .padding(.vertical, 2)
+                            .background(Color(UIColor.tertiarySystemFill), in: Capsule())
+                    }
+                }
 
                 Spacer()
 
-                if mode == .edit {
+                // Кнопка «Добавить» в заголовке показывается только когда в пуле уже есть фильмы —
+                // при пустом пуле единственной кнопкой выступает карточка приглашения ниже.
+                if mode == .edit && !unranked.isEmpty {
                     Button {
+                        UIImpactFeedbackGenerator(style: .light).impactOccurred()
                         onAddMovies?()
                     } label: {
-                        Label("Добавить", systemImage: "plus")
+                        HStack(spacing: 4) {
+                            Image(systemName: "plus")
+                                .font(.system(size: 12, weight: .bold))
+                            Text("Добавить")
+                                .font(.caption.weight(.semibold))
+                        }
+                        .foregroundStyle(.primary)
+                        .glassForeground()
+                        .padding(.horizontal, 12)
+                        .frame(height: 30)
+                        .contentShape(.capsule)
+                        .glassEffect(.regular.interactive(), in: .capsule)
                     }
-                    .font(.caption.weight(.medium))
-                    .buttonStyle(.bordered)
-                    .buttonBorderShape(.capsule)
-                    .controlSize(.small)
+                    .buttonStyle(.glassPress)
                 }
             }
-            .padding(.horizontal, 4)
+            .padding(.horizontal, 2)
 
-            if unranked.isEmpty && mode == .edit {
+            if slots.isEmpty && mode == .edit {
                 Button {
+                    UIImpactFeedbackGenerator(style: .light).impactOccurred()
                     onAddMovies?()
                 } label: {
-                    VStack(spacing: 8) {
+                    HStack(spacing: 12) {
                         ZStack {
                             Circle()
                                 .fill(Color(UIColor.tertiarySystemFill))
@@ -370,282 +521,394 @@ struct TierListBoardView: View {
                                 .font(.system(size: 17, weight: .semibold))
                                 .foregroundStyle(.primary)
                         }
-                        Text("Добавить фильмы в тир-лист")
-                            .font(.subheadline.weight(.semibold))
-                            .foregroundStyle(.primary)
-                        Text("Поиск по каталогу, подборкам и избранному")
-                            .font(.caption)
-                            .foregroundStyle(.secondary)
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text("Добавить фильмы")
+                                .font(.subheadline.weight(.semibold))
+                                .foregroundStyle(.primary)
+                            Text("Поиск, избранное и подборки")
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                        }
+                        Spacer()
+                        Image(systemName: "chevron.right")
+                            .font(.caption.weight(.semibold))
+                            .foregroundStyle(.tertiary)
                     }
-                    .frame(maxWidth: .infinity, minHeight: 104)
+                    .padding(.horizontal, 14)
+                    .frame(maxWidth: .infinity, minHeight: 74)
                     .background(
-                        RoundedRectangle(cornerRadius: 14, style: .continuous)
-                            .strokeBorder(Color.white.opacity(0.12), style: StrokeStyle(lineWidth: 1, dash: [5, 5]))
-                            .background(
-                                RoundedRectangle(cornerRadius: 14, style: .continuous)
-                                    .fill(Color(UIColor.secondarySystemGroupedBackground).opacity(0.45))
+                        RoundedRectangle(cornerRadius: 16, style: .continuous)
+                            .fill(Color(UIColor.secondarySystemGroupedBackground))
+                    )
+                    .overlay(
+                        RoundedRectangle(cornerRadius: 16, style: .continuous)
+                            .strokeBorder(
+                                isHighlighted ? Color.slooshAccent.opacity(0.6) : Color(UIColor.separator).opacity(0.32),
+                                style: StrokeStyle(lineWidth: isHighlighted ? 1.5 : 1, dash: isHighlighted ? [] : [5, 4])
                             )
                     )
                 }
                 .buttonStyle(.plain)
+                .background(
+                    GeometryReader { geo in
+                        Color.clear.preference(
+                            key: BoardGridGeometryKey.self,
+                            value: [BoardGridGeometry(rowId: TierBoardPolicy.pool, frame: geo.frame(in: .global))]
+                        )
+                    }
+                )
             } else {
-                HStack(alignment: .top, spacing: 10) {
+                HStack(alignment: .top, spacing: chipToGridSpacing) {
                     ZStack {
-                        RoundedRectangle(cornerRadius: 10, style: .continuous)
-                            .fill(Color(UIColor.secondarySystemFill))
-                            .overlay(
-                                RoundedRectangle(cornerRadius: 10, style: .continuous)
-                                    .strokeBorder(Color.white.opacity(0.08), lineWidth: 0.5)
-                            )
+                        RoundedRectangle(cornerRadius: 11, style: .continuous)
+                            .fill(Color(UIColor.tertiarySystemFill))
                         Text("?")
-                            .font(.system(size: 20, weight: .heavy, design: .default))
+                            .font(.system(size: 19, weight: .heavy))
                             .foregroundStyle(.secondary)
                     }
                     .frame(width: chipWidth, height: posterHeight)
-                    .shadow(color: Color.black.opacity(0.08), radius: 2, x: 0, y: 1)
 
-                    itemsGrid(rowId: "__pool__", items: unranked)
+                    itemsGrid(rowId: TierBoardPolicy.pool, slots: slots, accentColor: .secondary)
                 }
-                .padding(8)
+                .padding(rowInnerPadding)
                 .frame(maxWidth: .infinity, alignment: .topLeading)
                 .background(
-                    RoundedRectangle(cornerRadius: 14, style: .continuous)
-                        .fill(Color(UIColor.secondarySystemGroupedBackground).opacity(0.45))
+                    RoundedRectangle(cornerRadius: 16, style: .continuous)
+                        .fill(Color(UIColor.secondarySystemGroupedBackground).opacity(0.75))
                 )
                 .overlay(
-                    RoundedRectangle(cornerRadius: 14, style: .continuous)
+                    RoundedRectangle(cornerRadius: 16, style: .continuous)
                         .strokeBorder(
-                            highlightedRowId == "__pool__" ? Color.white.opacity(0.4) : Color.white.opacity(0.06),
-                            lineWidth: highlightedRowId == "__pool__" ? 1.5 : 0.5
+                            isHighlighted ? Color.primary.opacity(0.45) : Color(UIColor.separator).opacity(0.28),
+                            lineWidth: isHighlighted ? 1.5 : 0.5
                         )
                 )
-                .id("__pool__")
-
+                .animation(.easeOut(duration: 0.18), value: isHighlighted)
+                .id(TierBoardPolicy.pool)
             }
         }
-        .background(GeometryReader { geo in
-            Color.clear.preference(key: BoardRowGeometryKey.self,
-                                  value: [BoardRowGeometry(rowId: TierBoardPolicy.pool, frame: geo.frame(in: .global))])
-        })
+        .background(
+            GeometryReader { geo in
+                Color.clear.preference(
+                    key: BoardRowGeometryKey.self,
+                    value: [BoardRowGeometry(rowId: TierBoardPolicy.pool, frame: geo.frame(in: .global))]
+                )
+            }
+        )
     }
 
-    private func insertionAnchor(items: [TierListItem]) -> String? {
-        let remaining = items.filter { $0.mediaId != activeDraggedItem?.mediaId }
-        return remaining.indices.contains(targetIndex) ? remaining[targetIndex].mediaId : nil
-    }
-
-    // MARK: - Поднятая карточка под пальцем (Overlay) — строго 0° наклон (без раскачиваний)
+    // MARK: - Поднятая карточка под пальцем (0° наклон, плавное приземление, Liquid Glass-индикатор сверху)
 
     @ViewBuilder
     private var draggedCardOverlay: some View {
-        if isDragging, let item = activeDraggedItem {
-            itemCard(item: item, isLifted: true)
-                .scaleEffect(reduceMotion ? 1 : 1.05)
-                .overlay(alignment: .bottom) {
-                    Text(targetRowId.map { id in
-                        let label = id == TierBoardPolicy.pool ? "Не распределено" : (rows.first { $0.id == id }?.label ?? "")
-                        return "\(label) · \(targetIndex + 1)"
-                    } ?? "Отпустите для отмены")
-                    .font(.caption2.weight(.semibold))
-                    .lineLimit(1).fixedSize()
-                    .padding(.horizontal, 8).padding(.vertical, 5)
-                    .background(.background, in: Capsule())
-                    .offset(y: 34)
+        if isInteracting, let item = activeDraggedItem {
+            let liftedScale: CGFloat = isLanding ? 1.0 : (reduceMotion ? 1.0 : 1.08)
+            let liftYOffset: CGFloat = isLanding ? 0 : -16
+
+            itemCard(item: item, isLifted: !isLanding)
+                .scaleEffect(liftedScale)
+                .overlay(alignment: .top) {
+                    if !isLanding {
+                        dragTargetPill
+                            .offset(y: -36)
+                            .transition(.opacity.combined(with: .scale(scale: 0.9)))
+                    }
                 }
-                .position(x: dragLocation.x, y: dragLocation.y)
+                .position(x: dragLocation.x, y: dragLocation.y + liftYOffset)
                 .transition(.identity)
                 .zIndex(999)
                 .allowsHitTesting(false)
         }
     }
 
+    @ViewBuilder
+    private var dragTargetPill: some View {
+        let targetRow = targetRowId.flatMap { id in rows.first(where: { $0.id == id }) }
+        let dotColor: Color? = targetRow?.color ?? (targetRowId == TierBoardPolicy.pool ? .secondary : nil)
+        let text: String = {
+            guard let id = targetRowId else { return "Отмена" }
+            if id == TierBoardPolicy.pool { return "В пул · \(targetIndex + 1)" }
+            let label = targetRow?.label ?? ""
+            return "\(label) · \(targetIndex + 1)"
+        }()
+
+        HStack(spacing: 5) {
+            if let dotColor {
+                Circle()
+                    .fill(dotColor)
+                    .frame(width: 7, height: 7)
+            }
+            Text(text)
+                .font(.caption2.weight(.semibold))
+                .monospacedDigit()
+                .foregroundStyle(.primary)
+                .glassForeground()
+                .lineLimit(1)
+                .fixedSize()
+        }
+        .padding(.horizontal, 10)
+        .frame(height: 26)
+        .glassEffect(.regular, in: .capsule)
+        .shadow(color: .black.opacity(0.22), radius: 8, y: 3)
+    }
+
     // MARK: - Логика перетаскивания
 
+    private func hitTestItem(at windowPoint: CGPoint) -> (TierListItem, String)? {
+        guard !isInteracting else { return nil }
+        guard let hit = itemGeometries.first(where: { $0.frame.insetBy(dx: -3, dy: -3).contains(windowPoint) }) else {
+            return nil
+        }
+        if hit.rowId == TierBoardPolicy.pool,
+           let item = unranked.first(where: { $0.mediaId == hit.mediaId }) {
+            return (item, TierBoardPolicy.pool)
+        }
+        if let row = rows.first(where: { $0.id == hit.rowId }),
+           let item = row.items.first(where: { $0.mediaId == hit.mediaId }) {
+            return (item, row.id)
+        }
+        return nil
+    }
+
     private func startDragging(item: TierListItem, sourceRowId: String, windowPoint: CGPoint) {
+        landingTask?.cancel()
+        landingTask = nil
         UIApplication.shared.sendAction(#selector(UIResponder.resignFirstResponder), to: nil, from: nil, for: nil)
         UIImpactFeedbackGenerator(style: .medium).impactOccurred()
-        dragStartBoardFrame = boardGlobalFrame == .zero ? dragStartBoardFrame : boardGlobalFrame
-        dragStartRowGeometries = !rowGeometries.isEmpty ? rowGeometries : dragStartRowGeometries
-        dragStartItemGeometries = !itemGeometries.isEmpty ? itemGeometries : dragStartItemGeometries
 
-        if let frame = dragStartItemGeometries.first(where: { $0.mediaId == item.mediaId && $0.rowId == sourceRowId })?.frame {
+        if let frame = itemGeometries.first(where: { $0.mediaId == item.mediaId && $0.rowId == sourceRowId })?.frame {
             grabOffset = CGPoint(x: windowPoint.x - frame.midX, y: windowPoint.y - frame.midY)
-        } else { grabOffset = .zero }
-        let referenceBoardMinY = dragStartBoardFrame.minY
+        } else {
+            grabOffset = .zero
+        }
+
+        let startIndex = currentIndex(for: item.mediaId, in: sourceRowId) ?? 0
         let localPoint = CGPoint(
-            x: windowPoint.x - dragStartBoardFrame.minX - grabOffset.x,
-            y: windowPoint.y - referenceBoardMinY - grabOffset.y
+            x: windowPoint.x - boardGlobalFrame.minX - grabOffset.x,
+            y: windowPoint.y - boardGlobalFrame.minY - grabOffset.y
         )
-        withAnimation(.spring(response: 0.25, dampingFraction: 0.78)) {
-            activeDraggedItem = item
-            draggedFromRowId = sourceRowId
+
+        dragLocation = localPoint
+        lastDragWindowPoint = windowPoint
+        activeDraggedItem = item
+        draggedFromRowId = sourceRowId
+        draggedFromIndex = startIndex
+
+        withAnimation(reduceMotion ? nil : .spring(response: 0.24, dampingFraction: 0.78)) {
             targetRowId = sourceRowId
-            targetIndex = currentIndex(for: item.mediaId, in: sourceRowId) ?? 0
-            dragLocation = localPoint
+            targetIndex = startIndex
+            isLanding = false
             isDragging = true
             isDraggingActive = true
-            highlightedRowId = sourceRowId
         }
     }
 
-    private func handleDragMoved(windowPoint: CGPoint, scrollDelta: CGFloat) {
+    private func handleDragMoved(windowPoint: CGPoint) {
         guard isDragging, activeDraggedItem != nil else { return }
 
-        // Позиция под пальцем с поправкой на физический сдвиг доски в скролле
-        let effectiveBoardY = dragStartBoardFrame.minY - scrollDelta
+        lastDragWindowPoint = windowPoint
         let localPoint = CGPoint(
-            x: windowPoint.x - dragStartBoardFrame.minX - grabOffset.x,
-            y: windowPoint.y - effectiveBoardY - grabOffset.y
+            x: windowPoint.x - boardGlobalFrame.minX - grabOffset.x,
+            y: windowPoint.y - boardGlobalFrame.minY - grabOffset.y
         )
         dragLocation = localPoint
 
-        // Находим целевую строку с учётом текущего сдвига скролла
-        guard let newTargetRowId = findTargetRow(at: windowPoint, scrollDelta: scrollDelta) else {
-            targetRowId = nil
-            highlightedRowId = nil
+        // Точка прицеливания совпадает с приподнятым центром карточки
+        let aimPoint = CGPoint(
+            x: windowPoint.x - grabOffset.x,
+            y: windowPoint.y - grabOffset.y - 12
+        )
+
+        guard let newTargetRowId = findTargetRow(at: aimPoint) else {
+            if targetRowId != nil {
+                withAnimation(reduceMotion ? nil : .spring(response: 0.26, dampingFraction: 0.82)) {
+                    targetRowId = nil
+                }
+            }
             return
         }
 
-        // Находим целевой индекс с учётом текущего сдвига скролла
-        let newTargetIndex = findTargetIndex(in: newTargetRowId, at: windowPoint, scrollDelta: scrollDelta)
+        let newTargetIndex = findTargetIndex(in: newTargetRowId, at: aimPoint)
 
         if newTargetRowId != targetRowId || newTargetIndex != targetIndex {
-            withAnimation(.spring(response: 0.28, dampingFraction: 0.82)) {
+            withAnimation(reduceMotion ? nil : .spring(response: 0.28, dampingFraction: 0.80)) {
                 targetRowId = newTargetRowId
                 targetIndex = newTargetIndex
-                highlightedRowId = newTargetRowId
             }
             UISelectionFeedbackGenerator().selectionChanged()
         }
     }
 
-    // MARK: - Фиксация перемещения на отпускание пальца
+    // MARK: - Плавное приземление карточки точно в освободившийся слот
 
     private func commitMove() {
-        guard let dragged = activeDraggedItem,
-              draggedFromRowId != nil,
-              let targetRow = targetRowId else {
+        guard isDragging, let dragged = activeDraggedItem else {
             cancelDrag()
             return
         }
 
-        withAnimation(.spring(response: 0.3, dampingFraction: 0.82)) {
-            TierBoardPolicy.move(dragged.mediaId, to: targetRow, at: targetIndex, rows: &rows, unranked: &unranked)
+        let finalRow = targetRowId ?? draggedFromRowId
+        let finalIndex = targetRowId != nil ? targetIndex : draggedFromIndex
 
+        guard let destinationRow = finalRow else {
+            cancelDragImmediately()
+            return
+        }
+
+        if targetRowId == nil {
+            // Отпустили за пределами доски — возвращаем слот на исходное место перед приземлением
+            withAnimation(reduceMotion ? nil : .spring(response: 0.24, dampingFraction: 0.82)) {
+                targetRowId = draggedFromRowId
+                targetIndex = draggedFromIndex
+            }
+        }
+
+        UIImpactFeedbackGenerator(style: .light).impactOccurred()
+
+        // Если Reduce Motion или слот вне экрана — фиксируем сразу
+        if reduceMotion || placeholderGlobalFrame == .zero || targetRowId == nil {
+            finishCommitImmediately(mediaId: dragged.mediaId, destinationRow: destinationRow, index: finalIndex)
+            return
+        }
+
+        let targetLocalCenter = CGPoint(
+            x: placeholderGlobalFrame.midX - boardGlobalFrame.minX,
+            y: placeholderGlobalFrame.midY - boardGlobalFrame.minY
+        )
+
+        isDragging = false
+        withAnimation(.spring(response: 0.24, dampingFraction: 0.86)) {
+            isLanding = true
+            dragLocation = targetLocalCenter
+        }
+
+        landingTask?.cancel()
+        landingTask = Task { @MainActor in
+            try? await Task.sleep(nanoseconds: 210_000_000)
+            guard !Task.isCancelled else { return }
+            finishCommitImmediately(mediaId: dragged.mediaId, destinationRow: destinationRow, index: finalIndex)
+        }
+    }
+
+    private func finishCommitImmediately(mediaId: String, destinationRow: String, index: Int) {
+        var tx = Transaction()
+        tx.disablesAnimations = isLanding
+        withTransaction(tx) {
+            TierBoardPolicy.move(mediaId, to: destinationRow, at: index, rows: &rows, unranked: &unranked)
             activeDraggedItem = nil
             draggedFromRowId = nil
             targetRowId = nil
+            placeholderGlobalFrame = .zero
             isDragging = false
+            isLanding = false
             isDraggingActive = false
-            highlightedRowId = nil
         }
-        UIImpactFeedbackGenerator(style: .light).impactOccurred()
     }
-
-    // MARK: - Безопасная отмена перетаскивания
 
     private func cancelDrag() {
-        guard isDragging || activeDraggedItem != nil else { return }
-        withAnimation(.spring(response: 0.28, dampingFraction: 0.82)) {
+        guard isDragging, activeDraggedItem != nil else {
+            cancelDragImmediately()
+            return
+        }
+        if let originRow = draggedFromRowId {
+            withAnimation(reduceMotion ? nil : .spring(response: 0.26, dampingFraction: 0.82)) {
+                targetRowId = originRow
+                targetIndex = draggedFromIndex
+            }
+        }
+        cancelDragImmediately()
+    }
+
+    private func cancelDragImmediately() {
+        landingTask?.cancel()
+        landingTask = nil
+        guard isDragging || isLanding || activeDraggedItem != nil else { return }
+        withAnimation(reduceMotion ? nil : .spring(response: 0.24, dampingFraction: 0.84)) {
             activeDraggedItem = nil
             draggedFromRowId = nil
             targetRowId = nil
+            placeholderGlobalFrame = .zero
             isDragging = false
+            isLanding = false
             isDraggingActive = false
-            highlightedRowId = nil
         }
-        UIImpactFeedbackGenerator(style: .light).impactOccurred()
     }
 
-    // MARK: - Геометрические вычисления в глобальных координатах с учётом скролла
+    // MARK: - Детерминированный hit-test по сетке (без дрожания от анимированных карточек)
 
-    private func findTargetRow(at windowPoint: CGPoint, scrollDelta: CGFloat) -> String? {
-        let baseRows = !dragStartRowGeometries.isEmpty ? dragStartRowGeometries : rowGeometries
-        if baseRows.isEmpty { return targetRowId ?? rows.first?.id ?? "__pool__" }
+    private func findTargetRow(at aimPoint: CGPoint) -> String? {
+        guard !rowGeometries.isEmpty else { return targetRowId ?? rows.first?.id ?? TierBoardPolicy.pool }
 
-        let liveRows: [(rowId: String, frame: CGRect)] = baseRows.map {
-            ($0.rowId, $0.frame.offsetBy(dx: 0, dy: -scrollDelta))
+        guard let top = rowGeometries.map({ $0.frame.minY }).min(),
+              let bottom = rowGeometries.map({ $0.frame.maxY }).max(),
+              aimPoint.y >= top - 44,
+              aimPoint.y <= bottom + 44,
+              aimPoint.x >= boardGlobalFrame.minX - 40,
+              aimPoint.x <= boardGlobalFrame.maxX + 40 else {
+            return nil
         }
 
-        guard let top = liveRows.map({ $0.frame.minY }).min(),
-              let bottom = liveRows.map({ $0.frame.maxY }).max(),
-              windowPoint.y >= top - 24, windowPoint.y <= bottom + 24,
-              windowPoint.x >= dragStartBoardFrame.minX - 24,
-              windowPoint.x <= dragStartBoardFrame.maxX + 24 else { return nil }
+        // Гистерезис 6pt для текущей активной строки исключает мелькание на стыке двух тиров
+        if let currentId = targetRowId,
+           let currentRow = rowGeometries.first(where: { $0.rowId == currentId }),
+           aimPoint.y >= currentRow.frame.minY - 6,
+           aimPoint.y <= currentRow.frame.maxY + 6 {
+            return currentId
+        }
 
-        // 1. Точное попадание в строку
-        if let exact = liveRows.first(where: { row in
-            windowPoint.y >= (row.frame.minY - 8.0) && windowPoint.y <= (row.frame.maxY + 8.0)
-        }) {
+        if let exact = rowGeometries.first(where: { aimPoint.y >= $0.frame.minY && aimPoint.y <= $0.frame.maxY }) {
             return exact.rowId
         }
 
-        // 2. Выше самой верхней строки (в навбаре) — привязка к верхней строке (например, S)
-        if let first = liveRows.min(by: { $0.frame.minY < $1.frame.minY }), windowPoint.y < first.frame.minY {
-            return first.rowId
-        }
-
-        // 3. Ниже самой нижней строки — привязка к нижней строке (пул)
-        if let last = liveRows.max(by: { $0.frame.maxY < $1.frame.maxY }), windowPoint.y > last.frame.maxY {
-            return last.rowId
-        }
-
-        // 4. Ближайшая строка по центру
-        return liveRows.min(by: { rowA, rowB in
-            abs(rowA.frame.midY - windowPoint.y) < abs(rowB.frame.midY - windowPoint.y)
-        })?.rowId ?? targetRowId ?? rows.first?.id ?? "__pool__"
+        return rowGeometries.min(by: {
+            abs($0.frame.midY - aimPoint.y) < abs($1.frame.midY - aimPoint.y)
+        })?.rowId
     }
 
-    private func findTargetIndex(in rowId: String, at windowPoint: CGPoint, scrollDelta: CGFloat) -> Int {
-        let baseItems = dragStartItemGeometries.isEmpty ? itemGeometries : dragStartItemGeometries
-        let filteredItems = baseItems.filter { $0.rowId == rowId && $0.mediaId != activeDraggedItem?.mediaId }
-        let liveItems: [CGRect] = filteredItems
-            .map { $0.frame.offsetBy(dx: 0, dy: -scrollDelta) }
-            .sorted { frameA, frameB in
-                if abs(frameA.midY - frameB.midY) > 20.0 {
-                    return frameA.midY < frameB.midY
-                }
-                return frameA.midX < frameB.midX
-            }
+    private func findTargetIndex(in rowId: String, at aimPoint: CGPoint) -> Int {
+        let sourceItems: [TierListItem] = {
+            if rowId == TierBoardPolicy.pool { return unranked }
+            return rows.first(where: { $0.id == rowId })?.items ?? []
+        }()
+        let otherCount = sourceItems.filter { $0.mediaId != activeDraggedItem?.mediaId }.count
+        guard otherCount > 0 else { return 0 }
 
-        if liveItems.isEmpty { return 0 }
-
-        for (idx, itemFrame) in liveItems.enumerated() {
-            if windowPoint.y < (itemFrame.minY - 4.0) {
-                return idx
-            }
-            if windowPoint.y <= (itemFrame.maxY + 10.0) {
-                if windowPoint.x < itemFrame.midX {
-                    return idx
-                }
-            }
+        guard let gridFrame = gridGeometries.first(where: { $0.rowId == rowId })?.frame,
+              gridFrame.width > 1 else {
+            return otherCount
         }
-        return liveItems.count
+
+        let stepX = posterWidth + itemSpacing
+        let stepY = posterHeight + itemSpacing
+        let localX = aimPoint.x - gridFrame.minX
+        let localY = aimPoint.y - gridFrame.minY
+
+        let maxLine = otherCount / columnsCount
+        let line = min(maxLine, max(0, Int(floor(localY / stepY))))
+        let col = min(columnsCount, max(0, Int(floor(localX / stepX + 0.5))))
+        let rawIndex = line * columnsCount + col
+        return min(otherCount, max(0, rawIndex))
     }
 
     private func currentIndex(for mediaId: String, in rowId: String) -> Int? {
-        if rowId == "__pool__" {
+        if rowId == TierBoardPolicy.pool {
             return unranked.firstIndex(where: { $0.mediaId == mediaId })
         }
-        if let row = rows.first(where: { $0.id == rowId }) {
-            return row.items.firstIndex(where: { $0.mediaId == mediaId })
-        }
-        return nil
+        return rows.first(where: { $0.id == rowId })?.items.firstIndex(where: { $0.mediaId == mediaId })
     }
 }
 
-// MARK: - Компактная неленивая обёрточная раскладка карточек тир-листа
+// MARK: - Неленивая обёрточная раскладка с единой минимальной высотой строки
 
-/// Гарантирует сохранение всех карточек в иерархии View при глубоком автоскролле
-/// и предотвращает удаление UIViewRepresentable / жестов UIKit.
 private struct TierFlowLayout: Layout {
     var horizontalSpacing: CGFloat = 6
     var verticalSpacing: CGFloat = 6
+    var minHeight: CGFloat = 98
 
     func sizeThatFits(proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) -> CGSize {
-        let maxWidth = proposal.width ?? 320
+        let maxWidth = proposal.width ?? 300
         guard !subviews.isEmpty else {
-            return CGSize(width: maxWidth, height: 98)
+            return CGSize(width: maxWidth, height: minHeight)
         }
 
         var currentX: CGFloat = 0
@@ -654,7 +917,7 @@ private struct TierFlowLayout: Layout {
 
         for subview in subviews {
             let size = subview.sizeThatFits(ProposedViewSize(width: maxWidth, height: nil))
-            if currentX + size.width > maxWidth && currentX > 0 {
+            if currentX + size.width > maxWidth + 0.5 && currentX > 0 {
                 currentX = 0
                 currentY += rowHeight + verticalSpacing
                 rowHeight = 0
@@ -663,7 +926,7 @@ private struct TierFlowLayout: Layout {
             rowHeight = max(rowHeight, size.height)
         }
 
-        return CGSize(width: maxWidth, height: max(98, currentY + rowHeight))
+        return CGSize(width: maxWidth, height: max(minHeight, currentY + rowHeight))
     }
 
     func placeSubviews(in bounds: CGRect, proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) {
@@ -675,7 +938,7 @@ private struct TierFlowLayout: Layout {
 
         for subview in subviews {
             let size = subview.sizeThatFits(ProposedViewSize(width: bounds.width, height: nil))
-            if currentX + size.width > bounds.maxX && currentX > bounds.minX {
+            if currentX + size.width > bounds.maxX + 0.5 && currentX > bounds.minX {
                 currentX = bounds.minX
                 currentY += rowHeight + verticalSpacing
                 rowHeight = 0
@@ -751,27 +1014,23 @@ final class TierListAutoScroller {
         let safeBottom = max(window.safeAreaInsets.bottom, window.bounds.maxY - visible.maxY)
         let windowBounds = window.bounds
 
-        // Верхний порог автоскролла: навигационная панель (~ safeTop + 44)
         let topBarThreshold: CGFloat = max(safeTop + 44.0, 90.0)
-        let topAutoScrollZone: CGFloat = topBarThreshold + 110.0
+        let topAutoScrollZone: CGFloat = topBarThreshold + 105.0
 
-        // Нижний порог автоскролла: таб-бар / безопасная зона (~ height - safeBottom - 20)
         let bottomBarThreshold: CGFloat = max(windowBounds.height - safeBottom - 20.0, 200.0)
-        let bottomAutoScrollZone: CGFloat = bottomBarThreshold - 110.0
+        let bottomAutoScrollZone: CGFloat = bottomBarThreshold - 105.0
 
         let touchY = touchPointInWindow.y
         var velocity: CGFloat = 0.0
 
         if touchY < topAutoScrollZone {
-            // Тянем вверх к шапке — плавное ускорение по мере приближения к верхнему краю
             let distance: CGFloat = topAutoScrollZone - touchY
-            let progress: CGFloat = min(1.0, max(0.0, distance / 110.0))
-            velocity = -(120.0 + 480.0 * progress)
+            let progress: CGFloat = min(1.0, max(0.0, distance / 105.0))
+            velocity = -(140.0 + 500.0 * progress)
         } else if touchY > bottomAutoScrollZone {
-            // Тянем вниз к низу экрана — плавное ускорение по мере приближения к нижнему краю
             let distance: CGFloat = touchY - bottomAutoScrollZone
-            let progress: CGFloat = min(1.0, max(0.0, distance / 110.0))
-            velocity = (120.0 + 480.0 * progress)
+            let progress: CGFloat = min(1.0, max(0.0, distance / 105.0))
+            velocity = (140.0 + 500.0 * progress)
         }
 
         guard velocity != 0.0 else { return }
@@ -793,97 +1052,96 @@ final class TierListAutoScroller {
     }
 }
 
-// MARK: - UIKit Gesture Recognizer для безупречного скролла и безопасного переноса
+// MARK: - Единый UIKit-распознаватель перетаскивания на уровне ScrollView доски
 
-private struct InteractiveDragCardModifier: ViewModifier {
-    let isEnabled: Bool
-    let onLift: (CGPoint) -> Void
-    let onMove: (CGPoint, CGFloat) -> Void
-    let onDrop: () -> Void
-    let onCancel: () -> Void
-
-    func body(content: Content) -> some View {
-        if isEnabled {
-            content.overlay(
-                InteractiveDragGestureRecognizer(
-                    onLift: onLift,
-                    onMove: onMove,
-                    onDrop: onDrop,
-                    onCancel: onCancel
-                )
-            )
-        } else {
-            content
-        }
-    }
-}
-
-private struct InteractiveDragGestureRecognizer: UIViewRepresentable {
-    var onLift: (CGPoint) -> Void
-    var onMove: (CGPoint, CGFloat) -> Void
+/// Вешает ровно один UILongPressGestureRecognizer на родительский UIScrollView,
+/// благодаря чему живое удаление/вставка слотов в ForEach никогда не обрывает перетаскивание,
+/// а обычные тапы и вертикальный скролл работают без единого миллисекундного лага.
+private struct BoardDragGestureHost: UIViewRepresentable {
+    var onHitTestItem: (CGPoint) -> (TierListItem, String)?
+    var onLift: (TierListItem, String, CGPoint) -> Void
+    var onMove: (CGPoint) -> Void
     var onDrop: () -> Void
     var onCancel: () -> Void
 
-    func makeUIView(context: Context) -> UIView {
-        let view = TouchForwardingView()
+    func makeUIView(context: Context) -> BoardDragAnchorView {
+        let view = BoardDragAnchorView()
         view.backgroundColor = .clear
-
-        let recognizer = UILongPressGestureRecognizer(
-            target: context.coordinator,
-            action: #selector(Coordinator.handleLongPress(_:))
-        )
-        recognizer.minimumPressDuration = 0.3
-        recognizer.allowableMovement = 12
-        recognizer.cancelsTouchesInView = true
-        recognizer.delegate = context.coordinator
-        view.addGestureRecognizer(recognizer)
-
-        context.coordinator.recognizer = recognizer
+        view.isUserInteractionEnabled = false
+        view.onAttachToWindow = { [weak coordinator = context.coordinator] anchor in
+            coordinator?.attachIfNeeded(from: anchor)
+        }
         return view
     }
 
-    func updateUIView(_ uiView: UIView, context: Context) {
+    func updateUIView(_ uiView: BoardDragAnchorView, context: Context) {
+        context.coordinator.onHitTestItem = onHitTestItem
         context.coordinator.onLift = onLift
         context.coordinator.onMove = onMove
         context.coordinator.onDrop = onDrop
         context.coordinator.onCancel = onCancel
+        context.coordinator.attachIfNeeded(from: uiView)
     }
 
-    static func dismantleUIView(_ uiView: UIView, coordinator: Coordinator) {
-        coordinator.cancelInteraction()
+    static func dismantleUIView(_ uiView: BoardDragAnchorView, coordinator: Coordinator) {
+        coordinator.detach()
     }
 
     func makeCoordinator() -> Coordinator {
-        Coordinator(onLift: onLift, onMove: onMove, onDrop: onDrop, onCancel: onCancel)
+        Coordinator(
+            onHitTestItem: onHitTestItem,
+            onLift: onLift,
+            onMove: onMove,
+            onDrop: onDrop,
+            onCancel: onCancel
+        )
+    }
+
+    final class BoardDragAnchorView: UIView {
+        var onAttachToWindow: ((UIView) -> Void)?
+
+        override func didMoveToWindow() {
+            super.didMoveToWindow()
+            if window != nil {
+                onAttachToWindow?(self)
+            }
+        }
     }
 
     final class Coordinator: NSObject, UIGestureRecognizerDelegate {
-        var onLift: (CGPoint) -> Void
-        var onMove: (CGPoint, CGFloat) -> Void
+        var onHitTestItem: (CGPoint) -> (TierListItem, String)?
+        var onLift: (TierListItem, String, CGPoint) -> Void
+        var onMove: (CGPoint) -> Void
         var onDrop: () -> Void
         var onCancel: () -> Void
 
-        weak var recognizer: UILongPressGestureRecognizer?
-        private weak var parentScrollView: UIScrollView?
+        private weak var attachedScrollView: UIScrollView?
         private weak var cachedWindow: UIWindow?
+        private var recognizer: UILongPressGestureRecognizer?
+        private var pendingHit: (TierListItem, String)?
         private(set) var isDraggingActive = false
-        private var initialScrollOffset: CGFloat = 0
         private let autoScroller = TierListAutoScroller()
         private var lastWindowPoint: CGPoint = .zero
         private var inactiveObserver: NSObjectProtocol?
 
         init(
-            onLift: @escaping (CGPoint) -> Void,
-            onMove: @escaping (CGPoint, CGFloat) -> Void,
+            onHitTestItem: @escaping (CGPoint) -> (TierListItem, String)?,
+            onLift: @escaping (TierListItem, String, CGPoint) -> Void,
+            onMove: @escaping (CGPoint) -> Void,
             onDrop: @escaping () -> Void,
             onCancel: @escaping () -> Void
         ) {
+            self.onHitTestItem = onHitTestItem
             self.onLift = onLift
             self.onMove = onMove
             self.onDrop = onDrop
             self.onCancel = onCancel
             super.init()
-            inactiveObserver = NotificationCenter.default.addObserver(forName: UIApplication.willResignActiveNotification, object: nil, queue: .main) { [weak self] _ in
+            inactiveObserver = NotificationCenter.default.addObserver(
+                forName: UIApplication.willResignActiveNotification,
+                object: nil,
+                queue: .main
+            ) { [weak self] _ in
                 self?.cancelInteraction()
             }
         }
@@ -891,19 +1149,46 @@ private struct InteractiveDragGestureRecognizer: UIViewRepresentable {
         deinit {
             if let inactiveObserver { NotificationCenter.default.removeObserver(inactiveObserver) }
             autoScroller.stop()
-            if isDraggingActive {
-                let scroll = parentScrollView
-                let cancelBlock = onCancel
-                DispatchQueue.main.async {
-                    scroll?.panGestureRecognizer.isEnabled = true
-                    cancelBlock()
-                }
+            let scroll = attachedScrollView
+            let rec = recognizer
+            let wasDragging = isDraggingActive
+            let cancelBlock = onCancel
+            DispatchQueue.main.async {
+                if let rec { scroll?.removeGestureRecognizer(rec) }
+                scroll?.panGestureRecognizer.isEnabled = true
+                if wasDragging { cancelBlock() }
             }
+        }
+
+        func attachIfNeeded(from anchor: UIView) {
+            guard let scrollView = anchor.findParentScrollView() else { return }
+            if attachedScrollView === scrollView, recognizer != nil { return }
+            detach()
+
+            let rec = UILongPressGestureRecognizer(target: self, action: #selector(handleLongPress(_:)))
+            rec.minimumPressDuration = 0.18
+            rec.allowableMovement = 10
+            rec.cancelsTouchesInView = true
+            rec.delegate = self
+            scrollView.addGestureRecognizer(rec)
+
+            self.attachedScrollView = scrollView
+            self.recognizer = rec
+        }
+
+        func detach() {
+            cancelInteraction()
+            if let rec = recognizer, let scroll = attachedScrollView {
+                scroll.removeGestureRecognizer(rec)
+            }
+            recognizer = nil
+            attachedScrollView = nil
         }
 
         func cancelInteraction() {
             autoScroller.stop()
-            parentScrollView?.panGestureRecognizer.isEnabled = true
+            attachedScrollView?.panGestureRecognizer.isEnabled = true
+            pendingHit = nil
             guard isDraggingActive else { return }
             isDraggingActive = false
             let cancel = onCancel
@@ -913,8 +1198,9 @@ private struct InteractiveDragGestureRecognizer: UIViewRepresentable {
         private func finishDrag(cancelled: Bool) {
             guard isDraggingActive else { return }
             isDraggingActive = false
+            pendingHit = nil
             autoScroller.stop()
-            parentScrollView?.panGestureRecognizer.isEnabled = true
+            attachedScrollView?.panGestureRecognizer.isEnabled = true
             if cancelled {
                 onCancel()
             } else {
@@ -922,53 +1208,51 @@ private struct InteractiveDragGestureRecognizer: UIViewRepresentable {
             }
         }
 
+        func gestureRecognizerShouldBegin(_ gestureRecognizer: UIGestureRecognizer) -> Bool {
+            guard let window = attachedScrollView?.window ?? activeKeyWindow() else { return false }
+            let windowPoint = gestureRecognizer.location(in: window)
+            if let hit = onHitTestItem(windowPoint) {
+                pendingHit = hit
+                return true
+            }
+            pendingHit = nil
+            return false
+        }
+
         @objc func handleLongPress(_ gesture: UILongPressGestureRecognizer) {
-            let activeWindow = gesture.view?.window ?? cachedWindow ?? UIApplication.shared.connectedScenes
-                .compactMap({ $0 as? UIWindowScene })
-                .flatMap({ $0.windows })
-                .first(where: { $0.isKeyWindow })
+            let activeWindow = attachedScrollView?.window ?? cachedWindow ?? activeKeyWindow()
 
             switch gesture.state {
             case .began:
+                guard let window = activeWindow else { return }
+                let windowPoint = gesture.location(in: window)
+                guard let (item, sourceRowId) = pendingHit ?? onHitTestItem(windowPoint) else { return }
+
                 isDraggingActive = true
-                cachedWindow = gesture.view?.window ?? activeWindow
-                let scrollView = gesture.view?.findParentScrollView()
-                parentScrollView = scrollView
-                scrollView?.panGestureRecognizer.isEnabled = false
-
-                let currentOffset = scrollView?.contentOffset.y ?? 0
-                initialScrollOffset = currentOffset
-
-                let windowPoint = activeWindow.map { gesture.location(in: $0) } ?? gesture.location(in: gesture.view)
+                cachedWindow = window
+                attachedScrollView?.panGestureRecognizer.isEnabled = false
                 lastWindowPoint = windowPoint
 
-                if let scrollView = scrollView {
+                if let scrollView = attachedScrollView {
                     autoScroller.start(scrollView: scrollView) { [weak self] in
                         self?.handleAutoScrollTick()
                     }
-                    autoScroller.updateTouch(pointInWindow: windowPoint, window: activeWindow)
+                    autoScroller.updateTouch(pointInWindow: windowPoint, window: window)
                 }
 
-                onLift(windowPoint)
+                onLift(item, sourceRowId, windowPoint)
 
             case .changed:
-                guard isDraggingActive else { return }
-                guard let window = activeWindow else { return }
+                guard isDraggingActive, let window = activeWindow else { return }
                 let windowPoint = gesture.location(in: window)
                 lastWindowPoint = windowPoint
-
                 autoScroller.updateTouch(pointInWindow: windowPoint, window: window)
-
-                let currentOffset = parentScrollView?.contentOffset.y ?? initialScrollOffset
-                let scrollDelta = currentOffset - initialScrollOffset
-                onMove(windowPoint, scrollDelta)
+                onMove(windowPoint)
 
             case .ended:
-                guard isDraggingActive else { return }
                 finishDrag(cancelled: false)
 
             case .cancelled, .failed:
-                guard isDraggingActive else { return }
                 finishDrag(cancelled: true)
 
             default:
@@ -978,30 +1262,32 @@ private struct InteractiveDragGestureRecognizer: UIViewRepresentable {
 
         private func handleAutoScrollTick() {
             guard isDraggingActive else { return }
-            let currentOffset = parentScrollView?.contentOffset.y ?? initialScrollOffset
-            let scrollDelta = currentOffset - initialScrollOffset
-            onMove(lastWindowPoint, scrollDelta)
+            onMove(lastWindowPoint)
         }
 
-        func gestureRecognizer(_ gestureRecognizer: UIGestureRecognizer, shouldRecognizeSimultaneouslyWith otherGestureRecognizer: UIGestureRecognizer) -> Bool {
-            // Разрешаем параллельный скролл только пока палец не зажат неподвижно (состояние .possible)
-            // Как только лонгпресс активировался (.began / .changed) — скролл страницы намертво запрещён!
+        func gestureRecognizer(
+            _ gestureRecognizer: UIGestureRecognizer,
+            shouldRecognizeSimultaneouslyWith otherGestureRecognizer: UIGestureRecognizer
+        ) -> Bool {
             if gestureRecognizer.state == .began || gestureRecognizer.state == .changed {
                 return false
             }
             return true
         }
 
-        func gestureRecognizer(_ gestureRecognizer: UIGestureRecognizer, shouldBeRequiredToFailBy otherGestureRecognizer: UIGestureRecognizer) -> Bool {
-            // Never make normal scroll/back gestures wait for the long press.
-            return false
+        func gestureRecognizer(
+            _ gestureRecognizer: UIGestureRecognizer,
+            shouldBeRequiredToFailBy otherGestureRecognizer: UIGestureRecognizer
+        ) -> Bool {
+            false
         }
-    }
-}
 
-private final class TouchForwardingView: UIView {
-    override func hitTest(_ point: CGPoint, with event: UIEvent?) -> UIView? {
-        return super.hitTest(point, with: event)
+        private func activeKeyWindow() -> UIWindow? {
+            UIApplication.shared.connectedScenes
+                .compactMap { $0 as? UIWindowScene }
+                .flatMap { $0.windows }
+                .first(where: { $0.isKeyWindow })
+        }
     }
 }
 

@@ -101,6 +101,13 @@ struct TierListPolicyTests {
         var testRows = TierRow.defaultRows()
         check(!testRows.isEmpty, "Default rows present")
         check(testRows.first?.label == "S", "Top row is S")
+        check(TierRow(id: "y", label: "B", colorHex: "FFD60A", items: []).isLightColor, "Yellow chip uses dark label ink")
+        check(!TierRow(id: "r", label: "S", colorHex: "FF453A", items: []).isLightColor, "Red chip uses white label ink")
+        check(TierTextFormatter.titlesCount(1) == "1 фильм", "Russian plural for 1")
+        check(TierTextFormatter.titlesCount(2) == "2 фильма", "Russian plural for 2")
+        check(TierTextFormatter.titlesCount(5) == "5 фильмов", "Russian plural for 5")
+        check(TierTextFormatter.titlesCount(11) == "11 фильмов", "Russian plural for 11")
+        check(TierTextFormatter.titlesCount(21) == "21 фильм", "Russian plural for 21")
 
         let sampleItem = TierListItem(mediaId: "movie_123", mediaType: "movie", title: "Test Movie", year: 2024, posterUrl: nil)
         var poolItems: [TierListItem] = [sampleItem]

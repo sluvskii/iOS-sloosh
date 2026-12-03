@@ -1,7 +1,7 @@
 import SwiftUI
 
-/// Обложка тир-листа для сеток (Мои / Шаблоны / Популярные / профиль):
-/// коллаж 2×2 из первых постеров + название + метаданные. Нативные цвета.
+/// Обложка тир-листа для сеток (профиль автора и подборки):
+/// единая стабильная высота коллажа 142pt, скругления и нативные цвета.
 struct TierListCardView: View {
     let title: String
     let subtitle: String?
@@ -9,33 +9,43 @@ struct TierListCardView: View {
     var badge: String?
     var likesCount: Int?
 
+    private let coverHeight: CGFloat = 142
+
     var body: some View {
         VStack(alignment: .leading, spacing: 8) {
             cover
-            Text(title)
-                .font(.system(size: 14, weight: .semibold))
-                .foregroundStyle(.primary)
-                .lineLimit(2)
-                .multilineTextAlignment(.leading)
-            HStack(spacing: 5) {
-                if let badge {
-                    Text(badge)
-                        .font(.system(size: 10, weight: .bold))
-                        .foregroundStyle(.white)
-                        .padding(.horizontal, 7)
-                        .padding(.vertical, 3)
-                        .background(Color.orange, in: Capsule())
-                }
-                if let likes = likesCount, likes > 0 {
-                    Label("\(likes)", systemImage: "heart.fill")
-                        .font(.system(size: 11, weight: .semibold))
+            VStack(alignment: .leading, spacing: 3) {
+                Text(title)
+                    .font(.system(size: 14, weight: .semibold))
+                    .foregroundStyle(.primary)
+                    .lineLimit(2)
+                    .multilineTextAlignment(.leading)
+
+                HStack(spacing: 6) {
+                    if let badge {
+                        Text(badge)
+                            .font(.system(size: 10, weight: .semibold))
+                            .foregroundStyle(.orange)
+                            .padding(.horizontal, 6)
+                            .padding(.vertical, 2)
+                            .background(Color.orange.opacity(0.14), in: Capsule())
+                    }
+                    if let likes = likesCount, likes > 0 {
+                        HStack(spacing: 3) {
+                            Image(systemName: "heart.fill")
+                                .font(.system(size: 10, weight: .semibold))
+                            Text("\(likes)")
+                                .font(.system(size: 11, weight: .semibold))
+                                .monospacedDigit()
+                        }
                         .foregroundStyle(.secondary)
-                }
-                if let subtitle, !subtitle.isEmpty {
-                    Text(subtitle)
-                        .font(.system(size: 11))
-                        .foregroundStyle(.secondary)
-                        .lineLimit(1)
+                    }
+                    if let subtitle, !subtitle.isEmpty {
+                        Text(subtitle)
+                            .font(.system(size: 11))
+                            .foregroundStyle(.secondary)
+                            .lineLimit(1)
+                    }
                 }
             }
         }
@@ -46,39 +56,46 @@ struct TierListCardView: View {
     private var cover: some View {
         let posters = Array(posterUrls.prefix(4))
         Group {
-            if posters.count >= 2 {
-                let columns = [GridItem(.flexible(), spacing: 3), GridItem(.flexible(), spacing: 3)]
-                LazyVGrid(columns: columns, spacing: 3) {
-                    ForEach(Array(posters.prefix(4).enumerated()), id: \.offset) { _, url in
-                        poster(url)
-                            .frame(height: posters.count <= 2 ? 92 : 68)
-                    }
-                    if posters.count < 4 {
-                        ForEach(0..<(4 - posters.count), id: \.self) { _ in
-                            RoundedRectangle(cornerRadius: 6)
+            if posters.count >= 3 {
+                let columns = [GridItem(.flexible(), spacing: 2), GridItem(.flexible(), spacing: 2)]
+                let cellHeight = (coverHeight - 2) / 2
+                LazyVGrid(columns: columns, spacing: 2) {
+                    ForEach(0..<4, id: \.self) { idx in
+                        if idx < posters.count {
+                            poster(posters[idx])
+                                .frame(height: cellHeight)
+                        } else {
+                            Rectangle()
                                 .fill(Color(UIColor.tertiarySystemFill))
-                                .frame(height: posters.count <= 2 ? 92 : 68)
+                                .frame(height: cellHeight)
                         }
                     }
                 }
+            } else if posters.count == 2 {
+                HStack(spacing: 2) {
+                    poster(posters[0])
+                        .frame(maxWidth: .infinity, maxHeight: .infinity)
+                    poster(posters[1])
+                        .frame(maxWidth: .infinity, maxHeight: .infinity)
+                }
             } else if let first = posters.first {
                 poster(first)
-                    .frame(height: 190)
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
             } else {
                 ZStack {
-                    RoundedRectangle(cornerRadius: 10)
-                        .fill(Color(UIColor.tertiarySystemFill))
+                    Color(UIColor.tertiarySystemFill)
                     Image(systemName: "list.star")
-                        .font(.system(size: 26))
-                        .foregroundStyle(.secondary)
+                        .font(.system(size: 26, weight: .medium))
+                        .foregroundStyle(.tertiary)
                 }
-                .frame(height: 120)
             }
         }
-        .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
+        .frame(maxWidth: .infinity)
+        .frame(height: coverHeight)
+        .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
         .overlay(
-            RoundedRectangle(cornerRadius: 10, style: .continuous)
-                .strokeBorder(Color(UIColor.separator).opacity(0.35), lineWidth: 0.5)
+            RoundedRectangle(cornerRadius: 12, style: .continuous)
+                .strokeBorder(Color(UIColor.separator).opacity(0.32), lineWidth: 0.5)
         )
     }
 
@@ -94,6 +111,6 @@ struct TierListCardView: View {
             },
             fallback: { Rectangle().fill(Color(UIColor.tertiarySystemFill)) }
         )
-        .clipShape(RoundedRectangle(cornerRadius: 6))
+        .clipped()
     }
 }

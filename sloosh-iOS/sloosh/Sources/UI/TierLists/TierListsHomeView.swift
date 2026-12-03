@@ -1,69 +1,97 @@
 import SwiftUI
 
-/// Главная тир-листов: чисто нативный List с секциями (Создать, Мои,
-/// Шаблоны, Популярные), системный навбар, системный back, swipe-удаление.
+/// Главная тир-листов: чистый нативный List без дублирующих кнопок создания,
+/// с аккуратными превью-коллажами, shimmer-загрузкой и нативным swipe-удалением.
 struct TierListsHomeView: View {
-    @Environment(\.dismiss) private var dismiss
     @ObservedObject private var auth = AuthRepository.shared
-    @State private var actionError: String?
     @StateObject private var repo = TierListsRepository.shared
+    @State private var actionError: String?
     @State private var editorDraft: TierList?
     @State private var viewerList: TierList?
     @State private var myLists: [TierList] = []
     @State private var myDrafts: [TierList] = []
     @State private var isLoadingMine = true
 
-    private var columns = [GridItem(.adaptive(minimum: 150), spacing: 14)]
-
     var body: some View {
         List {
-            Section {
-                Button {
-                    editorDraft = TierListsRepository.shared.makeDraft()
-                } label: {
-                    Label("Новый тир-лист", systemImage: "plus")
-                        .font(.body.weight(.medium))
-                        .foregroundStyle(.primary)
-                }
-            } footer: {
-                Text("Расставьте фильмы по уровням и поделитесь картинкой")
-            }
-
             if let error = repo.lastError {
-                Section { Text(error).font(.footnote).foregroundStyle(.secondary) }
+                Section {
+                    Label(error, systemImage: "wifi.exclamationmark")
+                        .font(.footnote)
+                        .foregroundStyle(.secondary)
+                }
             }
 
             Section("Мои тир-листы") {
                 if isLoadingMine {
-                    ForEach(0..<3, id: \.self) { _ in
-                        Text("…").foregroundStyle(.secondary)
+                    ForEach(0..<2, id: \.self) { _ in
+                        skeletonRow
                     }
                 } else if myDrafts.isEmpty && myLists.isEmpty {
-                    Text("Пока ничего нет")
-                        .foregroundStyle(.secondary)
+                    Button {
+                        UIImpactFeedbackGenerator(style: .light).impactOccurred()
+                        editorDraft = TierListsRepository.shared.makeDraft()
+                    } label: {
+                        HStack(spacing: 12) {
+                            ZStack {
+                                RoundedRectangle(cornerRadius: 10, style: .continuous)
+                                    .fill(Color(UIColor.tertiarySystemFill))
+                                Image(systemName: "plus")
+                                    .font(.system(size: 18, weight: .semibold))
+                                    .foregroundStyle(.primary)
+                            }
+                            .frame(width: 68, height: 48)
+
+                            VStack(alignment: .leading, spacing: 2) {
+                                Text("Создать первый тир-лист")
+                                    .font(.body.weight(.medium))
+                                    .foregroundStyle(.primary)
+                                Text("Расставьте фильмы по уровням и сохраните картинку")
+                                    .font(.caption)
+                                    .foregroundStyle(.secondary)
+                                    .lineLimit(2)
+                            }
+                            Spacer(minLength: 0)
+                        }
+                        .padding(.vertical, 2)
+                        .contentShape(Rectangle())
+                    }
                 } else {
                     ForEach(myDrafts) { draft in
                         Button {
                             editorDraft = draft
                         } label: {
-                            row(title: draft.title, detail: "Черновик · \(draft.itemsCount) фильмов", posters: draft.allItems.compactMap(\.posterUrl))
+                            row(
+                                title: draft.title,
+                                detail: TierTextFormatter.titlesCount(draft.itemsCount),
+                                badge: "Черновик",
+                                posters: draft.allItems.compactMap(\.resolvedPosterURL)
+                            )
                         }
                         .buttonStyle(.plain)
                         .swipeActions(edge: .trailing) {
                             Button(role: .destructive) {
                                 repo.deleteDraft(id: draft.id)
-                                myDrafts = repo.loadDrafts()
+                                withAnimation(.easeInOut(duration: 0.2)) {
+                                    myDrafts = repo.loadDrafts()
+                                }
                             } label: {
                                 Label("Удалить", systemImage: "trash")
                             }
                             .tint(.red)
                         }
                     }
+
                     ForEach(myLists) { list in
                         Button {
                             viewerList = list
                         } label: {
-                            row(title: list.title, detail: "\(list.itemsCount) фильмов", posters: list.allItems.compactMap(\.posterUrl))
+                            row(
+                                title: list.title,
+                                detail: TierTextFormatter.titlesCount(list.itemsCount),
+                                likesCount: list.likesCount,
+                                posters: list.allItems.compactMap(\.resolvedPosterURL)
+                            )
                         }
                         .buttonStyle(.plain)
                         .swipeActions(edge: .trailing) {
@@ -71,8 +99,12 @@ struct TierListsHomeView: View {
                                 Task {
                                     do {
                                         try await repo.deleteList(id: list.id)
-                                        myLists.removeAll { $0.id == list.id }
-                                    } catch { actionError = "Не удалось удалить тир-лист. Повторите попытку." }
+                                        withAnimation(.easeInOut(duration: 0.2)) {
+                                            myLists.removeAll { $0.id == list.id }
+                                        }
+                                    } catch {
+                                        actionError = "Не удалось удалить тир-лист. Повторите попытку."
+                                    }
                                 }
                             } label: {
                                 Label("Удалить", systemImage: "trash")
@@ -85,15 +117,24 @@ struct TierListsHomeView: View {
 
             Section("Шаблоны") {
                 if repo.templates.isEmpty && isLoadingMine {
-                    ProgressView()
+                    ForEach(0..<2, id: \.self) { _ in
+                        skeletonRow
+                    }
                 } else if repo.templates.isEmpty {
-                    Text("Шаблоны пока недоступны. Можно создать свой тир-лист.").foregroundStyle(.secondary)
+                    Text("Шаблоны пока недоступны. Можно создать свой тир-лист.")
+                        .font(.subheadline)
+                        .foregroundStyle(.secondary)
                 } else {
                     ForEach(repo.templates) { template in
                         Button {
+                            UIImpactFeedbackGenerator(style: .light).impactOccurred()
                             editorDraft = TierListsRepository.shared.makeDraft(from: template)
                         } label: {
-                            row(title: template.title, detail: template.subtitle ?? "\(template.items.count) фильмов", posters: template.coverPosterUrls)
+                            row(
+                                title: template.title,
+                                detail: template.subtitle ?? TierTextFormatter.titlesCount(template.items.count),
+                                posters: template.items.prefix(3).compactMap(\.resolvedPosterURL)
+                            )
                         }
                         .buttonStyle(.plain)
                     }
@@ -102,33 +143,51 @@ struct TierListsHomeView: View {
 
             Section("Популярные") {
                 let ranked = repo.rankLists(repo.publicLists)
-                if ranked.isEmpty {
+                if ranked.isEmpty && isLoadingMine {
+                    ForEach(0..<3, id: \.self) { _ in
+                        skeletonRow
+                    }
+                } else if ranked.isEmpty {
                     Text("Пока нет публичных тир-листов")
+                        .font(.subheadline)
                         .foregroundStyle(.secondary)
                 } else {
                     ForEach(ranked) { list in
                         Button {
                             viewerList = list
                         } label: {
-                            row(title: list.title, detail: "от \(list.authorName) · \(list.likesCount ?? 0) ❤︎", posters: list.allItems.compactMap(\.posterUrl))
+                            row(
+                                title: list.title,
+                                detail: list.authorName,
+                                likesCount: list.likesCount,
+                                posters: list.allItems.compactMap(\.resolvedPosterURL)
+                            )
                         }
                         .buttonStyle(.plain)
                     }
                 }
             }
         }
+        .scrollIndicators(.hidden)
         .scrollEdgeEffectStyle(.soft, for: .all)
-        .navigationTitle("Тир-листы")
+        .navigationTitle("")
+        .navigationBarTitleDisplayMode(.inline)
         .toolbar {
+            ToolbarItem(placement: .principal) {
+                ToolbarScreenTitle("Тир-листы")
+            }
             ToolbarItem(placement: .primaryAction) {
                 Button {
+                    UIImpactFeedbackGenerator(style: .light).impactOccurred()
                     editorDraft = TierListsRepository.shared.makeDraft()
                 } label: {
                     Image(systemName: "plus")
-                        .font(.system(size: 16, weight: .semibold))
+                        .font(.system(size: 17, weight: .semibold))
                         .foregroundStyle(.primary)
+                        .glassForeground()
                 }
                 .tint(.primary)
+                .accessibilityLabel("Новый тир-лист")
             }
         }
         .task(id: auth.currentUser?.id) {
@@ -177,36 +236,101 @@ struct TierListsHomeView: View {
         isLoadingMine = false
     }
 
+    private var skeletonRow: some View {
+        HStack(spacing: 12) {
+            RoundedRectangle(cornerRadius: 10, style: .continuous)
+                .fill(Color(UIColor.tertiarySystemFill))
+                .frame(width: 68, height: 48)
+                .shimmer()
+
+            VStack(alignment: .leading, spacing: 6) {
+                RoundedRectangle(cornerRadius: 4, style: .continuous)
+                    .fill(Color(UIColor.tertiarySystemFill))
+                    .frame(width: 150, height: 14)
+                    .shimmer()
+                RoundedRectangle(cornerRadius: 4, style: .continuous)
+                    .fill(Color(UIColor.tertiarySystemFill))
+                    .frame(width: 96, height: 11)
+                    .shimmer()
+            }
+            Spacer(minLength: 0)
+        }
+        .padding(.vertical, 2)
+    }
+
     @ViewBuilder
-    private func row(title: String, detail: String, posters: [String]) -> some View {
+    private func row(
+        title: String,
+        detail: String,
+        badge: String? = nil,
+        likesCount: Int? = nil,
+        posters: [String]
+    ) -> some View {
         HStack(spacing: 12) {
             posterStrip(posters)
-                .frame(width: 74, height: 52)
-                .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
+                .frame(width: 68, height: 48)
+                .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
+                .overlay(
+                    RoundedRectangle(cornerRadius: 10, style: .continuous)
+                        .strokeBorder(Color(UIColor.separator).opacity(0.28), lineWidth: 0.5)
+                )
+
             VStack(alignment: .leading, spacing: 3) {
                 Text(title)
                     .font(.body.weight(.medium))
                     .foregroundStyle(.primary)
                     .lineLimit(2)
-                Text(detail)
-                    .font(.footnote)
-                    .foregroundStyle(.secondary)
-                    .lineLimit(1)
+
+                HStack(spacing: 6) {
+                    if let badge {
+                        Text(badge)
+                            .font(.system(size: 10.5, weight: .semibold))
+                            .foregroundStyle(.orange)
+                            .padding(.horizontal, 6)
+                            .padding(.vertical, 1.5)
+                            .background(Color.orange.opacity(0.14), in: Capsule())
+                    }
+
+                    Text(detail)
+                        .font(.footnote)
+                        .foregroundStyle(.secondary)
+                        .lineLimit(1)
+
+                    if let likes = likesCount, likes > 0 {
+                        HStack(spacing: 3) {
+                            Image(systemName: "heart.fill")
+                                .font(.system(size: 10, weight: .semibold))
+                            Text("\(likes)")
+                                .font(.footnote.weight(.medium))
+                                .monospacedDigit()
+                        }
+                        .foregroundStyle(.secondary)
+                    }
+                }
             }
             Spacer(minLength: 0)
+            Image(systemName: "chevron.right")
+                .font(.caption.weight(.semibold))
+                .foregroundStyle(.quaternary)
         }
+        .padding(.vertical, 2)
         .contentShape(Rectangle())
     }
 
     @ViewBuilder
     private func posterStrip(_ posters: [String]) -> some View {
-        if posters.isEmpty {
+        let preview = Array(posters.prefix(3))
+        if preview.isEmpty {
             Rectangle()
                 .fill(Color(UIColor.tertiarySystemFill))
-                .overlay(Image(systemName: "list.star").foregroundStyle(.tertiary))
+                .overlay(
+                    Image(systemName: "list.star")
+                        .font(.system(size: 16, weight: .medium))
+                        .foregroundStyle(.tertiary)
+                )
         } else {
-            HStack(spacing: 2) {
-                ForEach(Array(posters.prefix(2).enumerated()), id: \.offset) { _, url in
+            HStack(spacing: 1.5) {
+                ForEach(Array(preview.enumerated()), id: \.offset) { _, url in
                     AsyncCachedImage(
                         url: URL(string: url),
                         placeholder: { Rectangle().fill(Color(UIColor.tertiarySystemFill)) },
@@ -217,7 +341,8 @@ struct TierListsHomeView: View {
                         },
                         fallback: { Rectangle().fill(Color(UIColor.tertiarySystemFill)) }
                     )
-                    .frame(maxWidth: .infinity)
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+                    .clipped()
                 }
             }
         }

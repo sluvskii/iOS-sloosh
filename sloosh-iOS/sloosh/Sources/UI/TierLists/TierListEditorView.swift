@@ -1,31 +1,49 @@
 import SwiftUI
 
-/// Редактор тир-листа: системный навбар («Готово»), доска уровней с drag&drop
-/// и быстрым тапом для распределения, карточки в стиле Apple Design.
+/// Редактор тир-листа: чистая шапка с названием/описанием, доска с живым перетаскиванием
+/// и сдвигом карточек, быстрая панель переноса по тапу, экспорт картинки прямо из черновика
+/// и мгновенная публикация без дублирующей шторки.
 struct TierListEditorView: View {
     let draft: TierList
     var onPublished: (TierList) -> Void
     var onDismiss: () -> Void
 
     @Environment(\.dismiss) private var dismiss
+    @Environment(\.scenePhase) private var scenePhase
+    @FocusState private var isTitleFocused: Bool
+
     @State private var title: String
     @State private var subtitle: String
     @State private var rows: [TierRow]
     @State private var unranked: [TierListItem]
     @State private var showAddSheet = false
-    @State private var showPublishField = false
+    @State private var showExportSheet = false
     @State private var editingRow: TierRow?
     @State private var tappedItem: TierListItem?
     @State private var didPublish = false
-    @Environment(\.scenePhase) private var scenePhase
     @State private var isPublishing = false
     @State private var isDraggingCard = false
     @State private var publishError: String?
     @State private var undoHistory: [TierEditorSnapshot] = []
     @State private var restoringSnapshot: TierEditorSnapshot?
-    private var editSnapshot: TierEditorSnapshot { TierEditorSnapshot(title: title, subtitle: subtitle, rows: rows, unranked: unranked) }
     @State private var autosaveTask: Task<Void, Never>?
     @State private var autosaveState: TierDraftAutosaveState
+
+    private var editSnapshot: TierEditorSnapshot {
+        TierEditorSnapshot(title: title, subtitle: subtitle, rows: rows, unranked: unranked)
+    }
+
+    private var isEditingPublished: Bool {
+        !draft.isDraftList && !draft.id.hasPrefix("draft_")
+    }
+
+    private var totalItemsCount: Int {
+        rows.reduce(0) { $0 + $1.items.count } + unranked.count
+    }
+
+    private var rankedItemsCount: Int {
+        rows.reduce(0) { $0 + $1.items.count }
+    }
 
     init(draft: TierList, onPublished: @escaping (TierList) -> Void, onDismiss: @escaping () -> Void) {
         self.draft = draft
@@ -44,8 +62,9 @@ struct TierListEditorView: View {
 
     private var draftSnapshot: TierList {
         var list = draft
-        list.title = title.isEmpty ? "Без названия" : title
-        list.subtitle = subtitle.isEmpty ? nil : subtitle
+        list.title = title.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? "Без названия" : title.trimmingCharacters(in: .whitespacesAndNewlines)
+        let trimmedSub = subtitle.trimmingCharacters(in: .whitespacesAndNewlines)
+        list.subtitle = trimmedSub.isEmpty ? nil : trimmedSub
         list.rows = rows
         list.unranked = unranked
         return list
@@ -54,25 +73,78 @@ struct TierListEditorView: View {
     var body: some View {
         editorContent
             .disabled(isPublishing)
-            .navigationTitle("Редактор")
+            .navigationTitle("")
             .navigationBarTitleDisplayMode(.inline)
             .tint(.primary)
             .toolbar {
+                ToolbarItem(placement: .principal) {
+                    ToolbarScreenTitle(isEditingPublished ? "Правка" : "Редактор")
+                }
+
                 ToolbarItem(placement: .topBarTrailing) {
                     Button {
-                        guard let previous = undoHistory.popLast() else { return }
-                        restoringSnapshot = previous
-                        title = previous.title; subtitle = previous.subtitle
-                        rows = previous.rows; unranked = previous.unranked
-                    } label: { Image(systemName: "arrow.uturn.backward") }
+                        performUndo()
+                    } label: {
+                        Image(systemName: "arrow.uturn.backward")
+                            .font(.system(size: 16, weight: .semibold))
+                            .foregroundStyle(.primary)
+                            .glassForeground(isEnabled: !(undoHistory.isEmpty || isDraggingCard || isPublishing))
+                    }
                     .disabled(undoHistory.isEmpty || isDraggingCard || isPublishing)
                     .accessibilityLabel("Отменить изменение")
                 }
+
                 ToolbarItem(placement: .topBarTrailing) {
-                    Button("Опубликовать") { showPublishField = true }
-                        .font(.body.weight(.semibold))
-                        .foregroundStyle(.primary)
-                        .disabled(isPublishing)
+                    Menu {
+                        Button {
+                            showAddSheet = true
+                        } label: {
+                            Label("Добавить фильмы", systemImage: "plus.rectangle.on.rectangle")
+                        }
+                        Button {
+                            addNewRow()
+                        } label: {
+                            Label("Добавить уровень", systemImage: "rectangle.stack.badge.plus")
+                        }
+                        if totalItemsCount > 0 {
+                            Button {
+                                showExportSheet = true
+                            } label: {
+                                Label("Сохранить картинку", systemImage: "photo")
+                            }
+                        }
+                        if rankedItemsCount > 0 {
+                            Divider()
+                            Button(role: .destructive) {
+                                resetAllToPool()
+                            } label: {
+                                Label("Вернуть всё в пул", systemImage: "arrow.counterclockwise")
+                            }
+                        }
+                    } label: {
+                        Image(systemName: "ellipsis.circle")
+                            .font(.system(size: 17, weight: .semibold))
+                            .foregroundStyle(.primary)
+                            .glassForeground()
+                    }
+                    .disabled(isDraggingCard || isPublishing)
+                    .accessibilityLabel("Ещё действия")
+                }
+
+                ToolbarItem(placement: .topBarTrailing) {
+                    Button {
+                        Task { await publish() }
+                    } label: {
+                        if isPublishing {
+                            ProgressView()
+                                .controlSize(.small)
+                        } else {
+                            Text(isEditingPublished ? "Сохранить" : "Опубликовать")
+                                .font(.body.weight(.semibold))
+                                .foregroundStyle(Color.slooshAccent)
+                        }
+                    }
+                    .disabled(isPublishing || isDraggingCard)
                 }
             }
             .onDisappear { autosaveTask?.cancel(); autosaveDraft() }
@@ -80,31 +152,56 @@ struct TierListEditorView: View {
                 if phase != .active { autosaveTask?.cancel(); autosaveDraft() }
             }
             .onChange(of: editSnapshot) { old, new in
-                if restoringSnapshot == new { restoringSnapshot = nil }
-                else {
+                if restoringSnapshot == new {
+                    restoringSnapshot = nil
+                } else {
                     undoHistory.append(old)
                     if undoHistory.count > 30 { undoHistory.removeFirst() }
                 }
                 scheduleAutosave()
             }
             .sheet(isPresented: $showAddSheet) { addSheet }
-            .sheet(isPresented: $showPublishField) { publishSheet }
+            .sheet(isPresented: $showExportSheet) {
+                TierListExportSheet(
+                    list: draftSnapshot,
+                    authorName: AuthRepository.shared.currentUser?.displayTitle ?? draft.authorName
+                )
+            }
             .sheet(item: Binding(
                 get: { editingRow.map { EditableRowBox(row: $0) } },
                 set: { editingRow = $0?.row }
             )) { box in
                 rowEditSheet(box: box)
             }
-            .confirmationDialog(
-                tappedItem?.title ?? "Действия с фильмом",
-                isPresented: Binding(get: { tappedItem != nil }, set: { if !$0 { tappedItem = nil } }),
-                titleVisibility: .visible
-            ) {
-                itemActionsDialog
+            .sheet(item: $tappedItem) { item in
+                TierItemQuickActionSheet(
+                    item: item,
+                    rows: rows,
+                    currentRowId: currentRowId(for: item),
+                    onMoveToRow: { rowId in
+                        moveItem(item, toRowId: rowId)
+                        tappedItem = nil
+                    },
+                    onMoveToPool: {
+                        moveItemToPool(item)
+                        tappedItem = nil
+                    },
+                    onOpenDetails: {
+                        tappedItem = nil
+                        openDetails(item)
+                    },
+                    onRemove: {
+                        removeItem(item)
+                        tappedItem = nil
+                    }
+                )
+                .presentationDetents([.height(292)])
+                .presentationDragIndicator(.visible)
+            }
+            .alert("Не удалось опубликовать", isPresented: Binding(get: { publishError != nil }, set: { if !$0 { publishError = nil } })) {
+                Button("Понятно", role: .cancel) {}
             } message: {
-                if let item = tappedItem {
-                    Text(currentLocationDescription(for: item))
-                }
+                Text(publishError ?? "")
             }
     }
 
@@ -116,14 +213,23 @@ struct TierListEditorView: View {
             ScrollView {
                 VStack(alignment: .leading, spacing: 14) {
                     headerInputSection
-
                     boardSection(scrollProxy: scrollProxy)
-
                     addRowButton
 
-                    editorFooterHint
+                    if totalItemsCount > 0 && rankedItemsCount == 0 {
+                        HStack(spacing: 6) {
+                            Image(systemName: "hand.draw")
+                                .font(.caption)
+                            Text("Удерживайте постер для переноса или коснитесь для быстрого выбора уровня")
+                                .font(.caption)
+                        }
+                        .foregroundStyle(.secondary)
+                        .padding(.horizontal, 18)
+                    }
                 }
+                .padding(.bottom, 28)
             }
+            .scrollIndicators(.hidden)
             .scrollClipDisabled()
             .scrollEdgeEffectStyle(.soft, for: .all)
             .scrollDisabled(isDraggingCard)
@@ -134,8 +240,9 @@ struct TierListEditorView: View {
     private var headerInputSection: some View {
         VStack(alignment: .leading, spacing: 10) {
             TextField("Название тир-листа", text: $title)
-                .font(.title2.weight(.bold))
+                .font(.title3.weight(.bold))
                 .foregroundStyle(.primary)
+                .focused($isTitleFocused)
                 .textInputAutocapitalization(.sentences)
                 .submitLabel(.next)
 
@@ -148,19 +255,39 @@ struct TierListEditorView: View {
                 .lineLimit(1...3)
                 .textInputAutocapitalization(.sentences)
                 .submitLabel(.done)
+
+            if totalItemsCount > 0 {
+                HStack(spacing: 6) {
+                    if unranked.isEmpty {
+                        Image(systemName: "checkmark.circle.fill")
+                            .font(.caption)
+                            .foregroundStyle(Color.slooshAccent)
+                        Text("Все \(TierTextFormatter.titlesCount(totalItemsCount)) распределены")
+                            .font(.caption.weight(.medium))
+                            .foregroundStyle(.secondary)
+                    } else {
+                        Text("Распределено \(rankedItemsCount) из \(totalItemsCount)")
+                            .font(.caption.weight(.medium))
+                            .monospacedDigit()
+                            .foregroundStyle(.secondary)
+                    }
+                    Spacer()
+                }
+                .padding(.top, 2)
+            }
         }
         .padding(.horizontal, 16)
         .padding(.vertical, 14)
         .background(
-            RoundedRectangle(cornerRadius: 14, style: .continuous)
-                .fill(Color(UIColor.secondarySystemGroupedBackground).opacity(0.65))
+            RoundedRectangle(cornerRadius: 16, style: .continuous)
+                .fill(Color(UIColor.secondarySystemGroupedBackground))
         )
         .overlay(
-            RoundedRectangle(cornerRadius: 14, style: .continuous)
-                .strokeBorder(Color.white.opacity(0.08), lineWidth: 0.5)
+            RoundedRectangle(cornerRadius: 16, style: .continuous)
+                .strokeBorder(Color(UIColor.separator).opacity(0.28), lineWidth: 0.5)
         )
-        .padding(.horizontal, 12)
-        .padding(.top, 6)
+        .padding(.horizontal, 16)
+        .padding(.top, 8)
         .id("__top__")
     }
 
@@ -180,7 +307,6 @@ struct TierListEditorView: View {
                 }
             }
         )
-        .padding(.top, 4)
     }
 
     @ViewBuilder
@@ -189,119 +315,28 @@ struct TierListEditorView: View {
             addNewRow()
         } label: {
             HStack(spacing: 8) {
-                Image(systemName: "plus.circle.fill")
+                Image(systemName: "plus")
                     .font(.subheadline.weight(.semibold))
                 Text("Добавить уровень")
                     .font(.subheadline.weight(.semibold))
             }
             .foregroundStyle(.primary)
             .frame(maxWidth: .infinity)
-            .padding(.vertical, 13)
+            .frame(height: 46)
             .background(
-                RoundedRectangle(cornerRadius: 14, style: .continuous)
-                    .fill(Color(UIColor.secondarySystemGroupedBackground).opacity(0.65))
+                RoundedRectangle(cornerRadius: 16, style: .continuous)
+                    .fill(Color(UIColor.secondarySystemGroupedBackground))
             )
             .overlay(
-                RoundedRectangle(cornerRadius: 14, style: .continuous)
-                    .strokeBorder(Color.white.opacity(0.08), lineWidth: 0.5)
+                RoundedRectangle(cornerRadius: 16, style: .continuous)
+                    .strokeBorder(Color(UIColor.separator).opacity(0.28), lineWidth: 0.5)
             )
         }
         .buttonStyle(.plain)
-        .padding(.horizontal, 12)
-    }
-
-    @ViewBuilder
-    private var editorFooterHint: some View {
-        HStack(spacing: 6) {
-            Image(systemName: "info.circle")
-                .font(.footnote)
-            Text("Удерживайте карточку для переноса. Коснитесь, чтобы выбрать уровень. Черновик сохраняется автоматически.")
-                .font(.footnote)
-        }
-        .foregroundStyle(.secondary)
         .padding(.horizontal, 16)
-        .padding(.bottom, 24)
     }
 
-    // MARK: - Диалог действий с фильмом
-
-    @ViewBuilder
-    private var itemActionsDialog: some View {
-        if let item = tappedItem {
-            itemReorderActions(for: item)
-            itemTierMoveActions(for: item)
-            itemGeneralActions(for: item)
-        }
-        Button("Отмена", role: .cancel) {
-            tappedItem = nil
-        }
-    }
-
-    @ViewBuilder
-    private func itemReorderActions(for item: TierListItem) -> some View {
-        if canMoveLeft(item) {
-            Button("Сдвинуть влево") {
-                moveItemLeft(item)
-                tappedItem = nil
-            }
-        }
-        if canMoveRight(item) {
-            Button("Сдвинуть вправо") {
-                moveItemRight(item)
-                tappedItem = nil
-            }
-        }
-    }
-
-    @ViewBuilder
-    private func itemTierMoveActions(for item: TierListItem) -> some View {
-        ForEach(rows) { row in
-            let isCurrentRow = row.items.contains(where: { $0.mediaId == item.mediaId })
-            if !isCurrentRow {
-                let trimmed = row.label.trimmingCharacters(in: .whitespaces)
-                let rowTitle = trimmed.isEmpty ? "Без названия" : trimmed
-                Button("В уровень «\(rowTitle)»") {
-                    moveItem(item, toRowId: row.id)
-                    tappedItem = nil
-                }
-            }
-        }
-        let isInPool = unranked.contains(where: { $0.mediaId == item.mediaId })
-        if !isInPool {
-            Button("В «Не распределено»") {
-                moveItemToPool(item)
-                tappedItem = nil
-            }
-        }
-    }
-
-    @ViewBuilder
-    private func itemGeneralActions(for item: TierListItem) -> some View {
-        Button("Открыть фильм") {
-            openDetails(item)
-            tappedItem = nil
-        }
-        Button("Убрать из тир-листа", role: .destructive) {
-            removeItem(item)
-            tappedItem = nil
-        }
-    }
-
-    private func currentLocationDescription(for item: TierListItem) -> String {
-        for row in rows {
-            if row.items.contains(where: { $0.mediaId == item.mediaId }) {
-                let trimmed = row.label.trimmingCharacters(in: .whitespaces)
-                let name = trimmed.isEmpty ? "Без названия" : trimmed
-                return "Текущий уровень: «\(name)»"
-            }
-        }
-        if unranked.contains(where: { $0.mediaId == item.mediaId }) {
-            return "Текущий уровень: «Не распределено»"
-        }
-        return ""
-    }
-
-    // MARK: - Диалоги и шторки
+    // MARK: - Шторки
 
     @ViewBuilder
     private var addSheet: some View {
@@ -322,9 +357,12 @@ struct TierListEditorView: View {
 
     @ViewBuilder
     private func rowEditSheet(box: EditableRowBox) -> some View {
+        let index = rows.firstIndex(where: { $0.id == box.row.id }) ?? 0
         TierRowEditSheet(
             row: box.row,
             canDelete: rows.count > 1,
+            canMoveUp: index > 0,
+            canMoveDown: index < rows.count - 1,
             onSave: { updated, deleted, moveDirection in
                 applyRowEdit(updated: updated, deleted: deleted, move: moveDirection)
                 editingRow = nil
@@ -332,71 +370,29 @@ struct TierListEditorView: View {
         )
     }
 
-    // MARK: - Публикация
-
-    @ViewBuilder
-    private var publishSheet: some View {
-        NavigationStack {
-            Form {
-                Section("Название") {
-                    TextField("Например: Все фильмы MCU — мой вердикт", text: $title)
-                }
-                Section("Описание") {
-                    TextField("Пара слов (необязательно)", text: $subtitle, axis: .vertical)
-                        .lineLimit(1...4)
-                }
-                if let error = publishError {
-                    Section {
-                        Text(error).foregroundStyle(.red)
-                    }
-                }
-                Section {
-                    Button {
-                        Task { await publish() }
-                    } label: {
-                        HStack {
-                            if isPublishing { ProgressView() }
-                            Text("Опубликовать")
-                                .font(.body.weight(.semibold))
-                        }
-                        .frame(maxWidth: .infinity)
-                    }
-                    .disabled(isPublishing || title.trimmingCharacters(in: .whitespaces).isEmpty)
-                }
-            }
-            .scrollEdgeEffectStyle(.soft, for: .all)
-            .disabled(isPublishing)
-            .interactiveDismissDisabled(isPublishing)
-            .navigationTitle("Публикация")
-            .navigationBarTitleDisplayMode(.inline)
-            .tint(.primary)
-            .toolbar {
-                ToolbarItem(placement: .topBarLeading) {
-                    Button("Отмена") { showPublishField = false }
-                        .foregroundStyle(.primary)
-                }
-                ToolbarItem(placement: .topBarTrailing) {
-                    Button("Опубликовать") {
-                        Task { await publish() }
-                    }
-                    .font(.body.weight(.semibold))
-                    .foregroundStyle(Color.slooshAccent)
-                    .disabled(isPublishing || title.trimmingCharacters(in: .whitespaces).isEmpty)
-                }
-            }
-        }
-    }
+    // MARK: - Публикация (в 1 тап, без лишней дублирующей шторки)
 
     private func publish() async {
         guard !isPublishing else { return }
+        UIApplication.shared.sendAction(#selector(UIResponder.resignFirstResponder), to: nil, from: nil, for: nil)
+
         guard draft.authorId == (AuthRepository.shared.currentUser?.id ?? "") else {
             publishError = "Аккаунт изменился. Откройте редактор заново."
             return
         }
-        if let message = TierBoardPolicy.validationMessage(title: title, subtitle: subtitle, rows: rows, items: rows.flatMap(\.items) + unranked) {
+        if let message = TierBoardPolicy.validationMessage(
+            title: title,
+            subtitle: subtitle,
+            rows: rows,
+            items: rows.flatMap(\.items) + unranked
+        ) {
+            if title.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                isTitleFocused = true
+            }
             publishError = message
             return
         }
+
         isPublishing = true
         publishError = nil
         autosaveTask?.cancel()
@@ -405,7 +401,7 @@ struct TierListEditorView: View {
                 didPublish = true
                 autosaveTask?.cancel()
                 deleteDraftLocally()
-                showPublishField = false
+                UINotificationFeedbackGenerator().notificationOccurred(.success)
                 onPublished(published)
                 dismiss()
             } else {
@@ -419,83 +415,36 @@ struct TierListEditorView: View {
 
     // MARK: - Перемещение и действия
 
-    private func canMoveLeft(_ item: TierListItem) -> Bool {
-        for row in rows {
-            if let index = row.items.firstIndex(where: { $0.mediaId == item.mediaId }) {
-                return index > 0
-            }
-        }
-        if let index = unranked.firstIndex(where: { $0.mediaId == item.mediaId }) {
-            return index > 0
-        }
-        return false
-    }
-
-    private func canMoveRight(_ item: TierListItem) -> Bool {
-        for row in rows {
-            if let index = row.items.firstIndex(where: { $0.mediaId == item.mediaId }) {
-                return index < row.items.count - 1
-            }
-        }
-        if let index = unranked.firstIndex(where: { $0.mediaId == item.mediaId }) {
-            return index < unranked.count - 1
-        }
-        return false
-    }
-
-    private func moveItemLeft(_ item: TierListItem) {
-        withAnimation(.spring(response: 0.32, dampingFraction: 0.82)) {
-            for rowIndex in rows.indices {
-                if let itemIndex = rows[rowIndex].items.firstIndex(where: { $0.mediaId == item.mediaId }), itemIndex > 0 {
-                    rows[rowIndex].items.swapAt(itemIndex, itemIndex - 1)
-                    UIImpactFeedbackGenerator(style: .medium).impactOccurred()
-                    return
-                }
-            }
-            if let itemIndex = unranked.firstIndex(where: { $0.mediaId == item.mediaId }), itemIndex > 0 {
-                unranked.swapAt(itemIndex, itemIndex - 1)
-                UIImpactFeedbackGenerator(style: .medium).impactOccurred()
-            }
+    private func performUndo() {
+        guard let previous = undoHistory.popLast() else { return }
+        UIImpactFeedbackGenerator(style: .light).impactOccurred()
+        withAnimation(.spring(response: 0.3, dampingFraction: 0.84)) {
+            restoringSnapshot = previous
+            title = previous.title
+            subtitle = previous.subtitle
+            rows = previous.rows
+            unranked = previous.unranked
         }
     }
 
-    private func moveItemRight(_ item: TierListItem) {
-        withAnimation(.spring(response: 0.32, dampingFraction: 0.82)) {
-            for rowIndex in rows.indices {
-                if let itemIndex = rows[rowIndex].items.firstIndex(where: { $0.mediaId == item.mediaId }),
-                   itemIndex < rows[rowIndex].items.count - 1 {
-                    rows[rowIndex].items.swapAt(itemIndex, itemIndex + 1)
-                    UIImpactFeedbackGenerator(style: .medium).impactOccurred()
-                    return
-                }
-            }
-            if let itemIndex = unranked.firstIndex(where: { $0.mediaId == item.mediaId }),
-               itemIndex < unranked.count - 1 {
-                unranked.swapAt(itemIndex, itemIndex + 1)
-                UIImpactFeedbackGenerator(style: .medium).impactOccurred()
-            }
+    private func currentRowId(for item: TierListItem) -> String {
+        for row in rows where row.items.contains(where: { $0.mediaId == item.mediaId }) {
+            return row.id
         }
+        return TierBoardPolicy.pool
     }
 
     private func moveItem(_ item: TierListItem, toRowId: String) {
         withAnimation(.spring(response: 0.32, dampingFraction: 0.82)) {
-            for index in rows.indices {
-                rows[index].items.removeAll { $0.mediaId == item.mediaId }
-            }
-            unranked.removeAll { $0.mediaId == item.mediaId }
-            if let targetIndex = rows.firstIndex(where: { $0.id == toRowId }) {
-                rows[targetIndex].items.append(item)
-            }
+            let destinationCount = rows.first(where: { $0.id == toRowId })?.items.count ?? 0
+            TierBoardPolicy.move(item.mediaId, to: toRowId, at: destinationCount, rows: &rows, unranked: &unranked)
         }
         UIImpactFeedbackGenerator(style: .medium).impactOccurred()
     }
 
     private func moveItemToPool(_ item: TierListItem) {
         withAnimation(.spring(response: 0.32, dampingFraction: 0.82)) {
-            for index in rows.indices { rows[index].items.removeAll { $0.mediaId == item.mediaId } }
-            if !unranked.contains(where: { $0.mediaId == item.mediaId }) {
-                unranked.append(item)
-            }
+            TierBoardPolicy.move(item.mediaId, to: TierBoardPolicy.pool, at: unranked.count, rows: &rows, unranked: &unranked)
         }
         UIImpactFeedbackGenerator(style: .medium).impactOccurred()
     }
@@ -506,6 +455,16 @@ struct TierListEditorView: View {
             unranked.removeAll { $0.mediaId == item.mediaId }
         }
         UIImpactFeedbackGenerator(style: .light).impactOccurred()
+    }
+
+    private func resetAllToPool() {
+        let ranked = rows.flatMap(\.items)
+        guard !ranked.isEmpty else { return }
+        withAnimation(.spring(response: 0.34, dampingFraction: 0.82)) {
+            for i in rows.indices { rows[i].items.removeAll() }
+            unranked.insert(contentsOf: ranked, at: 0)
+        }
+        UIImpactFeedbackGenerator(style: .medium).impactOccurred()
     }
 
     private func addNewRow() {
@@ -530,7 +489,7 @@ struct TierListEditorView: View {
                 return candidate
             }
         }
-        return "Tier \(rows.count + 1)"
+        return "Ур. \(rows.count + 1)"
     }
 
     private func scheduleAutosave() {
@@ -557,22 +516,26 @@ struct TierListEditorView: View {
 
     private func openDetails(_ item: TierListItem) {
         autosaveDraft()
-        DeepLinkManager.shared.handleURL(URL(string: "sloosh://details?id=\(item.mediaId)")!)
+        if let url = URL(string: "sloosh://details?id=\(item.mediaId)") {
+            DeepLinkManager.shared.handleURL(url)
+        }
         dismiss()
     }
 
     private func applyRowEdit(updated: TierRow, deleted: Bool, move: Int) {
         guard let index = rows.firstIndex(where: { $0.id == updated.id }) else { return }
-        if deleted {
-            if rows.count > 1 {
-                unranked.append(contentsOf: rows[index].items)
-                rows.remove(at: index)
-            }
-        } else {
-            rows[index] = updated
-            let newIndex = index + move
-            if move != 0, rows.indices.contains(newIndex) {
-                rows.swapAt(index, newIndex)
+        withAnimation(.spring(response: 0.32, dampingFraction: 0.82)) {
+            if deleted {
+                if rows.count > 1 {
+                    unranked.append(contentsOf: rows[index].items)
+                    rows.remove(at: index)
+                }
+            } else {
+                rows[index] = updated
+                let newIndex = index + move
+                if move != 0, rows.indices.contains(newIndex) {
+                    rows.swapAt(index, newIndex)
+                }
             }
         }
     }
@@ -583,66 +546,263 @@ private struct EditableRowBox: Identifiable {
     var id: String { row.id }
 }
 
-/// Правка уровня: название, цвет, порядок, удаление — обычная Form.
+// MARK: - Быстрая панель переноса и действий с карточкой (1 тап вместо длинного списка)
+
+private struct TierItemQuickActionSheet: View {
+    let item: TierListItem
+    let rows: [TierRow]
+    let currentRowId: String
+    let onMoveToRow: (String) -> Void
+    let onMoveToPool: () -> Void
+    let onOpenDetails: () -> Void
+    let onRemove: () -> Void
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 18) {
+            // Заголовок с постером
+            HStack(spacing: 12) {
+                AsyncCachedImage(
+                    url: item.resolvedPosterURL.flatMap { URL(string: $0) },
+                    placeholder: { Rectangle().fill(Color(UIColor.tertiarySystemFill)) },
+                    content: { image in
+                        Image(uiImage: image)
+                            .resizable()
+                            .aspectRatio(contentMode: .fill)
+                    },
+                    fallback: { Rectangle().fill(Color(UIColor.tertiarySystemFill)) }
+                )
+                .frame(width: 44, height: 64)
+                .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
+
+                VStack(alignment: .leading, spacing: 3) {
+                    Text(item.title)
+                        .font(.headline)
+                        .foregroundStyle(.primary)
+                        .lineLimit(2)
+                    if let year = item.year {
+                        Text(String(year))
+                            .font(.footnote)
+                            .foregroundStyle(.secondary)
+                    }
+                }
+                Spacer(minLength: 0)
+            }
+            .padding(.horizontal, 20)
+            .padding(.top, 20)
+
+            // Горизонтальный ряд цветных чипов уровней для переноса в 1 тап
+            VStack(alignment: .leading, spacing: 8) {
+                Text("Перенести в уровень")
+                    .font(.caption.weight(.semibold))
+                    .foregroundStyle(.secondary)
+                    .padding(.horizontal, 20)
+
+                ScrollView(.horizontal, showsIndicators: false) {
+                    HStack(spacing: 8) {
+                        ForEach(rows) { row in
+                            let isCurrent = row.id == currentRowId
+                            let textColor: Color = row.isLightColor ? Color.black.opacity(0.84) : .white
+                            Button {
+                                guard !isCurrent else { return }
+                                onMoveToRow(row.id)
+                            } label: {
+                                HStack(spacing: 5) {
+                                    Text(row.label)
+                                        .font(.subheadline.weight(.bold))
+                                        .foregroundStyle(textColor)
+                                        .lineLimit(1)
+                                    if isCurrent {
+                                        Image(systemName: "checkmark")
+                                            .font(.caption2.weight(.bold))
+                                            .foregroundStyle(textColor)
+                                    }
+                                }
+                                .padding(.horizontal, 16)
+                                .frame(minWidth: 48, minHeight: 42)
+                                .background(row.color, in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+                                .overlay(
+                                    RoundedRectangle(cornerRadius: 12, style: .continuous)
+                                        .strokeBorder(isCurrent ? Color.primary : .clear, lineWidth: 2)
+                                )
+                            }
+                            .buttonStyle(.plain)
+                        }
+
+                        if currentRowId != TierBoardPolicy.pool {
+                            Button {
+                                onMoveToPool()
+                            } label: {
+                                Text("В пул")
+                                    .font(.subheadline.weight(.semibold))
+                                    .foregroundStyle(.primary)
+                                    .padding(.horizontal, 14)
+                                    .frame(minHeight: 42)
+                                    .background(Color(UIColor.tertiarySystemFill), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+                            }
+                            .buttonStyle(.plain)
+                        }
+                    }
+                    .padding(.horizontal, 20)
+                }
+            }
+
+            // Нижние действия
+            HStack(spacing: 10) {
+                Button {
+                    onOpenDetails()
+                } label: {
+                    Label("Подробнее", systemImage: "info.circle")
+                        .font(.subheadline.weight(.semibold))
+                        .foregroundStyle(.primary)
+                        .glassForeground()
+                        .frame(maxWidth: .infinity)
+                        .frame(height: 44)
+                        .contentShape(.capsule)
+                        .glassEffect(.regular.interactive(), in: .capsule)
+                }
+                .buttonStyle(.glassPress)
+
+                Button(role: .destructive) {
+                    onRemove()
+                } label: {
+                    Label("Убрать", systemImage: "trash")
+                        .font(.subheadline.weight(.semibold))
+                        .foregroundStyle(.red)
+                        .frame(maxWidth: .infinity)
+                        .frame(height: 44)
+                        .background(Color.red.opacity(0.12), in: Capsule())
+                }
+                .buttonStyle(.plain)
+            }
+            .padding(.horizontal, 20)
+            .padding(.bottom, 16)
+        }
+    }
+}
+
+// MARK: - Настройка уровня (превью чипа, цвет, порядок, удаление)
+
 struct TierRowEditSheet: View {
     let row: TierRow
     let canDelete: Bool
+    var canMoveUp: Bool = true
+    var canMoveDown: Bool = true
     var onSave: (TierRow, Bool, Int) -> Void
 
     @Environment(\.dismiss) private var dismiss
     @State private var label: String
     @State private var colorHex: String
 
-    init(row: TierRow, canDelete: Bool, onSave: @escaping (TierRow, Bool, Int) -> Void) {
+    init(
+        row: TierRow,
+        canDelete: Bool,
+        canMoveUp: Bool = true,
+        canMoveDown: Bool = true,
+        onSave: @escaping (TierRow, Bool, Int) -> Void
+    ) {
         self.row = row
         self.canDelete = canDelete
+        self.canMoveUp = canMoveUp
+        self.canMoveDown = canMoveDown
         self.onSave = onSave
         _label = State(initialValue: row.label)
         _colorHex = State(initialValue: row.colorHex)
     }
 
+    private var previewRow: TierRow {
+        TierRow(id: row.id, label: label.isEmpty ? row.label : label, colorHex: colorHex, items: row.items)
+    }
+
     var body: some View {
         NavigationStack {
             Form {
-                Section("Название уровня") {
-                    TextField("Например S, Шедевры, Провал", text: $label)
+                Section {
+                    HStack(spacing: 14) {
+                        let chipColor = previewRow.color
+                        let textColor: Color = previewRow.isLightColor ? Color.black.opacity(0.84) : .white
+                        ZStack {
+                            RoundedRectangle(cornerRadius: 11, style: .continuous)
+                                .fill(chipColor)
+                            Text(previewRow.label)
+                                .font(.system(size: 19, weight: .heavy))
+                                .foregroundStyle(textColor)
+                                .minimumScaleFactor(0.38)
+                                .lineLimit(2)
+                                .multilineTextAlignment(.center)
+                                .padding(.horizontal, 4)
+                        }
+                        .frame(width: 52, height: 64)
+
+                        TextField("Например S, Шедевры, Провал", text: $label)
+                            .font(.body.weight(.medium))
+                            .textInputAutocapitalization(.sentences)
+                    }
+                    .padding(.vertical, 4)
+                } header: {
+                    Text("Название уровня")
                 }
+
                 Section("Цвет") {
                     LazyVGrid(columns: [GridItem(.adaptive(minimum: 48), spacing: 10)], spacing: 10) {
                         ForEach(TierRowPalette.colors, id: \.hex) { palette in
+                            let isSelected = colorHex.uppercased() == palette.hex.uppercased()
+                            let sample = TierRow(id: "", label: "", colorHex: palette.hex, items: [])
                             Button {
                                 colorHex = palette.hex
                                 UIImpactFeedbackGenerator(style: .light).impactOccurred()
                             } label: {
-                                RoundedRectangle(cornerRadius: 10)
-                                    .fill(Color(UIColor(hex: palette.hex) ?? .systemGray))
+                                RoundedRectangle(cornerRadius: 11, style: .continuous)
+                                    .fill(sample.color)
                                     .frame(height: 44)
+                                    .overlay {
+                                        if isSelected {
+                                            Image(systemName: "checkmark")
+                                                .font(.system(size: 15, weight: .bold))
+                                                .foregroundStyle(sample.isLightColor ? Color.black.opacity(0.84) : .white)
+                                        }
+                                    }
                                     .overlay(
-                                        RoundedRectangle(cornerRadius: 10)
-                                            .strokeBorder(colorHex == palette.hex ? Color.primary : .clear, lineWidth: 2.5)
+                                        RoundedRectangle(cornerRadius: 11, style: .continuous)
+                                            .strokeBorder(isSelected ? Color.primary : .clear, lineWidth: 2)
                                     )
                             }
                             .buttonStyle(.plain)
                         }
                     }
+                    .padding(.vertical, 4)
                 }
-                Section {
-                    Button("Поднять") {
-                        onSave(TierRow(id: row.id, label: label, colorHex: colorHex, items: row.items), false, -1)
-                        dismiss()
-                    }
-                    .foregroundStyle(.primary)
 
-                    Button("Опустить") {
-                        onSave(TierRow(id: row.id, label: label, colorHex: colorHex, items: row.items), false, 1)
+                Section("Порядок") {
+                    Button {
+                        onSave(previewRow, false, -1)
                         dismiss()
+                    } label: {
+                        Label("Поднять выше", systemImage: "arrow.up")
                     }
-                    .foregroundStyle(.primary)
+                    .foregroundStyle(canMoveUp ? Color.primary : Color(UIColor.tertiaryLabel))
+                    .disabled(!canMoveUp)
 
-                    if canDelete {
-                        Button("Удалить уровень", role: .destructive) {
+                    Button {
+                        onSave(previewRow, false, 1)
+                        dismiss()
+                    } label: {
+                        Label("Опустить ниже", systemImage: "arrow.down")
+                    }
+                    .foregroundStyle(canMoveDown ? Color.primary : Color(UIColor.tertiaryLabel))
+                    .disabled(!canMoveDown)
+                }
+
+                if canDelete {
+                    Section {
+                        Button(role: .destructive) {
                             onSave(row, true, 0)
                             dismiss()
+                        } label: {
+                            Label("Удалить уровень", systemImage: "trash")
+                        }
+                    } footer: {
+                        if !row.items.isEmpty {
+                            Text("Фильмы из этого уровня перенесутся в «Не распределено».")
                         }
                     }
                 }
@@ -658,12 +818,12 @@ struct TierRowEditSheet: View {
                 }
                 ToolbarItem(placement: .topBarTrailing) {
                     Button("Сохранить") {
-                        onSave(TierRow(id: row.id, label: label.isEmpty ? row.label : label, colorHex: colorHex, items: row.items), false, 0)
+                        onSave(previewRow, false, 0)
                         dismiss()
                     }
                     .font(.body.weight(.semibold))
-                    .foregroundStyle(.primary)
-                    .disabled(label.trimmingCharacters(in: .whitespaces).isEmpty)
+                    .foregroundStyle(Color.slooshAccent)
+                    .disabled(label.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
                 }
             }
         }

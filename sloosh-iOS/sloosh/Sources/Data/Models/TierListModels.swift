@@ -35,12 +35,43 @@ struct TierRow: Codable, Hashable, Identifiable {
 
     static func defaultRows() -> [TierRow] {
         let defaults: [(String, String)] = [
-            ("S", "FF7F7F"), ("A", "FFBF7F"), ("B", "FFDF7F"),
-            ("C", "FFFF7F"), ("D", "BFFF7F")
+            ("S", "FF453A"), ("A", "FF9F0A"), ("B", "FFD60A"),
+            ("C", "30D158"), ("D", "0A84FF")
         ]
         return defaults.map { label, hex in
             TierRow(id: UUID().uuidString, label: label, colorHex: hex, items: [])
         }
+    }
+
+    /// Контрастный цвет текста поверх чипа уровня (тёмный для светлых/жёлтых оттенков, белый для насыщенных).
+    var isLightColor: Bool {
+        let hex = colorHex.trimmingCharacters(in: CharacterSet.alphanumerics.inverted)
+        guard hex.count == 6, let rgb = UInt64(hex, radix: 16) else { return false }
+        let r = Double((rgb >> 16) & 0xFF) / 255.0
+        let g = Double((rgb >> 8) & 0xFF) / 255.0
+        let b = Double(rgb & 0xFF) / 255.0
+        let luminance = 0.2126 * r + 0.7152 * g + 0.0722 * b
+        return luminance > 0.68
+    }
+}
+
+/// Грамотное русское склонение для счётчиков фильмов и уровней в тир-листах.
+enum TierTextFormatter {
+    static func titlesCount(_ count: Int) -> String {
+        let absCount = abs(count)
+        let mod100 = absCount % 100
+        let mod10 = absCount % 10
+        let word: String
+        if mod100 >= 11 && mod100 <= 14 {
+            word = "фильмов"
+        } else if mod10 == 1 {
+            word = "фильм"
+        } else if mod10 >= 2 && mod10 <= 4 {
+            word = "фильма"
+        } else {
+            word = "фильмов"
+        }
+        return "\(count) \(word)"
     }
 }
 
