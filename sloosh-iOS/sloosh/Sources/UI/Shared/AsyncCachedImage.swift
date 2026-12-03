@@ -1,5 +1,6 @@
 import SwiftUI
 import UIKit
+import ImageIO
 
 public final class ImageCache {
     public static let shared = ImageCache()
@@ -19,8 +20,8 @@ public final class ImageCache {
     }()
     
     private init() {
-        // Set maximum cost of 50 MB in memory to prevent memory pressure
-        let limit = ProcessInfo.processInfo.isLowPowerModeEnabled ? 20 * 1024 * 1024 : 50 * 1024 * 1024
+        // 120 MB in memory (40 MB in Low Power) prevents large backdrops from evicting visible cards during swipes
+        let limit = ProcessInfo.processInfo.isLowPowerModeEnabled ? 40 * 1024 * 1024 : 120 * 1024 * 1024
         cache.totalCostLimit = limit
         
         NotificationCenter.default.addObserver(
@@ -37,9 +38,35 @@ public final class ImageCache {
     }
     
     public func insertImage(_ image: UIImage, forKey key: String) {
-        // Estimate cost in bytes: width * height * 4 channels
-        let cost = Int(image.size.width * image.size.height * 4)
+        let pixelWidth = image.size.width * image.scale
+        let pixelHeight = image.size.height * image.scale
+        let cost = Int(pixelWidth * pixelHeight * 4)
         cache.setObject(image, forKey: key as NSString, cost: cost)
+    }
+
+    /// Декодирует изображение с ограничением длинной стороны до `maxPixelSize` (по умолчанию 1440px — полные 3x Retina на iPhone),
+    /// чтобы 4K-бэкдропы не занимали по 33 МБ RAM и не вытесняли остальные карточки из кэша при свайпах.
+    public static func decodeImage(from data: Data, maxPixelSize: CGFloat = 1440) async -> UIImage? {
+        await Task.detached(priority: .userInitiated) {
+            let sourceOptions: [CFString: Any] = [kCGImageSourceShouldCache: false]
+            if let source = CGImageSourceCreateWithData(data as CFData, sourceOptions as CFDictionary),
+               let props = CGImageSourceCopyPropertiesAtIndex(source, 0, nil) as? [CFString: Any],
+               let widthNum = props[kCGImagePropertyPixelWidth] as? NSNumber,
+               let heightNum = props[kCGImagePropertyPixelHeight] as? NSNumber,
+               max(CGFloat(widthNum.doubleValue), CGFloat(heightNum.doubleValue)) > maxPixelSize {
+                let thumbOptions: [CFString: Any] = [
+                    kCGImageSourceCreateThumbnailFromImageAlways: true,
+                    kCGImageSourceCreateThumbnailWithTransform: true,
+                    kCGImageSourceShouldCacheImmediately: true,
+                    kCGImageSourceThumbnailMaxPixelSize: maxPixelSize
+                ]
+                if let cgImage = CGImageSourceCreateThumbnailAtIndex(source, 0, thumbOptions as CFDictionary) {
+                    return UIImage(cgImage: cgImage, scale: 1.0, orientation: .up)
+                }
+            }
+            guard let raw = UIImage(data: data) else { return nil }
+            return await raw.byPreparingForDisplay() ?? raw
+        }.value
     }
     
     public func removeImage(forKey key: String) {
@@ -110,18 +137,16 @@ public final class ImageCache {
                 request.setValue("Mozilla/5.0 (iPhone; CPU iPhone OS 18_0 like Mac OS X) AppleWebKit/605.1.15", forHTTPHeaderField: "User-Agent")
                 
                 if let cached = URLCache.shared.cachedResponse(for: request),
-                   let img = UIImage(data: cached.data) {
-                    let decoded = await img.byPreparingForDisplay() ?? img
+                   let decoded = await ImageCache.decodeImage(from: cached.data) {
                     shared.insertImage(decoded, forKey: url.absoluteString)
                     return
                 }
                 
                 if let (data, resp) = try? await ImageCache.session.data(for: request),
                    let http = resp as? HTTPURLResponse, http.statusCode == 200,
-                   let img = UIImage(data: data) {
+                   let decoded = await ImageCache.decodeImage(from: data) {
                     let cachedResponse = CachedURLResponse(response: http, data: data)
                     URLCache.shared.storeCachedResponse(cachedResponse, for: request)
-                    let decoded = await img.byPreparingForDisplay() ?? img
                     shared.insertImage(decoded, forKey: url.absoluteString)
                 }
             }
@@ -170,7 +195,13 @@ public struct AsyncCachedImage<Placeholder: View, Content: View, Fallback: View>
             .onReceive(NotificationCenter.default.publisher(for: .posterQualityDidChange)) { _ in revision += 1 }
             .onReceive(NotificationCenter.default.publisher(for: .useLogosInCatalogDidChange)) { _ in revision += 1 }
             .onReceive(NotificationCenter.default.publisher(for: .mediaArtworkOverridesDidChange)) { _ in revision += 1 }
-            .onReceive(NotificationCenter.default.publisher(for: UIApplication.didBecomeActiveNotification)) { _ in revision += 1 }
+            .onReceive(NotificationCenter.default.publisher(for: UIApplication.didBecomeActiveNotification)) { _ in
+                if let key = ImageCache.resolveEffectiveUrl(url)?.absoluteString,
+                   ImageCache.shared.image(forKey: key) != nil {
+                    return
+                }
+                revision += 1
+            }
     }
 }
 
@@ -220,10 +251,7 @@ private struct CachedImageRequestView<Placeholder: View, Content: View, Fallback
     }
 
     private func decoded(_ data: Data) async -> UIImage? {
-        await Task.detached(priority: .userInitiated) {
-            guard let raw = UIImage(data: data) else { return nil }
-            return await raw.byPreparingForDisplay() ?? raw
-        }.value
+        await ImageCache.decodeImage(from: data)
     }
 
     private func load() async {

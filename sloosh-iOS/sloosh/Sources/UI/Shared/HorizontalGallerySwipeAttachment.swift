@@ -9,13 +9,16 @@ struct HorizontalGalleryScrollMetrics: Equatable {
     var width: CGFloat
     var fullHeight: CGFloat
     var topInset: CGFloat
+    var viewportHeight: CGFloat
 
     static func from(_ geometry: ScrollGeometry) -> HorizontalGalleryScrollMetrics {
-        HorizontalGalleryScrollMetrics(
+        let visibleHeight = geometry.containerSize.height - geometry.contentInsets.top - geometry.contentInsets.bottom
+        return HorizontalGalleryScrollMetrics(
             topOffset: max(0, geometry.contentOffset.y + geometry.contentInsets.top),
             width: max(1, geometry.containerSize.width),
             fullHeight: max(200, geometry.containerSize.height + geometry.contentInsets.bottom),
-            topInset: max(0, geometry.contentInsets.top)
+            topInset: max(0, geometry.contentInsets.top),
+            viewportHeight: max(240, visibleHeight > 160 ? visibleHeight : geometry.containerSize.height)
         )
     }
 }
@@ -28,6 +31,7 @@ final class HorizontalGalleryMetricsBox<Category: Hashable> {
     var width: CGFloat = UIScreen.main.bounds.width
     var fullHeight: CGFloat = UIScreen.main.bounds.height
     var topInset: CGFloat = 0
+    var viewportHeight: CGFloat = max(320, UIScreen.main.bounds.height - 190)
     var savedScrollOffsets: [Category: CGFloat] = [:]
     let swipe = HorizontalGallerySwipeController<Category>()
 
@@ -36,6 +40,7 @@ final class HorizontalGalleryMetricsBox<Category: Hashable> {
         width = newMetrics.width
         fullHeight = newMetrics.fullHeight
         topInset = newMetrics.topInset
+        viewportHeight = newMetrics.viewportHeight
     }
 
     /// Computes how far an incoming scrolled pane must bleed upward behind the translucent top bar

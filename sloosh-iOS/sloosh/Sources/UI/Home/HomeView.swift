@@ -191,6 +191,7 @@ private struct HomeCategoryGridView: View, Equatable {
     let cardDensity: CardDensity
     let spacing: CGFloat
     let padding: CGFloat
+    let emptyStateHeight: CGFloat
     let navigationTransition: Namespace.ID
     let onDirectPlay: (MediaDto) -> Void
     let onLoadMore: (HomeCategory) -> Void
@@ -206,6 +207,7 @@ private struct HomeCategoryGridView: View, Equatable {
         cardDensity: CardDensity,
         spacing: CGFloat,
         padding: CGFloat,
+        emptyStateHeight: CGFloat,
         navigationTransition: Namespace.ID,
         onDirectPlay: @escaping (MediaDto) -> Void,
         onLoadMore: @escaping (HomeCategory) -> Void
@@ -218,6 +220,7 @@ private struct HomeCategoryGridView: View, Equatable {
         self.cardDensity = cardDensity
         self.spacing = spacing
         self.padding = padding
+        self.emptyStateHeight = emptyStateHeight
         self.navigationTransition = navigationTransition
         self.onDirectPlay = onDirectPlay
         self.onLoadMore = onLoadMore
@@ -232,6 +235,7 @@ private struct HomeCategoryGridView: View, Equatable {
         lhs.cardDensity == rhs.cardDensity &&
         lhs.spacing == rhs.spacing &&
         lhs.padding == rhs.padding &&
+        lhs.emptyStateHeight == rhs.emptyStateHeight &&
         lhs.itemIds == rhs.itemIds
     }
 
@@ -286,10 +290,7 @@ private struct HomeCategoryGridView: View, Equatable {
                     category: category,
                     filter: filter
                 )
-                .padding(.top, 72)
-                .padding(.bottom, 48)
-                .padding(.horizontal, 20)
-                .frame(maxWidth: .infinity)
+                .frame(height: emptyStateHeight)
             }
         }
     }
@@ -301,6 +302,7 @@ private struct HomeGalleryStageView: View {
     let cardDensity: CardDensity
     let spacing: CGFloat
     let padding: CGFloat
+    let emptyStateHeight: CGFloat
     let extraTopBleedMargin: CGFloat
     let metrics: HorizontalGalleryMetricsBox<HomeCategory>
     @ObservedObject var swipe: HorizontalGallerySwipeController<HomeCategory>
@@ -346,6 +348,7 @@ private struct HomeGalleryStageView: View {
                         cardDensity: cardDensity,
                         spacing: spacing,
                         padding: padding,
+                        emptyStateHeight: emptyStateHeight,
                         navigationTransition: navigationTransition,
                         onDirectPlay: { movie in
                             viewModel.directPlaybackMovie = movie
@@ -513,6 +516,7 @@ struct HomeCategoryContentView: View {
 
     @AppStorage("cardDensity") private var cardDensity: CardDensity = .regular
     @State private var metrics = HorizontalGalleryMetricsBox<HomeCategory>()
+    @State private var viewportHeight: CGFloat = max(320, UIScreen.main.bounds.height - 190)
 
     var body: some View {
         let category = viewModel.selectedCategory
@@ -537,6 +541,7 @@ struct HomeCategoryContentView: View {
                         cardDensity: cardDensity,
                         spacing: spacing,
                         padding: padding,
+                        emptyStateHeight: max(280, viewportHeight - (viewModel.searchFilters.isEmpty ? 24 : 72)),
                         extraTopBleedMargin: viewModel.searchFilters.isEmpty ? 10 : 58,
                         metrics: metrics,
                         swipe: metrics.swipe,
@@ -553,6 +558,9 @@ struct HomeCategoryContentView: View {
                 HorizontalGalleryScrollMetrics.from(geometry)
             } action: { _, newMetrics in
                 metrics.apply(newMetrics)
+                if abs(viewportHeight - newMetrics.viewportHeight) > 1 {
+                    viewportHeight = newMetrics.viewportHeight
+                }
             }
             .scrollIndicators(.hidden)
             .scrollEdgeEffectStyle(.soft, for: .all)
@@ -621,9 +629,9 @@ private struct HomeEmptyState: View {
 
     var body: some View {
         AppEmptyStateView(
-            icon: "film.stack",
-            title: "Ничего не найдено",
-            description: "Попробуйте выбрать другую вкладку или сменить режим сортировки."
+            icon: category.icon,
+            title: "В разделе «\(category.title)» пусто",
+            description: "Попробуйте выбрать другую категорию или изменить параметры фильтра."
         )
     }
 }

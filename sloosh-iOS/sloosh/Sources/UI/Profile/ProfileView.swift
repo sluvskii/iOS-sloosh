@@ -4,8 +4,12 @@ import UIKit
 typealias FavoriteCategory = MediaCollectionCategory
 
 extension MediaCollectionCategory {
+    static func genreTokens(for favorite: FavoriteDto) -> [String] {
+        favorite.genres?.flatMap { [$0.id, $0.name].compactMap { $0 } } ?? []
+    }
+
     func filterFavorites(_ items: [FavoriteDto]) -> [FavoriteDto] {
-        filter(items, mediaType: \.type, title: \.title)
+        filter(items, mediaType: \.type, title: \.title, genreTokens: Self.genreTokens(for:))
     }
 }
 
@@ -55,7 +59,12 @@ struct ProfileView: View {
     }
 
     private var categoryCounts: [FavoriteCategory: Int] {
-        MediaCollectionCategory.counts(for: favoritesRepo.favorites, mediaType: \.type, title: \.title)
+        MediaCollectionCategory.counts(
+            for: favoritesRepo.favorites,
+            mediaType: \.type,
+            title: \.title,
+            genreTokens: FavoriteCategory.genreTokens(for:)
+        )
     }
 
     var body: some View {
@@ -325,6 +334,7 @@ struct ProfileCategoryContentView: View {
     @Binding var directPlaybackMovie: MediaDto?
 
     @State private var metrics = HorizontalGalleryMetricsBox<FavoriteCategory>()
+    @State private var viewportHeight: CGFloat = max(320, UIScreen.main.bounds.height - 190)
 
     var body: some View {
         ScrollViewReader { scrollProxy in
@@ -340,6 +350,7 @@ struct ProfileCategoryContentView: View {
                     navigationTransition: navigationTransition,
                     columns: columns,
                     cardDensity: cardDensity,
+                    emptyStateHeight: max(280, viewportHeight - 24),
                     metrics: metrics,
                     swipe: metrics.swipe,
                     scrollProxy: scrollProxy,
@@ -352,6 +363,9 @@ struct ProfileCategoryContentView: View {
                 HorizontalGalleryScrollMetrics.from(geometry)
             } action: { _, newMetrics in
                 metrics.apply(newMetrics)
+                if abs(viewportHeight - newMetrics.viewportHeight) > 1 {
+                    viewportHeight = newMetrics.viewportHeight
+                }
             }
             .scrollIndicators(.hidden)
             .scrollEdgeEffectStyle(.soft, for: .all)
@@ -372,6 +386,7 @@ private struct ProfileGalleryStageView: View {
     let navigationTransition: Namespace.ID
     let columns: [GridItem]
     let cardDensity: CardDensity
+    let emptyStateHeight: CGFloat
     let metrics: HorizontalGalleryMetricsBox<FavoriteCategory>
     @ObservedObject var swipe: HorizontalGallerySwipeController<FavoriteCategory>
     let scrollProxy: ScrollViewProxy
@@ -404,6 +419,7 @@ private struct ProfileGalleryStageView: View {
                         favorites: catFavorites,
                         columns: columns,
                         cardDensity: cardDensity,
+                        emptyStateHeight: emptyStateHeight,
                         navigationTransition: navigationTransition,
                         onDirectPlay: { media in
                             directPlaybackMovie = media
@@ -412,6 +428,9 @@ private struct ProfileGalleryStageView: View {
                             if let mediaId = favorite.mediaId, let type = favorite.type {
                                 favoritesRepo.removeFromFavorites(mediaId: mediaId, mediaType: type)
                             }
+                        },
+                        onResetCategory: {
+                            requestedCategory = .all
                         }
                     )
                 )
@@ -566,9 +585,11 @@ private struct ProfileFavoritePageView: View, Equatable {
     let favorites: [FavoriteDto]
     let columns: [GridItem]
     let cardDensity: CardDensity
+    let emptyStateHeight: CGFloat
     let navigationTransition: Namespace.ID
     let onDirectPlay: (MediaDto) -> Void
     let onDeleteFavorite: (FavoriteDto) -> Void
+    let onResetCategory: () -> Void
 
     private let itemIds: [String]
 
@@ -578,18 +599,22 @@ private struct ProfileFavoritePageView: View, Equatable {
         favorites: [FavoriteDto],
         columns: [GridItem],
         cardDensity: CardDensity,
+        emptyStateHeight: CGFloat,
         navigationTransition: Namespace.ID,
         onDirectPlay: @escaping (MediaDto) -> Void,
-        onDeleteFavorite: @escaping (FavoriteDto) -> Void
+        onDeleteFavorite: @escaping (FavoriteDto) -> Void,
+        onResetCategory: @escaping () -> Void
     ) {
         self.category = category
         self.hasAnyFavorites = hasAnyFavorites
         self.favorites = favorites
         self.columns = columns
         self.cardDensity = cardDensity
+        self.emptyStateHeight = emptyStateHeight
         self.navigationTransition = navigationTransition
         self.onDirectPlay = onDirectPlay
         self.onDeleteFavorite = onDeleteFavorite
+        self.onResetCategory = onResetCategory
         self.itemIds = favorites.map(\.artworkIdentifier)
     }
 
@@ -597,6 +622,7 @@ private struct ProfileFavoritePageView: View, Equatable {
         lhs.category == rhs.category &&
         lhs.hasAnyFavorites == rhs.hasAnyFavorites &&
         lhs.cardDensity == rhs.cardDensity &&
+        lhs.emptyStateHeight == rhs.emptyStateHeight &&
         lhs.itemIds == rhs.itemIds
     }
 
@@ -608,16 +634,17 @@ private struct ProfileFavoritePageView: View, Equatable {
                     title: "Пока ничего не добавлено",
                     message: "Сохраняйте фильмы и сериалы в избранное, чтобы быстро возвращаться к ним позже."
                 )
-                .padding(.top, 72)
-                .padding(.bottom, 48)
+                .frame(height: emptyStateHeight)
             } else if favorites.isEmpty {
-                ProfileEmptyState(
-                    icon: "film.stack",
-                    title: "В этой подборке пока пусто",
-                    message: "Попробуйте выбрать другую категорию или добавьте что-нибудь в избранное."
+                AppEmptyStateView(
+                    icon: category.menuIcon,
+                    title: "В разделе «\(category.menuTitle)» пусто",
+                    description: "Избранное из этой категории появится здесь.",
+                    action: .init(label: "Показать все", style: .glass) {
+                        onResetCategory()
+                    }
                 )
-                .padding(.top, 72)
-                .padding(.bottom, 48)
+                .frame(height: emptyStateHeight)
             } else {
                 let spacing: CGFloat = cardDensity == .compact ? 8 : 16
                 let padding: CGFloat = cardDensity == .compact ? 12 : 16

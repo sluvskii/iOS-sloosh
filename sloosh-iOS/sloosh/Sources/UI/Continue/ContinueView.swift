@@ -5,6 +5,7 @@ import UIKit
 struct ContinueView: View {
     @StateObject private var viewModel = ContinueViewModel()
     @ObservedObject private var mediaOverrides = MediaOverridesRepository.shared
+    @AppStorage("posterQuality") private var posterQuality: PosterQuality = .high
     @State private var selectedCategory: MediaCollectionCategory = .all
     @State private var requestedCategory: MediaCollectionCategory? = nil
     @State private var headerCategory: MediaCollectionCategory? = nil
@@ -143,6 +144,7 @@ private struct ContinueCategoryContentView: View {
     @ObservedObject var viewModel: ContinueViewModel
 
     @State private var metrics = HorizontalGalleryMetricsBox<MediaCollectionCategory>()
+    @State private var viewportHeight: CGFloat = max(320, UIScreen.main.bounds.height - 190)
 
     var body: some View {
         ScrollViewReader { scrollProxy in
@@ -154,6 +156,7 @@ private struct ContinueCategoryContentView: View {
                     requestedCategory: $requestedCategory,
                     headerCategory: $headerCategory,
                     viewModel: viewModel,
+                    emptyStateHeight: max(280, viewportHeight - 24),
                     metrics: metrics,
                     swipe: metrics.swipe,
                     scrollProxy: scrollProxy
@@ -164,6 +167,9 @@ private struct ContinueCategoryContentView: View {
                 HorizontalGalleryScrollMetrics.from(geometry)
             } action: { _, newMetrics in
                 metrics.apply(newMetrics)
+                if abs(viewportHeight - newMetrics.viewportHeight) > 1 {
+                    viewportHeight = newMetrics.viewportHeight
+                }
             }
             .scrollIndicators(.hidden)
             .scrollEdgeEffectStyle(.soft, for: .all)
@@ -180,6 +186,7 @@ private struct ContinueGalleryStageView: View {
     @Binding var requestedCategory: MediaCollectionCategory?
     @Binding var headerCategory: MediaCollectionCategory?
     @ObservedObject var viewModel: ContinueViewModel
+    let emptyStateHeight: CGFloat
     let metrics: HorizontalGalleryMetricsBox<MediaCollectionCategory>
     @ObservedObject var swipe: HorizontalGallerySwipeController<MediaCollectionCategory>
     let scrollProxy: ScrollViewProxy
@@ -210,6 +217,7 @@ private struct ContinueGalleryStageView: View {
                         hasAnyItems: !viewModel.items.isEmpty,
                         items: catItems,
                         isLaunching: viewModel.isLaunching,
+                        emptyStateHeight: emptyStateHeight,
                         onResume: { item in
                             Task {
                                 await viewModel.resume(item)
@@ -394,6 +402,7 @@ private struct ContinueCategoryPageView: View, Equatable {
     let hasAnyItems: Bool
     let items: [ContinueWatchingItem]
     let isLaunching: Bool
+    let emptyStateHeight: CGFloat
     let onResume: (ContinueWatchingItem) -> Void
     let onMarkCurrentEpisodeWatched: (ContinueWatchingItem) -> Void
     let onMarkEntireSeriesWatched: (ContinueWatchingItem) -> Void
@@ -408,6 +417,7 @@ private struct ContinueCategoryPageView: View, Equatable {
         hasAnyItems: Bool,
         items: [ContinueWatchingItem],
         isLaunching: Bool,
+        emptyStateHeight: CGFloat,
         onResume: @escaping (ContinueWatchingItem) -> Void,
         onMarkCurrentEpisodeWatched: @escaping (ContinueWatchingItem) -> Void,
         onMarkEntireSeriesWatched: @escaping (ContinueWatchingItem) -> Void,
@@ -419,6 +429,7 @@ private struct ContinueCategoryPageView: View, Equatable {
         self.hasAnyItems = hasAnyItems
         self.items = items
         self.isLaunching = isLaunching
+        self.emptyStateHeight = emptyStateHeight
         self.onResume = onResume
         self.onMarkCurrentEpisodeWatched = onMarkCurrentEpisodeWatched
         self.onMarkEntireSeriesWatched = onMarkEntireSeriesWatched
@@ -444,6 +455,7 @@ private struct ContinueCategoryPageView: View, Equatable {
         lhs.category == rhs.category &&
         lhs.hasAnyItems == rhs.hasAnyItems &&
         lhs.isLaunching == rhs.isLaunching &&
+        lhs.emptyStateHeight == rhs.emptyStateHeight &&
         lhs.signatures == rhs.signatures
     }
 
@@ -461,15 +473,14 @@ private struct ContinueCategoryPageView: View, Equatable {
                         onResetCategory()
                     }
                 )
-                .padding(.top, 72)
-                .padding(.bottom, 48)
+                .frame(height: emptyStateHeight)
             } else {
                 LazyVStack(spacing: 16) {
                     ForEach(items) { item in
                         Button {
                             onResume(item)
                         } label: {
-                            ContinueWatchingCard(item: item)
+                            EquatableView(content: ContinueWatchingCard(item: item))
                         }
                         .buttonStyle(.cardPress)
                         .disabled(isLaunching)
@@ -617,18 +628,28 @@ private final class ContinueViewModel: ObservableObject {
 
     private let store = PlaybackProgressStore.shared
     private var metadataBackfillAttempted = Set<String>()
+    private var isReloading = false
 
     func reload(forceMetadataRefresh: Bool = false) async {
-        if isLoading { return }
-
-        isLoading = true
-        defer { isLoading = false }
+        if isReloading { return }
+        isReloading = true
+        let showSpinner = items.isEmpty
+        if showSpinner {
+            isLoading = true
+        }
+        defer {
+            isReloading = false
+            if isLoading {
+                isLoading = false
+            }
+        }
 
         let records = filteredRecords()
         let (initialItems, missingMetadataKeys) = makeItems(from: records)
-        if !initialItems.isEmpty || items.isEmpty {
+        if (!initialItems.isEmpty || items.isEmpty) && itemsChanged(items, initialItems) {
             items = initialItems
         }
+        prefetchArtwork(for: items)
 
         let keysToRefresh: Set<String>
         if forceMetadataRefresh {
@@ -644,8 +665,44 @@ private final class ContinueViewModel: ObservableObject {
 
         let freshRecords = filteredRecords()
         let (refreshedItems, _) = makeItems(from: freshRecords)
-        if !refreshedItems.isEmpty || freshRecords.isEmpty {
+        if (!refreshedItems.isEmpty || freshRecords.isEmpty) && itemsChanged(items, refreshedItems) {
             items = refreshedItems
+        }
+        prefetchArtwork(for: items)
+    }
+
+    private func itemsChanged(_ lhs: [ContinueWatchingItem], _ rhs: [ContinueWatchingItem]) -> Bool {
+        guard lhs.count == rhs.count else { return true }
+        for (a, b) in zip(lhs, rhs) {
+            if a.id != b.id ||
+               a.record.positionSec != b.record.positionSec ||
+               a.record.durationSec != b.record.durationSec ||
+               a.record.season != b.record.season ||
+               a.record.episode != b.record.episode ||
+               a.isNextEpisode != b.isNextEpisode ||
+               a.title != b.title ||
+               a.normalizedMediaType != b.normalizedMediaType ||
+               a.imageURL != b.imageURL ||
+               a.logoUrl != b.logoUrl {
+                return true
+            }
+        }
+        return false
+    }
+
+    private func prefetchArtwork(for items: [ContinueWatchingItem]) {
+        var urls: [URL] = []
+        urls.reserveCapacity(items.count * 2)
+        for item in items {
+            if let imgUrl = item.imageURL {
+                urls.append(imgUrl)
+            }
+            if let logoStr = item.logoUrl, let logoUrl = URL(string: logoStr) {
+                urls.append(logoUrl)
+            }
+        }
+        if !urls.isEmpty {
+            ImageCache.prefetch(urls: urls)
         }
     }
 
@@ -1146,14 +1203,32 @@ private struct ContinuePresentation: Identifiable {
     var route: ContinuePlaybackRoute?
 }
 
-private struct ContinueWatchingCard: View {
-    let item: ContinueWatchingItem
-    @ObservedObject private var mediaOverrides = MediaOverridesRepository.shared
-    @AppStorage("posterQuality") private var posterQuality: PosterQuality = .high
+private struct ContinueWatchingCard: View, Equatable {
+    let id: String
+    let title: String
+    let subtitle: String?
+    let imageURL: URL?
+    let logoURL: URL?
+    let isNextEpisode: Bool
+    let progressFraction: Double
+    let progressText: String
+    let remainingText: String?
+
+    init(item: ContinueWatchingItem) {
+        self.id = item.id
+        self.title = item.title
+        self.subtitle = item.subtitle
+        self.imageURL = item.imageURL
+        self.logoURL = item.logoUrl.flatMap { URL(string: $0) }
+        self.isNextEpisode = item.isNextEpisode
+        self.progressFraction = item.progressFraction
+        self.progressText = item.progressText
+        self.remainingText = item.remainingText
+    }
 
     var body: some View {
         ZStack(alignment: .bottomLeading) {
-            ContinueArtworkView(url: item.imageURL)
+            ContinueArtworkView(url: imageURL)
 
             LinearGradient(
                 colors: [
@@ -1169,7 +1244,7 @@ private struct ContinueWatchingCard: View {
                 Spacer(minLength: 0)
 
                 // Бейдж «Следующая серия»
-                if item.isNextEpisode {
+                if isNextEpisode {
                     HStack(spacing: 4) {
                         Image(systemName: "play.fill")
                             .font(.system(size: 9, weight: .bold))
@@ -1183,13 +1258,10 @@ private struct ContinueWatchingCard: View {
                 }
 
                 HStack(alignment: .bottom, spacing: 10) {
-                    if let logoStr = item.logoUrl, let logoUrl = URL(string: logoStr) {
-                        AsyncCachedImage(url: logoUrl) {
-                            Text(item.title)
-                                .font(.system(size: 20, weight: .bold))
-                                .foregroundStyle(.white)
-                                .blendMode(.plusLighter)
-                                .lineLimit(2)
+                    if let logoURL {
+                        AsyncCachedImage(url: logoURL) {
+                            Color.clear
+                                .frame(width: 120, height: 32, alignment: .leading)
                         } content: { image in
                             Image(uiImage: image)
                                 .resizable()
@@ -1197,23 +1269,15 @@ private struct ContinueWatchingCard: View {
                                 .frame(maxWidth: 180, maxHeight: 42, alignment: .leading)
                                 .shadow(color: .black.opacity(0.4), radius: 4, x: 0, y: 2)
                         } fallback: {
-                            Text(item.title)
-                                .font(.system(size: 20, weight: .bold))
-                                .foregroundStyle(.white)
-                                .blendMode(.plusLighter)
-                                .lineLimit(2)
+                            titleTextView
                         }
                     } else {
-                        Text(item.title)
-                            .font(.system(size: 20, weight: .bold))
-                            .foregroundStyle(.white)
-                            .blendMode(.plusLighter)
-                            .lineLimit(2)
+                        titleTextView
                     }
 
                     Spacer(minLength: 8)
 
-                    if let subtitle = item.subtitle {
+                    if let subtitle {
                         Text(subtitle)
                             .font(.system(size: 12.5, weight: .medium))
                             .foregroundStyle(.white.opacity(0.72))
@@ -1223,14 +1287,14 @@ private struct ContinueWatchingCard: View {
                     }
                 }
 
-                if item.isNextEpisode {
+                if isNextEpisode {
                     // Для следующей серии прогресс-бар не показываем
                     EmptyView()
                 } else {
-                    ContinueProgressBar(progress: item.progressFraction)
+                    ContinueProgressBar(progress: progressFraction)
 
                     HStack(alignment: .firstTextBaseline, spacing: 12) {
-                        Text(item.progressText)
+                        Text(progressText)
                             .font(.system(size: 12.5, weight: .semibold))
                             .monospacedDigit()
                             .foregroundStyle(.white.opacity(0.92))
@@ -1238,7 +1302,7 @@ private struct ContinueWatchingCard: View {
 
                         Spacer(minLength: 0)
 
-                        if let remainingText = item.remainingText {
+                        if let remainingText {
                             Text(remainingText)
                                 .font(.system(size: 12.5, weight: .medium))
                                 .foregroundStyle(.white.opacity(0.70))
@@ -1254,6 +1318,14 @@ private struct ContinueWatchingCard: View {
         .frame(height: 190)
         .clipShape(RoundedRectangle(cornerRadius: 24, style: .continuous))
         .shadow(color: .black.opacity(0.18), radius: 18, x: 0, y: 8)
+    }
+
+    private var titleTextView: some View {
+        Text(title)
+            .font(.system(size: 20, weight: .bold))
+            .foregroundStyle(.white)
+            .blendMode(.plusLighter)
+            .lineLimit(2)
     }
 }
 
