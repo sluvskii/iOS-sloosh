@@ -116,11 +116,11 @@ enum TierListImageExporter {
         let isStories = format == .stories
         let canvasWidth: CGFloat = isStories ? 1080 : 1440
         let baseCanvasHeight: CGFloat = isStories ? 1920 : 1440
-        let horizontalMargin: CGFloat = isStories ? 52 : 60
-        let topMargin: CGFloat = isStories ? 140 : 56
-        let bottomMargin: CGFloat = isStories ? 124 : 48
+        let horizontalMargin: CGFloat = isStories ? 44 : 56
+        let topMargin: CGFloat = isStories ? 52 : 52
+        let bottomMargin: CGFloat = isStories ? 44 : 44
         let footerHeight: CGFloat = 44
-        let sectionGap: CGFloat = 32
+        let sectionGap: CGFloat = isStories ? 24 : 28
 
         let displayedCount = displayRows.reduce(0) { $0 + $1.items.count }
         let contentWidth = canvasWidth - horizontalMargin * 2
@@ -210,7 +210,8 @@ enum TierListImageExporter {
         let chipWidth: CGFloat
         let posterWidth: CGFloat
         let posterHeight: CGFloat
-        let itemSpacing: CGFloat
+        let hSpacing: CGFloat
+        let vSpacing: CGFloat
         let rowPadding: CGFloat
         let rowSpacing: CGFloat
         let chipSpacing: CGFloat
@@ -230,22 +231,23 @@ enum TierListImageExporter {
         let rowPadding: CGFloat = rowCount >= 7 ? 10 : 12
         let chipSpacing: CGFloat = 12
         let minCols = isStories ? 4 : 5
-        let maxCols = isStories ? 9 : 14
-        let maxComfortablePosterW: CGFloat = isStories ? 144 : 158
-        let minReadablePosterW: CGFloat = isStories ? 64 : 64
-        let aspect: CGFloat = 1.48
+        let maxCols = isStories ? 10 : 15
+        let maxComfortablePosterW: CGFloat = isStories ? 156 : 168
+        let minReadablePosterW: CGFloat = 62
+        let idealAspect: CGFloat = 1.48
+        let minAspect: CGFloat = 1.38
 
         let totalItems = rows.reduce(0) { $0 + $1.items.count }
         let maxRowItems = rows.map { $0.items.count }.max() ?? 0
-        // Если карточек немного — оставляем пустые строки ровной одинаковой высоты со всеми остальными.
         let compactEmptyFactor: CGFloat = (totalItems <= 14 && rowCount <= 6) ? 1.0 : 0.66
 
         func evaluate(cols: Int, allowOverflow: Bool) -> BoardLayoutSolution {
-            let itemSpacing: CGFloat = cols >= 10 ? 7 : (cols >= 7 ? 9 : 11)
-            let chipWidth: CGFloat = isStories ? (cols >= 7 ? 96 : 110) : (cols >= 10 ? 106 : 122)
-            let gridWidth = max(120, boardWidth - rowPadding * 2 - chipWidth - chipSpacing)
+            let vSpacing: CGFloat = cols >= 11 ? 7 : (cols >= 7 ? 9 : 11)
+            var hSpacing: CGFloat = vSpacing
+            var chipWidth: CGFloat = isStories ? (cols >= 8 ? 92 : 108) : (cols >= 11 ? 102 : 118)
+            var gridWidth = max(120, boardWidth - rowPadding * 2 - chipWidth - chipSpacing)
 
-            let maxWByWidth = floor((gridWidth - itemSpacing * CGFloat(cols - 1)) / CGFloat(cols))
+            let exactWByWidth = (gridWidth - hSpacing * CGFloat(cols - 1)) / CGFloat(cols)
 
             var lineCounts: [Int] = []
             var emptyFlags: [Bool] = []
@@ -262,24 +264,63 @@ enum TierListImageExporter {
                     lineCounts.append(lines)
                     emptyFlags.append(false)
                     totalPosterUnits += CGFloat(lines)
-                    totalLineGaps += CGFloat(max(0, lines - 1)) * itemSpacing
+                    totalLineGaps += CGFloat(max(0, lines - 1)) * vSpacing
                 }
             }
 
             let totalChrome = CGFloat(rowCount) * rowPadding * 2 + CGFloat(max(0, rowCount - 1)) * rowSpacing + totalLineGaps
             let maxHByHeight = max(40, (availableHeight - totalChrome) / max(1, totalPosterUnits))
-            let maxWByHeight = floor(maxHByHeight / aspect)
 
-            let chosenW: CGFloat
+            var posterW: CGFloat
+            var posterH: CGFloat
+
             if allowOverflow {
-                chosenW = min(maxWByWidth, max(minReadablePosterW, min(maxComfortablePosterW, maxWByHeight)))
+                let targetW = min(exactWByWidth, maxComfortablePosterW)
+                posterW = max(minReadablePosterW, targetW)
+                posterH = round(posterW * idealAspect)
             } else {
-                chosenW = min(maxComfortablePosterW, min(maxWByWidth, maxWByHeight))
+                // Пытаемся заполнить ровно 100% ширины сетки без правого зазора,
+                // слегка адаптируя пропорцию постера в пределах 1.38...1.48, если высота чуть жмёт.
+                let widthBoundW = min(exactWByWidth, maxComfortablePosterW)
+                let heightAtWidthBound = widthBoundW * idealAspect
+                if heightAtWidthBound <= maxHByHeight {
+                    posterW = widthBoundW
+                    posterH = floor(heightAtWidthBound)
+                } else if maxHByHeight / max(1, widthBoundW) >= minAspect {
+                    posterW = widthBoundW
+                    posterH = floor(maxHByHeight)
+                } else {
+                    posterH = floor(maxHByHeight)
+                    posterW = min(widthBoundW, posterH / idealAspect)
+                }
             }
-            let posterW = max(36, chosenW)
-            let posterH = round(posterW * aspect)
-            let emptyH = max(56, round(posterH * compactEmptyFactor))
 
+            // Если в какой-то строке есть полная линия (>= cols постеров) и остался остаток ширины,
+            // распределяем его в горизонтальный зазор и ширину чипа, чтобы правый край постеров
+            // идеально совпадал с правым внутренним отступом строки (не влияя на высоту).
+            if maxRowItems >= cols, cols > 1 {
+                let occupied = CGFloat(cols) * posterW + CGFloat(cols - 1) * hSpacing
+                let leftover = gridWidth - occupied
+                if leftover > 0.5 {
+                    let maxSpacingGain = max(0, (18.0 - hSpacing) * CGFloat(cols - 1))
+                    let spacingExtra = min(leftover * 0.72, maxSpacingGain)
+                    hSpacing += spacingExtra / CGFloat(cols - 1)
+
+                    let remaining = leftover - spacingExtra
+                    if remaining > 0.5 {
+                        let chipGain = min(remaining, 36)
+                        chipWidth += chipGain
+                        gridWidth -= chipGain
+                    }
+                    let finalOccupied = CGFloat(cols) * posterW + CGFloat(cols - 1) * hSpacing
+                    let microDelta = gridWidth - finalOccupied
+                    if abs(microDelta) <= CGFloat(cols) * 1.5 {
+                        posterW += microDelta / CGFloat(cols)
+                    }
+                }
+            }
+
+            let emptyH = max(54, round(posterH * compactEmptyFactor))
             var heights: [CGFloat] = []
             var totalH: CGFloat = 0
             for i in rows.indices {
@@ -288,7 +329,7 @@ enum TierListImageExporter {
                     innerH = emptyH
                 } else {
                     let lines = lineCounts[i]
-                    innerH = CGFloat(lines) * posterH + CGFloat(max(0, lines - 1)) * itemSpacing
+                    innerH = CGFloat(lines) * posterH + CGFloat(max(0, lines - 1)) * vSpacing
                 }
                 let rowH = innerH + rowPadding * 2
                 heights.append(rowH)
@@ -297,7 +338,7 @@ enum TierListImageExporter {
             totalH += CGFloat(max(0, rowCount - 1)) * rowSpacing
 
             let usedCols = min(cols, max(1, maxRowItems))
-            let usedWidth = CGFloat(usedCols) * posterW + CGFloat(max(0, usedCols - 1)) * itemSpacing
+            let usedWidth = CGFloat(usedCols) * posterW + CGFloat(max(0, usedCols - 1)) * hSpacing
             let fillRatio = min(1.0, usedWidth / max(1, gridWidth))
 
             return BoardLayoutSolution(
@@ -305,7 +346,8 @@ enum TierListImageExporter {
                 chipWidth: chipWidth,
                 posterWidth: posterW,
                 posterHeight: posterH,
-                itemSpacing: itemSpacing,
+                hSpacing: hSpacing,
+                vSpacing: vSpacing,
                 rowPadding: rowPadding,
                 rowSpacing: rowSpacing,
                 chipSpacing: chipSpacing,
@@ -315,16 +357,15 @@ enum TierListImageExporter {
             )
         }
 
-        // Выбираем число колонок с наибольшим размером постера; при равном размере — лучшим заполнением ширины
+        // Выбираем конфигурацию с максимальной площадью постера и максимальным заполнением ширины
         var best: BoardLayoutSolution?
         for cols in minCols...maxCols {
             let candidate = evaluate(cols: cols, allowOverflow: false)
             guard candidate.totalHeight <= availableHeight + 2 else { continue }
             if let currentBest = best {
-                if candidate.posterWidth > currentBest.posterWidth + 2 {
-                    best = candidate
-                } else if abs(candidate.posterWidth - currentBest.posterWidth) <= 2,
-                          candidate.widthFillRatio > currentBest.widthFillRatio + 0.02 {
+                let candScore = candidate.posterWidth * (0.78 + 0.22 * candidate.widthFillRatio)
+                let bestScore = currentBest.posterWidth * (0.78 + 0.22 * currentBest.widthFillRatio)
+                if candScore > bestScore + 0.5 {
                     best = candidate
                 }
             } else {
@@ -367,11 +408,11 @@ enum TierListImageExporter {
         let metaFont = UIFont.systemFont(ofSize: isStories ? 20 : 22, weight: .medium)
 
         let titlePara = NSMutableParagraphStyle()
-        titlePara.lineBreakMode = .byTruncatingTail
+        titlePara.lineBreakMode = .byWordWrapping
         titlePara.lineSpacing = 2
         let titleBounds = (list.title as NSString).boundingRect(
             with: CGSize(width: textWidth, height: titleFont.lineHeight * 2.15),
-            options: [.usesLineFragmentOrigin, .usesFontLeading],
+            options: [.usesLineFragmentOrigin, .usesFontLeading, .truncatesLastVisibleLine],
             attributes: [.font: titleFont, .paragraphStyle: titlePara],
             context: nil
         )
@@ -382,14 +423,15 @@ enum TierListImageExporter {
         var subtitleRect: CGRect?
         if let sub = list.subtitle?.trimmingCharacters(in: .whitespacesAndNewlines), !sub.isEmpty {
             let subPara = NSMutableParagraphStyle()
-            subPara.lineBreakMode = .byTruncatingTail
+            subPara.lineBreakMode = .byWordWrapping
+            subPara.lineSpacing = 2
             let subBounds = (sub as NSString).boundingRect(
-                with: CGSize(width: textWidth, height: subtitleFont.lineHeight * 2.05),
-                options: [.usesLineFragmentOrigin, .usesFontLeading],
+                with: CGSize(width: textWidth, height: subtitleFont.lineHeight * 2.15),
+                options: [.usesLineFragmentOrigin, .usesFontLeading, .truncatesLastVisibleLine],
                 attributes: [.font: subtitleFont, .paragraphStyle: subPara],
                 context: nil
             )
-            let subH = ceil(min(subBounds.height, subtitleFont.lineHeight * 2.05))
+            let subH = ceil(min(subBounds.height, subtitleFont.lineHeight * 2.15))
             cursorY += 8
             subtitleRect = CGRect(x: 0, y: cursorY, width: textWidth, height: subH)
             cursorY += subH
@@ -421,30 +463,35 @@ enum TierListImageExporter {
         isStories: Bool
     ) {
         let titlePara = NSMutableParagraphStyle()
-        titlePara.lineBreakMode = .byTruncatingTail
+        titlePara.lineBreakMode = .byWordWrapping
         titlePara.lineSpacing = 2
 
         (list.title as NSString).draw(
-            in: metrics.titleRect.offsetBy(dx: origin.x, dy: origin.y),
-            withAttributes: [
+            with: metrics.titleRect.offsetBy(dx: origin.x, dy: origin.y),
+            options: [.usesLineFragmentOrigin, .usesFontLeading, .truncatesLastVisibleLine],
+            attributes: [
                 .font: metrics.titleFont,
                 .foregroundColor: UIColor.white,
                 .paragraphStyle: titlePara
-            ]
+            ],
+            context: nil
         )
 
         if let sub = list.subtitle?.trimmingCharacters(in: .whitespacesAndNewlines),
            !sub.isEmpty,
            let subRect = metrics.subtitleRect {
             let subPara = NSMutableParagraphStyle()
-            subPara.lineBreakMode = .byTruncatingTail
+            subPara.lineBreakMode = .byWordWrapping
+            subPara.lineSpacing = 2
             (sub as NSString).draw(
-                in: subRect.offsetBy(dx: origin.x, dy: origin.y),
-                withAttributes: [
+                with: subRect.offsetBy(dx: origin.x, dy: origin.y),
+                options: [.usesLineFragmentOrigin, .usesFontLeading, .truncatesLastVisibleLine],
+                attributes: [
                     .font: metrics.subtitleFont,
                     .foregroundColor: UIColor.white.withAlphaComponent(0.58),
                     .paragraphStyle: subPara
-                ]
+                ],
+                context: nil
             )
         }
 
@@ -620,8 +667,8 @@ enum TierListImageExporter {
             let col = index % solution.columns
             let line = index / solution.columns
             let rect = CGRect(
-                x: origin.x + CGFloat(col) * (solution.posterWidth + solution.itemSpacing),
-                y: origin.y + CGFloat(line) * (solution.posterHeight + solution.itemSpacing),
+                x: origin.x + CGFloat(col) * (solution.posterWidth + solution.hSpacing),
+                y: origin.y + CGFloat(line) * (solution.posterHeight + solution.vSpacing),
                 width: solution.posterWidth,
                 height: solution.posterHeight
             )
