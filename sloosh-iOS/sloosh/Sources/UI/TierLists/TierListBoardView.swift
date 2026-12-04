@@ -215,7 +215,8 @@ struct TierChipBadge: View {
     @Environment(\.colorScheme) private var colorScheme
 
     static func accentColor(hex: String, scheme: ColorScheme) -> Color {
-        guard let base = UIColor(hex: hex) else { return .secondary }
+        let resolvedHex = TierRowPalette.displayHex(for: hex)
+        guard let base = UIColor(hex: resolvedHex) else { return .secondary }
         if scheme == .dark {
             return Color(base)
         }
@@ -235,11 +236,11 @@ struct TierChipBadge: View {
         let accent = Self.accentColor(hex: colorHex, scheme: colorScheme)
         let shape = RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
         let tintOpacity: Double = colorScheme == .dark
-            ? (isEmphasized ? 0.24 : 0.16)
-            : (isEmphasized ? 0.18 : 0.12)
+            ? (isEmphasized ? 0.30 : 0.22)
+            : (isEmphasized ? 0.22 : 0.15)
         let borderOpacity: Double = colorScheme == .dark
-            ? (isEmphasized ? 0.44 : 0.28)
-            : (isEmphasized ? 0.38 : 0.24)
+            ? (isEmphasized ? 0.56 : 0.38)
+            : (isEmphasized ? 0.44 : 0.30)
 
         ZStack {
             shape
@@ -1568,4 +1569,27 @@ enum TierRowPalette {
         ("Голубой", "0A84FF"), ("Синий", "5E5CE6"), ("Фиолетовый", "BF5AF2"),
         ("Розовый", "FF375F"), ("Коричневый", "AC8E68"), ("Серый", "8E8E93")
     ]
+
+    /// Ранее опубликованные тир-листы в базе хранят блеклые пастельные hex-коды старой палитры.
+    /// Проецируем их на насыщенные цвета Apple Dark Palette при рендеринге, чтобы старые
+    /// опубликованные списки выглядели так же ярко и сочно, как новые в редакторе.
+    private static let legacyPastelMap: [String: String] = [
+        "FF7F7F": "FF453A",
+        "FFBF7F": "FF9F0A",
+        "FFDF7F": "FFD60A",
+        "FFFF7F": "30D158",
+        "BFFF7F": "0A84FF",
+        "7FFF7F": "30D158",
+        "7FFFFF": "64D2FF",
+        "7FBFFF": "0A84FF",
+        "7F7FFF": "5E5CE6",
+        "BF7FFF": "BF5AF2",
+        "FF7FFF": "FF375F",
+        "BFBFBF": "8E8E93"
+    ]
+
+    static func displayHex(for hex: String) -> String {
+        let cleaned = hex.trimmingCharacters(in: CharacterSet.alphanumerics.inverted).uppercased()
+        return legacyPastelMap[cleaned] ?? cleaned
+    }
 }

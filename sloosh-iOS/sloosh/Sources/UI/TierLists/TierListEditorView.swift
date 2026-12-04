@@ -91,6 +91,7 @@ struct TierListEditorView: View {
                             .foregroundStyle(.primary)
                             .glassForeground(isEnabled: !(undoHistory.isEmpty || isDraggingCard || isPublishing))
                     }
+                    .tint(.primary)
                     .disabled(undoHistory.isEmpty || isDraggingCard || isPublishing)
                     .accessibilityLabel("Отменить изменение")
                 }
@@ -129,6 +130,7 @@ struct TierListEditorView: View {
                             .foregroundStyle(.primary)
                             .glassForeground()
                     }
+                    .tint(.primary)
                     .disabled(isDraggingCard || isPublishing)
                     .accessibilityLabel("Ещё действия")
                 }
@@ -140,6 +142,7 @@ struct TierListEditorView: View {
                         if isPublishing {
                             ProgressView()
                                 .controlSize(.small)
+                                .tint(.primary)
                         } else {
                             Text(isEditingPublished ? "Сохранить" : "Опубликовать")
                                 .font(.body.weight(.semibold))
@@ -147,6 +150,7 @@ struct TierListEditorView: View {
                                 .glassForeground()
                         }
                     }
+                    .tint(.primary)
                     .disabled(isPublishing || isDraggingCard)
                 }
             }
@@ -740,7 +744,7 @@ struct TierRowEditSheet: View {
                 Section("Цвет") {
                     LazyVGrid(columns: [GridItem(.adaptive(minimum: 48), spacing: 10)], spacing: 10) {
                         ForEach(TierRowPalette.colors, id: \.hex) { palette in
-                            let isSelected = colorHex.uppercased() == palette.hex.uppercased()
+                            let isSelected = TierRowPalette.displayHex(for: colorHex) == palette.hex.uppercased()
                             Button {
                                 colorHex = palette.hex
                                 UIImpactFeedbackGenerator(style: .light).impactOccurred()
@@ -825,6 +829,7 @@ struct TierRowEditSheet: View {
                 ToolbarItem(placement: .topBarLeading) {
                     Button("Отмена") { dismiss() }
                         .foregroundStyle(.primary)
+                        .tint(.primary)
                 }
                 ToolbarItem(placement: .topBarTrailing) {
                     Button("Сохранить") {
@@ -833,6 +838,7 @@ struct TierRowEditSheet: View {
                     }
                     .font(.body.weight(.semibold))
                     .foregroundStyle(.primary)
+                    .tint(.primary)
                     .disabled(label.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
                 }
             }

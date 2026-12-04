@@ -63,6 +63,7 @@ struct TierListsHomeView: View {
                         .padding(.vertical, 2)
                         .contentShape(Rectangle())
                     }
+                    .tint(.primary)
                 } else {
                     ForEach(myDrafts) { draft in
                         Button {

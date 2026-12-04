@@ -595,17 +595,18 @@ enum TierListImageExporter {
     }
 
     private static func drawChip(cg: CGContext, rect: CGRect, row: TierRow) {
-        let accent = UIColor(hex: row.colorHex) ?? UIColor.systemGray
+        let resolvedHex = TierRowPalette.displayHex(for: row.colorHex)
+        let accent = UIColor(hex: resolvedHex) ?? UIColor.systemGray
         let radius = min(14, rect.width * 0.14)
         let path = UIBezierPath(roundedRect: rect, cornerRadius: radius)
 
         // Глубокая матовая база + деликатный тинт цвета уровня (без градиентов и без чёрных букв)
         UIColor(red: 0.075, green: 0.075, blue: 0.085, alpha: 1.0).setFill()
         path.fill()
-        accent.withAlphaComponent(0.18).setFill()
+        accent.withAlphaComponent(0.22).setFill()
         path.fill()
 
-        accent.withAlphaComponent(0.36).setStroke()
+        accent.withAlphaComponent(0.42).setStroke()
         path.lineWidth = 1.25
         path.stroke()
 
@@ -864,6 +865,7 @@ struct TierListExportSheet: View {
                     Button("Готово") { dismiss() }
                         .font(.body.weight(.semibold))
                         .foregroundStyle(.primary)
+                        .tint(.primary)
                 }
             }
             .task {

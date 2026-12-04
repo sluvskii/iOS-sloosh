@@ -92,6 +92,7 @@ struct TierListViewerView: View {
             if isLoading && list == nil {
                 ProgressView()
                     .controlSize(.large)
+                    .tint(.primary)
                     .frame(maxWidth: .infinity, minHeight: 340)
             } else if let current = list {
                 listContent(current)
@@ -213,6 +214,7 @@ struct TierListViewerView: View {
                     .glassForeground(isEnabled: !isLiked)
                     .symbolEffect(.bounce, value: isLiked)
             }
+            .tint(isLiked ? Color.red : Color.primary)
             .disabled(list == nil || isLiking)
             .accessibilityLabel(isLiked ? "Убрать лайк" : "Нравится")
         }
@@ -227,6 +229,7 @@ struct TierListViewerView: View {
                     .foregroundStyle(.primary)
                     .glassForeground()
             }
+            .tint(.primary)
             .disabled(list == nil)
             .accessibilityLabel("Сохранить или поделиться картинкой")
         }
@@ -266,6 +269,7 @@ struct TierListViewerView: View {
                     .foregroundStyle(.primary)
                     .glassForeground()
             }
+            .tint(.primary)
             .disabled(list == nil)
             .accessibilityLabel("Действия")
         }

@@ -69,6 +69,7 @@ struct TierTargetPickerSheet: View {
                 ToolbarItem(placement: .topBarLeading) {
                     Button("Отмена") { onDismiss() }
                         .foregroundStyle(.primary)
+                        .tint(.primary)
                 }
                 ToolbarItem(placement: .topBarTrailing) {
                     Button {
@@ -82,7 +83,9 @@ struct TierTargetPickerSheet: View {
                         Image(systemName: "plus")
                             .font(.system(size: 16, weight: .semibold))
                             .foregroundStyle(.primary)
+                            .glassForeground()
                     }
+                    .tint(.primary)
                 }
             }
         }

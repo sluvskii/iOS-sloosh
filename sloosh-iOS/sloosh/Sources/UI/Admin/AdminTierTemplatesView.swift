@@ -69,6 +69,8 @@ struct AdminTierTemplatesView: View {
                     Section {
                         Text(message).foregroundStyle(.secondary)
                         Button("Повторить") { Task { await reload() } }
+                            .foregroundStyle(.primary)
+                            .tint(.primary)
                     }
                 }
             } else {
@@ -190,14 +192,19 @@ private struct AdminTierTemplateEditor: View {
                 ToolbarItem(placement: .cancellationAction) {
                     Button("Отмена") {
                         if session.hasUnsavedWork { discardChanges = true } else { onFinish() }
-                    }.disabled(isSaving)
+                    }
+                    .foregroundStyle(.primary)
+                    .tint(.primary)
+                    .disabled(isSaving)
                 }
                 ToolbarItem(placement: .confirmationAction) {
                     Button {
                         Task { await save() }
                     } label: {
-                        if isSaving { ProgressView() } else { Text("Сохранить") }
+                        if isSaving { ProgressView().tint(.primary) } else { Text("Сохранить") }
                     }
+                    .foregroundStyle(.primary)
+                    .tint(.primary)
                     .disabled(isSaving || !auth.isAdmin || !session.hasTemplateChanges)
                 }
             }

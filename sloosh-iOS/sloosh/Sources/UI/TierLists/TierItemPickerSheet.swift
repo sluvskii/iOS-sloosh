@@ -104,8 +104,12 @@ struct TierItemPickerSheet: View {
                             if let studioError { Text(studioError).font(.footnote).foregroundStyle(.secondary) }
                             if studioItems.isEmpty {
                                 Button("Повторить загрузку") { Task { await loadStudioItems(studio) } }
+                                    .foregroundStyle(.primary)
+                                    .tint(.primary)
                             } else if studioPage < studioTotalPages {
                                 Button(isLoadingStudio ? "Загрузка…" : "Загрузить ещё") { Task { await loadStudioItemsNextPage() } }
+                                    .foregroundStyle(.primary)
+                                    .tint(.primary)
                                     .disabled(isLoadingStudio)
                             }
                         }
@@ -126,6 +130,8 @@ struct TierItemPickerSheet: View {
                     Section("Франшизы и подборки") {
                         if studios.isEmpty && didLoadInitial {
                             Button("Повторить загрузку") { Task { await loadInitialData() } }
+                                .foregroundStyle(.primary)
+                                .tint(.primary)
                         } else if studios.isEmpty {
                             ProgressView()
                                 .padding(.vertical, 4)
@@ -161,6 +167,7 @@ struct TierItemPickerSheet: View {
                 ToolbarItem(placement: .topBarLeading) {
                     Button("Отмена") { onDismiss() }
                         .foregroundStyle(.primary)
+                        .tint(.primary)
                 }
                 ToolbarItem(placement: .topBarTrailing) {
                     Button("Добавить (\(selected.count))") {
@@ -169,6 +176,7 @@ struct TierItemPickerSheet: View {
                     }
                     .font(.body.weight(.semibold))
                     .foregroundStyle(.primary)
+                    .tint(.primary)
                     .disabled(selected.isEmpty)
                 }
             }
