@@ -93,10 +93,6 @@ struct TierListCardView: View {
         .frame(maxWidth: .infinity)
         .frame(height: coverHeight)
         .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
-        .overlay(
-            RoundedRectangle(cornerRadius: 12, style: .continuous)
-                .strokeBorder(Color(UIColor.separator).opacity(0.32), lineWidth: 0.5)
-        )
     }
 
     @ViewBuilder

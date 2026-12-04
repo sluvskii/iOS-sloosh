@@ -337,10 +337,6 @@ struct TierListsHomeView: View {
                         .font(.system(size: 16, weight: .medium))
                         .foregroundStyle(.tertiary)
                 )
-                .overlay(
-                    RoundedRectangle(cornerRadius: 8, style: .continuous)
-                        .strokeBorder(Color(UIColor.separator).opacity(0.28), lineWidth: 0.5)
-                )
         } else {
             HStack(spacing: previewPosterSpacing) {
                 ForEach(0..<3, id: \.self) { index in
@@ -360,18 +356,10 @@ struct TierListsHomeView: View {
                                 )
                             }
                             .clipShape(RoundedRectangle(cornerRadius: 6, style: .continuous))
-                            .overlay(
-                                RoundedRectangle(cornerRadius: 6, style: .continuous)
-                                    .strokeBorder(Color(UIColor.separator).opacity(0.28), lineWidth: 0.5)
-                            )
                     } else {
                         RoundedRectangle(cornerRadius: 6, style: .continuous)
                             .fill(Color(UIColor.tertiarySystemFill).opacity(0.55))
                             .frame(width: previewPosterWidth, height: previewPosterHeight)
-                            .overlay(
-                                RoundedRectangle(cornerRadius: 6, style: .continuous)
-                                    .strokeBorder(Color(UIColor.separator).opacity(0.20), lineWidth: 0.5)
-                            )
                     }
                 }
             }

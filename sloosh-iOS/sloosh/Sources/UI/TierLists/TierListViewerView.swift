@@ -169,10 +169,6 @@ struct TierListViewerView: View {
             RoundedRectangle(cornerRadius: 16, style: .continuous)
                 .fill(Color(UIColor.secondarySystemGroupedBackground))
         )
-        .overlay(
-            RoundedRectangle(cornerRadius: 16, style: .continuous)
-                .strokeBorder(Color(UIColor.separator).opacity(0.28), lineWidth: 0.5)
-        )
         .padding(.horizontal, 16)
     }
 

@@ -562,13 +562,10 @@ enum TierListImageExporter {
             let rowHeight = solution.rowHeights[index]
             let rowRect = CGRect(x: origin.x, y: y, width: width, height: rowHeight)
 
-            // Чистая плоская поверхность строки (Apple elevated surface)
+            // Чистая плоская поверхность строки без обводки (Apple elevated surface)
             let cardPath = UIBezierPath(roundedRect: rowRect, cornerRadius: 18)
             UIColor(red: 0.095, green: 0.095, blue: 0.106, alpha: 1.0).setFill()
             cardPath.fill()
-            UIColor.white.withAlphaComponent(0.065).setStroke()
-            cardPath.lineWidth = 1.0
-            cardPath.stroke()
 
             // Тонированный стеклянный чип уровня с буквой цвета этого уровня
             let chipRect = CGRect(
@@ -707,10 +704,6 @@ enum TierListImageExporter {
                     ]
                 )
             }
-
-            UIColor.white.withAlphaComponent(0.08).setStroke()
-            path.lineWidth = 1
-            path.stroke()
         }
     }
 
@@ -783,10 +776,6 @@ struct TierListExportSheet: View {
                             .resizable()
                             .aspectRatio(contentMode: .fit)
                             .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
-                            .overlay(
-                                RoundedRectangle(cornerRadius: 12, style: .continuous)
-                                    .strokeBorder(Color.white.opacity(0.08), lineWidth: 0.5)
-                            )
                             .padding(14)
                             .transition(.opacity.combined(with: .scale(scale: 0.985)))
                     } else {
