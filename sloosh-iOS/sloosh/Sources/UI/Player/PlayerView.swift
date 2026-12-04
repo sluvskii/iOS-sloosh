@@ -3312,6 +3312,32 @@ class PlayerViewModel: ObservableObject {
                         return
                     }
 
+                    // Локальные файлы / локальный прокси не должны зацикливать retryPlayback()
+                    let failedUrl = self.currentPlaybackSourceURL ?? self.originalStreamURL
+                    let isLocalAsset = failedUrl?.isFileURL == true
+                        || (failedUrl?.absoluteString.contains("/local/") == true)
+                    if isLocalAsset {
+                        let isLocalProxy = failedUrl?.absoluteString.contains("127.0.0.1") == true
+                            || failedUrl?.absoluteString.contains("localhost") == true
+                        if isLocalProxy, self.playbackRetryCount < 1, let origUrl = failedUrl {
+                            self.playbackRetryCount += 1
+                            self.logDebug("setupPlayerItemObservers: local HLS proxy retry once")
+                            Task { @MainActor [weak self] in
+                                guard let self, !self.isPreparedForDismiss, !self.isCleaningUp else { return }
+                                HlsProxyServer.shared.start(headers: [:], voices: [], subtitles: [], mediaId: "local")
+                                try? await Task.sleep(nanoseconds: 250_000_000)
+                                guard !self.isPreparedForDismiss, !self.isCleaningUp else { return }
+                                self.reloadPlayback(to: origUrl, preferredPeakBitRate: nil, qualityKey: self.currentQualityKey)
+                            }
+                            return
+                        }
+                        self.logDebug("setupPlayerItemObservers: local playback failed permanently (\(nsError?.code ?? 0))")
+                        self.isLoading = false
+                        self.isBuffering = false
+                        self.error = "Не удалось открыть загруженное видео. Удалите загрузку и скачайте заново."
+                        return
+                    }
+
                     // Сначала пробуем резервный CDN-зеркало (если у текущего потока Alloha было url1 or url2)
                     if self.tryNextMirrorIfAvailable() {
                         return

@@ -78,10 +78,16 @@ private struct DownloadArtworkPlaceholder: View {
     }
 }
 
+private struct PreparedDownloadPlayback: Identifiable {
+    let id: String
+    let item: DownloadItem
+    let url: URL
+}
+
 struct DownloadsView: View {
     @ObservedObject private var downloadManager = DownloadManager.shared
     @State private var selectedCategory: MediaCollectionCategory = .all
-    @State private var playerItem: DownloadItem? = nil
+    @State private var preparedPlayback: PreparedDownloadPlayback? = nil
     @State private var isExporting: Bool = false
     @State private var exportingTitle: String = ""
     @Environment(\.dismiss) private var dismiss
@@ -108,9 +114,10 @@ struct DownloadsView: View {
                         ForEach(listItems) { item in
                             DownloadRowView(
                                 item: item,
+                                isAssembling: downloadManager.assemblingItemIds.contains(item.id),
                                 onPlay: {
                                     if item.status == .completed {
-                                        playerItem = item
+                                        playDownloadedItem(item)
                                     }
                                 },
                                 onShare: { shareItem in
@@ -199,22 +206,58 @@ struct DownloadsView: View {
             HlsProxyServer.shared.start(headers: [:], voices: [], subtitles: [], mediaId: "local")
         }
         .fullWidthSwipeBack()
-        .fullScreenCover(item: $playerItem, onDismiss: {
-            playerItem = nil
+        .fullScreenCover(item: $preparedPlayback, onDismiss: {
+            preparedPlayback = nil
             AppDelegate.lockToPortrait()
-        }) { item in
+        }) { target in
             PlayerView(
-                fallbackTitle: item.title,
-                kpId: item.kpId > 0 ? item.kpId : nil,
-                season: item.season,
-                episode: item.episode,
-                selectedVoiceover: item.translationName,
-                directStreamUrl: item.localPlayableUrl?.absoluteString,
-                mediaKey: item.kpId > 0 ? "kp_\(item.kpId)" : item.id,
-                posterUrl: item.posterUrl
+                fallbackTitle: target.item.title,
+                kpId: target.item.kpId > 0 ? target.item.kpId : nil,
+                season: target.item.season,
+                episode: target.item.episode,
+                selectedVoiceover: target.item.translationName,
+                directStreamUrl: target.url.absoluteString,
+                mediaKey: target.item.kpId > 0 ? "kp_\(target.item.kpId)" : target.item.id,
+                posterUrl: target.item.posterUrl
             )
             .preferredColorScheme(.dark)
             .environment(\.colorScheme, .dark)
+        }
+    }
+
+    private func playDownloadedItem(_ item: DownloadItem) {
+        guard item.status == .completed else { return }
+
+        Task {
+            let spinnerTask = Task { @MainActor in
+                try? await Task.sleep(nanoseconds: 120_000_000)
+                guard !Task.isCancelled else { return }
+                isExporting = true
+                exportingTitle = "Подготовка видео..."
+            }
+
+            do {
+                let playableUrl = try await DownloadManager.shared.prepareForPlayback(item: item)
+                spinnerTask.cancel()
+                await MainActor.run {
+                    self.isExporting = false
+                    self.preparedPlayback = PreparedDownloadPlayback(
+                        id: "\(item.id)_\(Date().timeIntervalSince1970)",
+                        item: item,
+                        url: playableUrl
+                    )
+                }
+            } catch {
+                spinnerTask.cancel()
+                await MainActor.run {
+                    self.isExporting = false
+                    ToastManager.shared.show(
+                        title: UserFacingError.message(for: error, fallback: "Не удалось открыть загруженное видео."),
+                        icon: "exclamationmark.triangle.fill"
+                    )
+                    AppDiagnostics.shared.log("Failed to prepare download playback: \(error.localizedDescription)")
+                }
+            }
         }
     }
     
@@ -302,6 +345,7 @@ struct DownloadsView: View {
 
 private struct DownloadRowView: View {
     let item: DownloadItem
+    var isAssembling: Bool = false
     var onPlay: () -> Void = {}
     var onShare: (DownloadItem) -> Void = { _ in }
     var onSaveToPhotos: (DownloadItem) -> Void = { _ in }
@@ -350,6 +394,14 @@ private struct DownloadRowView: View {
                             Text(item.errorMessage ?? "Ошибка загрузки")
                                 .font(.system(size: 13, weight: .medium))
                                 .foregroundStyle(.red)
+                        } else if isAssembling {
+                            HStack(spacing: 6) {
+                                ProgressView()
+                                    .controlSize(.mini)
+                                Text("Сборка MP4...")
+                                    .font(.system(size: 13, weight: .medium))
+                                    .foregroundStyle(.secondary)
+                            }
                         } else if item.status == .completed {
                             Text(item.sizeString)
                                 .font(.system(size: 13, weight: .medium))
@@ -433,6 +485,7 @@ private struct DownloadRowView: View {
             } label: {
                 Label("Удалить", systemImage: "trash.fill")
             }
+            .tint(.red)
         }
     }
 

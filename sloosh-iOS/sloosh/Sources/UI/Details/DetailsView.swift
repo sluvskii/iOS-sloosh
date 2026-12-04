@@ -1050,6 +1050,15 @@ struct DetailsView: View {
                         if let details = viewModel.details {
                             let directUrl = (source == .source2) ? ((translation.streamUrl?.isEmpty == false) ? translation.streamUrl : nil) : nil
                             let headers = (source == .source2) ? CollapsRepository.streamHeaders : nil
+                            let voices: [String] = {
+                                if source == .source2, let collaps = effectiveWrapper?.collapsResult {
+                                    return collaps.apiResult.allTranslationNames
+                                }
+                                if let alloha = effectiveWrapper?.allohaResult {
+                                    return alloha.allTranslationNames
+                                }
+                                return []
+                            }()
                             DownloadManager.shared.startDownload(
                                 details: details,
                                 season: season,
@@ -1057,7 +1066,8 @@ struct DetailsView: View {
                                 translation: translation,
                                 preferredQuality: quality,
                                 directStreamUrl: directUrl,
-                                customHeaders: headers
+                                customHeaders: headers,
+                                availableVoices: voices
                             )
                         }
                         showSourceSheet = false
@@ -2782,7 +2792,8 @@ struct EpisodeDetailsSheet: View {
                     season: item.season,
                     episode: item.episode,
                     translation: translation,
-                    preferredQuality: preferredQuality
+                    preferredQuality: preferredQuality,
+                    availableVoices: epObj.translations.map(\.name)
                 )
                 return
             }
@@ -2799,7 +2810,8 @@ struct EpisodeDetailsSheet: View {
                     translation: translation,
                     preferredQuality: preferredQuality,
                     directStreamUrl: directUrl,
-                    customHeaders: CollapsRepository.streamHeaders
+                    customHeaders: CollapsRepository.streamHeaders,
+                    availableVoices: epObj.translations.map(\.name)
                 )
                 return
             }

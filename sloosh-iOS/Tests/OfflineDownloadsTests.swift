@@ -1,0 +1,468 @@
+import Foundation
+import AVFoundation
+import CoreMedia
+import CommonCrypto
+
+@main
+struct OfflineDownloadsTests {
+    static var passed = 0
+    static var failed = 0
+
+    static func check(_ condition: @autoclosure () -> Bool, _ message: String) {
+        if condition() {
+            passed += 1
+        } else {
+            failed += 1
+            fputs("FAIL: \(message)\n", stderr)
+        }
+    }
+
+    static func main() async {
+        testMasterAndMediaParsing()
+        await testMpegTSMuxedAndSplitRemux()
+        await testFmp4SplitAndLegacyRepair()
+        testDownloadsViewUiContracts()
+
+        if failed > 0 {
+            fputs("\nOfflineDownloadsTests: \(passed) passed, \(failed) FAILED\n", stderr)
+            exit(1)
+        }
+        print("OfflineDownloadsTests: all \(passed) checks passed")
+    }
+
+    // MARK: - 1. HLS Playlist Parser Tests
+
+    static func testMasterAndMediaParsing() {
+        let splitMaster = """
+        #EXTM3U
+        #EXT-X-VERSION:4
+        #EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID="audio0",NAME="rus0",DEFAULT=YES,AUTOSELECT=YES,LANGUAGE="ru",URI="https://cdn.example.com/v/a0.m3u8"
+        #EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID="audio0",NAME="rus1",DEFAULT=NO,AUTOSELECT=NO,LANGUAGE="ru",URI="https://cdn.example.com/v/a1.m3u8"
+        #EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID="audio0",NAME="eng2",DEFAULT=NO,AUTOSELECT=NO,LANGUAGE="en",URI="https://cdn.example.com/v/a2.m3u8"
+        #EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID="failover-audio0",NAME="rus0",DEFAULT=YES,URI="https://bad.example.com/v/a0.m3u8"
+        #EXT-X-STREAM-INF:BANDWIDTH=6000000,RESOLUTION=3840x2160,CODECS="av01.0.08M.08",AUDIO="audio0"
+        https://cdn.example.com/v/4k_av1.m3u8
+        #EXT-X-STREAM-INF:BANDWIDTH=3200000,RESOLUTION=1920x1080,CODECS="avc1.640028",AUDIO="audio0"
+        https://cdn.example.com/v/1080.m3u8
+        #EXT-X-STREAM-INF:BANDWIDTH=1800000,RESOLUTION=1280x720,CODECS="avc1.64001f",AUDIO="audio0"
+        https://cdn.example.com/v/720.m3u8
+        #EXT-X-STREAM-INF:BANDWIDTH=1800000,RESOLUTION=1280x720,AUDIO="failover-audio0"
+        https://bad.example.com/v/720.m3u8
+        """
+
+        let sel720 = HlsDownloadPlaylistParser.resolveMasterPlaylist(
+            content: splitMaster,
+            baseUrl: URL(string: "https://cdn.example.com/v/master.m3u8")!,
+            targetHeight: 720,
+            preferredVoiceName: "LostFilm",
+            availableVoices: ["Дубляж", "LostFilm", "Original"]
+        )
+        check(sel720.videoPlaylistUrl.absoluteString == "https://cdn.example.com/v/720.m3u8", "Master selects exact 720p H.264 variant")
+        check(sel720.audioPlaylistUrl?.absoluteString == "https://cdn.example.com/v/a1.m3u8", "Master maps LostFilm ordinal to audio track a1.m3u8")
+        check(sel720.audioDisplayName == "LostFilm", "Master resolves localized voice display name")
+
+        let sel1080 = HlsDownloadPlaylistParser.resolveMasterPlaylist(
+            content: splitMaster,
+            baseUrl: URL(string: "https://cdn.example.com/v/master.m3u8")!,
+            targetHeight: 1080,
+            preferredVoiceName: nil,
+            availableVoices: ["Дубляж", "LostFilm", "Original"]
+        )
+        check(sel1080.videoPlaylistUrl.absoluteString == "https://cdn.example.com/v/1080.m3u8", "Master selects 1080p ignoring 4K AV1 & failover")
+        check(sel1080.audioPlaylistUrl?.absoluteString == "https://cdn.example.com/v/a0.m3u8", "Master falls back to DEFAULT=YES audio track")
+
+        // Complex fMP4 media playlist with #EXT-X-MAP + BYTERANGE + rotating #EXT-X-KEY + MEDIA-SEQUENCE + ad discontinuity
+        let fmp4Playlist = """
+        #EXTM3U
+        #EXT-X-VERSION:7
+        #EXT-X-TARGETDURATION:6
+        #EXT-X-MEDIA-SEQUENCE:10
+        #EXT-X-MAP:URI="init.mp4",BYTERANGE="720@0"
+        #EXT-X-KEY:METHOD=AES-128,URI="https://keys.example.com/k1.bin",IV=0x000102030405060708090a0b0c0d0e0f
+        #EXTINF:4.0,
+        #EXT-X-BYTERANGE:1024@720
+        chunk_1.m4s
+        #EXT-X-DISCONTINUITY
+        #EXTINF:5.0,
+        https://evil-ad.example.com/ads/promo.m4s
+        #EXT-X-DISCONTINUITY
+        #EXT-X-KEY:METHOD=NONE
+        #EXTINF:6.0,
+        chunk_2.m4s
+        #EXT-X-ENDLIST
+        """
+        let parsedMedia = HlsDownloadPlaylistParser.parseMediaPlaylist(
+            content: fmp4Playlist,
+            baseUrl: URL(string: "https://cdn.example.com/v/1080.m3u8")!,
+            trackKind: "video",
+            filePrefix: "v_",
+            isCollaps: false
+        )
+        check(parsedMedia.isFmp4 == true, "Detects fMP4 playlist via EXT-X-MAP / .m4s")
+        check(parsedMedia.initMaps.count == 1 && parsedMedia.initMaps[0].fileName == "v_init_0.mp4", "Extracts fMP4 init map download")
+        check(parsedMedia.initMaps[0].byteRangeStart == 0 && parsedMedia.initMaps[0].byteRangeLength == 720, "Preserves init BYTERANGE")
+        check(parsedMedia.keys.count == 1 && parsedMedia.keys[0].fileName == "v_key_0.bin", "Extracts unique AES-128 key URL")
+        check(parsedMedia.segments.count == 2, "Filters ad discontinuity segment keeping 2 media segments")
+        check(parsedMedia.segments[0].byteRangeStart == 720 && parsedMedia.segments[0].byteRangeLength == 1024, "Preserves segment BYTERANGE")
+        check(parsedMedia.segments[0].keyFileName == "v_key_0.bin" && parsedMedia.segments[1].keyFileName == nil, "Respects METHOD=NONE on second segment")
+        check(!parsedMedia.rewrittenPlaylist.contains("#EXT-X-BYTERANGE"), "Rewritten local playlist omits remote BYTERANGE tags")
+        check(parsedMedia.rewrittenPlaylist.contains("#EXT-X-MAP:URI=\"v_init_0.mp4\""), "Rewritten local playlist references local init file")
+    }
+
+    // MARK: - 2. Real Binary MPEG-TS (Muxed & Split + AES-128) -> Standard MP4 Tests
+
+    static func testMpegTSMuxedAndSplitRemux() async {
+        let fm = FileManager.default
+        let workDir = fm.temporaryDirectory.appendingPathComponent("sloosh_ts_test_\(UUID().uuidString)")
+        try? fm.createDirectory(at: workDir, withIntermediateDirectories: true)
+        defer { try? fm.removeItem(at: workDir) }
+
+        let keyData = Data([0x10, 0x21, 0x32, 0x43, 0x54, 0x65, 0x76, 0x87, 0x98, 0xa9, 0xba, 0xcb, 0xdc, 0xed, 0xfe, 0x01])
+        guard let vTs1 = HlsSegmentShield.buildBlackReplacementTs(width: 640, height: 360, ptsStart90k: 90_000, durationSeconds: 2.0),
+              let vTs2 = HlsSegmentShield.buildBlackReplacementTs(width: 640, height: 360, ptsStart90k: 270_000, durationSeconds: 2.0) else {
+            check(false, "Failed to synthesize H.264 test MPEG-TS")
+            return
+        }
+        let aTs1 = HlsSegmentShield.buildSilentAudioReplacementTs(sampleRateIndex: 3, channelConfig: 2, ptsStart90k: 90_000, durationSeconds: 2.0)
+        let aTs2 = HlsSegmentShield.buildSilentAudioReplacementTs(sampleRateIndex: 3, channelConfig: 2, ptsStart90k: 270_000, durationSeconds: 2.0)
+
+        let v1Url = workDir.appendingPathComponent("v_seg_0.ts")
+        let v2Url = workDir.appendingPathComponent("v_seg_1.ts")
+        let a1Url = workDir.appendingPathComponent("a_seg_0.ts")
+        let a2Url = workDir.appendingPathComponent("a_seg_1.ts")
+        let outUrl = workDir.appendingPathComponent("split_output.mp4")
+
+        do {
+            try vTs1.write(to: v1Url)
+            // Encrypt vTs2 with AES-128-CBC (sequence = 5) to verify decryption + continuity
+            let encryptedV2 = encryptAES128(data: vTs2, key: keyData, sequence: 5)!
+            try encryptedV2.write(to: v2Url)
+            try aTs1.write(to: a1Url)
+            try aTs2.write(to: a2Url)
+
+            check(OfflineMediaRemuxer.inspectContainer(at: v1Url) == .mpegTS, "Detects MPEG-TS container accurately")
+
+            try await OfflineMediaRemuxer.remuxMpegTS(
+                videoSegments: [
+                    .init(url: v1Url, mediaSequence: 4, keyData: nil, ivData: nil, isDiscontinuity: false),
+                    .init(url: v2Url, mediaSequence: 5, keyData: keyData, ivData: nil, isDiscontinuity: false)
+                ],
+                audioSegments: [
+                    .init(url: a1Url, mediaSequence: 4, keyData: nil, ivData: nil, isDiscontinuity: false),
+                    .init(url: a2Url, mediaSequence: 5, keyData: nil, ivData: nil, isDiscontinuity: false)
+                ],
+                outputUrl: outUrl
+            )
+
+            let kind = OfflineMediaRemuxer.inspectContainer(at: outUrl)
+            check(kind == .standardMp4, "Remuxed split MPEG-TS produces standard non-fragmented MP4 (got \(kind))")
+            let playable = await OfflineMediaRemuxer.isPlayableStandardMp4(at: outUrl, requireAudio: true)
+            check(playable, "Remuxed split MPEG-TS MP4 has playable video + audio tracks in AVURLAsset")
+        } catch {
+            check(false, "Split MPEG-TS remux threw error: \(error)")
+        }
+    }
+
+    // MARK: - 3. Real Binary fMP4 (Split Segments + Legacy Broken Concatenated Repair) -> Standard MP4 Tests
+
+    static func testFmp4SplitAndLegacyRepair() async {
+        let fm = FileManager.default
+        let workDir = fm.temporaryDirectory.appendingPathComponent("sloosh_fmp4_test_\(UUID().uuidString)")
+        try? fm.createDirectory(at: workDir, withIntermediateDirectories: true)
+        defer { try? fm.removeItem(at: workDir) }
+
+        // First create a clean H.264 + AAC source MP4 so we have real coded frames to pack into synthetic fMP4 boxes
+        guard let vTs = HlsSegmentShield.buildBlackReplacementTs(width: 640, height: 360, ptsStart90k: 0, durationSeconds: 2.0) else {
+            check(false, "Failed to build black TS for fMP4 source")
+            return
+        }
+        let aTs = HlsSegmentShield.buildSilentAudioReplacementTs(sampleRateIndex: 3, channelConfig: 2, ptsStart90k: 0, durationSeconds: 2.0)
+        let vUrl = workDir.appendingPathComponent("src_v.ts")
+        let aUrl = workDir.appendingPathComponent("src_a.ts")
+        let sourceMp4 = workDir.appendingPathComponent("source.mp4")
+
+        do {
+            try vTs.write(to: vUrl)
+            try aTs.write(to: aUrl)
+            try await OfflineMediaRemuxer.remuxMpegTS(
+                videoSegments: [.init(url: vUrl, mediaSequence: 0, keyData: nil, ivData: nil, isDiscontinuity: false)],
+                audioSegments: [.init(url: aUrl, mediaSequence: 0, keyData: nil, ivData: nil, isDiscontinuity: false)],
+                outputUrl: sourceMp4
+            )
+
+            // Convert source.mp4 -> segmented fMP4 (using AVAssetWriter outputFileType or manual synthetic moov+moof+mdat)
+            let fmp4Bundle = try await buildSyntheticFmp4(from: sourceMp4)
+
+            let seg0Url = workDir.appendingPathComponent("frag0.m4s")
+            let seg1Url = workDir.appendingPathComponent("frag1.m4s")
+            try fmp4Bundle.frag0.write(to: seg0Url)
+            try fmp4Bundle.frag1.write(to: seg1Url)
+
+            check(OfflineMediaRemuxer.inspectContainer(at: seg0Url) == .fragmentedMp4(hasMoov: false), "Detects init-less fMP4 segment")
+
+            // Remux segmented fMP4 -> clean standard MP4
+            let cleanFromSegs = workDir.appendingPathComponent("clean_from_fmp4_segs.mp4")
+            try await OfflineMediaRemuxer.remuxFmp4(
+                videoInitData: fmp4Bundle.initData,
+                videoSegments: [
+                    .init(url: seg0Url, mediaSequence: 0, keyData: nil, ivData: nil, isDiscontinuity: false),
+                    .init(url: seg1Url, mediaSequence: 1, keyData: nil, ivData: nil, isDiscontinuity: false)
+                ],
+                outputUrl: cleanFromSegs
+            )
+            check(OfflineMediaRemuxer.inspectContainer(at: cleanFromSegs) == .standardMp4, "fMP4 segments remux into clean standard MP4")
+            check(await OfflineMediaRemuxer.isPlayableStandardMp4(at: cleanFromSegs, requireAudio: true), "Clean MP4 from fMP4 segments passes AVURLAsset playability with audio")
+
+            // Simulate the OLD BROKEN DownloadManager file: raw concatenation of init + frag0 + frag1 saved as video.mp4
+            let legacyBrokenUrl = workDir.appendingPathComponent("legacy_broken_video.mp4")
+            var brokenData = Data()
+            brokenData.append(fmp4Bundle.initData)
+            brokenData.append(fmp4Bundle.frag0)
+            brokenData.append(fmp4Bundle.frag1)
+            try brokenData.write(to: legacyBrokenUrl)
+
+            check(OfflineMediaRemuxer.inspectContainer(at: legacyBrokenUrl) == .fragmentedMp4(hasMoov: true), "Detects legacy concatenated fMP4 masquerading as video.mp4")
+            let repairedUrl = workDir.appendingPathComponent("repaired.mp4")
+            try await OfflineMediaRemuxer.remuxSingleFmp4File(inputUrl: legacyBrokenUrl, outputUrl: repairedUrl)
+            check(OfflineMediaRemuxer.inspectContainer(at: repairedUrl) == .standardMp4, "Legacy broken fMP4 repairs cleanly into standard MP4")
+            check(await OfflineMediaRemuxer.isPlayableStandardMp4(at: repairedUrl, requireAudio: true), "Repaired MP4 passes AVURLAsset playability with audio")
+        } catch {
+            check(false, "fMP4 remux/repair threw error: \(error)")
+        }
+    }
+
+    // MARK: - 4. UI & Regression Policy Checks
+
+    static func testDownloadsViewUiContracts() {
+        let root = URL(fileURLWithPath: FileManager.default.currentDirectoryPath)
+        let downloadsViewUrl = root.appendingPathComponent("sloosh/Sources/UI/Downloads/DownloadsView.swift")
+        guard let src = try? String(contentsOf: downloadsViewUrl, encoding: .utf8) else {
+            check(false, "Unable to read DownloadsView.swift for policy checks")
+            return
+        }
+        check(src.contains("DownloadManager.shared.prepareForPlayback(item: item)"), "DownloadsView prepares and validates downloads before presenting PlayerView")
+        if let trailingRange = src.range(of: ".swipeActions(edge: .trailing)") {
+            let block = String(src[trailingRange.lowerBound...].prefix(500))
+            check(block.contains(".tint(.red)"), "DownloadsView trailing swipe delete action explicitly sets .tint(.red)")
+        } else {
+            check(false, "DownloadsView trailing swipe action missing")
+        }
+    }
+
+    // MARK: - Test Binary Synthesis Helpers
+
+    private static func encryptAES128(data: Data, key: Data, sequence: Int) -> Data? {
+        var iv = [UInt8](repeating: 0, count: 16)
+        var seqBig = UInt64(sequence).bigEndian
+        withUnsafeBytes(of: &seqBig) { bytes in
+            for i in 0..<min(8, bytes.count) { iv[16 - bytes.count + i] = bytes[i] }
+        }
+        let bufSize = data.count + kCCBlockSizeAES128
+        var out = Data(count: bufSize)
+        var outLen: size_t = 0
+        let status = key.withUnsafeBytes { kp in
+            data.withUnsafeBytes { dp in
+                out.withUnsafeMutableBytes { op in
+                    CCCrypt(
+                        CCOperation(kCCEncrypt),
+                        CCAlgorithm(kCCAlgorithmAES),
+                        CCOptions(kCCOptionPKCS7Padding),
+                        kp.baseAddress, 16, iv,
+                        dp.baseAddress, data.count,
+                        op.baseAddress, bufSize, &outLen
+                    )
+                }
+            }
+        }
+        guard status == kCCSuccess else { return nil }
+        out.removeSubrange(outLen..<bufSize)
+        return out
+    }
+
+    private struct SyntheticFmp4Bundle {
+        let initData: Data
+        let frag0: Data
+        let frag1: Data
+    }
+
+    private static func buildSyntheticFmp4(from cleanMp4: URL) async throws -> SyntheticFmp4Bundle {
+        let asset = AVURLAsset(url: cleanMp4)
+        let vTrack = try await asset.loadTracks(withMediaType: .video).first!
+        let aTrack = try await asset.loadTracks(withMediaType: .audio).first!
+
+        let reader = try AVAssetReader(asset: asset)
+        let vOut = AVAssetReaderTrackOutput(track: vTrack, outputSettings: nil)
+        let aOut = AVAssetReaderTrackOutput(track: aTrack, outputSettings: nil)
+        reader.add(vOut)
+        reader.add(aOut)
+        reader.startReading()
+
+        struct CodedSample {
+            let bytes: Data
+            let duration: UInt32
+            let isSync: Bool
+        }
+        func collect(_ output: AVAssetReaderTrackOutput, timescale: Int32) -> [CodedSample] {
+            var list: [CodedSample] = []
+            while let sb = output.copyNextSampleBuffer(),
+                  let bb = CMSampleBufferGetDataBuffer(sb) {
+                let len = CMBlockBufferGetDataLength(bb)
+                var data = Data(count: len)
+                data.withUnsafeMutableBytes { ptr in
+                    _ = CMBlockBufferCopyDataBytes(bb, atOffset: 0, dataLength: len, destination: ptr.baseAddress!)
+                }
+                let durCM = CMSampleBufferGetDuration(sb)
+                let durTicks = UInt32(max(1, Int(CMTimeConvertScale(durCM, timescale: timescale, method: .default).value)))
+                let sync = {
+                    guard let atts = CMSampleBufferGetSampleAttachmentsArray(sb, createIfNecessary: false) as? [[CFString: Any]],
+                          let first = atts.first,
+                          let notSync = first[kCMSampleAttachmentKey_NotSync] as? Bool else {
+                        return true
+                    }
+                    return !notSync
+                }()
+                list.append(CodedSample(bytes: data, duration: durTicks, isSync: sync))
+            }
+            return list
+        }
+
+        let vTimescale: UInt32 = 90_000
+        let aTimescale: UInt32 = 48_000
+        let vSamples = collect(vOut, timescale: Int32(vTimescale))
+        let aSamples = collect(aOut, timescale: Int32(aTimescale))
+
+        let vFmt = try await vTrack.load(.formatDescriptions).first!
+        let vExts = CMFormatDescriptionGetExtensions(vFmt) as? [String: Any]
+        let vAtoms = vExts?[kCMFormatDescriptionExtension_SampleDescriptionExtensionAtoms as String] as? [String: Any]
+        let avcC = (vAtoms?["avcC"] as? Data) ?? Data()
+
+        let aFmt = try await aTrack.load(.formatDescriptions).first!
+        let asbd = CMAudioFormatDescriptionGetStreamBasicDescription(aFmt)!.pointee
+        let srIndex = [96_000, 88_200, 64_000, 48_000, 44_100].firstIndex(of: Int(asbd.mSampleRate)) ?? 3
+        let asc0 = UInt8((2 << 3) | ((srIndex & 0x0E) >> 1))
+        let asc1 = UInt8(((srIndex & 0x01) << 7) | ((Int(asbd.mChannelsPerFrame) & 0x0F) << 3))
+        let esdsPayload = OfflineMediaRemuxer.makeEsdsMagicCookie(audioSpecificConfig: Data([asc0, asc1]))
+
+        func box(_ type: String, _ payload: Data) -> Data {
+            var out = Data()
+            appendUInt32(UInt32(8 + payload.count), to: &out)
+            out.append(contentsOf: type.utf8.prefix(4))
+            out.append(payload)
+            return out
+        }
+        func fullBox(_ type: String, version: UInt8 = 0, flags: UInt32 = 0, _ payload: Data) -> Data {
+            var p = Data([version, UInt8((flags >> 16) & 0xFF), UInt8((flags >> 8) & 0xFF), UInt8(flags & 0xFF)])
+            p.append(payload)
+            return box(type, p)
+        }
+        func appendUInt16(_ v: UInt16, to d: inout Data) {
+            var be = v.bigEndian; withUnsafeBytes(of: &be) { d.append(contentsOf: $0) }
+        }
+        func appendUInt32(_ v: UInt32, to d: inout Data) {
+            var be = v.bigEndian; withUnsafeBytes(of: &be) { d.append(contentsOf: $0) }
+        }
+        func appendUInt64(_ v: UInt64, to d: inout Data) {
+            var be = v.bigEndian; withUnsafeBytes(of: &be) { d.append(contentsOf: $0) }
+        }
+
+        // Build `ftyp` + `moov` (initData)
+        var ftypBody = Data("isom".utf8)
+        appendUInt32(512, to: &ftypBody)
+        ftypBody.append(contentsOf: "isomiso6mp41".utf8)
+        let ftyp = box("ftyp", ftypBody)
+
+        var mvhdBody = Data(count: 96)
+        mvhdBody.replaceSubrange(12..<16, with: withUnsafeBytes(of: UInt32(1000).bigEndian) { Data($0) })
+        mvhdBody.replaceSubrange(92..<96, with: withUnsafeBytes(of: UInt32(3).bigEndian) { Data($0) })
+        let mvhd = fullBox("mvhd", mvhdBody)
+
+        func makeTrak(trackID: UInt32, timescale: UInt32, handler: String, stsdEntry: Data) -> Data {
+            var tkhd = Data(count: 80)
+            tkhd.replaceSubrange(8..<12, with: withUnsafeBytes(of: trackID.bigEndian) { Data($0) })
+            var mdhd = Data(count: 20)
+            mdhd.replaceSubrange(8..<12, with: withUnsafeBytes(of: timescale.bigEndian) { Data($0) })
+            var hdlr = Data(count: 4)
+            hdlr.append(contentsOf: handler.utf8)
+            hdlr.append(Data(count: 16))
+            var stsdBody = Data()
+            appendUInt32(1, to: &stsdBody)
+            stsdBody.append(stsdEntry)
+            let stsd = fullBox("stsd", stsdBody)
+            let stbl = box("stbl", stsd + fullBox("stts", Data(count: 4)) + fullBox("stsc", Data(count: 4)) + fullBox("stsz", Data(count: 8)) + fullBox("stco", Data(count: 4)))
+            let minf = box("minf", box("dinf", fullBox("dref", Data(count: 4))) + stbl)
+            let mdia = box("mdia", fullBox("mdhd", mdhd) + fullBox("hdlr", hdlr) + minf)
+            return box("trak", fullBox("tkhd", flags: 3, tkhd) + mdia)
+        }
+
+        var avc1Body = Data(count: 78)
+        avc1Body.replaceSubrange(6..<8, with: withUnsafeBytes(of: UInt16(1).bigEndian) { Data($0) })
+        avc1Body.replaceSubrange(24..<26, with: withUnsafeBytes(of: UInt16(640).bigEndian) { Data($0) })
+        avc1Body.replaceSubrange(26..<28, with: withUnsafeBytes(of: UInt16(360).bigEndian) { Data($0) })
+        avc1Body.append(box("avcC", avcC))
+        let vTrak = makeTrak(trackID: 1, timescale: vTimescale, handler: "vide", stsdEntry: box("avc1", avc1Body))
+
+        var mp4aBody = Data(count: 28)
+        mp4aBody.replaceSubrange(6..<8, with: withUnsafeBytes(of: UInt16(1).bigEndian) { Data($0) })
+        mp4aBody.replaceSubrange(16..<18, with: withUnsafeBytes(of: UInt16(2).bigEndian) { Data($0) })
+        mp4aBody.replaceSubrange(24..<26, with: withUnsafeBytes(of: UInt16(48_000).bigEndian) { Data($0) })
+        mp4aBody.append(fullBox("esds", esdsPayload))
+        let aTrak = makeTrak(trackID: 2, timescale: aTimescale, handler: "soun", stsdEntry: box("mp4a", mp4aBody))
+
+        func makeTrex(_ id: UInt32) -> Data {
+            var body = Data()
+            appendUInt32(id, to: &body)
+            appendUInt32(1, to: &body)
+            appendUInt32(0, to: &body)
+            appendUInt32(0, to: &body)
+            appendUInt32(0, to: &body)
+            return fullBox("trex", body)
+        }
+        let mvex = box("mvex", makeTrex(1) + makeTrex(2))
+        let initData = ftyp + box("moov", mvhd + vTrak + aTrak + mvex)
+
+        func makeFragment(seq: UInt32, vSlice: ArraySlice<CodedSample>, vTfdt: UInt64, aSlice: ArraySlice<CodedSample>, aTfdt: UInt64) -> Data {
+            func makeTraf(trackID: UInt32, tfdt: UInt64, samples: ArraySlice<CodedSample>, dataOffset: UInt32) -> Data {
+                var tfhd = Data(); appendUInt32(trackID, to: &tfhd)
+                var tfdtBody = Data(); appendUInt64(tfdt, to: &tfdtBody)
+                var trun = Data()
+                appendUInt32(UInt32(samples.count), to: &trun)
+                appendUInt32(dataOffset, to: &trun)
+                for s in samples {
+                    appendUInt32(s.duration, to: &trun)
+                    appendUInt32(UInt32(s.bytes.count), to: &trun)
+                    appendUInt32(s.isSync ? 0x0200_0000 : 0x0001_0000, to: &trun)
+                }
+                // trun flags: data-offset (0x1) + duration (0x100) + size (0x200) + flags (0x400) = 0x701
+                return box("traf", fullBox("tfhd", flags: 0x020000, tfhd) + fullBox("tfdt", version: 1, tfdtBody) + fullBox("trun", flags: 0x000701, trun))
+            }
+
+            let vBytesLen = vSlice.reduce(0) { $0 + $1.bytes.count }
+            // Pass 1 to compute exact moof size
+            let mfhd = fullBox("mfhd", withUnsafeBytes(of: seq.bigEndian) { Data($0) })
+            let dummyMoof = box("moof", mfhd + makeTraf(trackID: 1, tfdt: vTfdt, samples: vSlice, dataOffset: 0) + makeTraf(trackID: 2, tfdt: aTfdt, samples: aSlice, dataOffset: 0))
+            let mdatHeaderLen = 8
+            let vDataOffset = UInt32(dummyMoof.count + mdatHeaderLen)
+            let aDataOffset = UInt32(dummyMoof.count + mdatHeaderLen + vBytesLen)
+
+            let realMoof = box("moof", mfhd + makeTraf(trackID: 1, tfdt: vTfdt, samples: vSlice, dataOffset: vDataOffset) + makeTraf(trackID: 2, tfdt: aTfdt, samples: aSlice, dataOffset: aDataOffset))
+            var mdatPayload = Data()
+            for s in vSlice { mdatPayload.append(s.bytes) }
+            for s in aSlice { mdatPayload.append(s.bytes) }
+            return realMoof + box("mdat", mdatPayload)
+        }
+
+        let vMid = max(1, vSamples.count / 2)
+        let aMid = max(1, aSamples.count / 2)
+        let vSplit0 = vSamples[..<vMid]
+        let vSplit1 = vSamples[vMid...]
+        let aSplit0 = aSamples[..<aMid]
+        let aSplit1 = aSamples[aMid...]
+
+        let vTfdt1 = UInt64(vSplit0.reduce(0) { $0 + Int($1.duration) })
+        let aTfdt1 = UInt64(aSplit0.reduce(0) { $0 + Int($1.duration) })
+
+        let frag0 = makeFragment(seq: 1, vSlice: vSplit0, vTfdt: 0, aSlice: aSplit0, aTfdt: 0)
+        let frag1 = makeFragment(seq: 2, vSlice: vSplit1, vTfdt: vTfdt1, aSlice: aSplit1, aTfdt: aTfdt1)
+        return SyntheticFmp4Bundle(initData: initData, frag0: frag0, frag1: frag1)
+    }
+}

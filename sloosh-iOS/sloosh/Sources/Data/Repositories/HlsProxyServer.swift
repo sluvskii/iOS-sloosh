@@ -601,33 +601,37 @@ class HlsProxyServer {
             
             if FileManager.default.fileExists(atPath: fileUrl.path) {
                 do {
-                    let fileData = try Data(contentsOf: fileUrl)
                     let ext = fileUrl.pathExtension.lowercased()
                     let contentType: String
                     if ext == "m3u8" {
                         contentType = "application/vnd.apple.mpegurl"
                     } else if ext == "ts" {
                         contentType = "video/MP2T"
-                    } else if ext == "mp4" || ext == "m4s" {
+                    } else if ext == "mp4" || ext == "m4s" || ext == "m4v" {
                         contentType = "video/mp4"
-                    } else if ext == "bin" || ext == "key" {
-                        contentType = "application/octet-stream"
+                    } else if ext == "m4a" {
+                        contentType = "audio/mp4"
                     } else {
                         contentType = "application/octet-stream"
                     }
-                    if let rangeHeader = incomingHeaders["range"], rangeHeader.hasPrefix("bytes=") {
+                    let attrs = try FileManager.default.attributesOfItem(atPath: fileUrl.path)
+                    let totalLength = (attrs[.size] as? NSNumber)?.intValue ?? 0
+                    if let rangeHeader = incomingHeaders["range"], rangeHeader.hasPrefix("bytes="), totalLength > 0 {
                         let rangeSpec = String(rangeHeader.dropFirst(6))
                         let rangeComponents = rangeSpec.components(separatedBy: "-")
-                        let totalLength = fileData.count
                         if let startStr = rangeComponents.first, let start = Int(startStr) {
                             let end: Int
-                            if rangeComponents.count > 1, let endParsed = Int(rangeComponents[1]), endParsed < totalLength {
+                            if rangeComponents.count > 1, !rangeComponents[1].isEmpty, let endParsed = Int(rangeComponents[1]), endParsed < totalLength {
                                 end = endParsed
                             } else {
                                 end = totalLength - 1
                             }
                             if start >= 0 && start <= end && start < totalLength {
-                                let subData = fileData.subdata(in: start..<(end + 1))
+                                let lengthToRead = end - start + 1
+                                let fh = try FileHandle(forReadingFrom: fileUrl)
+                                defer { try? fh.close() }
+                                try fh.seek(toOffset: UInt64(start))
+                                let subData = (try fh.read(upToCount: lengthToRead)) ?? Data()
                                 let contentRange = "bytes \(start)-\(end)/\(totalLength)"
                                 self.sendResponse(data: subData, statusCode: 206, contentType: contentType, contentRange: contentRange, connection: connection)
                                 return
@@ -635,6 +639,7 @@ class HlsProxyServer {
                         }
                     }
 
+                    let fileData = try Data(contentsOf: fileUrl, options: .mappedIfSafe)
                     self.sendResponse(data: fileData, statusCode: 200, contentType: contentType, contentRange: nil, connection: connection)
                 } catch {
                     self.send404(on: connection)

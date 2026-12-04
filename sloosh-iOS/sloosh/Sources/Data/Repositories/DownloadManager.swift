@@ -32,17 +32,16 @@ struct DownloadItem: Identifiable, Codable, Equatable {
     var iframeUrl: String
     var directStreamUrl: String?
     var customHeaders: [String: String]?
+    var availableVoices: [String]?
     var preferredQuality: VideoQualityPreference
     let addedAt: Date
     var errorMessage: String?
 
-    // MARK: - Custom Codable for backward compatibility
-    // preferredQuality was added later, so existing JSON may not have it.
     enum CodingKeys: String, CodingKey {
         case id, kpId, title, season, episode, episodeTitle, mediaType, posterUrl
         case localDirectory, localPlayableFileName, progress, status
         case downloadedBytes, totalBytes, translationName, iframeUrl
-        case directStreamUrl, customHeaders
+        case directStreamUrl, customHeaders, availableVoices
         case preferredQuality, addedAt, errorMessage
     }
 
@@ -66,6 +65,7 @@ struct DownloadItem: Identifiable, Codable, Equatable {
         preferredQuality: VideoQualityPreference = .q1080,
         directStreamUrl: String? = nil,
         customHeaders: [String: String]? = nil,
+        availableVoices: [String]? = nil,
         addedAt: Date
     ) {
         self.id = id; self.kpId = kpId; self.title = title; self.season = season; self.episode = episode
@@ -74,7 +74,8 @@ struct DownloadItem: Identifiable, Codable, Equatable {
         self.progress = progress; self.status = status; self.downloadedBytes = downloadedBytes; self.totalBytes = totalBytes
         self.translationName = translationName; self.iframeUrl = iframeUrl
         self.preferredQuality = preferredQuality; self.directStreamUrl = directStreamUrl
-        self.customHeaders = customHeaders; self.addedAt = addedAt; self.errorMessage = nil
+        self.customHeaders = customHeaders; self.availableVoices = availableVoices
+        self.addedAt = addedAt; self.errorMessage = nil
     }
 
     init(from decoder: Decoder) throws {
@@ -97,12 +98,12 @@ struct DownloadItem: Identifiable, Codable, Equatable {
         iframeUrl = try container.decode(String.self, forKey: .iframeUrl)
         directStreamUrl = try container.decodeIfPresent(String.self, forKey: .directStreamUrl)
         customHeaders = try container.decodeIfPresent([String: String].self, forKey: .customHeaders)
-        // Backward compatibility: field may not exist in older saved files
+        availableVoices = try container.decodeIfPresent([String].self, forKey: .availableVoices)
         preferredQuality = try container.decodeIfPresent(VideoQualityPreference.self, forKey: .preferredQuality) ?? .q1080
         addedAt = try container.decode(Date.self, forKey: .addedAt)
         errorMessage = try container.decodeIfPresent(String.self, forKey: .errorMessage)
     }
-    
+
     var localPlayableUrl: URL? {
         guard let docs = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask).first else { return nil }
         let dirUrl = docs.appendingPathComponent(localDirectory)
@@ -110,45 +111,41 @@ struct DownloadItem: Identifiable, Codable, Equatable {
         if FileManager.default.fileExists(atPath: mp4Url.path) {
             return mp4Url
         }
-        
+
         let namedFileUrl = dirUrl.appendingPathComponent(localPlayableFileName)
         if localPlayableFileName.hasSuffix(".mp4") && FileManager.default.fileExists(atPath: namedFileUrl.path) {
             return namedFileUrl
         }
-        
-        let tsUrl = dirUrl.appendingPathComponent("video.ts")
-        if FileManager.default.fileExists(atPath: tsUrl.path) {
-            return tsUrl
-        }
-        
+
+        let port = HlsProxyServer.shared.port.rawValue
         let m3u8Url = dirUrl.appendingPathComponent("local.m3u8")
         if FileManager.default.fileExists(atPath: m3u8Url.path) {
             let relative = "\(localDirectory)/local.m3u8"
             guard let encoded = relative.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed) else { return nil }
-            return URL(string: "http://127.0.0.1:8181/local/\(encoded)")
+            return URL(string: "http://127.0.0.1:\(port)/local/\(encoded)")
         }
-        
+
         let fallbackNamed = dirUrl.appendingPathComponent(localPlayableFileName)
         if FileManager.default.fileExists(atPath: fallbackNamed.path) {
             let relative = "\(localDirectory)/\(localPlayableFileName)"
             guard let encoded = relative.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed) else { return nil }
-            return URL(string: "http://127.0.0.1:8181/local/\(encoded)")
+            return URL(string: "http://127.0.0.1:\(port)/local/\(encoded)")
         }
-        
+
         return nil
     }
-    
+
     var localPosterUrl: URL? {
         guard posterUrl != nil else { return nil }
         return FileManager.default.urls(for: .documentDirectory, in: .userDomainMask).first?.appendingPathComponent(localDirectory).appendingPathComponent("poster.jpg")
     }
-    
+
     var sizeString: String {
         guard let total = totalBytes, total > 0 else { return "" }
         let formatter = ByteCountFormatter()
         formatter.allowedUnits = [.useMB, .useGB]
         formatter.countStyle = .file
-        
+
         if total > 100_000 {
             if status == .completed {
                 return formatter.string(fromByteCount: total)
@@ -169,51 +166,48 @@ struct DownloadItem: Identifiable, Codable, Equatable {
 @MainActor
 final class DownloadManager: NSObject, ObservableObject, URLSessionDownloadDelegate, URLSessionTaskDelegate {
     static let shared = DownloadManager()
-    
+
     @Published private(set) var downloads: [DownloadItem] = []
-    
+    @Published private(set) var assemblingItemIds = Set<String>()
+
     private let saveKey = "sloosh_downloads"
     private let dataStore = JSONDataStore<[DownloadItem]>(fileName: "downloads")
-    
+
     private var session: URLSession!
     private var activeManifests: [String: DownloadManifest] = [:]
     private var downloadedSegmentsCache: [String: Set<Int>] = [:]
-    
-    // Concurrent segment limit
+
     private let concurrencyLimit = 4
-    
-    // Fallback URLSession for initial metadata parsing
+
     private lazy var defaultSession: URLSession = {
         let config = URLSessionConfiguration.default
         config.timeoutIntervalForRequest = 15
         let delegate = TrustAllSessionDelegate()
         return URLSession(configuration: config, delegate: delegate, delegateQueue: nil)
     }()
-    
+
     var backgroundCompletionHandler: (() -> Void)?
-    
-    private var assemblingItemIds = Set<String>()
+
     private var isRecalculatingDiskSizes = false
-    
+
     private override init() {
         super.init()
-        
+
         let config = URLSessionConfiguration.background(withIdentifier: "com.sloosh.downloads.bg")
         config.sessionSendsLaunchEvents = true
         config.isDiscretionary = false
-        // iOS requires background session delegate to run on a background queue
         let queue = OperationQueue()
         queue.maxConcurrentOperationCount = 1
         self.session = URLSession(configuration: config, delegate: self, delegateQueue: queue)
-        
+
         loadDownloads()
         recalculateDiskSizesInBackground()
     }
-    
+
     func recalculateDiskSizesInBackground() {
         guard !isRecalculatingDiskSizes else { return }
         isRecalculatingDiskSizes = true
-        
+
         Task.detached(priority: .background) {
             defer {
                 Task { @MainActor in
@@ -222,55 +216,65 @@ final class DownloadManager: NSObject, ObservableObject, URLSessionDownloadDeleg
             }
             let fm = FileManager.default
             guard let docs = fm.urls(for: .documentDirectory, in: .userDomainMask).first else { return }
-            
+
             let currentDownloads = await MainActor.run { DownloadManager.shared.downloads }
             var updatedSizes: [String: (size: Int64, fileName: String)] = [:]
-            
+
             for item in currentDownloads where item.status == .completed {
                 let taskDir = docs.appendingPathComponent(item.localDirectory)
                 let finalMp4 = taskDir.appendingPathComponent("video.mp4")
+
                 if fm.fileExists(atPath: finalMp4.path) {
-                    if let attrs = try? fm.attributesOfItem(atPath: finalMp4.path),
-                       let s = attrs[.size] as? Int64, s > 0 {
-                        if item.totalBytes != s || item.localPlayableFileName != "video.mp4" {
+                    let container = OfflineMediaRemuxer.inspectContainer(at: finalMp4)
+                    switch container {
+                    case .standardMp4:
+                        if let attrs = try? fm.attributesOfItem(atPath: finalMp4.path),
+                           let s = attrs[.size] as? Int64, s > 0,
+                           (item.totalBytes != s || item.localPlayableFileName != "video.mp4") {
                             updatedSizes[item.id] = (s, "video.mp4")
                         }
+                    case .fragmentedMp4(hasMoov: true), .mpegTS:
+                        // Auto-repair legacy raw-stitched fMP4 / raw-TS video.mp4 silently in background
+                        if !fm.fileExists(atPath: taskDir.appendingPathComponent(".repair_attempted").path) {
+                            AppDiagnostics.shared.log("[DownloadManager] Legacy broken video.mp4 detected (\(container)) for \(item.id); attempting auto-repair...")
+                            await DownloadManager.shared.finalizeAndAssembleMP4(for: item.id, silent: true)
+                        }
+                    case .fragmentedMp4(hasMoov: false), .unknown(let hex):
+                        AppDiagnostics.shared.log("[DownloadManager] Unplayable video.mp4 detected for \(item.id): \(container) (prefix=\(hex))")
+                        if fm.fileExists(atPath: taskDir.appendingPathComponent("local.m3u8").path) {
+                            try? fm.removeItem(at: finalMp4)
+                            let files = (try? fm.contentsOfDirectory(atPath: taskDir.path)) ?? []
+                            let totalDisk = Self.directorySizeBytes(in: taskDir, files: files)
+                            if totalDisk > 0 {
+                                updatedSizes[item.id] = (totalDisk, "local.m3u8")
+                            }
+                        }
                     }
-                } else if let files = try? fm.contentsOfDirectory(atPath: taskDir.path), files.contains(where: { $0.hasPrefix("segment_") }) {
-                    // Only attempt silent assembly if item hasn't already settled on local.m3u8
-                    if item.localPlayableFileName != "local.m3u8" {
+                } else if let files = try? fm.contentsOfDirectory(atPath: taskDir.path),
+                          files.contains(where: { Self.isSegmentFileName($0) }) {
+                    let remuxMarker = taskDir.appendingPathComponent(".remux_attempted")
+                    if !fm.fileExists(atPath: remuxMarker.path) {
                         await DownloadManager.shared.finalizeAndAssembleMP4(for: item.id, silent: true)
                     }
                     if !fm.fileExists(atPath: finalMp4.path) {
-                        var totalDisk: Int64 = 0
-                        for f in files {
-                            if let attrs = try? fm.attributesOfItem(atPath: taskDir.appendingPathComponent(f).path),
-                               let s = attrs[.size] as? Int64 {
-                                totalDisk += s
-                            }
-                        }
+                        let refreshedFiles = (try? fm.contentsOfDirectory(atPath: taskDir.path)) ?? files
+                        let totalDisk = Self.directorySizeBytes(in: taskDir, files: refreshedFiles)
                         let playableName = fm.fileExists(atPath: taskDir.appendingPathComponent("local.m3u8").path)
                             ? "local.m3u8"
-                            : (item.localPlayableFileName ?? "local.m3u8")
+                            : item.localPlayableFileName
                         if totalDisk > 0 && (item.totalBytes != totalDisk || item.localPlayableFileName != playableName) {
                             updatedSizes[item.id] = (totalDisk, playableName)
                         }
                     }
                 } else if let files = try? fm.contentsOfDirectory(atPath: taskDir.path), !files.isEmpty {
-                    var totalDisk: Int64 = 0
-                    for f in files {
-                        if let attrs = try? fm.attributesOfItem(atPath: taskDir.appendingPathComponent(f).path),
-                           let s = attrs[.size] as? Int64 {
-                            totalDisk += s
-                        }
-                    }
-                    let playableName = item.localPlayableFileName ?? files.first(where: { $0.hasSuffix(".mp4") }) ?? "video.mp4"
+                    let totalDisk = Self.directorySizeBytes(in: taskDir, files: files)
+                    let playableName = files.first(where: { $0.hasSuffix(".mp4") }) ?? item.localPlayableFileName
                     if totalDisk > 0 && item.totalBytes != totalDisk {
                         updatedSizes[item.id] = (totalDisk, playableName)
                     }
                 }
             }
-            
+
             if !updatedSizes.isEmpty {
                 let finalSizes = updatedSizes
                 await MainActor.run {
@@ -285,7 +289,23 @@ final class DownloadManager: NSObject, ObservableObject, URLSessionDownloadDeleg
             }
         }
     }
-    
+
+    private nonisolated static func isSegmentFileName(_ name: String) -> Bool {
+        name.hasPrefix("segment_") || name.hasPrefix("v_seg_") || name.hasPrefix("a_seg_")
+    }
+
+    private nonisolated static func directorySizeBytes(in dir: URL, files: [String]) -> Int64 {
+        let fm = FileManager.default
+        var total: Int64 = 0
+        for f in files where !f.hasPrefix(".") {
+            if let attrs = try? fm.attributesOfItem(atPath: dir.appendingPathComponent(f).path),
+               let s = attrs[.size] as? Int64 {
+                total += s
+            }
+        }
+        return total
+    }
+
     private func loadDownloads() {
         if let data = UserDefaults.standard.data(forKey: saveKey),
            let list = try? JSONDecoder().decode([DownloadItem].self, from: data) {
@@ -296,38 +316,37 @@ final class DownloadManager: NSObject, ObservableObject, URLSessionDownloadDeleg
             let list = dataStore.load(defaultValue: [])
             self.downloads = processLoadedDownloads(list)
         }
-        
-        // Resume pending/downloading
+
         for item in downloads where item.status == .downloading || item.status == .pending {
             resumeDownload(id: item.id)
         }
     }
-    
+
     private func processLoadedDownloads(_ list: [DownloadItem]) -> [DownloadItem] {
-        return list.map { item in
+        list.map { item in
             if item.status == .downloading || item.status == .pending {
                 var updated = item
-                updated.status = .paused // Mark as paused until resumed
+                updated.status = .paused
                 return updated
             }
             return item
         }
     }
-    
+
     private func saveDownloads() {
         dataStore.save(downloads)
     }
-    
+
     func isDownloaded(kpId: Int, season: Int?, episode: Int?) -> Bool {
         let itemId = makeItemId(kpId: kpId, season: season, episode: episode)
         return downloads.first(where: { $0.id == itemId })?.status == .completed
     }
-    
+
     func getDownloadItem(kpId: Int, season: Int?, episode: Int?) -> DownloadItem? {
         let itemId = makeItemId(kpId: kpId, season: season, episode: episode)
         return downloads.first(where: { $0.id == itemId })
     }
-    
+
     func startDownload(
         details: MediaDetailsDto,
         season: Int?,
@@ -335,7 +354,8 @@ final class DownloadManager: NSObject, ObservableObject, URLSessionDownloadDeleg
         translation: AllohaTranslation,
         preferredQuality: VideoQualityPreference,
         directStreamUrl: String? = nil,
-        customHeaders: [String: String]? = nil
+        customHeaders: [String: String]? = nil,
+        availableVoices: [String] = []
     ) {
         let kpId: Int = {
             if let kp = details.ids?.kp, kp > 0 { return kp }
@@ -353,9 +373,9 @@ final class DownloadManager: NSObject, ObservableObject, URLSessionDownloadDeleg
             )
             return
         }
-        
+
         let itemId = makeItemId(kpId: kpId, season: season, episode: episode)
-        
+
         let localDir: String
         let epTitle: String?
         if let s = season, let e = episode {
@@ -365,20 +385,39 @@ final class DownloadManager: NSObject, ObservableObject, URLSessionDownloadDeleg
             localDir = "downloads/movies/\(kpId)"
             epTitle = nil
         }
-        
+
         var iframeUrl = translation.iframeUrl
         if let s = season, let e = episode, !iframeUrl.isEmpty {
             iframeUrl = injectSeasonEpisode(season: s, episode: e, into: iframeUrl)
         }
-        
+
+        // Cancel any in-flight tasks for this item before starting fresh
+        cancelTasks(for: itemId)
+        activeManifests.removeValue(forKey: itemId)
+        downloadedSegmentsCache.removeValue(forKey: itemId)
+
+        // Clean stale media files from previous download attempts while keeping poster.jpg
+        if let docs = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask).first {
+            let taskDir = docs.appendingPathComponent(localDir)
+            if let oldFiles = try? FileManager.default.contentsOfDirectory(atPath: taskDir.path) {
+                for f in oldFiles where f != "poster.jpg" {
+                    try? FileManager.default.removeItem(at: taskDir.appendingPathComponent(f))
+                }
+            }
+        }
+
         var item: DownloadItem
         if let existingIdx = downloads.firstIndex(where: { $0.id == itemId }) {
+            downloads[existingIdx].localPlayableFileName = "local.m3u8"
             downloads[existingIdx].status = .pending
             downloads[existingIdx].progress = 0.0
+            downloads[existingIdx].downloadedBytes = 0
+            downloads[existingIdx].totalBytes = 0
             downloads[existingIdx].errorMessage = nil
             downloads[existingIdx].iframeUrl = iframeUrl
             downloads[existingIdx].directStreamUrl = directStreamUrl
             downloads[existingIdx].customHeaders = customHeaders
+            downloads[existingIdx].availableVoices = availableVoices.isEmpty ? nil : availableVoices
             downloads[existingIdx].preferredQuality = preferredQuality
             item = downloads[existingIdx]
         } else {
@@ -402,120 +441,174 @@ final class DownloadManager: NSObject, ObservableObject, URLSessionDownloadDeleg
                 preferredQuality: preferredQuality,
                 directStreamUrl: directStreamUrl,
                 customHeaders: customHeaders,
+                availableVoices: availableVoices.isEmpty ? nil : availableVoices,
                 addedAt: Date()
             )
             downloads.append(item)
         }
-        
+
         ToastManager.shared.show(
             title: "Загрузка началась",
             subtitle: "Скачивание «\(item.title)» добавлено в очередь",
             icon: "arrow.down.circle.fill"
         )
-        
+
         saveDownloads()
-        
+
         Task {
             await prepareAndEnqueue(itemId: itemId, item: item, preferredQuality: preferredQuality)
         }
     }
-    
+
     func resumeDownload(id: String) {
         guard let item = downloads.first(where: { $0.id == id }) else { return }
         updateItem(id: id) { $0.status = .pending; $0.errorMessage = nil }
-        
+
         ToastManager.shared.show(
             title: "Загрузка возобновлена",
             subtitle: "Скачивание «\(item.title)» продолжено",
             icon: "play.circle.fill"
         )
-        
+
         Task {
             let docs = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask).first!
             let taskDir = docs.appendingPathComponent(item.localDirectory)
             let manifestUrl = taskDir.appendingPathComponent("manifest.json")
-            
-            if FileManager.default.fileExists(atPath: manifestUrl.path) {
-                if let data = try? Data(contentsOf: manifestUrl),
-                   let manifest = try? JSONDecoder().decode(DownloadManifest.self, from: data) {
-                    self.activeManifests[id] = manifest
-                    await self.enqueueNextBatch(for: id)
-                    return
-                }
+
+            if FileManager.default.fileExists(atPath: manifestUrl.path),
+               let data = try? Data(contentsOf: manifestUrl),
+               let manifest = try? JSONDecoder().decode(DownloadManifest.self, from: data),
+               !manifest.entries.isEmpty {
+                self.activeManifests[id] = manifest
+                await self.enqueueNextBatch(for: id)
+                return
             }
             await prepareAndEnqueue(itemId: id, item: item, preferredQuality: item.preferredQuality)
         }
     }
-    
+
     func pauseDownload(id: String, silent: Bool = false) {
         updateItem(id: id) {
             $0.status = .paused
             $0.errorMessage = "Приостановлено"
         }
-        
+
         if !silent {
             ToastManager.shared.show(
                 title: "Пауза",
                 icon: "pause.circle.fill"
             )
         }
-        
-        session.getAllTasks { tasks in
-            for task in tasks {
-                if let desc = task.taskDescription, desc.starts(with: "\(id)|") {
-                    task.cancel()
-                }
-            }
-        }
+
+        cancelTasks(for: id)
     }
-    
+
     func deleteDownload(id: String) {
         pauseDownload(id: id, silent: true)
-        
+
         if let idx = downloads.firstIndex(where: { $0.id == id }) {
             let item = downloads[idx]
-            
+
             ToastManager.shared.show(
                 title: "Удалено",
                 subtitle: item.title,
                 icon: "trash.fill"
             )
-            
+
             downloads.remove(at: idx)
             saveDownloads()
-            
+
             let docs = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask).first!
             let taskDir = docs.appendingPathComponent(item.localDirectory)
             try? FileManager.default.removeItem(at: taskDir)
         }
         activeManifests.removeValue(forKey: id)
         downloadedSegmentsCache.removeValue(forKey: id)
+        assemblingItemIds.remove(id)
     }
-    
+
+    private func cancelTasks(for itemId: String) {
+        session.getAllTasks { tasks in
+            for task in tasks {
+                if let desc = task.taskDescription, desc.hasPrefix("\(itemId)|") {
+                    task.cancel()
+                }
+            }
+        }
+    }
+
     private func makeItemId(kpId: Int, season: Int?, episode: Int?) -> String {
         if let s = season, let e = episode {
             return "kp_\(kpId)_s\(s)_e\(e)"
         }
         return "kp_\(kpId)"
     }
-    
+
     private func updateItem(id: String, block: @escaping (inout DownloadItem) -> Void) {
         if let idx = downloads.firstIndex(where: { $0.id == id }) {
             block(&downloads[idx])
             saveDownloads()
         }
     }
-    
+
+    private func targetHeight(for quality: VideoQualityPreference) -> Int {
+        switch quality {
+        case .q1080: return 1080
+        case .q720: return 720
+        case .q480: return 480
+        case .q360: return 360
+        default: return 1080
+        }
+    }
+
+    private func pickAllohaQualityUrl(
+        from qualityVariants: [[String: Any]],
+        preferredQuality: VideoQualityPreference
+    ) -> (primary: String, mirrors: [String])? {
+        let target = targetHeight(for: preferredQuality)
+        struct Candidate {
+            let url: String
+            let mirrors: [String]
+            let height: Int
+        }
+        var candidates: [Candidate] = []
+        for variant in qualityVariants {
+            guard let url = (variant["url"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines),
+                  !url.isEmpty else { continue }
+            let lower = url.lowercased()
+            if lower.contains("av01") || lower.contains("_av1") || lower.contains(".av1") { continue }
+            let label = (variant["label"] as? String) ?? ""
+            let h = AllohaRuntimeParser.qualityHeight(label)
+            let mirrors = (variant["fallbackUrls"] as? [String]) ?? []
+            candidates.append(Candidate(url: url, mirrors: mirrors, height: h))
+        }
+        guard !candidates.isEmpty else { return nil }
+        let capped = candidates.filter { $0.height == 0 || $0.height <= 1080 }
+        let pool = capped.isEmpty ? candidates : capped
+
+        let eligible = pool.filter { $0.height > 0 && $0.height <= target }
+        if let best = eligible.sorted(by: { $0.height > $1.height }).first {
+            return (best.url, best.mirrors)
+        }
+        let closest = pool.sorted { a, b in
+            if a.height > 0 && b.height > 0 {
+                return abs(a.height - target) < abs(b.height - target)
+            }
+            return a.height > b.height
+        }.first!
+        return (closest.url, closest.mirrors)
+    }
+
     private func prepareAndEnqueue(itemId: String, item: DownloadItem, preferredQuality: VideoQualityPreference) async {
         updateItem(id: itemId) {
             $0.status = .downloading
             $0.errorMessage = nil
         }
-        
+
         let docs = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask).first!
         let taskDir = docs.appendingPathComponent(item.localDirectory)
         try? FileManager.default.createDirectory(at: taskDir, withIntermediateDirectories: true)
-        
+
         if let posterStr = item.posterUrl, let posterUrl = URL(string: posterStr) {
             let posterFile = taskDir.appendingPathComponent("poster.jpg")
             if !FileManager.default.fileExists(atPath: posterFile.path) {
@@ -524,34 +617,47 @@ final class DownloadManager: NSObject, ObservableObject, URLSessionDownloadDeleg
                 }
             }
         }
-        
+
         var streamUrlString: String = ""
+        var mirrorUrls: [String] = []
         var headers: [String: String] = [:]
-        
-        // 1. Prioritize directStreamUrl if provided (e.g. Source 2 / Collaps)
+        var availableVoices: [String] = item.availableVoices ?? []
+
+        // 1. Prioritize directStreamUrl if provided (e.g. Backup source)
         if let direct = item.directStreamUrl, !direct.isEmpty {
             streamUrlString = direct
             headers = item.customHeaders ?? CollapsRepository.streamHeaders
         } else if !item.iframeUrl.isEmpty {
-            // 2. Primary Source (Alloha) via runtime resolver
+            // 2. Primary Source via runtime resolver
             _ = await AllohaRepository.shared.ensureTokensLoaded()
             let resolver = AllohaRuntimeResolver()
             var resolved: [String: Any]? = nil
             do {
                 resolved = try await resolver.resolve(iframeUrl: item.iframeUrl)
             } catch {
-                AppDiagnostics.shared.log("[DownloadManager] Alloha resolver error for \(itemId): \(error.localizedDescription)")
+                AppDiagnostics.shared.log("[DownloadManager] Primary resolver error for \(itemId): \(error.localizedDescription)")
             }
-            
+
             if let resolved {
                 var resolvedStreamUrl = (resolved["url"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
                 let audioVariants = (resolved["audioVariants"] as? [[String: Any]]) ?? []
-                if let matchingVariant = audioVariants.first(where: { variant in
+                let matchingVariant = audioVariants.first(where: { variant in
                     let title = (variant["title"] as? String) ?? ""
                     return allohaTranslationNamesMatch(title, item.translationName)
-                }), let variantUrl = (matchingVariant["url"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines), !variantUrl.isEmpty {
+                })
+                let qualityList = (matchingVariant?["qualityVariants"] as? [[String: Any]])
+                    ?? (resolved["qualityVariants"] as? [[String: Any]])
+                    ?? []
+
+                if let picked = pickAllohaQualityUrl(from: qualityList, preferredQuality: preferredQuality) {
+                    resolvedStreamUrl = picked.primary
+                    mirrorUrls = picked.mirrors
+                } else if let matchingVariant,
+                          let variantUrl = (matchingVariant["url"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines),
+                          !variantUrl.isEmpty {
                     resolvedStreamUrl = variantUrl
                 }
+
                 streamUrlString = resolvedStreamUrl
                 var h = (resolved["headers"] as? [String: String]) ?? [:]
                 if h["Referer"] == nil && h["referer"] == nil {
@@ -566,10 +672,10 @@ final class DownloadManager: NSObject, ObservableObject, URLSessionDownloadDeleg
                 headers = h
             }
         }
-        
-        // 3. Multi-source fallback: if primary stream was not resolved, try Collaps automatically
+
+        // 3. Multi-source fallback: if primary stream was not resolved, try Backup automatically
         if streamUrlString.isEmpty {
-            AppDiagnostics.shared.log("[DownloadManager] Primary stream empty, attempting Collaps fallback for item \(itemId)...")
+            AppDiagnostics.shared.log("[DownloadManager] Primary stream empty, attempting backup fallback for item \(itemId)...")
             let isTv = item.season != nil
             if let collaps = try? await CollapsRepository.shared.fetchMedia(
                 kpId: item.kpId > 0 ? item.kpId : nil,
@@ -578,196 +684,232 @@ final class DownloadManager: NSObject, ObservableObject, URLSessionDownloadDeleg
             ) {
                 let res = collaps.apiResult
                 var fallbackUrl: String? = nil
+                var fallbackVoices: [String] = []
                 if let s = item.season, let e = item.episode {
                     if let sObj = res.seasons.first(where: { $0.season == s }),
                        let epObj = sObj.episodes.first(where: { $0.episode == e }) {
+                        fallbackVoices = epObj.translations.map(\.name)
                         fallbackUrl = epObj.translations.first(where: { allohaTranslationNamesMatch($0.name, item.translationName) })?.streamUrl
                             ?? epObj.translations.first?.streamUrl
                     }
                 } else if let movie = res.movie {
+                    fallbackVoices = movie.translations.map(\.name)
                     fallbackUrl = movie.translations.first(where: { allohaTranslationNamesMatch($0.name, item.translationName) })?.streamUrl
                         ?? movie.translations.first?.streamUrl
                 }
                 if let fallbackUrl, !fallbackUrl.isEmpty {
                     streamUrlString = fallbackUrl
                     headers = CollapsRepository.streamHeaders
+                    if availableVoices.isEmpty {
+                        availableVoices = fallbackVoices
+                    }
                     updateItem(id: itemId) {
                         $0.directStreamUrl = fallbackUrl
                         $0.customHeaders = headers
+                        $0.availableVoices = availableVoices.isEmpty ? nil : availableVoices
                     }
                 }
             }
         }
-        
-        guard !streamUrlString.isEmpty, let targetUrl = URL(string: streamUrlString) else {
+
+        guard !streamUrlString.isEmpty, let initialTargetUrl = URL(string: streamUrlString) else {
             await finishWithError(id: itemId, message: "Не удалось получить источник видео")
             return
         }
-        
+
         // 4. Handle Direct MP4 Video Stream
-        let isDirectMp4 = targetUrl.pathExtension.lowercased() == "mp4" && !streamUrlString.lowercased().contains(".m3u8")
+        let isDirectMp4 = initialTargetUrl.pathExtension.lowercased() == "mp4" && !streamUrlString.lowercased().contains(".m3u8")
         if isDirectMp4 {
-            var request = URLRequest(url: targetUrl)
+            var request = URLRequest(url: initialTargetUrl)
             for (k, v) in headers { request.setValue(v, forHTTPHeaderField: k) }
             if request.value(forHTTPHeaderField: "User-Agent") == nil {
                 request.setValue("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36", forHTTPHeaderField: "User-Agent")
             }
             let task = session.downloadTask(with: request)
-            task.taskDescription = "\(itemId)|direct|0|\(item.localDirectory)"
+            task.taskDescription = "\(itemId)|direct|0|\(item.localDirectory)|video_incoming.mp4"
             task.resume()
             return
         }
-        
-        // 5. Handle HLS Stream (M3U8)
-        let playlistData: Data
-        do {
-            playlistData = try await downloadDataDirectly(from: targetUrl, headers: headers)
-        } catch {
-            await finishWithError(id: itemId, message: "Не удалось загрузить плейлист")
-            return
-        }
-        
-        guard let playlistContent = String(data: playlistData, encoding: .utf8) else {
-            await finishWithError(id: itemId, message: "Ошибка декодирования плейлиста")
-            return
-        }
-        
-        var mediaPlaylistUrl = targetUrl
-        var mediaPlaylistContent = playlistContent
-        
-        if playlistContent.contains("#EXT-X-STREAM-INF") {
-            if let chosenUrl = chooseMediaPlaylistUrl(from: playlistContent, baseUrl: targetUrl, preferredQuality: preferredQuality) {
-                mediaPlaylistUrl = chosenUrl
-                if chosenUrl != targetUrl {
-                    do {
-                        let subData = try await downloadDataDirectly(from: chosenUrl, headers: headers)
-                        if let subStr = String(data: subData, encoding: .utf8) {
-                            mediaPlaylistContent = subStr
-                        }
-                    } catch {
-                        await finishWithError(id: itemId, message: "Ошибка загрузки дорожки качества")
-                        return
-                    }
-                }
+
+        // 5. Handle HLS Stream (Master + Media playlists, including split video+audio)
+        let candidatePlaylistUrls = [initialTargetUrl] + mirrorUrls.compactMap { URL(string: $0) }
+        var fetchedPlaylist: (url: URL, content: String)? = nil
+        for candidate in candidatePlaylistUrls {
+            if let data = try? await downloadDataDirectly(from: candidate, headers: headers),
+               let text = String(data: data, encoding: .utf8),
+               text.contains("#EXTM3U") {
+                fetchedPlaylist = (candidate, text)
+                break
             }
         }
-        
-        let filteredPlaylist = PlaybackHlsRewriter.rewriteMediaPlaylist(
-            content: mediaPlaylistContent,
-            baseUrl: mediaPlaylistUrl,
-            isCollaps: headers["Referer"]?.contains("kinokrad") == true
-        ) { $0 }
-        let lines = filteredPlaylist.components(separatedBy: .newlines)
-        var segmentUrls: [URL] = []
-        var segmentLines: [Int] = []
-        var keyUrl: URL? = nil
-        var keyLineIndex: Int? = nil
-        var initMapUrl: URL? = nil
-        var initMapLineIndex: Int? = nil
-        
-        for (i, line) in lines.enumerated() {
-            let trimmed = line.trimmingCharacters(in: .whitespacesAndNewlines)
-            if trimmed.isEmpty { continue }
-            
-            if trimmed.hasPrefix("#EXT-X-KEY:") {
-                if trimmed.contains("METHOD=NONE") {
-                    keyUrl = nil
-                    keyLineIndex = nil
-                } else if let range = trimmed.range(of: #"URI="([^"]+)""#, options: .regularExpression) {
-                    let match = String(trimmed[range])
-                    let uriString = match.replacingOccurrences(of: "URI=\"", with: "").replacingOccurrences(of: "\"", with: "")
-                    if !uriString.isEmpty {
-                        keyUrl = uriString.hasPrefix("http") ? URL(string: uriString) : URL(string: uriString, relativeTo: mediaPlaylistUrl)
-                        keyLineIndex = i
-                    }
+
+        guard let fetchedPlaylist else {
+            await finishWithError(id: itemId, message: "Не удалось загрузить плейлист видео")
+            return
+        }
+
+        let isCollaps = headers["Referer"]?.lowercased().contains("kinokrad") == true
+            || (fetchedPlaylist.url.host?.lowercased().contains("interkh") == true)
+
+        let masterSelection = HlsDownloadPlaylistParser.resolveMasterPlaylist(
+            content: fetchedPlaylist.content,
+            baseUrl: fetchedPlaylist.url,
+            targetHeight: targetHeight(for: preferredQuality),
+            preferredVoiceName: item.translationName,
+            availableVoices: availableVoices
+        )
+
+        let videoPlaylistUrl = masterSelection.videoPlaylistUrl
+        let videoPlaylistContent: String
+        if videoPlaylistUrl == fetchedPlaylist.url {
+            videoPlaylistContent = fetchedPlaylist.content
+        } else {
+            do {
+                let data = try await downloadDataDirectly(from: videoPlaylistUrl, headers: headers)
+                guard let str = String(data: data, encoding: .utf8), str.contains("#EXT") else {
+                    throw URLError(.cannotDecodeContentData)
                 }
-            } else if trimmed.hasPrefix("#EXT-X-MAP:") {
-                if let range = trimmed.range(of: #"URI="([^"]+)""#, options: .regularExpression) {
-                    let match = String(trimmed[range])
-                    let uriString = match.replacingOccurrences(of: "URI=\"", with: "").replacingOccurrences(of: "\"", with: "")
-                    if !uriString.isEmpty {
-                        initMapUrl = uriString.hasPrefix("http") ? URL(string: uriString) : URL(string: uriString, relativeTo: mediaPlaylistUrl)
-                        initMapLineIndex = i
-                    }
-                }
-            } else if trimmed.hasPrefix("#") {
-                continue
-            } else {
-                if let url = URL(string: trimmed, relativeTo: mediaPlaylistUrl) {
-                    segmentUrls.append(url)
-                    segmentLines.append(i)
-                }
+                videoPlaylistContent = str
+            } catch {
+                await finishWithError(id: itemId, message: "Ошибка загрузки дорожки видео")
+                return
             }
         }
-        
-        if segmentUrls.isEmpty {
+
+        var audioParsed: HlsDownloadPlaylistParser.ParsedMediaPlaylist? = nil
+        if let audioUrl = masterSelection.audioPlaylistUrl {
+            do {
+                let data = try await downloadDataDirectly(from: audioUrl, headers: headers)
+                if let str = String(data: data, encoding: .utf8), str.contains("#EXT") {
+                    let parsed = HlsDownloadPlaylistParser.parseMediaPlaylist(
+                        content: str,
+                        baseUrl: audioUrl,
+                        trackKind: "audio",
+                        filePrefix: "a_",
+                        isCollaps: isCollaps
+                    )
+                    if !parsed.segments.isEmpty {
+                        audioParsed = parsed
+                    }
+                }
+            } catch {
+                AppDiagnostics.shared.log("[DownloadManager] Audio playlist fetch failed for \(itemId): \(error.localizedDescription)")
+                await finishWithError(id: itemId, message: "Не удалось загрузить аудиодорожку")
+                return
+            }
+        }
+
+        let isSplitAudio = audioParsed != nil
+        let videoParsed = HlsDownloadPlaylistParser.parseMediaPlaylist(
+            content: videoPlaylistContent,
+            baseUrl: videoPlaylistUrl,
+            trackKind: isSplitAudio ? "video" : "muxed",
+            filePrefix: "v_",
+            isCollaps: isCollaps
+        )
+
+        guard !videoParsed.segments.isEmpty else {
             await finishWithError(id: itemId, message: "Плейлист не содержит фрагментов")
             return
         }
-        
-        updateItem(id: itemId) { $0.totalBytes = Int64(segmentUrls.count) }
-        
-        // Download decryption key if present
-        if let keyUrl {
+
+        let allResourcesKeys = videoParsed.keys + (audioParsed?.keys ?? [])
+        let allResourcesInits = videoParsed.initMaps + (audioParsed?.initMaps ?? [])
+
+        // Download all required decryption keys (retry once; fail cleanly if missing)
+        for keyRes in allResourcesKeys {
             do {
-                let keyData = try await downloadDataDirectly(from: keyUrl, headers: headers)
-                let keyFile = taskDir.appendingPathComponent("key.bin")
-                try keyData.write(to: keyFile, options: [.atomic, .completeFileProtection])
-                var rv = URLResourceValues()
-                rv.isExcludedFromBackup = true
-                var mutableKeyFile = keyFile
-                try mutableKeyFile.setResourceValues(rv)
+                let keyData = try await downloadResourceWithRetry(keyRes, headers: headers)
+                guard keyData.count == 16 else {
+                    throw NSError(domain: "ru.sloosh.download", code: 422, userInfo: [NSLocalizedDescriptionKey: "Некорректный ключ шифрования (\(keyData.count) Б)"])
+                }
+                try writeExcludedFile(data: keyData, to: taskDir.appendingPathComponent(keyRes.fileName))
             } catch {
-                AppDiagnostics.shared.log("[DownloadManager] Failed to fetch key: \(error.localizedDescription)")
+                AppDiagnostics.shared.log("[DownloadManager] Failed to fetch key \(keyRes.fileName): \(error.localizedDescription)")
+                await finishWithError(id: itemId, message: "Не удалось загрузить ключ видео")
+                return
             }
         }
-        
-        // Download fMP4 init segment if present
-        if let initMapUrl {
+
+        // Download all required fMP4 init segments (retry once; fail cleanly if missing)
+        for initRes in allResourcesInits {
             do {
-                let initData = try await downloadDataDirectly(from: initMapUrl, headers: headers)
-                let initFile = taskDir.appendingPathComponent("init.mp4")
-                try initData.write(to: initFile, options: [.atomic, .completeFileProtection])
-                var rv = URLResourceValues()
-                rv.isExcludedFromBackup = true
-                var mutableInitFile = initFile
-                try mutableInitFile.setResourceValues(rv)
+                let initData = try await downloadResourceWithRetry(initRes, headers: headers)
+                guard !initData.isEmpty else {
+                    throw NSError(domain: "ru.sloosh.download", code: 422, userInfo: [NSLocalizedDescriptionKey: "Пустой init-сегмент"])
+                }
+                try writeExcludedFile(data: initData, to: taskDir.appendingPathComponent(initRes.fileName))
             } catch {
-                AppDiagnostics.shared.log("[DownloadManager] Failed to fetch init map: \(error.localizedDescription)")
+                AppDiagnostics.shared.log("[DownloadManager] Failed to fetch init map \(initRes.fileName): \(error.localizedDescription)")
+                await finishWithError(id: itemId, message: "Не удалось загрузить заголовок видео")
+                return
             }
         }
-        
-        var rewrittenLines = lines
-        if let keyLineIndex, let originalKeyLine = rewrittenLines[safe: keyLineIndex] {
-            if let range = originalKeyLine.range(of: #"URI="([^"]+)""#, options: .regularExpression) {
-                var modifiedLine = originalKeyLine
-                modifiedLine.replaceSubrange(range, with: "URI=\"key.bin\"")
-                rewrittenLines[keyLineIndex] = modifiedLine
-            }
+
+        // Write clean local HLS playlists (used as fallback if remux cannot run)
+        if let audioParsed {
+            try? videoParsed.rewrittenPlaylist.write(to: taskDir.appendingPathComponent("video.m3u8"), atomically: true, encoding: .utf8)
+            try? audioParsed.rewrittenPlaylist.write(to: taskDir.appendingPathComponent("audio.m3u8"), atomically: true, encoding: .utf8)
+            let localMaster = HlsDownloadPlaylistParser.buildLocalMasterPlaylist(
+                videoPlaylistName: "video.m3u8",
+                audioPlaylistName: "audio.m3u8",
+                audioName: masterSelection.audioDisplayName ?? item.translationName,
+                bandwidth: masterSelection.selectedBandwidth
+            )
+            try? localMaster.write(to: taskDir.appendingPathComponent("local.m3u8"), atomically: true, encoding: .utf8)
+        } else {
+            try? videoParsed.rewrittenPlaylist.write(to: taskDir.appendingPathComponent("local.m3u8"), atomically: true, encoding: .utf8)
         }
-        if let initMapLineIndex, let originalInitLine = rewrittenLines[safe: initMapLineIndex] {
-            if let range = originalInitLine.range(of: #"URI="([^"]+)""#, options: .regularExpression) {
-                var modifiedLine = originalInitLine
-                modifiedLine.replaceSubrange(range, with: "URI=\"init.mp4\"")
-                rewrittenLines[initMapLineIndex] = modifiedLine
-            }
+
+        let combinedEntries = videoParsed.segments + (audioParsed?.segments ?? [])
+        updateItem(id: itemId) {
+            $0.localPlayableFileName = "local.m3u8"
+            $0.totalBytes = Int64(combinedEntries.count)
+            $0.downloadedBytes = 0
         }
-        for (segIdx, lineIdx) in segmentLines.enumerated() {
-            rewrittenLines[lineIdx] = "segment_\(segIdx).ts"
-        }
-        let rewrittenContent = rewrittenLines.joined(separator: "\n")
-        try? rewrittenContent.write(to: taskDir.appendingPathComponent(item.localPlayableFileName), atomically: true, encoding: .utf8)
-        
-        let manifest = DownloadManifest(itemId: itemId, segmentUrls: segmentUrls, headers: headers, keyUrl: keyUrl, localDirectory: item.localDirectory)
+
+        let manifest = DownloadManifest(
+            itemId: itemId,
+            segmentUrls: combinedEntries.map(\.url),
+            headers: headers,
+            keyUrl: allResourcesKeys.first?.url,
+            localDirectory: item.localDirectory,
+            entries: combinedEntries,
+            isSplitAudio: isSplitAudio,
+            isFmp4: videoParsed.isFmp4,
+            totalDuration: videoParsed.totalDuration
+        )
         activeManifests[itemId] = manifest
         let manifestUrl = taskDir.appendingPathComponent("manifest.json")
         if let md = try? JSONEncoder().encode(manifest) {
-            try? md.write(to: manifestUrl)
+            try? md.write(to: manifestUrl, options: .atomic)
         }
-        
+
+        AppDiagnostics.shared.log("[DownloadManager] Enqueued \(itemId): videoSegs=\(videoParsed.segments.count), audioSegs=\(audioParsed?.segments.count ?? 0), fMP4=\(videoParsed.isFmp4), keys=\(allResourcesKeys.count), inits=\(allResourcesInits.count)")
         await enqueueNextBatch(for: itemId)
     }
-    
+
+    private func writeExcludedFile(data: Data, to url: URL) throws {
+        try data.write(to: url, options: [.atomic, .completeFileProtection])
+        var rv = URLResourceValues()
+        rv.isExcludedFromBackup = true
+        var mutable = url
+        try? mutable.setResourceValues(rv)
+    }
+
+    private func downloadResourceWithRetry(_ res: HlsDownloadPlaylistParser.ResourceDownload, headers: [String: String]) async throws -> Data {
+        var reqHeaders = headers
+        if let start = res.byteRangeStart, let len = res.byteRangeLength, len > 0 {
+            reqHeaders["Range"] = "bytes=\(start)-\(start + len - 1)"
+        }
+        do {
+            return try await downloadDataDirectly(from: res.url, headers: reqHeaders)
+        } catch {
+            try? await Task.sleep(nanoseconds: 400_000_000)
+            return try await downloadDataDirectly(from: res.url, headers: reqHeaders)
+        }
+    }
+
     private func enqueueNextBatch(for itemId: String) async {
         guard let item = downloads.first(where: { $0.id == itemId }), item.status == .downloading || item.status == .pending else { return }
         if activeManifests[itemId] == nil {
@@ -780,20 +922,22 @@ final class DownloadManager: NSObject, ObservableObject, URLSessionDownloadDeleg
             }
         }
         guard let manifest = activeManifests[itemId] else { return }
-        
+
         let docs = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask).first!
         let taskDir = docs.appendingPathComponent(manifest.localDirectory)
-        let totalSegments = manifest.segmentUrls.count
-        
+        let entries = manifest.entries
+        let totalSegments = entries.count
+
         let downloadedSet: Set<Int>
         if let cached = downloadedSegmentsCache[itemId] {
             downloadedSet = cached
         } else {
+            let fileNames = entries.map(\.fileName)
             let initialSet = await Task.detached(priority: .background) { () -> Set<Int> in
                 var set = Set<Int>()
                 let fm = FileManager.default
-                for i in 0..<totalSegments {
-                    let fileUrl = taskDir.appendingPathComponent("segment_\(i).ts")
+                for i in 0..<fileNames.count {
+                    let fileUrl = taskDir.appendingPathComponent(fileNames[i])
                     if let size = (try? fm.attributesOfItem(atPath: fileUrl.path)[.size] as? Int64), size > 0 {
                         set.insert(i)
                     }
@@ -803,24 +947,25 @@ final class DownloadManager: NSObject, ObservableObject, URLSessionDownloadDeleg
             downloadedSegmentsCache[itemId] = initialSet
             downloadedSet = initialSet
         }
-        
+
         let downloadedCount = downloadedSet.count
         let missingIndices = (0..<totalSegments).filter { !downloadedSet.contains($0) }
-        
+
         let progress = totalSegments > 0 ? (Double(downloadedCount) / Double(totalSegments)) : 0.0
         updateItem(id: itemId) {
             $0.progress = progress
             $0.downloadedBytes = Int64(downloadedCount)
             $0.totalBytes = Int64(totalSegments)
-            $0.status = (downloadedCount == totalSegments && totalSegments > 0) ? .completed : .downloading
+            $0.status = .downloading
         }
-        
+
         if downloadedCount == totalSegments && totalSegments > 0 {
             activeManifests.removeValue(forKey: itemId)
+            downloadedSegmentsCache.removeValue(forKey: itemId)
             await finalizeAndAssembleMP4(for: itemId)
             return
         }
-        
+
         let activeBgTasks = await session.tasks.2
         let runningForThisItem = activeBgTasks.compactMap { task -> Int? in
             guard let desc = task.taskDescription, desc.starts(with: "\(itemId)|") else { return nil }
@@ -828,52 +973,66 @@ final class DownloadManager: NSObject, ObservableObject, URLSessionDownloadDeleg
             if comps.count >= 2, let idx = Int(comps[1]) { return idx }
             return nil
         }
-        
+
         let neededSlots = max(0, concurrencyLimit - runningForThisItem.count)
         if neededSlots > 0 {
             let indicesToStart = missingIndices.filter { !runningForThisItem.contains($0) }.prefix(neededSlots)
             for idx in indicesToStart {
-                let url = manifest.segmentUrls[idx]
-                var request = URLRequest(url: url)
+                let entry = entries[idx]
+                var request = URLRequest(url: entry.url)
                 for (k, v) in manifest.headers { request.setValue(v, forHTTPHeaderField: k) }
+                if let start = entry.byteRangeStart, let len = entry.byteRangeLength, len > 0 {
+                    request.setValue("bytes=\(start)-\(start + len - 1)", forHTTPHeaderField: "Range")
+                }
                 if request.value(forHTTPHeaderField: "User-Agent") == nil {
                     request.setValue("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36", forHTTPHeaderField: "User-Agent")
                 }
-                
+
                 let task = session.downloadTask(with: request)
-                task.taskDescription = "\(itemId)|\(idx)|0|\(manifest.localDirectory)"
+                task.taskDescription = "\(itemId)|\(idx)|0|\(manifest.localDirectory)|\(entry.fileName)"
                 task.resume()
             }
         }
     }
-    
+
     // MARK: - URLSessionDownloadDelegate
-    
+
     private struct TaskInfo {
         let itemId: String
         let isDirect: Bool
         let index: Int
         let retries: Int
         let localDirectory: String
+        let fileName: String
     }
-    
+
     private nonisolated func extractTaskInfo(desc: String) -> TaskInfo? {
         let parts = desc.split(separator: "|")
-        if parts.count >= 4 {
-            let itemId = String(parts[0])
-            let isDirect = parts[1] == "direct"
-            let idx = isDirect ? 0 : (Int(parts[1]) ?? 0)
-            let retries = Int(parts[2]) ?? 0
-            let localDirectory = String(parts[3])
-            return TaskInfo(itemId: itemId, isDirect: isDirect, index: idx, retries: retries, localDirectory: localDirectory)
+        guard parts.count >= 4 else { return nil }
+        let itemId = String(parts[0])
+        let isDirect = parts[1] == "direct"
+        let idx = isDirect ? 0 : (Int(parts[1]) ?? 0)
+        let retries = Int(parts[2]) ?? 0
+        let localDirectory = String(parts[3])
+        let fileName: String
+        if parts.count >= 5 {
+            fileName = String(parts[4])
+        } else {
+            fileName = isDirect ? "video_incoming.mp4" : "segment_\(idx).ts"
         }
-        return nil
+        return TaskInfo(
+            itemId: itemId,
+            isDirect: isDirect,
+            index: idx,
+            retries: retries,
+            localDirectory: localDirectory,
+            fileName: fileName
+        )
     }
-    
+
     nonisolated func urlSession(_ session: URLSession, downloadTask: URLSessionDownloadTask, didFinishDownloadingTo location: URL) {
         guard let desc = downloadTask.taskDescription, let comps = extractTaskInfo(desc: desc) else { return }
-        
-        // Validate HTTP response code
+
         if let httpResponse = downloadTask.response as? HTTPURLResponse {
             guard (200...299).contains(httpResponse.statusCode) else {
                 AppDiagnostics.shared.log("[DownloadManager] HTTP \(httpResponse.statusCode) on \(comps.isDirect ? "direct" : "seg \(comps.index)") for \(comps.itemId)")
@@ -883,7 +1042,7 @@ final class DownloadManager: NSObject, ObservableObject, URLSessionDownloadDeleg
                 return
             }
         }
-        
+
         let fileSize = (try? FileManager.default.attributesOfItem(atPath: location.path)[.size] as? Int64) ?? 0
         guard fileSize > 0 else {
             AppDiagnostics.shared.log("[DownloadManager] Zero-byte download on \(comps.itemId)")
@@ -892,38 +1051,33 @@ final class DownloadManager: NSObject, ObservableObject, URLSessionDownloadDeleg
             }
             return
         }
-        
+
         let docs = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask).first!
         let taskDir = docs.appendingPathComponent(comps.localDirectory)
         try? FileManager.default.createDirectory(at: taskDir, withIntermediateDirectories: true)
-        
+
         if comps.isDirect {
-            let finalMp4 = taskDir.appendingPathComponent("video.mp4")
-            try? FileManager.default.removeItem(at: finalMp4)
-            try? FileManager.default.moveItem(at: location, to: finalMp4)
+            let incomingUrl = taskDir.appendingPathComponent("video_incoming.mp4")
+            try? FileManager.default.removeItem(at: incomingUrl)
+            do {
+                try FileManager.default.moveItem(at: location, to: incomingUrl)
+            } catch {
+                Task { @MainActor in
+                    await self.finishWithError(id: comps.itemId, message: "Не удалось сохранить загруженный файл")
+                }
+                return
+            }
+
             Task { @MainActor in
-                self.updateItem(id: comps.itemId) {
-                    $0.localPlayableFileName = "video.mp4"
-                    $0.downloadedBytes = fileSize
-                    $0.totalBytes = fileSize
-                    $0.progress = 1.0
-                    $0.status = .completed
-                }
-                if let item = self.downloads.first(where: { $0.id == comps.itemId }) {
-                    ToastManager.shared.show(
-                        title: "Загрузка завершена",
-                        subtitle: "«\(item.title)» сохранено",
-                        icon: "checkmark.circle.fill"
-                    )
-                }
+                await self.finalizeDirectDownload(itemId: comps.itemId, taskDir: taskDir, incomingUrl: incomingUrl)
             }
             return
         }
-        
-        let finalUrl = taskDir.appendingPathComponent("segment_\(comps.index).ts")
+
+        let finalUrl = taskDir.appendingPathComponent(comps.fileName)
         try? FileManager.default.removeItem(at: finalUrl)
         try? FileManager.default.moveItem(at: location, to: finalUrl)
-        
+
         Task { @MainActor in
             var bgTaskId: UIBackgroundTaskIdentifier = .invalid
             bgTaskId = UIApplication.shared.beginBackgroundTask(withName: "ProcessSegment_\(comps.itemId)_\(comps.index)") {
@@ -941,28 +1095,102 @@ final class DownloadManager: NSObject, ObservableObject, URLSessionDownloadDeleg
             if self.downloadedSegmentsCache[comps.itemId] != nil {
                 self.downloadedSegmentsCache[comps.itemId]?.insert(comps.index)
             }
-            // If nil (e.g., background relaunch), leave nil so `enqueueNextBatch` scans disk accurately instead of overwriting with a 1-item set.
             await self.enqueueNextBatch(for: comps.itemId)
         }
     }
-    
+
+    private func finalizeDirectDownload(itemId: String, taskDir: URL, incomingUrl: URL) async {
+        assemblingItemIds.insert(itemId)
+        defer { assemblingItemIds.remove(itemId) }
+
+        let finalMp4 = taskDir.appendingPathComponent("video.mp4")
+        let result: Result<Int64, Error> = await Task.detached(priority: .utility) {
+            let fm = FileManager.default
+            let container = OfflineMediaRemuxer.inspectContainer(at: incomingUrl)
+
+            do {
+                switch container {
+                case .standardMp4:
+                    guard await OfflineMediaRemuxer.isPlayableStandardMp4(at: incomingUrl) else {
+                        throw OfflineMediaRemuxer.RemuxError.validationFailed("direct mp4 unplayable")
+                    }
+                    try? fm.removeItem(at: finalMp4)
+                    try fm.moveItem(at: incomingUrl, to: finalMp4)
+                case .fragmentedMp4(hasMoov: true):
+                    let tempOut = taskDir.appendingPathComponent("video_assembling.mp4")
+                    try await OfflineMediaRemuxer.remuxSingleFmp4File(inputUrl: incomingUrl, outputUrl: tempOut)
+                    guard await OfflineMediaRemuxer.isPlayableStandardMp4(at: tempOut) else {
+                        try? fm.removeItem(at: tempOut)
+                        throw OfflineMediaRemuxer.RemuxError.validationFailed("remuxed direct fMP4 unplayable")
+                    }
+                    try? fm.removeItem(at: finalMp4)
+                    try fm.moveItem(at: tempOut, to: finalMp4)
+                    try? fm.removeItem(at: incomingUrl)
+                case .mpegTS:
+                    let tempOut = taskDir.appendingPathComponent("video_assembling.mp4")
+                    let seg = OfflineMediaRemuxer.SegmentInput(url: incomingUrl, mediaSequence: 0, keyData: nil, ivData: nil, isDiscontinuity: false)
+                    try await OfflineMediaRemuxer.remuxMpegTS(videoSegments: [seg], outputUrl: tempOut)
+                    guard await OfflineMediaRemuxer.isPlayableStandardMp4(at: tempOut) else {
+                        try? fm.removeItem(at: tempOut)
+                        throw OfflineMediaRemuxer.RemuxError.validationFailed("remuxed direct TS unplayable")
+                    }
+                    try? fm.removeItem(at: finalMp4)
+                    try fm.moveItem(at: tempOut, to: finalMp4)
+                    try? fm.removeItem(at: incomingUrl)
+                case .fragmentedMp4(hasMoov: false), .unknown(let hex):
+                    try? fm.removeItem(at: incomingUrl)
+                    throw OfflineMediaRemuxer.RemuxError.invalidInput("unsupported direct file (\(hex))")
+                }
+
+                let exactSize = ((try? fm.attributesOfItem(atPath: finalMp4.path))?[.size] as? Int64) ?? 0
+                guard exactSize > 1000 else {
+                    throw OfflineMediaRemuxer.RemuxError.validationFailed("empty output")
+                }
+                return .success(exactSize)
+            } catch {
+                try? fm.removeItem(at: incomingUrl)
+                return .failure(error)
+            }
+        }.value
+
+        switch result {
+        case .success(let exactSize):
+            updateItem(id: itemId) {
+                $0.localPlayableFileName = "video.mp4"
+                $0.downloadedBytes = exactSize
+                $0.totalBytes = exactSize
+                $0.progress = 1.0
+                $0.status = .completed
+            }
+            if let item = downloads.first(where: { $0.id == itemId }) {
+                ToastManager.shared.show(
+                    title: "Загрузка завершена",
+                    subtitle: "«\(item.title)» сохранено",
+                    icon: "checkmark.circle.fill"
+                )
+            }
+        case .failure(let error):
+            AppDiagnostics.shared.log("[DownloadManager] Direct download validation failed for \(itemId): \(error.localizedDescription)")
+            await finishWithError(id: itemId, message: "Загруженный файл повреждён или не поддерживается")
+        }
+    }
+
     nonisolated func urlSession(_ session: URLSession, task: URLSessionTask, didCompleteWithError error: Error?) {
         guard let desc = task.taskDescription, let comps = extractTaskInfo(desc: desc) else { return }
-        
+
         if let error = error as NSError?, error.domain == NSURLErrorDomain && error.code == NSURLErrorCancelled {
             return
         }
-        
+
         guard let error else { return }
-        
+
         Task { @MainActor in
             let statusCode = (task.response as? HTTPURLResponse)?.statusCode ?? (error as NSError).code
             await self.handleSegmentFailure(comps: comps, statusCode: statusCode)
         }
     }
-    
+
     private func handleSegmentFailure(comps: TaskInfo, statusCode: Int) async {
-        // If 401 or 403 (token expired): re-resolve the stream manifest
         if (statusCode == 401 || statusCode == 403) && comps.retries < 2 {
             AppDiagnostics.shared.log("[DownloadManager] Token expired for \(comps.itemId). Re-resolving stream...")
             if let item = downloads.first(where: { $0.id == comps.itemId }) {
@@ -970,7 +1198,7 @@ final class DownloadManager: NSObject, ObservableObject, URLSessionDownloadDeleg
                 return
             }
         }
-        
+
         if comps.retries < 3 {
             if comps.isDirect {
                 if let item = downloads.first(where: { $0.id == comps.itemId }) {
@@ -978,8 +1206,7 @@ final class DownloadManager: NSObject, ObservableObject, URLSessionDownloadDeleg
                 }
                 return
             }
-            
-            // Ленивое восстановление манифеста при пробуждении в фоне
+
             if self.activeManifests[comps.itemId] == nil {
                 let docs = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask).first!
                 let manifestUrl = docs.appendingPathComponent(comps.localDirectory).appendingPathComponent("manifest.json")
@@ -988,45 +1215,41 @@ final class DownloadManager: NSObject, ObservableObject, URLSessionDownloadDeleg
                     self.activeManifests[comps.itemId] = manifest
                 }
             }
-            
+
             guard let manifest = self.activeManifests[comps.itemId],
-                  manifest.segmentUrls.indices.contains(comps.index) else {
+                  manifest.entries.indices.contains(comps.index) else {
                 await finishWithError(id: comps.itemId, message: "Не удалось восстановить список фрагментов загрузки")
                 return
             }
-            let url = manifest.segmentUrls[comps.index]
-            var request = URLRequest(url: url)
+            let entry = manifest.entries[comps.index]
+            var request = URLRequest(url: entry.url)
             for (k, v) in manifest.headers { request.setValue(v, forHTTPHeaderField: k) }
+            if let start = entry.byteRangeStart, let len = entry.byteRangeLength, len > 0 {
+                request.setValue("bytes=\(start)-\(start + len - 1)", forHTTPHeaderField: "Range")
+            }
             let newTask = self.session.downloadTask(with: request)
-            newTask.taskDescription = "\(comps.itemId)|\(comps.index)|\(comps.retries + 1)|\(comps.localDirectory)"
+            newTask.taskDescription = "\(comps.itemId)|\(comps.index)|\(comps.retries + 1)|\(comps.localDirectory)|\(entry.fileName)"
             newTask.resume()
         } else {
             await finishWithError(id: comps.itemId, message: "Ошибка сети при загрузке (код \(statusCode))")
         }
     }
-    
+
     nonisolated func urlSessionDidFinishEvents(forBackgroundURLSession session: URLSession) {
         Task { @MainActor in
             self.backgroundCompletionHandler?()
             self.backgroundCompletionHandler = nil
         }
     }
-    
+
     private func finishWithError(id: String, message: String) async {
         updateItem(id: id) {
             $0.status = .failed
             $0.errorMessage = message
         }
-        
-        // Отменяем все активные таски URLSession для данного item
-        session.getAllTasks { tasks in
-            for task in tasks {
-                if let desc = task.taskDescription, desc.hasPrefix(id + "|") {
-                    task.cancel()
-                }
-            }
-        }
-        
+
+        cancelTasks(for: id)
+
         if let item = downloads.first(where: { $0.id == id }) {
             ToastManager.shared.show(
                 title: "Ошибка",
@@ -1035,7 +1258,7 @@ final class DownloadManager: NSObject, ObservableObject, URLSessionDownloadDeleg
             )
         }
     }
-    
+
     private func downloadDataDirectly(from url: URL, headers: [String: String]) async throws -> Data {
         var request = URLRequest(url: url)
         for (k, v) in headers { request.setValue(v, forHTTPHeaderField: k) }
@@ -1045,224 +1268,107 @@ final class DownloadManager: NSObject, ObservableObject, URLSessionDownloadDeleg
         }
         return data
     }
-    
-    private func chooseMediaPlaylistUrl(from content: String, baseUrl: URL, preferredQuality: VideoQualityPreference) -> URL? {
-        let lines = content.replacingOccurrences(of: "\r\n", with: "\n")
-            .replacingOccurrences(of: "\r", with: "\n")
-            .components(separatedBy: "\n")
-        
-        var variants: [(url: URL, height: Int, bandwidth: Double)] = []
-        var currentBandwidth: Double = 0
-        var currentHeight: Int = 0
-        var isAv1 = false
-        var hasStreamInf = false
-        
-        for line in lines {
-            let trimmed = line.trimmingCharacters(in: .whitespacesAndNewlines)
-            if trimmed.isEmpty { continue }
-            
-            if trimmed.hasPrefix("#EXT-X-STREAM-INF:") {
-                hasStreamInf = true
-                currentBandwidth = 0
-                currentHeight = 0
-                isAv1 = false
-                
-                let lower = trimmed.lowercased()
-                
-                // Parse CODECS and filter out AV1 streams
-                if lower.contains("av01") || lower.contains("codecs=\"av01") || lower.contains("codecs=\"av1") || lower.contains("codecs='av1") {
-                    isAv1 = true
+
+    // MARK: - Playback Preparation & Auto-Repair
+
+    /// Prepares a completed download for playback in `PlayerView`.
+    /// Fast-paths valid standard MP4 files (<1 ms), auto-repairs legacy broken fMP4/TS `video.mp4` files,
+    /// or returns the local HLS proxy URL if the download is stored as `local.m3u8`.
+    func prepareForPlayback(item: DownloadItem) async throws -> URL {
+        guard let docs = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask).first else {
+            throw NSError(domain: "ru.sloosh.download", code: 404, userInfo: [NSLocalizedDescriptionKey: "Директория документов не найдена."])
+        }
+        let taskDir = docs.appendingPathComponent(item.localDirectory)
+        let finalMp4Url = taskDir.appendingPathComponent("video.mp4")
+        let m3u8Url = taskDir.appendingPathComponent("local.m3u8")
+        let fm = FileManager.default
+
+        if fm.fileExists(atPath: finalMp4Url.path) {
+            let container = await Task.detached(priority: .userInitiated) {
+                OfflineMediaRemuxer.inspectContainer(at: finalMp4Url)
+            }.value
+
+            switch container {
+            case .standardMp4:
+                return finalMp4Url
+            case .fragmentedMp4(hasMoov: true), .mpegTS:
+                AppDiagnostics.shared.log("[DownloadManager] Repairing legacy \(container) video.mp4 before playback for \(item.id)")
+                await finalizeAndAssembleMP4(for: item.id, silent: true)
+                if fm.fileExists(atPath: finalMp4Url.path),
+                   await OfflineMediaRemuxer.isPlayableStandardMp4(at: finalMp4Url) {
+                    return finalMp4Url
                 }
-                
-                // Parse BANDWIDTH or AVERAGE-BANDWIDTH
-                if let bwRange = trimmed.range(of: #"BANDWIDTH=([0-9]+)"#, options: .regularExpression) {
-                    let match = String(trimmed[bwRange])
-                    let comps = match.components(separatedBy: "=")
-                    if comps.count == 2, let bw = Double(comps[1]) {
-                        currentBandwidth = bw
-                    }
-                } else if let avgBwRange = trimmed.range(of: #"AVERAGE-BANDWIDTH=([0-9]+)"#, options: .regularExpression) {
-                    let match = String(trimmed[avgBwRange])
-                    let comps = match.components(separatedBy: "=")
-                    if comps.count == 2, let bw = Double(comps[1]) {
-                        currentBandwidth = bw
-                    }
+                if fm.fileExists(atPath: m3u8Url.path) {
+                    return try makeLocalProxyUrl(for: item.localDirectory, fileName: "local.m3u8")
                 }
-                
-                // Parse RESOLUTION=WxH
-                if let resRange = trimmed.range(of: #"RESOLUTION=([0-9]+)x([0-9]+)"#, options: .regularExpression) {
-                    let match = String(trimmed[resRange]).replacingOccurrences(of: "RESOLUTION=", with: "")
-                    let comps = match.components(separatedBy: "x")
-                    if comps.count == 2, let h = Int(comps[1]) {
-                        currentHeight = h
-                    }
+                throw NSError(domain: "ru.sloosh.download", code: 422, userInfo: [NSLocalizedDescriptionKey: "Файл загрузки повреждён. Удалите и скачайте заново."])
+            case .fragmentedMp4(hasMoov: false), .unknown(let hex):
+                AppDiagnostics.shared.log("[DownloadManager] Corrupted video.mp4 for \(item.id): \(container) (prefix=\(hex))")
+                if fm.fileExists(atPath: m3u8Url.path) {
+                    try? fm.removeItem(at: finalMp4Url)
+                    return try makeLocalProxyUrl(for: item.localDirectory, fileName: "local.m3u8")
                 }
-            } else if hasStreamInf && !trimmed.hasPrefix("#") {
-                hasStreamInf = false
-                
-                let lowerUrl = trimmed.lowercased()
-                if lowerUrl.contains("av01") || lowerUrl.contains("_av1") || lowerUrl.contains(".av1") {
-                    isAv1 = true
-                }
-                
-                // If AV1 stream, filter out completely
-                if isAv1 {
-                    continue
-                }
-                
-                // Fallback resolution detection from variant URL if not found in #EXT-X-STREAM-INF
-                if currentHeight == 0 {
-                    currentHeight = extractHeightFromUrlString(trimmed)
-                }
-                
-                let variantUrl = trimmed.hasPrefix("http") ? URL(string: trimmed) : URL(string: trimmed, relativeTo: baseUrl)
-                if let variantUrl = variantUrl?.absoluteURL {
-                    variants.append((url: variantUrl, height: currentHeight, bandwidth: currentBandwidth))
-                }
+                throw NSError(domain: "ru.sloosh.download", code: 422, userInfo: [NSLocalizedDescriptionKey: "Файл загрузки повреждён. Удалите и скачайте заново."])
             }
         }
-        
-        if variants.isEmpty { return baseUrl }
-        
-        let targetHeight: Int
-        switch preferredQuality {
-        case .q1080: targetHeight = 1080
-        case .q720: targetHeight = 720
-        case .q480: targetHeight = 480
-        case .q360: targetHeight = 360
-        default: targetHeight = 1080
+
+        if fm.fileExists(atPath: m3u8Url.path) {
+            return try makeLocalProxyUrl(for: item.localDirectory, fileName: "local.m3u8")
         }
-        
-        // Select the variant with highest resolution <= targetHeight, tie-breaking on highest bandwidth
-        let eligible = variants.filter { $0.height > 0 && $0.height <= targetHeight }
-        if !eligible.isEmpty {
-            let sorted = eligible.sorted { a, b in
-                if a.height != b.height {
-                    return a.height > b.height
-                }
-                return a.bandwidth > b.bandwidth
-            }
-            return sorted.first?.url
-        }
-        
-        // If no variant <= targetHeight exists, select the closest available resolution
-        let sorted = variants.sorted { a, b in
-            if a.height > 0 && b.height > 0 {
-                let diffA = abs(a.height - targetHeight)
-                let diffB = abs(b.height - targetHeight)
-                if diffA != diffB {
-                    return diffA < diffB
-                }
-            } else if a.height > 0 || b.height > 0 {
-                return a.height > b.height
-            }
-            return a.bandwidth > b.bandwidth
-        }
-        return sorted.first?.url
-    }
-    
-    private func extractHeightFromUrlString(_ urlString: String) -> Int {
-        let pathWithoutQuery = urlString.components(separatedBy: "?").first?.lowercased() ?? urlString.lowercased()
-        
-        let pattern = #"(?:^|[/._\-])(2160|1440|1080|720|480|360|240)(?:p)?(?:\.m3u8|[/._\-]|$)"#
-        if let regex = try? NSRegularExpression(pattern: pattern, options: .caseInsensitive),
-           let match = regex.firstMatch(in: pathWithoutQuery, options: [], range: NSRange(location: 0, length: pathWithoutQuery.utf16.count)),
-           match.numberOfRanges >= 2,
-           let range = Range(match.range(at: 1), in: pathWithoutQuery),
-           let height = Int(pathWithoutQuery[range]) {
-            return height
-        }
-        return 0
-    }
-    
-    // MARK: - Export as MP4
-    private func decryptHlsSegment(data: Data, key: Data, sequence: Int) -> Data? {
-        guard key.count == 16 else { return nil }
-        
-        var iv = [UInt8](repeating: 0, count: 16)
-        var seqBig = UInt64(sequence).bigEndian
-        withUnsafeBytes(of: &seqBig) { bytes in
-            for i in 0..<min(8, bytes.count) {
-                iv[16 - bytes.count + i] = bytes[i]
-            }
-        }
-        
-        let bufferSize = data.count + kCCBlockSizeAES128
-        var decryptedData = Data(count: bufferSize)
-        var numBytesDecrypted: size_t = 0
-        
-        let cryptStatus = key.withUnsafeBytes { keyBytes in
-            data.withUnsafeBytes { dataBytes in
-                decryptedData.withUnsafeMutableBytes { decBytes in
-                    CCCrypt(
-                        CCOperation(kCCDecrypt),
-                        CCAlgorithm(kCCAlgorithmAES),
-                        CCOptions(kCCOptionPKCS7Padding),
-                        keyBytes.baseAddress, 16,
-                        iv,
-                        dataBytes.baseAddress, data.count,
-                        decBytes.baseAddress, bufferSize,
-                        &numBytesDecrypted
-                    )
-                }
-            }
-        }
-        
-        if cryptStatus == kCCSuccess {
-            decryptedData.removeSubrange(numBytesDecrypted..<bufferSize)
-            return decryptedData
-        }
-        return nil
+
+        throw NSError(domain: "ru.sloosh.download", code: 404, userInfo: [NSLocalizedDescriptionKey: "Файл видео не найден. Попробуйте скачать заново."])
     }
 
-    private func isFmp4Data(_ data: Data) -> Bool {
-        guard data.count >= 8 else { return false }
-        let boxType = [UInt8](data[4..<8])
-        let str = String(bytes: boxType, encoding: .ascii) ?? ""
-        return str == "ftyp" || str == "moov" || str == "moof" || str == "styp"
+    private func makeLocalProxyUrl(for localDirectory: String, fileName: String) throws -> URL {
+        HlsProxyServer.shared.start(headers: [:], voices: [], subtitles: [], mediaId: "local")
+        let port = HlsProxyServer.shared.port.rawValue
+        let relative = "\(localDirectory)/\(fileName)"
+        guard let encoded = relative.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed),
+              let url = URL(string: "http://127.0.0.1:\(port)/local/\(encoded)") else {
+            throw NSError(domain: "ru.sloosh.download", code: 500, userInfo: [NSLocalizedDescriptionKey: "Не удалось сформировать локальный адрес видео."])
+        }
+        return url
     }
 
-    private func remuxToCleanMp4(inputUrl: URL, outputUrl: URL, expectedDuration: Double? = nil) async throws {
+    // MARK: - Clean MP4 Assembly & Remuxing
+
+    private nonisolated static func remuxViaAssetReaderFallback(inputUrl: URL, outputUrl: URL, expectedDuration: Double? = nil) async throws {
         let asset = AVURLAsset(url: inputUrl)
         let fm = FileManager.default
-        
+
         let videoTracks = try await asset.loadTracks(withMediaType: .video)
         guard let videoTrack = videoTracks.first else {
-            throw NSError(domain: "ru.sloosh.export", code: 400, userInfo: [NSLocalizedDescriptionKey: "Видеодорожка не найдена"])
+            throw OfflineMediaRemuxer.RemuxError.noVideoTrack
         }
         let audioTracks = (try? await asset.loadTracks(withMediaType: .audio)) ?? []
-        
+
         let videoTimeRange = try await videoTrack.load(.timeRange)
         var targetDuration = videoTimeRange.duration
-        
         if let expected = expectedDuration, expected > 0 {
             let expectedCM = CMTime(seconds: expected, preferredTimescale: 600)
-            if !targetDuration.isNumeric || targetDuration.seconds > (expected * 1.1) || targetDuration.seconds < 1 {
+            if !targetDuration.isNumeric || targetDuration.seconds > (expected * 1.15) || targetDuration.seconds < 1 {
                 targetDuration = expectedCM
             }
         }
-        
-        let videoFormats = try await videoTrack.load(.formatDescriptions)
-        let videoFormat = videoFormats.first
-        
-        let audioFormats = try? await audioTracks.first?.load(.formatDescriptions)
-        let audioFormat = audioFormats?.first
-        
+
+        let videoFormat = try await videoTrack.load(.formatDescriptions).first
+        let audioFormat = try? await audioTracks.first?.load(.formatDescriptions).first
+
         let reader = try AVAssetReader(asset: asset)
         let writer = try AVAssetWriter(outputURL: outputUrl, fileType: .mp4)
         writer.shouldOptimizeForNetworkUse = true
-        
+
         let videoOutput = AVAssetReaderTrackOutput(track: videoTrack, outputSettings: nil)
         videoOutput.alwaysCopiesSampleData = false
         let videoInput = AVAssetWriterInput(mediaType: .video, outputSettings: nil, sourceFormatHint: videoFormat)
         videoInput.expectsMediaDataInRealTime = false
-        
+
         guard reader.canAdd(videoOutput), writer.canAdd(videoInput) else {
-            throw NSError(domain: "ru.sloosh.export", code: 401, userInfo: [NSLocalizedDescriptionKey: "Не удалось настроить видео"])
+            throw OfflineMediaRemuxer.RemuxError.writerFailed("AVAssetReader fallback setup failed")
         }
         reader.add(videoOutput)
         writer.add(videoInput)
-        
+
         var audioOutput: AVAssetReaderTrackOutput?
         var audioInput: AVAssetWriterInput?
         if let audioTrack = audioTracks.first {
@@ -1277,182 +1383,280 @@ final class DownloadManager: NSObject, ObservableObject, URLSessionDownloadDeleg
                 audioInput = aIn
             }
         }
-        
-        guard reader.startReading() else {
-            throw reader.error ?? NSError(domain: "ru.sloosh.export", code: 402, userInfo: [NSLocalizedDescriptionKey: "Ошибка чтения видео"])
+
+        guard reader.startReading(), writer.startWriting() else {
+            throw reader.error ?? writer.error ?? OfflineMediaRemuxer.RemuxError.writerFailed("fallback start failed")
         }
-        guard writer.startWriting() else {
-            throw writer.error ?? NSError(domain: "ru.sloosh.export", code: 403, userInfo: [NSLocalizedDescriptionKey: "Ошибка записи MP4"])
-        }
-        
+
         let lock = NSLock()
         var sessionStarted = false
         var sessionStartPts: CMTime = .zero
         var isVideoFinished = false
         var isAudioFinished = (audioInput == nil)
-        
+
         await withCheckedContinuation { (continuation: CheckedContinuation<Void, Never>) in
             let group = DispatchGroup()
             let queue = DispatchQueue(label: "ru.sloosh.exportMuxQueue", qos: .userInitiated)
-            
+
             group.enter()
             videoInput.requestMediaDataWhenReady(on: queue) {
                 while videoInput.isReadyForMoreMediaData {
-                    lock.lock()
-                    if isVideoFinished {
-                        lock.unlock()
-                        break
-                    }
-                    lock.unlock()
-                    
+                    let alreadyDone = lock.withLock { isVideoFinished }
+                    if alreadyDone { break }
+
                     if let sample = videoOutput.copyNextSampleBuffer() {
                         let pts = CMSampleBufferGetPresentationTimeStamp(sample)
-                        lock.lock()
-                        if !sessionStarted {
-                            sessionStartPts = pts.isValid ? pts : .zero
-                            writer.startSession(atSourceTime: sessionStartPts)
-                            sessionStarted = true
-                        }
-                        let startPts = sessionStartPts
-                        lock.unlock()
-                        
-                        let relPts = CMTimeSubtract(pts, startPts)
-                        if !targetDuration.isNumeric || relPts <= targetDuration {
-                            if !videoInput.append(sample) {
-                                lock.lock()
-                                if !isVideoFinished {
-                                    isVideoFinished = true
-                                    videoInput.markAsFinished()
-                                    group.leave()
-                                }
-                                lock.unlock()
-                                break
-                            }
-                        } else {
-                            lock.lock()
-                            if !isVideoFinished {
-                                isVideoFinished = true
-                                videoInput.markAsFinished()
-                                group.leave()
-                            }
-                            lock.unlock()
-                            break
-                        }
-                    } else {
-                        lock.lock()
-                        if !isVideoFinished {
-                            isVideoFinished = true
-                            videoInput.markAsFinished()
-                            group.leave()
-                        }
-                        lock.unlock()
-                        break
-                    }
-                }
-            }
-            
-            if let aIn = audioInput, let aOut = audioOutput {
-                group.enter()
-                aIn.requestMediaDataWhenReady(on: queue) {
-                    while aIn.isReadyForMoreMediaData {
-                        lock.lock()
-                        if isAudioFinished {
-                            lock.unlock()
-                            break
-                        }
-                        lock.unlock()
-                        
-                        if let sample = aOut.copyNextSampleBuffer() {
-                            let pts = CMSampleBufferGetPresentationTimeStamp(sample)
-                            lock.lock()
+                        let startPts = lock.withLock { () -> CMTime in
                             if !sessionStarted {
                                 sessionStartPts = pts.isValid ? pts : .zero
                                 writer.startSession(atSourceTime: sessionStartPts)
                                 sessionStarted = true
                             }
-                            let startPts = sessionStartPts
-                            lock.unlock()
-                            
-                            let relPts = CMTimeSubtract(pts, startPts)
-                            if !targetDuration.isNumeric || relPts <= targetDuration {
-                                if !aIn.append(sample) {
-                                    lock.lock()
-                                    if !isAudioFinished {
-                                        isAudioFinished = true
-                                        aIn.markAsFinished()
-                                        group.leave()
-                                    }
-                                    lock.unlock()
-                                    break
+                            return sessionStartPts
+                        }
+                        let relPts = CMTimeSubtract(pts, startPts)
+                        if (!targetDuration.isNumeric || relPts <= targetDuration), videoInput.append(sample) {
+                            continue
+                        }
+                    }
+                    lock.withLock {
+                        if !isVideoFinished {
+                            isVideoFinished = true
+                            videoInput.markAsFinished()
+                            group.leave()
+                        }
+                    }
+                    break
+                }
+            }
+
+            if let aIn = audioInput, let aOut = audioOutput {
+                group.enter()
+                aIn.requestMediaDataWhenReady(on: queue) {
+                    while aIn.isReadyForMoreMediaData {
+                        let alreadyDone = lock.withLock { isAudioFinished }
+                        if alreadyDone { break }
+
+                        if let sample = aOut.copyNextSampleBuffer() {
+                            let pts = CMSampleBufferGetPresentationTimeStamp(sample)
+                            let startPts = lock.withLock { () -> CMTime in
+                                if !sessionStarted {
+                                    sessionStartPts = pts.isValid ? pts : .zero
+                                    writer.startSession(atSourceTime: sessionStartPts)
+                                    sessionStarted = true
                                 }
-                            } else {
-                                lock.lock()
-                                if !isAudioFinished {
-                                    isAudioFinished = true
-                                    aIn.markAsFinished()
-                                    group.leave()
-                                }
-                                lock.unlock()
-                                break
+                                return sessionStartPts
                             }
-                        } else {
-                            lock.lock()
+                            let relPts = CMTimeSubtract(pts, startPts)
+                            if (!targetDuration.isNumeric || relPts <= targetDuration), aIn.append(sample) {
+                                continue
+                            }
+                        }
+                        lock.withLock {
                             if !isAudioFinished {
                                 isAudioFinished = true
                                 aIn.markAsFinished()
                                 group.leave()
                             }
-                            lock.unlock()
-                            break
                         }
+                        break
                     }
                 }
             }
-            
+
             group.notify(queue: queue) {
                 continuation.resume()
             }
         }
-        
+
         await writer.finishWriting()
-        
         let size = ((try? fm.attributesOfItem(atPath: outputUrl.path))?[.size] as? Int64) ?? 0
         if writer.status == .completed && fm.fileExists(atPath: outputUrl.path) && size > 1000 {
             return
         }
-        
-        // Fallback to AVAssetExportSession
-        let presets = [
-            AVAssetExportPresetPassthrough,
-            AVAssetExportPresetHighestQuality,
-            AVAssetExportPreset1920x1080
-        ]
-        
-        for preset in presets {
+
+        // Last-resort AVAssetExportSession on local file (NOT HTTP m3u8)
+        for preset in [AVAssetExportPresetPassthrough, AVAssetExportPresetHighestQuality] {
             try? fm.removeItem(at: outputUrl)
             if let exportSession = AVAssetExportSession(asset: asset, presetName: preset) {
                 exportSession.outputURL = outputUrl
                 exportSession.outputFileType = .mp4
                 exportSession.shouldOptimizeForNetworkUse = true
-                if targetDuration.isNumeric && targetDuration.seconds > 0 {
-                    exportSession.timeRange = CMTimeRange(start: .zero, duration: targetDuration)
-                }
                 await exportSession.export()
-                let sessionSize = ((try? fm.attributesOfItem(atPath: outputUrl.path))?[.size] as? Int64) ?? 0
-                if exportSession.status == .completed && fm.fileExists(atPath: outputUrl.path) && sessionSize > 1000 {
+                let s = ((try? fm.attributesOfItem(atPath: outputUrl.path))?[.size] as? Int64) ?? 0
+                if exportSession.status == .completed && s > 1000 {
                     return
                 }
             }
         }
-        
-        throw NSError(domain: "ru.sloosh.export", code: 404, userInfo: [NSLocalizedDescriptionKey: "Ошибка создания чистого MP4"])
+
+        throw OfflineMediaRemuxer.RemuxError.writerFailed("AVAssetReader fallback failed")
+    }
+
+    private nonisolated static func availableDiskBytes(at url: URL) -> Int64 {
+        if let values = try? url.resourceValues(forKeys: [.volumeAvailableCapacityForImportantUsageKey]),
+           let avail = values.volumeAvailableCapacityForImportantUsage {
+            return avail
+        }
+        if let attrs = try? FileManager.default.attributesOfFileSystem(forPath: url.path),
+           let free = attrs[.systemFreeSize] as? Int64 {
+            return free
+        }
+        return Int64.max
+    }
+
+    private nonisolated static func assembleSegmentsIntoMp4(
+        taskDir: URL,
+        outputUrl: URL
+    ) async throws -> Bool {
+        let fm = FileManager.default
+        let manifestUrl = taskDir.appendingPathComponent("manifest.json")
+        let manifest = (try? Data(contentsOf: manifestUrl)).flatMap { try? JSONDecoder().decode(DownloadManifest.self, from: $0) }
+
+        var videoSegments: [OfflineMediaRemuxer.SegmentInput] = []
+        var audioSegments: [OfflineMediaRemuxer.SegmentInput] = []
+        var videoInitUrl: URL? = nil
+        var audioInitUrl: URL? = nil
+        var keyCache: [String: Data] = [:]
+
+        func loadKey(_ name: String?) -> Data? {
+            guard let name, !name.isEmpty else { return nil }
+            if let cached = keyCache[name] { return cached }
+            if let data = try? Data(contentsOf: taskDir.appendingPathComponent(name)), data.count == 16 {
+                keyCache[name] = data
+                return data
+            }
+            return nil
+        }
+
+        if let manifest, !manifest.entries.isEmpty {
+            for entry in manifest.entries {
+                let segUrl = taskDir.appendingPathComponent(entry.fileName)
+                guard fm.fileExists(atPath: segUrl.path) else { continue }
+                let segInput = OfflineMediaRemuxer.SegmentInput(
+                    url: segUrl,
+                    mediaSequence: entry.mediaSequence,
+                    keyData: loadKey(entry.keyFileName),
+                    ivData: OfflineMediaRemuxer.hexToData(entry.keyIvHex),
+                    isDiscontinuity: entry.isDiscontinuity
+                )
+                if entry.trackKind == "audio" {
+                    audioSegments.append(segInput)
+                    if audioInitUrl == nil, let initName = entry.initFileName {
+                        let candidate = taskDir.appendingPathComponent(initName)
+                        if fm.fileExists(atPath: candidate.path) { audioInitUrl = candidate }
+                    }
+                } else {
+                    videoSegments.append(segInput)
+                    if videoInitUrl == nil, let initName = entry.initFileName {
+                        let candidate = taskDir.appendingPathComponent(initName)
+                        if fm.fileExists(atPath: candidate.path) { videoInitUrl = candidate }
+                    }
+                }
+            }
+        } else {
+            // Legacy folder scan (segment_0.ts, segment_1.ts, ...)
+            let files = (try? fm.contentsOfDirectory(atPath: taskDir.path)) ?? []
+            let sortedSegs = files.filter { Self.isSegmentFileName($0) }.sorted { a, b in
+                let numA = Int(a.components(separatedBy: CharacterSet.decimalDigits.inverted).joined()) ?? 0
+                let numB = Int(b.components(separatedBy: CharacterSet.decimalDigits.inverted).joined()) ?? 0
+                return numA < numB
+            }
+            let legacyKey = loadKey("key.bin")
+            for (idx, segName) in sortedSegs.enumerated() {
+                let segUrl = taskDir.appendingPathComponent(segName)
+                videoSegments.append(OfflineMediaRemuxer.SegmentInput(
+                    url: segUrl,
+                    mediaSequence: idx,
+                    keyData: legacyKey,
+                    ivData: nil,
+                    isDiscontinuity: false
+                ))
+            }
+            let legacyInit = taskDir.appendingPathComponent("init.mp4")
+            if fm.fileExists(atPath: legacyInit.path) {
+                videoInitUrl = legacyInit
+            }
+        }
+
+        guard let firstVideoSeg = videoSegments.first else {
+            throw OfflineMediaRemuxer.RemuxError.invalidInput("no segment files on disk")
+        }
+
+        let firstDecrypted = try OfflineMediaRemuxer.loadDecryptedSegmentData(firstVideoSeg)
+        let videoInitData = videoInitUrl.flatMap { try? Data(contentsOf: $0) }
+        let audioInitData = audioInitUrl.flatMap { try? Data(contentsOf: $0) }
+        let isFmp4 = (videoInitData.map { OfflineMediaRemuxer.isIsoBmffData($0) } == true)
+            || OfflineMediaRemuxer.isIsoBmffData(firstDecrypted)
+
+        if isFmp4 {
+            guard let vInit = videoInitData, OfflineMediaRemuxer.isIsoBmffData(vInit) else {
+                // Segments start with ftyp+moov themselves? Check firstDecrypted
+                if OfflineMediaRemuxer.isIsoBmffData(firstDecrypted) {
+                    let tempStitched = fm.temporaryDirectory.appendingPathComponent("stitched_\(UUID().uuidString).mp4")
+                    defer { try? fm.removeItem(at: tempStitched) }
+                    fm.createFile(atPath: tempStitched.path, contents: nil)
+                    if let fh = try? FileHandle(forWritingTo: tempStitched) {
+                        defer { try? fh.close() }
+                        for seg in videoSegments {
+                            let decrypted = try OfflineMediaRemuxer.loadDecryptedSegmentData(seg)
+                            try fh.write(contentsOf: decrypted)
+                        }
+                    }
+                    do {
+                        try await OfflineMediaRemuxer.remuxSingleFmp4File(inputUrl: tempStitched, outputUrl: outputUrl)
+                    } catch {
+                        try await remuxViaAssetReaderFallback(inputUrl: tempStitched, outputUrl: outputUrl, expectedDuration: manifest?.totalDuration)
+                    }
+                    return await OfflineMediaRemuxer.isPlayableStandardMp4(at: outputUrl)
+                }
+                throw OfflineMediaRemuxer.RemuxError.invalidInput("missing fMP4 init segment")
+            }
+
+            do {
+                try await OfflineMediaRemuxer.remuxFmp4(
+                    videoInitData: vInit,
+                    videoSegments: videoSegments,
+                    audioInitData: audioInitData,
+                    audioSegments: audioSegments,
+                    outputUrl: outputUrl
+                )
+            } catch {
+                AppDiagnostics.shared.log("[DownloadManager] Pure-Swift fMP4 remux failed (\(error.localizedDescription)); trying AVAssetReader fallback...")
+                guard audioSegments.isEmpty else { throw error }
+                let tempStitched = fm.temporaryDirectory.appendingPathComponent("stitched_\(UUID().uuidString).mp4")
+                defer { try? fm.removeItem(at: tempStitched) }
+                fm.createFile(atPath: tempStitched.path, contents: nil)
+                if let fh = try? FileHandle(forWritingTo: tempStitched) {
+                    defer { try? fh.close() }
+                    try fh.write(contentsOf: vInit)
+                    for seg in videoSegments {
+                        let decrypted = try OfflineMediaRemuxer.loadDecryptedSegmentData(seg)
+                        try fh.write(contentsOf: decrypted)
+                    }
+                }
+                try await remuxViaAssetReaderFallback(inputUrl: tempStitched, outputUrl: outputUrl, expectedDuration: manifest?.totalDuration)
+            }
+
+            return await OfflineMediaRemuxer.isPlayableStandardMp4(at: outputUrl, requireAudio: !audioSegments.isEmpty)
+        } else if OfflineMediaRemuxer.isMpegTSData(firstDecrypted) {
+            try await OfflineMediaRemuxer.remuxMpegTS(
+                videoSegments: videoSegments,
+                audioSegments: audioSegments,
+                outputUrl: outputUrl
+            )
+            return await OfflineMediaRemuxer.isPlayableStandardMp4(at: outputUrl, requireAudio: !audioSegments.isEmpty)
+        } else {
+            let hex = firstDecrypted.prefix(16).map { String(format: "%02x", $0) }.joined()
+            throw OfflineMediaRemuxer.RemuxError.invalidInput("unrecognized segment header \(hex)")
+        }
     }
 
     func finalizeAndAssembleMP4(for itemId: String, silent: Bool = false) async {
         guard !assemblingItemIds.contains(itemId) else { return }
         assemblingItemIds.insert(itemId)
         defer { assemblingItemIds.remove(itemId) }
-        
+
         guard let item = downloads.first(where: { $0.id == itemId }) else { return }
         let localDirectory = item.localDirectory
         let itemTitle = item.title
@@ -1460,7 +1664,7 @@ final class DownloadManager: NSObject, ObservableObject, URLSessionDownloadDeleg
         enum AssemblyOutcome {
             case alreadyAssembled(Int64)
             case assembledMp4(Int64)
-            case readyTs(Int64)
+            case readyLocalHls(Int64)
             case skipped
         }
 
@@ -1470,119 +1674,102 @@ final class DownloadManager: NSObject, ObservableObject, URLSessionDownloadDeleg
             let taskDir = docs.appendingPathComponent(localDirectory)
             let finalMp4Url = taskDir.appendingPathComponent("video.mp4")
 
-            if fm.fileExists(atPath: finalMp4Url.path),
-               let size = (try? fm.attributesOfItem(atPath: finalMp4Url.path)[.size]) as? Int64,
-               size > 1000 {
-                return .alreadyAssembled(size)
-            }
-
-            let files = (try? fm.contentsOfDirectory(atPath: taskDir.path)) ?? []
-            var segmentFiles: [String] = []
-            let manifestUrl = taskDir.appendingPathComponent("manifest.json")
-            if let mData = try? Data(contentsOf: manifestUrl),
-               let manifest = try? JSONDecoder().decode(DownloadManifest.self, from: mData) {
-                let totalCount = manifest.segmentUrls.count
-                for i in 0..<totalCount {
-                    let name = "segment_\(i).ts"
-                    if fm.fileExists(atPath: taskDir.appendingPathComponent(name).path) {
-                        segmentFiles.append(name)
+            // Case A: video.mp4 already exists on disk — verify it is truly a clean playable standard MP4!
+            if fm.fileExists(atPath: finalMp4Url.path) {
+                let container = OfflineMediaRemuxer.inspectContainer(at: finalMp4Url)
+                switch container {
+                case .standardMp4:
+                    if let size = (try? fm.attributesOfItem(atPath: finalMp4Url.path)[.size]) as? Int64, size > 1000 {
+                        return .alreadyAssembled(size)
                     }
-                }
-            }
-
-            if segmentFiles.isEmpty {
-                segmentFiles = files.filter { $0.hasPrefix("segment_") }
-                    .sorted { a, b in
-                        let numA = Int(a.components(separatedBy: CharacterSet.decimalDigits.inverted).joined()) ?? 0
-                        let numB = Int(b.components(separatedBy: CharacterSet.decimalDigits.inverted).joined()) ?? 0
-                        return numA < numB
+                case .fragmentedMp4(hasMoov: true), .mpegTS:
+                    let existingSize = (try? fm.attributesOfItem(atPath: finalMp4Url.path)[.size]) as? Int64 ?? 0
+                    let free = Self.availableDiskBytes(at: docs)
+                    guard free > existingSize + 100_000_000 else {
+                        AppDiagnostics.shared.log("[DownloadManager] Insufficient space to repair \(itemId)")
+                        return .skipped
                     }
-            }
-
-            guard !segmentFiles.isEmpty else { return .skipped }
-
-            var totalSegmentBytes: Int64 = 0
-            for segName in segmentFiles {
-                if let attrs = try? fm.attributesOfItem(atPath: taskDir.appendingPathComponent(segName).path),
-                   let s = attrs[.size] as? Int64 {
-                    totalSegmentBytes += s
-                }
-            }
-
-            let freeBytes: Int64 = {
-                if let values = try? docs.resourceValues(forKeys: [.volumeAvailableCapacityForImportantUsageKey]),
-                   let avail = values.volumeAvailableCapacityForImportantUsage {
-                    return avail
-                }
-                if let attrs = try? fm.attributesOfFileSystem(forPath: docs.path),
-                   let free = attrs[.systemFreeSize] as? Int64 {
-                    return free
-                }
-                return Int64.max
-            }()
-
-            if totalSegmentBytes > 0 && freeBytes < (totalSegmentBytes + 50_000_000) {
-                AppDiagnostics.shared.log("finalizeAndAssembleMP4: Недостаточно места на устройстве (свободно ~\(freeBytes / 1_000_000) МБ, требуется ~\(totalSegmentBytes / 1_000_000) МБ). Сборка MP4 отложена.")
-                return .skipped
-            }
-
-            func isFmp4Header(_ data: Data) -> Bool {
-                guard data.count >= 8 else { return false }
-                let marker = String(data: data.subdata(in: 4..<8), encoding: .ascii) ?? ""
-                return marker == "ftyp" || marker == "styp" || marker == "moov" || marker == "moof"
-            }
-
-            let initFile = taskDir.appendingPathComponent("init.mp4")
-            let initData = try? Data(contentsOf: initFile)
-            let keyFile = taskDir.appendingPathComponent("key.bin")
-            let keyData = try? Data(contentsOf: keyFile)
-            let isFmp4Init = (initData != nil && isFmp4Header(initData!)) || (keyData != nil && (isFmp4Header(keyData!) || keyData!.count > 16))
-            let firstSegData = (try? Data(contentsOf: taskDir.appendingPathComponent(segmentFiles[0]))) ?? Data()
-            let isFmp4Segments = isFmp4Init || isFmp4Header(firstSegData)
-
-            if isFmp4Segments {
-                let tempStitchedUrl = fm.temporaryDirectory.appendingPathComponent("\(UUID().uuidString).mp4")
-                fm.createFile(atPath: tempStitchedUrl.path, contents: nil)
-                var writeSuccess = false
-                if let fileHandle = try? FileHandle(forWritingTo: tempStitchedUrl) {
-                    defer { try? fileHandle.close() }
+                    let tempOut = taskDir.appendingPathComponent("video_assembling.mp4")
+                    try? fm.removeItem(at: tempOut)
                     do {
-                        if let initData {
-                            try fileHandle.write(contentsOf: initData)
-                        } else if let keyData, isFmp4Header(keyData) {
-                            try fileHandle.write(contentsOf: keyData)
-                        }
-                        for segName in segmentFiles {
-                            let segUrl = taskDir.appendingPathComponent(segName)
-                            if let segData = try? Data(contentsOf: segUrl) {
-                                try fileHandle.write(contentsOf: segData)
+                        if case .mpegTS = container {
+                            let seg = OfflineMediaRemuxer.SegmentInput(url: finalMp4Url, mediaSequence: 0, keyData: nil, ivData: nil, isDiscontinuity: false)
+                            try await OfflineMediaRemuxer.remuxMpegTS(videoSegments: [seg], outputUrl: tempOut)
+                        } else {
+                            do {
+                                try await OfflineMediaRemuxer.remuxSingleFmp4File(inputUrl: finalMp4Url, outputUrl: tempOut)
+                            } catch {
+                                try await Self.remuxViaAssetReaderFallback(inputUrl: finalMp4Url, outputUrl: tempOut)
                             }
                         }
-                        writeSuccess = true
-                    } catch {
-                        AppDiagnostics.shared.log("finalizeAndAssembleMP4 fmp4 write error: \(error.localizedDescription)")
-                    }
-                }
-
-                if writeSuccess {
-                    try? fm.removeItem(at: finalMp4Url)
-                    try? fm.moveItem(at: tempStitchedUrl, to: finalMp4Url)
-                    let exactSize = ((try? fm.attributesOfItem(atPath: finalMp4Url.path))?[.size] as? Int64) ?? 0
-                    if fm.fileExists(atPath: finalMp4Url.path) && exactSize > 1000 {
-                        for segName in segmentFiles {
-                            try? fm.removeItem(at: taskDir.appendingPathComponent(segName))
+                        if await OfflineMediaRemuxer.isPlayableStandardMp4(at: tempOut),
+                           let newSize = (try? fm.attributesOfItem(atPath: tempOut.path)[.size]) as? Int64,
+                           newSize > 1000 {
+                            try? fm.removeItem(at: finalMp4Url)
+                            try fm.moveItem(at: tempOut, to: finalMp4Url)
+                            try? fm.removeItem(at: taskDir.appendingPathComponent(".repair_attempted"))
+                            AppDiagnostics.shared.log("[DownloadManager] Auto-repaired broken video.mp4 for \(itemId) -> clean standard MP4 (\(newSize) bytes)")
+                            return .assembledMp4(newSize)
                         }
-                        try? fm.removeItem(at: keyFile)
-                        try? fm.removeItem(at: initFile)
-                        try? fm.removeItem(at: taskDir.appendingPathComponent("local.m3u8"))
-                        return .assembledMp4(exactSize)
+                    } catch {
+                        AppDiagnostics.shared.log("[DownloadManager] Auto-repair failed for \(itemId): \(error.localizedDescription)")
                     }
-                } else {
-                    try? fm.removeItem(at: tempStitchedUrl)
+                    try? fm.removeItem(at: tempOut)
+                    try? Data().write(to: taskDir.appendingPathComponent(".repair_attempted"))
+                    return .skipped
+                case .fragmentedMp4(hasMoov: false), .unknown:
+                    // If segments are still present, remove corrupted mp4 and fall through to segment assembly
+                    let files = (try? fm.contentsOfDirectory(atPath: taskDir.path)) ?? []
+                    if files.contains(where: { Self.isSegmentFileName($0) }) {
+                        try? fm.removeItem(at: finalMp4Url)
+                    } else {
+                        try? Data().write(to: taskDir.appendingPathComponent(".repair_attempted"))
+                        return .skipped
+                    }
                 }
             }
 
-            return .readyTs(totalSegmentBytes)
+            // Case B: Assemble downloaded HLS segments (MPEG-TS or fMP4, muxed or split video+audio) into clean MP4
+            let files = (try? fm.contentsOfDirectory(atPath: taskDir.path)) ?? []
+            let segmentFiles = files.filter { Self.isSegmentFileName($0) }
+            guard !segmentFiles.isEmpty else { return .skipped }
+
+            let totalSegmentBytes = Self.directorySizeBytes(in: taskDir, files: segmentFiles)
+            let freeBytes = Self.availableDiskBytes(at: docs)
+
+            if totalSegmentBytes > 0 && freeBytes < (totalSegmentBytes + 100_000_000) {
+                AppDiagnostics.shared.log("[DownloadManager] Low disk space for MP4 remux (\(freeBytes / 1_000_000) MB free, need \(totalSegmentBytes / 1_000_000) MB). Keeping playable local.m3u8.")
+                try? Data().write(to: taskDir.appendingPathComponent(".remux_attempted"))
+                return .readyLocalHls(totalSegmentBytes)
+            }
+
+            let tempOut = taskDir.appendingPathComponent("video_assembling.mp4")
+            try? fm.removeItem(at: tempOut)
+
+            do {
+                let valid = try await Self.assembleSegmentsIntoMp4(taskDir: taskDir, outputUrl: tempOut)
+                if valid,
+                   let exactSize = (try? fm.attributesOfItem(atPath: tempOut.path)[.size]) as? Int64,
+                   exactSize > 1000 {
+                    try? fm.removeItem(at: finalMp4Url)
+                    try fm.moveItem(at: tempOut, to: finalMp4Url)
+
+                    // Only delete raw segments & playlists AFTER the clean standard MP4 passed playability validation!
+                    let cleanupFiles = (try? fm.contentsOfDirectory(atPath: taskDir.path)) ?? []
+                    for f in cleanupFiles where f != "video.mp4" && f != "poster.jpg" {
+                        try? fm.removeItem(at: taskDir.appendingPathComponent(f))
+                    }
+                    AppDiagnostics.shared.log("[DownloadManager] Successfully remuxed and validated clean video.mp4 for \(itemId) (\(exactSize) bytes)")
+                    return .assembledMp4(exactSize)
+                }
+            } catch {
+                AppDiagnostics.shared.log("[DownloadManager] Remux failed for \(itemId): \(error.localizedDescription). Preserving local.m3u8 intact.")
+            }
+
+            // Remux failed or failed validation: NEVER leave a broken video.mp4, preserve local.m3u8 + segments!
+            try? fm.removeItem(at: tempOut)
+            try? Data().write(to: taskDir.appendingPathComponent(".remux_attempted"))
+            return .readyLocalHls(totalSegmentBytes)
         }.value
 
         switch outcome {
@@ -1609,7 +1796,7 @@ final class DownloadManager: NSObject, ObservableObject, URLSessionDownloadDeleg
                     icon: "checkmark.circle.fill"
                 )
             }
-        case .readyTs(let totalSegmentBytes):
+        case .readyLocalHls(let totalSegmentBytes):
             updateItem(id: itemId) {
                 $0.localPlayableFileName = "local.m3u8"
                 $0.downloadedBytes = totalSegmentBytes
@@ -1629,6 +1816,8 @@ final class DownloadManager: NSObject, ObservableObject, URLSessionDownloadDeleg
         }
     }
 
+    // MARK: - Export as Clean Standard MP4 & Save to Photos
+
     func exportAsMP4(item: DownloadItem) async throws -> URL {
         guard let docs = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask).first else {
             throw NSError(domain: "ru.sloosh.download", code: 404, userInfo: [NSLocalizedDescriptionKey: "Директория документов не найдена"])
@@ -1636,7 +1825,7 @@ final class DownloadManager: NSObject, ObservableObject, URLSessionDownloadDeleg
         let taskDir = docs.appendingPathComponent(item.localDirectory)
         let finalMp4Url = taskDir.appendingPathComponent("video.mp4")
         let fm = FileManager.default
-        
+
         var filename = item.title
         if let season = item.season, let episode = item.episode {
             filename += " S\(String(format: "%02d", season))E\(String(format: "%02d", episode))"
@@ -1649,78 +1838,72 @@ final class DownloadManager: NSObject, ObservableObject, URLSessionDownloadDeleg
         if filename.isEmpty {
             filename = "video_\(item.id)"
         }
-        
+
         let tempDir = FileManager.default.temporaryDirectory
         let exportUrl = tempDir.appendingPathComponent("\(filename).mp4")
         try? fm.removeItem(at: exportUrl)
-        
-        // 1. Direct copy if video.mp4 is already assembled (offloaded off MainActor)
+
+        // 1. If video.mp4 exists, verify or auto-repair it so Photos/Files ALWAYS get a clean standard MP4
         if fm.fileExists(atPath: finalMp4Url.path) {
-            try await Task.detached(priority: .userInitiated) {
-                try FileManager.default.copyItem(at: finalMp4Url, to: exportUrl)
+            let container = await Task.detached(priority: .userInitiated) {
+                OfflineMediaRemuxer.inspectContainer(at: finalMp4Url)
             }.value
-            return exportUrl
-        }
-        
-        // 2. Direct copy if any other mp4 exists (offloaded off MainActor)
-        let files = (try? fm.contentsOfDirectory(atPath: taskDir.path)) ?? []
-        if let firstMp4 = files.first(where: { $0.hasSuffix(".mp4") }) {
-            let srcUrl = taskDir.appendingPathComponent(firstMp4)
-            try await Task.detached(priority: .userInitiated) {
-                try FileManager.default.copyItem(at: srcUrl, to: exportUrl)
-            }.value
-            return exportUrl
-        }
-        
-        // 3. Fallback via AVAssetExportSession on local.m3u8
-        let m3u8Url = taskDir.appendingPathComponent("local.m3u8")
-        if fm.fileExists(atPath: m3u8Url.path) {
-            HlsProxyServer.shared.start(headers: [:], voices: [], subtitles: [], mediaId: "local")
-            let relative = "\(item.localDirectory)/local.m3u8"
-            if let encoded = relative.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed),
-               let proxyUrl = URL(string: "http://127.0.0.1:8181/local/\(encoded)") {
-                let asset = AVURLAsset(url: proxyUrl)
-                let presets = [
-                    AVAssetExportPresetHighestQuality,
-                    AVAssetExportPreset1280x720,
-                    AVAssetExportPresetPassthrough
-                ]
-                for preset in presets {
-                    try? fm.removeItem(at: exportUrl)
-                    if let session = AVAssetExportSession(asset: asset, presetName: preset) {
-                        session.outputURL = exportUrl
-                        session.outputFileType = .mp4
-                        session.shouldOptimizeForNetworkUse = true
-                        await session.export()
-                        let size = ((try? fm.attributesOfItem(atPath: exportUrl.path))?[.size] as? Int64) ?? 0
-                        if session.status == .completed && fm.fileExists(atPath: exportUrl.path) && size > 1000 {
-                            return exportUrl
-                        }
-                    }
-                }
+
+            if container != .standardMp4 {
+                AppDiagnostics.shared.log("[DownloadManager] exportAsMP4 detected non-standard video.mp4 (\(container)) for \(item.id); repairing before export...")
+                try? fm.removeItem(at: taskDir.appendingPathComponent(".repair_attempted"))
+                await finalizeAndAssembleMP4(for: item.id, silent: true)
+            }
+
+            if fm.fileExists(atPath: finalMp4Url.path),
+               await OfflineMediaRemuxer.isPlayableStandardMp4(at: finalMp4Url) {
+                try await Task.detached(priority: .userInitiated) {
+                    try FileManager.default.copyItem(at: finalMp4Url, to: exportUrl)
+                }.value
+                return exportUrl
+            }
+
+            if !fm.fileExists(atPath: taskDir.appendingPathComponent("local.m3u8").path) {
+                throw NSError(domain: "ru.sloosh.export", code: 422, userInfo: [NSLocalizedDescriptionKey: "Файл загрузки повреждён. Удалите и скачайте заново."])
             }
         }
-        
-        // 4. Fallback for legacy items: assemble into video.mp4 now
-        await finalizeAndAssembleMP4(for: item.id, silent: true)
-        if fm.fileExists(atPath: finalMp4Url.path) {
-            try await Task.detached(priority: .userInitiated) {
-                try FileManager.default.copyItem(at: finalMp4Url, to: exportUrl)
+
+        // 2. If segments / local.m3u8 exist, assemble directly into a clean standard MP4 via OfflineMediaRemuxer
+        let files = (try? fm.contentsOfDirectory(atPath: taskDir.path)) ?? []
+        if files.contains(where: { Self.isSegmentFileName($0) }) {
+            let built: Bool = try await Task.detached(priority: .userInitiated) {
+                try await Self.assembleSegmentsIntoMp4(taskDir: taskDir, outputUrl: exportUrl)
             }.value
-            return exportUrl
+            if built && fm.fileExists(atPath: exportUrl.path) {
+                return exportUrl
+            }
         }
-        
-        throw NSError(domain: "ru.sloosh.export", code: 404, userInfo: [NSLocalizedDescriptionKey: "Файл видео не найден"])
+
+        // 3. Fallback: any other valid standard .mp4 in taskDir
+        if let firstMp4 = files.first(where: { $0.hasSuffix(".mp4") && $0 != "video_assembling.mp4" }) {
+            let srcUrl = taskDir.appendingPathComponent(firstMp4)
+            if await OfflineMediaRemuxer.isPlayableStandardMp4(at: srcUrl) {
+                try await Task.detached(priority: .userInitiated) {
+                    try FileManager.default.copyItem(at: srcUrl, to: exportUrl)
+                }.value
+                return exportUrl
+            }
+        }
+
+        throw NSError(domain: "ru.sloosh.export", code: 404, userInfo: [NSLocalizedDescriptionKey: "Не удалось подготовить MP4-файл. Попробуйте скачать видео заново."])
     }
 
     func saveToPhotos(item: DownloadItem) async throws {
         let mp4Url = try await exportAsMP4(item: item)
-        
+        defer {
+            try? FileManager.default.removeItem(at: mp4Url)
+        }
+
         let status = await PHPhotoLibrary.requestAuthorization(for: .addOnly)
         guard status == .authorized || status == .limited else {
             throw NSError(domain: "ru.sloosh.photos", code: 403, userInfo: [NSLocalizedDescriptionKey: "Нет разрешения на сохранение в Фото. Разрешите доступ к Фото в Настройках iPhone."])
         }
-        
+
         try await PHPhotoLibrary.shared().performChanges {
             PHAssetChangeRequest.creationRequestForAssetFromVideo(atFileURL: mp4Url)
         }
