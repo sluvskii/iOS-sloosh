@@ -644,344 +644,37 @@ private final class TierBoardDragOverlayModel: ObservableObject {
     }
 }
 
-// MARK: - Точечная физика соседей (обновляет только 1–3 затронутые карточки на ≤35Hz с 120Hz CA-пружиной)
-
-private struct TileMicroPose: Equatable {
-    var offset: CGSize = .zero
-    var scale: CGFloat = 1.0
-    var isRecoiling: Bool = false
-}
-
-private struct PocketMagnetPose: Equatable {
-    var pull: CGSize = .zero
-    var proximity: CGFloat = 0
-}
+// MARK: - Хранилище неизменяемой при рендере геометрии и метаданных драга (0 перерисовок при движении пальца и скролле)
 
 @MainActor
-private final class TierTileFieldState: ObservableObject {
-    @Published var pose = TileMicroPose()
-    @Published var isPressed: Bool = false
+private final class TierBoardRuntimeBox {
+    var rowGeometries: [BoardRowGeometry] = []
+    var gridGeometries: [BoardGridGeometry] = []
+    var boardGlobalFrame: CGRect = .zero
+    var poolHeaderHeight: CGFloat = 30
+
+    var draggedFromRowId: String?
+    var draggedFromIndex: Int = 0
+    var lastDragWindowPoint: CGPoint = .zero
+    var grabOffset: CGPoint = .zero
+    var dragSessionId: Int = 0
+    var landingGeneration: Int = 0
+    var landingWatchdogTask: Task<Void, Never>?
+    var recoilClearTask: Task<Void, Never>?
+    var pendingLanding: (mediaId: String, destinationRow: String, index: Int)?
 
     nonisolated init() {}
-
-    func applyPose(_ next: TileMicroPose) {
-        if pose != next {
-            pose = next
-        }
-    }
-
-    func reset() {
-        if pose != TileMicroPose() {
-            pose = TileMicroPose()
-        }
-        if isPressed {
-            isPressed = false
-        }
-    }
 }
 
-@MainActor
-private final class TierPocketFieldState: ObservableObject {
-    @Published var magnet = PocketMagnetPose()
-
-    nonisolated init() {}
-
-    func apply(_ next: PocketMagnetPose) {
-        if magnet != next {
-            magnet = next
-        }
-    }
-
-    func reset() {
-        if magnet != PocketMagnetPose() {
-            magnet = PocketMagnetPose()
-        }
-    }
+private struct LandingRecoilState: Equatable {
+    let rowId: String
+    let index: Int
 }
 
-@MainActor
-private final class TierBoardFieldController {
-    private var tileStates: [String: TierTileFieldState] = [:]
-    let pocketState = TierPocketFieldState()
-
-    private var activeRepelledIds: Set<String> = []
-    private var activePressedId: String?
-    private var activeRecoilIds: Set<String> = []
-    private var recoilTask: Task<Void, Never>?
-
-    private var lastAimRowId: String?
-    private var lastAimPlaceholder: Int?
-    private var lastAimPoint: CGPoint = .zero
-    private var lastAimTimestamp: CFTimeInterval = 0
-
-    nonisolated init() {}
-
-    func tileState(for mediaId: String) -> TierTileFieldState {
-        if let existing = tileStates[mediaId] {
-            return existing
-        }
-        let created = TierTileFieldState()
-        tileStates[mediaId] = created
-        return created
-    }
-
-    func setPressed(mediaId: String) {
-        if let prev = activePressedId, prev != mediaId {
-            tileStates[prev]?.isPressed = false
-        }
-        activePressedId = mediaId
-        let target = tileState(for: mediaId)
-        if !target.isPressed {
-            target.isPressed = true
-        }
-    }
-
-    func clearPressed() {
-        guard let prev = activePressedId else { return }
-        activePressedId = nil
-        if tileStates[prev]?.isPressed == true {
-            tileStates[prev]?.isPressed = false
-        }
-    }
-
-    func updateDragAim(
-        rowId: String,
-        otherMediaIds: [String],
-        placeholderIndex: Int,
-        aimLocal: CGPoint,
-        posterWidth: CGFloat,
-        posterHeight: CGFloat,
-        itemSpacing: CGFloat,
-        columnsCount: Int
-    ) {
-        let now = CACurrentMediaTime()
-        let sameContext = (lastAimRowId == rowId && lastAimPlaceholder == placeholderIndex)
-        if sameContext,
-           (now - lastAimTimestamp) < 0.028,
-           hypot(aimLocal.x - lastAimPoint.x, aimLocal.y - lastAimPoint.y) < 4.0 {
-            return
-        }
-        lastAimRowId = rowId
-        lastAimPlaceholder = placeholderIndex
-        lastAimPoint = aimLocal
-        lastAimTimestamp = now
-
-        let stepX = posterWidth + itemSpacing
-        let stepY = posterHeight + itemSpacing
-        let radius = max(posterWidth, posterHeight) * 1.45
-
-        var nextRepelled: Set<String> = []
-
-        for (index, mediaId) in otherMediaIds.enumerated() {
-            let visualIndex = index >= placeholderIndex ? index + 1 : index
-            let cx = CGFloat(visualIndex % columnsCount) * stepX + posterWidth * 0.5
-            let cy = CGFloat(visualIndex / columnsCount) * stepY + posterHeight * 0.5
-            let dx = cx - aimLocal.x
-            let dy = cy - aimLocal.y
-            let dist = hypot(dx, dy)
-
-            if dist > 1.0 && dist < radius {
-                let linear = 1.0 - dist / radius
-                let falloff = linear * linear
-                let nextOffset = CGSize(
-                    width: (dx / dist) * 5.0 * falloff,
-                    height: (dy / dist) * 4.0 * falloff
-                )
-                let nextScale = 1.0 - 0.028 * falloff
-                nextRepelled.insert(mediaId)
-
-                let state = tileState(for: mediaId)
-                let cur = state.pose
-                if cur.isRecoiling
-                    || abs(cur.offset.width - nextOffset.width) > 0.35
-                    || abs(cur.offset.height - nextOffset.height) > 0.35
-                    || abs(cur.scale - nextScale) > 0.004 {
-                    state.applyPose(TileMicroPose(offset: nextOffset, scale: nextScale, isRecoiling: false))
-                }
-            }
-        }
-
-        // Сбрасываем только те карточки, которые вышли из радиуса влияния
-        for staleId in activeRepelledIds where !nextRepelled.contains(staleId) {
-            if !activeRecoilIds.contains(staleId) {
-                tileStates[staleId]?.applyPose(TileMicroPose())
-            }
-        }
-        activeRepelledIds = nextRepelled
-
-        // Магнитный отклик единственного пустого слота-кармана
-        let pocketCx = CGFloat(placeholderIndex % columnsCount) * stepX + posterWidth * 0.5
-        let pocketCy = CGFloat(placeholderIndex / columnsCount) * stepY + posterHeight * 0.5
-        let pdx = aimLocal.x - pocketCx
-        let pdy = aimLocal.y - pocketCy
-        let pDist = hypot(pdx, pdy)
-        let pocketRadius = max(posterWidth, posterHeight) * 1.15
-        let nextMagnet: PocketMagnetPose
-        if pDist < pocketRadius {
-            let prox = max(0, 1.0 - pDist / pocketRadius)
-            if pDist > 0.5 {
-                let pullWeight = min(1.0, pDist / 24.0) * prox
-                nextMagnet = PocketMagnetPose(
-                    pull: CGSize(
-                        width: (pdx / pDist) * 2.5 * pullWeight,
-                        height: (pdy / pDist) * 2.5 * pullWeight
-                    ),
-                    proximity: prox
-                )
-            } else {
-                nextMagnet = PocketMagnetPose(pull: .zero, proximity: prox)
-            }
-        } else {
-            nextMagnet = PocketMagnetPose()
-        }
-
-        let curM = pocketState.magnet
-        if abs(curM.pull.width - nextMagnet.pull.width) > 0.3
-            || abs(curM.pull.height - nextMagnet.pull.height) > 0.3
-            || abs(curM.proximity - nextMagnet.proximity) > 0.03 {
-            pocketState.apply(nextMagnet)
-        }
-    }
-
-    func clearDragAim() {
-        lastAimRowId = nil
-        lastAimPlaceholder = nil
-        lastAimTimestamp = 0
-        for id in activeRepelledIds where !activeRecoilIds.contains(id) {
-            tileStates[id]?.applyPose(TileMicroPose())
-        }
-        activeRepelledIds.removeAll()
-        pocketState.reset()
-    }
-
-    func triggerLandingRecoil(otherMediaIds: [String], landedIndex: Int, columnsCount: Int) {
-        recoilTask?.cancel()
-        for prevId in activeRecoilIds {
-            tileStates[prevId]?.applyPose(TileMicroPose())
-        }
-        activeRecoilIds.removeAll()
-
-        let oCol = landedIndex % columnsCount
-        let oLine = landedIndex / columnsCount
-        var hitIds: Set<String> = []
-
-        for (index, mediaId) in otherMediaIds.enumerated() {
-            let visualIndex = index >= landedIndex ? index + 1 : index
-            let dCol = (visualIndex % columnsCount) - oCol
-            let dLine = (visualIndex / columnsCount) - oLine
-
-            let pose: TileMicroPose?
-            if dLine == 0 && abs(dCol) == 1 {
-                pose = TileMicroPose(offset: CGSize(width: CGFloat(dCol) * 3.8, height: 0), scale: 0.976, isRecoiling: true)
-            } else if dLine == 0 && abs(dCol) == 2 {
-                pose = TileMicroPose(offset: CGSize(width: CGFloat(dCol > 0 ? 1 : -1) * 1.3, height: 0), scale: 0.992, isRecoiling: true)
-            } else if dCol == 0 && abs(dLine) == 1 {
-                pose = TileMicroPose(offset: CGSize(width: 0, height: CGFloat(dLine) * 2.8), scale: 0.984, isRecoiling: true)
-            } else {
-                pose = nil
-            }
-
-            if let pose {
-                hitIds.insert(mediaId)
-                tileState(for: mediaId).applyPose(pose)
-            }
-        }
-
-        guard !hitIds.isEmpty else { return }
-        activeRecoilIds = hitIds
-
-        recoilTask = Task { @MainActor [weak self] in
-            try? await Task.sleep(nanoseconds: 85_000_000)
-            guard !Task.isCancelled, let self else { return }
-            for id in hitIds {
-                self.tileStates[id]?.applyPose(TileMicroPose())
-            }
-            self.activeRecoilIds.subtract(hitIds)
-        }
-    }
-
-    func resetAll() {
-        recoilTask?.cancel()
-        recoilTask = nil
-        clearPressed()
-        clearDragAim()
-        for id in activeRecoilIds {
-            tileStates[id]?.applyPose(TileMicroPose())
-        }
-        activeRecoilIds.removeAll()
-    }
-}
-
-private struct TierInteractiveTileView<Content: View>: View {
-    @ObservedObject var tileState: TierTileFieldState
-    let visualIndex: Int
-    let placeholderIndex: Int?
-    let baseX: CGFloat
-    let baseY: CGFloat
-    let reduceMotion: Bool
-    let content: Content
-
-    var body: some View {
-        let isPressed = !reduceMotion && tileState.isPressed
-        let pose = reduceMotion ? TileMicroPose() : tileState.pose
-        let microAnimation: Animation? = reduceMotion
-            ? nil
-            : (pose.isRecoiling
-                ? .spring(duration: 0.14, bounce: 0.12)
-                : .spring(duration: 0.28, bounce: 0.20))
-
-        // Лёгкая волновая задержка по дистанции от открытого слота (живая цепочка вместо монолита)
-        let waveDelay: Double = {
-            guard !reduceMotion, let pIdx = placeholderIndex else { return 0 }
-            let slotDist = abs(visualIndex - pIdx)
-            return min(Double(max(0, slotDist - 1)) * 0.018, 0.072)
-        }()
-        let slotAnimation: Animation? = reduceMotion
-            ? nil
-            : .spring(duration: 0.34, bounce: 0.18).delay(waveDelay)
-
-        content
-            .scaleEffect(isPressed ? 0.94 : 1.0)
-            .animation(reduceMotion ? nil : .spring(duration: 0.18, bounce: 0.0), value: isPressed)
-            .scaleEffect(pose.scale)
-            .offset(pose.offset)
-            .animation(microAnimation, value: pose)
-            .offset(x: baseX, y: baseY)
-            .animation(slotAnimation, value: visualIndex)
-    }
-}
-
-private struct TierTargetPocketView: View {
-    @ObservedObject var pocketState: TierPocketFieldState
-    let slotIndex: Int
-    let baseX: CGFloat
-    let baseY: CGFloat
-    let posterWidth: CGFloat
-    let posterHeight: CGFloat
-    let isDragging: Bool
-    let reduceMotion: Bool
-
-    var body: some View {
-        let magnet = reduceMotion ? PocketMagnetPose() : pocketState.magnet
-        let pocketScale: CGFloat = isDragging
-            ? (reduceMotion ? 1.0 : (0.965 + 0.035 * magnet.proximity))
-            : 0.94
-        let fillOpacity = Double(0.065 + 0.035 * magnet.proximity)
-        let slotSpring: Animation? = reduceMotion ? nil : .spring(duration: 0.34, bounce: 0.16)
-        let magnetSpring: Animation? = reduceMotion ? nil : .spring(duration: 0.22, bounce: 0.14)
-
-        RoundedRectangle(cornerRadius: 9, style: .continuous)
-            .fill(Color.primary.opacity(fillOpacity))
-            .frame(width: posterWidth, height: posterHeight)
-            .scaleEffect(pocketScale)
-            .opacity(isDragging ? 1.0 : 0.0)
-            .offset(magnet.pull)
-            .animation(magnetSpring, value: magnet)
-            .offset(x: baseX, y: baseY)
-            .animation(slotSpring, value: slotIndex)
-            .animation(.easeOut(duration: 0.20), value: isDragging)
-            .allowsHitTesting(false)
-    }
+private struct TileLayoutMotion: Equatable {
+    let x: CGFloat
+    let y: CGFloat
+    let scale: CGFloat
 }
 
 // MARK: - Единая плитка постера (чистая, без обводок и лишних теней в сетке)
@@ -1202,26 +895,16 @@ struct TierListBoardView: View {
     // MARK: - Состояние геометрии и взаимодействия
 
     @State private var overlayModel = TierBoardDragOverlayModel()
-    @State private var fieldController = TierBoardFieldController()
-    @State private var rowGeometries: [BoardRowGeometry] = []
-    @State private var gridGeometries: [BoardGridGeometry] = []
-    @State private var boardGlobalFrame: CGRect = .zero
+    @State private var runtime = TierBoardRuntimeBox()
     @State private var boardWidth: CGFloat = UIScreen.main.bounds.width
-    @State private var poolHeaderHeight: CGFloat = 30
 
     @State private var activeDraggedItem: TierListItem?
-    @State private var draggedFromRowId: String?
-    @State private var draggedFromIndex: Int = 0
     @State private var targetRowId: String?
     @State private var targetIndex: Int = 0
-    @State private var lastDragWindowPoint: CGPoint = .zero
-    @State private var grabOffset: CGPoint = .zero
     @State private var isDragging = false
     @State private var isLanding = false
-    @State private var dragSessionId: Int = 0
-    @State private var landingGeneration: Int = 0
-    @State private var landingWatchdogTask: Task<Void, Never>?
-    @State private var pendingLanding: (mediaId: String, destinationRow: String, index: Int)?
+    @State private var pressedMediaId: String?
+    @State private var landingRecoil: LandingRecoilState?
 
     // MARK: - Адаптивные пропорции доски (единые 16pt поля и ровные 4 колонки)
 
@@ -1257,9 +940,9 @@ struct TierListBoardView: View {
 
     var body: some View {
         boardStack
-            .onPreferenceChange(BoardRowGeometryKey.self) { rowGeometries = $0 }
-            .onPreferenceChange(BoardGridGeometryKey.self) { gridGeometries = $0 }
-            .onPreferenceChange(PoolHeaderHeightKey.self) { poolHeaderHeight = $0 }
+            .onPreferenceChange(BoardRowGeometryKey.self) { runtime.rowGeometries = $0 }
+            .onPreferenceChange(BoardGridGeometryKey.self) { runtime.gridGeometries = $0 }
+            .onPreferenceChange(PoolHeaderHeightKey.self) { runtime.poolHeaderHeight = $0 }
             .overlay(alignment: .topLeading) {
                 DraggedCardOverlayView(model: overlayModel)
                     .zIndex(999)
@@ -1269,16 +952,16 @@ struct TierListBoardView: View {
                     let frame = geo.frame(in: .global)
                     Color.clear
                         .onAppear {
-                            boardGlobalFrame = frame
-                            if frame.width > 100 { boardWidth = frame.width }
+                            runtime.boardGlobalFrame = frame
+                            if frame.width > 100 && abs(boardWidth - frame.width) > 0.5 { boardWidth = frame.width }
                         }
                         .onChange(of: frame) { _, newFrame in
-                            boardGlobalFrame = newFrame
-                            if newFrame.width > 100 { boardWidth = newFrame.width }
-                            if activeDraggedItem != nil && !isLanding && lastDragWindowPoint != .zero {
+                            runtime.boardGlobalFrame = newFrame
+                            if newFrame.width > 100 && abs(boardWidth - newFrame.width) > 0.5 { boardWidth = newFrame.width }
+                            if activeDraggedItem != nil && !isLanding && runtime.lastDragWindowPoint != .zero {
                                 let localPoint = CGPoint(
-                                    x: lastDragWindowPoint.x - newFrame.minX - grabOffset.x,
-                                    y: lastDragWindowPoint.y - newFrame.minY - grabOffset.y
+                                    x: runtime.lastDragWindowPoint.x - newFrame.minX - runtime.grabOffset.x,
+                                    y: runtime.lastDragWindowPoint.y - newFrame.minY - runtime.grabOffset.y
                                 )
                                 overlayModel.syncAutoScrollPosition(localPoint)
                             }
@@ -1462,33 +1145,33 @@ struct TierListBoardView: View {
             if let pIdx = placeholderIndex {
                 let px = CGFloat(pIdx % columnsCount) * stepX
                 let py = CGFloat(pIdx / columnsCount) * stepY
-                TierTargetPocketView(
-                    pocketState: fieldController.pocketState,
-                    slotIndex: pIdx,
-                    baseX: px,
-                    baseY: py,
-                    posterWidth: posterWidth,
-                    posterHeight: posterHeight,
-                    isDragging: isDragging,
-                    reduceMotion: reduceMotion
-                )
+                RoundedRectangle(cornerRadius: 9, style: .continuous)
+                    .fill(Color.primary.opacity(0.08))
+                    .frame(width: posterWidth, height: posterHeight)
+                    .scaleEffect(isDragging ? 1.0 : 0.94)
+                    .opacity(isDragging ? 1.0 : 0.0)
+                    .offset(x: px, y: py)
+                    .animation(slotSpring, value: pIdx)
+                    .animation(.easeOut(duration: 0.20), value: isDragging)
+                    .allowsHitTesting(false)
             }
 
             ForEach(Array(otherItems.enumerated()), id: \.element.mediaId) { index, item in
                 let visualIndex = (placeholderIndex != nil && index >= placeholderIndex!) ? index + 1 : index
-                let x = CGFloat(visualIndex % columnsCount) * stepX
-                let y = CGFloat(visualIndex / columnsCount) * stepY
-
-                TierInteractiveTileView(
-                    tileState: fieldController.tileState(for: item.mediaId),
+                let computed = tileMotion(
+                    rowId: rowId,
+                    mediaId: item.mediaId,
                     visualIndex: visualIndex,
                     placeholderIndex: placeholderIndex,
-                    baseX: x,
-                    baseY: y,
-                    reduceMotion: reduceMotion,
-                    content: itemCell(item: item)
+                    stepX: stepX,
+                    stepY: stepY
                 )
-                .transition(.opacity.combined(with: .scale(scale: 0.92)))
+
+                itemCell(item: item)
+                    .scaleEffect(computed.motion.scale)
+                    .offset(x: computed.motion.x, y: computed.motion.y)
+                    .animation(computed.animation, value: computed.motion)
+                    .transition(.opacity.combined(with: .scale(scale: 0.92)))
             }
         }
         .frame(maxWidth: .infinity, minHeight: gridHeight, maxHeight: gridHeight, alignment: .topLeading)
@@ -1501,6 +1184,72 @@ struct TierListBoardView: View {
                 )
             }
         )
+    }
+
+    private func tileMotion(
+        rowId: String,
+        mediaId: String,
+        visualIndex: Int,
+        placeholderIndex: Int?,
+        stepX: CGFloat,
+        stepY: CGFloat
+    ) -> (motion: TileLayoutMotion, animation: Animation?) {
+        let baseX = CGFloat(visualIndex % columnsCount) * stepX
+        let baseY = CGFloat(visualIndex / columnsCount) * stepY
+
+        guard !reduceMotion else {
+            return (TileLayoutMotion(x: baseX, y: baseY, scale: 1.0), nil)
+        }
+
+        let isPressed = pressedMediaId == mediaId
+        var extraX: CGFloat = 0
+        var extraY: CGFloat = 0
+        var scale: CGFloat = isPressed ? 0.94 : 1.0
+
+        // Деликатное расступание ближайших соседей вокруг открытого слота (событийно, без 120Hz polling)
+        if isDragging, let pIdx = placeholderIndex {
+            let dCol = (visualIndex % columnsCount) - (pIdx % columnsCount)
+            let dLine = (visualIndex / columnsCount) - (pIdx / columnsCount)
+            if dLine == 0 && abs(dCol) == 1 {
+                extraX += CGFloat(dCol) * 2.8
+                scale *= 0.974
+            } else if dCol == 0 && abs(dLine) == 1 {
+                extraY += CGFloat(dLine) * 2.0
+                scale *= 0.986
+            }
+        }
+
+        // Физическая отдача ближайших соседей в момент посадки карточки в слот
+        let isRecoilingRow = (landingRecoil?.rowId == rowId)
+        if let recoil = landingRecoil, recoil.rowId == rowId {
+            let dCol = (visualIndex % columnsCount) - (recoil.index % columnsCount)
+            let dLine = (visualIndex / columnsCount) - (recoil.index / columnsCount)
+            if dLine == 0 && abs(dCol) == 1 {
+                extraX += CGFloat(dCol) * 4.0
+                scale *= 0.972
+            } else if dLine == 0 && abs(dCol) == 2 {
+                extraX += CGFloat(dCol > 0 ? 1 : -1) * 1.4
+                scale *= 0.990
+            } else if dCol == 0 && abs(dLine) == 1 {
+                extraY += CGFloat(dLine) * 2.8
+                scale *= 0.982
+            }
+        }
+
+        let animation: Animation
+        if isPressed {
+            animation = .spring(duration: 0.18, bounce: 0.0)
+        } else if isRecoilingRow {
+            animation = .spring(duration: 0.14, bounce: 0.12)
+        } else if let pIdx = placeholderIndex {
+            let slotDist = abs(visualIndex - pIdx)
+            let waveDelay = min(Double(max(0, slotDist - 1)) * 0.016, 0.064)
+            animation = .spring(duration: 0.34, bounce: 0.18).delay(waveDelay)
+        } else {
+            animation = .spring(duration: 0.32, bounce: 0.24)
+        }
+
+        return (TileLayoutMotion(x: baseX + extraX, y: baseY + extraY, scale: scale), animation)
     }
 
     // MARK: - Ячейка постера
@@ -1697,7 +1446,7 @@ struct TierListBoardView: View {
         let stepX = posterWidth + itemSpacing
         let stepY = posterHeight + itemSpacing
 
-        for grid in gridGeometries {
+        for grid in runtime.gridGeometries {
             guard grid.frame.insetBy(dx: -4, dy: -4).contains(windowPoint) else { continue }
             let items: [TierListItem] = {
                 if grid.rowId == TierBoardPolicy.pool { return unranked }
@@ -1731,12 +1480,16 @@ struct TierListBoardView: View {
     private func handleTouchDown(at windowPoint: CGPoint) {
         guard !reduceMotion, !isInteracting else { return }
         if let (item, _, _) = hitTestItem(at: windowPoint, flushLanding: false) {
-            fieldController.setPressed(mediaId: item.mediaId)
+            if pressedMediaId != item.mediaId {
+                pressedMediaId = item.mediaId
+            }
         }
     }
 
     private func handleTouchUp() {
-        fieldController.clearPressed()
+        if pressedMediaId != nil {
+            pressedMediaId = nil
+        }
     }
 
     private func startDragging(
@@ -1746,15 +1499,18 @@ struct TierListBoardView: View {
         windowPoint: CGPoint,
         liveBoardOrigin: CGPoint?
     ) {
-        fieldController.clearPressed()
+        runtime.recoilClearTask?.cancel()
+        runtime.recoilClearTask = nil
+        if landingRecoil != nil { landingRecoil = nil }
+        if pressedMediaId != nil { pressedMediaId = nil }
         flushPendingLandingIfNeeded()
 
         UIApplication.shared.sendAction(#selector(UIResponder.resignFirstResponder), to: nil, from: nil, for: nil)
         UIImpactFeedbackGenerator(style: .medium).impactOccurred()
 
-        let boardOrigin = liveBoardOrigin ?? boardGlobalFrame.origin
+        let boardOrigin = liveBoardOrigin ?? runtime.boardGlobalFrame.origin
         let computedGrabOffset = CGPoint(x: windowPoint.x - cardFrame.midX, y: windowPoint.y - cardFrame.midY)
-        grabOffset = computedGrabOffset
+        runtime.grabOffset = computedGrabOffset
 
         let startIndex = currentIndex(for: item.mediaId, in: sourceRowId) ?? 0
         let cardLocalCenter = CGPoint(
@@ -1762,17 +1518,17 @@ struct TierListBoardView: View {
             y: cardFrame.midY - boardOrigin.y
         )
 
-        lastDragWindowPoint = windowPoint
-        dragSessionId += 1
-        let session = dragSessionId
+        runtime.lastDragWindowPoint = windowPoint
+        runtime.dragSessionId += 1
+        let session = runtime.dragSessionId
 
         // Атомарная подмена в пиксель + запуск 120Hz упругой физики отрыва карточки
         var tx = Transaction()
         tx.disablesAnimations = true
         withTransaction(tx) {
             activeDraggedItem = item
-            draggedFromRowId = sourceRowId
-            draggedFromIndex = startIndex
+            runtime.draggedFromRowId = sourceRowId
+            runtime.draggedFromIndex = startIndex
             targetRowId = sourceRowId
             targetIndex = startIndex
             isDragging = false
@@ -1789,9 +1545,9 @@ struct TierListBoardView: View {
             )
         }
 
-        // Следующий тик: плавное появление кармана и мягкое размытие неактивных уровней
+        // Следующий тик: плавное появление кармана и мягкий фокус на активном уровне
         DispatchQueue.main.async {
-            guard dragSessionId == session, activeDraggedItem?.mediaId == item.mediaId, !isLanding else { return }
+            guard runtime.dragSessionId == session, activeDraggedItem?.mediaId == item.mediaId, !isLanding else { return }
             withAnimation(reduceMotion ? .easeOut(duration: 0.16) : .spring(duration: 0.28, bounce: 0.16)) {
                 isDragging = true
             }
@@ -1801,41 +1557,22 @@ struct TierListBoardView: View {
     private func handleDragMoved(windowPoint: CGPoint, liveBoardOrigin: CGPoint?) {
         guard activeDraggedItem != nil, !isLanding else { return }
 
-        lastDragWindowPoint = windowPoint
-        let boardOrigin = liveBoardOrigin ?? boardGlobalFrame.origin
+        runtime.lastDragWindowPoint = windowPoint
+        let boardOrigin = liveBoardOrigin ?? runtime.boardGlobalFrame.origin
         let localPoint = CGPoint(
-            x: windowPoint.x - boardOrigin.x - grabOffset.x,
-            y: windowPoint.y - boardOrigin.y - grabOffset.y
+            x: windowPoint.x - boardOrigin.x - runtime.grabOffset.x,
+            y: windowPoint.y - boardOrigin.y - runtime.grabOffset.y
         )
         overlayModel.updateFingerTarget(localPoint, windowPoint: windowPoint)
 
         // Точный визуальный центр поднятой карточки в координатах окна
         let aimPoint = CGPoint(
-            x: windowPoint.x - grabOffset.x,
-            y: windowPoint.y - grabOffset.y + overlayModel.currentLiftYOffset
+            x: windowPoint.x - runtime.grabOffset.x,
+            y: windowPoint.y - runtime.grabOffset.y + overlayModel.currentLiftYOffset
         )
 
         guard let newTargetRowId = findTargetRow(at: aimPoint) else { return }
         let newTargetIndex = findTargetIndex(in: newTargetRowId, at: aimPoint)
-
-        if !reduceMotion,
-           let gridFrame = gridGeometries.first(where: { $0.rowId == newTargetRowId })?.frame,
-           gridFrame.width > 1 {
-            let aimLocal = CGPoint(
-                x: aimPoint.x - gridFrame.minX,
-                y: aimPoint.y - gridFrame.minY
-            )
-            fieldController.updateDragAim(
-                rowId: newTargetRowId,
-                otherMediaIds: otherMediaIds(in: newTargetRowId),
-                placeholderIndex: newTargetIndex,
-                aimLocal: aimLocal,
-                posterWidth: posterWidth,
-                posterHeight: posterHeight,
-                itemSpacing: itemSpacing,
-                columnsCount: columnsCount
-            )
-        }
 
         if newTargetRowId != targetRowId || newTargetIndex != targetIndex {
             let deltaCol: Double = (newTargetRowId == targetRowId)
@@ -1865,9 +1602,9 @@ struct TierListBoardView: View {
             return
         }
 
-        dragSessionId += 1
-        let destinationRow = targetRowId ?? draggedFromRowId ?? TierBoardPolicy.pool
-        let finalIndex = targetRowId != nil ? targetIndex : draggedFromIndex
+        runtime.dragSessionId += 1
+        let destinationRow = targetRowId ?? runtime.draggedFromRowId ?? TierBoardPolicy.pool
+        let finalIndex = targetRowId != nil ? targetIndex : runtime.draggedFromIndex
 
         let targetLocalCenter = slotLocalCenter(rowId: destinationRow, index: finalIndex)
         startPhysicalLanding(
@@ -1885,9 +1622,9 @@ struct TierListBoardView: View {
             return
         }
 
-        dragSessionId += 1
-        let originRow = draggedFromRowId ?? targetRowId ?? TierBoardPolicy.pool
-        let originIndex = draggedFromIndex
+        runtime.dragSessionId += 1
+        let originRow = runtime.draggedFromRowId ?? targetRowId ?? TierBoardPolicy.pool
+        let originIndex = runtime.draggedFromIndex
 
         let originCenter = slotLocalCenter(rowId: originRow, index: originIndex)
         startPhysicalLanding(
@@ -1906,11 +1643,10 @@ struct TierListBoardView: View {
         targetCenter: CGPoint,
         triggerTouchdownHaptic: Bool
     ) {
-        landingGeneration += 1
-        let generation = landingGeneration
-        pendingLanding = (mediaId: mediaId, destinationRow: destinationRow, index: index)
-        fieldController.clearPressed()
-        fieldController.clearDragAim()
+        runtime.landingGeneration += 1
+        let generation = runtime.landingGeneration
+        runtime.pendingLanding = (mediaId: mediaId, destinationRow: destinationRow, index: index)
+        if pressedMediaId != nil { pressedMediaId = nil }
 
         // Плавно возвращаем фокус всем строкам синхронно с полётом карточки в слот
         withAnimation(reduceMotion ? nil : .spring(duration: 0.30, bounce: 0.12)) {
@@ -1924,56 +1660,62 @@ struct TierListBoardView: View {
             to: targetCenter,
             reduceMotion: reduceMotion,
             onTouchdown: {
-                guard landingGeneration == generation else { return }
+                guard runtime.landingGeneration == generation else { return }
                 if triggerTouchdownHaptic {
                     UIImpactFeedbackGenerator(style: .soft).impactOccurred(intensity: 0.88)
                     if !reduceMotion {
-                        fieldController.triggerLandingRecoil(
-                            otherMediaIds: otherMediaIds(in: destinationRow),
-                            landedIndex: index,
-                            columnsCount: columnsCount
-                        )
+                        triggerNeighborRecoil(rowId: destinationRow, landedIndex: index)
                     }
                 }
             },
             onComplete: {
-                guard landingGeneration == generation else { return }
-                landingWatchdogTask?.cancel()
-                landingWatchdogTask = nil
-                pendingLanding = nil
+                guard runtime.landingGeneration == generation else { return }
+                runtime.landingWatchdogTask?.cancel()
+                runtime.landingWatchdogTask = nil
+                runtime.pendingLanding = nil
                 finalizeCommit(mediaId: mediaId, destinationRow: destinationRow, index: index)
             }
         )
 
         // Защитный таймер на крайний случай системного прерывания
-        landingWatchdogTask?.cancel()
-        if pendingLanding != nil {
-            landingWatchdogTask = Task { @MainActor in
+        runtime.landingWatchdogTask?.cancel()
+        if runtime.pendingLanding != nil {
+            runtime.landingWatchdogTask = Task { @MainActor in
                 try? await Task.sleep(nanoseconds: 720_000_000)
-                guard !Task.isCancelled, landingGeneration == generation, let pending = pendingLanding else { return }
-                pendingLanding = nil
+                guard !Task.isCancelled, runtime.landingGeneration == generation, let pending = runtime.pendingLanding else { return }
+                runtime.pendingLanding = nil
                 finalizeCommit(mediaId: pending.mediaId, destinationRow: pending.destinationRow, index: pending.index)
             }
         }
     }
 
+    private func triggerNeighborRecoil(rowId: String, landedIndex: Int) {
+        runtime.recoilClearTask?.cancel()
+        landingRecoil = LandingRecoilState(rowId: rowId, index: landedIndex)
+        runtime.recoilClearTask = Task { @MainActor in
+            try? await Task.sleep(nanoseconds: 85_000_000)
+            guard !Task.isCancelled else { return }
+            landingRecoil = nil
+        }
+    }
+
     private func flushPendingLandingIfNeeded() {
-        landingWatchdogTask?.cancel()
-        landingWatchdogTask = nil
-        guard let pending = pendingLanding else { return }
-        landingGeneration += 1
-        pendingLanding = nil
+        runtime.landingWatchdogTask?.cancel()
+        runtime.landingWatchdogTask = nil
+        guard let pending = runtime.pendingLanding else { return }
+        runtime.landingGeneration += 1
+        runtime.pendingLanding = nil
         finalizeCommit(mediaId: pending.mediaId, destinationRow: pending.destinationRow, index: pending.index)
     }
 
     private func finalizeCommit(mediaId: String, destinationRow: String, index: Int) {
-        dragSessionId += 1
+        runtime.dragSessionId += 1
         var tx = Transaction()
         tx.disablesAnimations = true
         withTransaction(tx) {
             TierBoardPolicy.move(mediaId, to: destinationRow, at: index, rows: &rows, unranked: &unranked)
             activeDraggedItem = nil
-            draggedFromRowId = nil
+            runtime.draggedFromRowId = nil
             targetRowId = nil
             isDragging = false
             isLanding = false
@@ -1983,13 +1725,16 @@ struct TierListBoardView: View {
     }
 
     private func cancelDragImmediately() {
-        dragSessionId += 1
-        landingWatchdogTask?.cancel()
-        landingWatchdogTask = nil
-        fieldController.resetAll()
-        if let pending = pendingLanding {
-            landingGeneration += 1
-            pendingLanding = nil
+        runtime.dragSessionId += 1
+        runtime.landingWatchdogTask?.cancel()
+        runtime.landingWatchdogTask = nil
+        runtime.recoilClearTask?.cancel()
+        runtime.recoilClearTask = nil
+        if pressedMediaId != nil { pressedMediaId = nil }
+        if landingRecoil != nil { landingRecoil = nil }
+        if let pending = runtime.pendingLanding {
+            runtime.landingGeneration += 1
+            runtime.pendingLanding = nil
             finalizeCommit(mediaId: pending.mediaId, destinationRow: pending.destinationRow, index: pending.index)
             return
         }
@@ -1997,12 +1742,12 @@ struct TierListBoardView: View {
             overlayModel.reset()
             return
         }
-        landingGeneration += 1
+        runtime.landingGeneration += 1
         var tx = Transaction()
         tx.disablesAnimations = true
         withTransaction(tx) {
             activeDraggedItem = nil
-            draggedFromRowId = nil
+            runtime.draggedFromRowId = nil
             targetRowId = nil
             isDragging = false
             isLanding = false
@@ -2058,7 +1803,7 @@ struct TierListBoardView: View {
         if !rows.isEmpty {
             cursorY += rowSpacing
         }
-        cursorY += poolTopPadding + poolHeaderHeight + poolHeaderSpacing
+        cursorY += poolTopPadding + runtime.poolHeaderHeight + poolHeaderSpacing
         let y = cursorY + rowInnerPadding + CGFloat(line) * stepY + posterHeight * 0.5
         return CGPoint(x: x, y: y)
     }
@@ -2066,21 +1811,22 @@ struct TierListBoardView: View {
     // MARK: - Симметричный hit-test по строкам и колонкам (одинаковый триггер во все 4 стороны)
 
     private func findTargetRow(at aimPoint: CGPoint) -> String? {
-        guard !rowGeometries.isEmpty else { return targetRowId ?? rows.first?.id ?? TierBoardPolicy.pool }
+        let geometries = runtime.rowGeometries
+        guard !geometries.isEmpty else { return targetRowId ?? rows.first?.id ?? TierBoardPolicy.pool }
 
         // Симметричный гистерезис ±4pt вокруг текущей строки (при зазоре 10pt между строками)
         if let currentId = targetRowId,
-           let currentRow = rowGeometries.first(where: { $0.rowId == currentId }),
+           let currentRow = geometries.first(where: { $0.rowId == currentId }),
            aimPoint.y >= currentRow.frame.minY - 4,
            aimPoint.y <= currentRow.frame.maxY + 4 {
             return currentId
         }
 
-        if let exact = rowGeometries.first(where: { aimPoint.y >= $0.frame.minY && aimPoint.y <= $0.frame.maxY }) {
+        if let exact = geometries.first(where: { aimPoint.y >= $0.frame.minY && aimPoint.y <= $0.frame.maxY }) {
             return exact.rowId
         }
 
-        return rowGeometries.min(by: {
+        return geometries.min(by: {
             abs($0.frame.midY - aimPoint.y) < abs($1.frame.midY - aimPoint.y)
         })?.rowId
     }
@@ -2093,7 +1839,7 @@ struct TierListBoardView: View {
         let otherCount = sourceItems.filter { $0.mediaId != activeDraggedItem?.mediaId }.count
         guard otherCount > 0 else { return 0 }
 
-        guard let gridFrame = gridGeometries.first(where: { $0.rowId == rowId })?.frame,
+        guard let gridFrame = runtime.gridGeometries.first(where: { $0.rowId == rowId })?.frame,
               gridFrame.width > 1 else {
             return otherCount
         }
@@ -2134,17 +1880,6 @@ struct TierListBoardView: View {
 
         let rawIndex = line * columnsCount + col
         return min(otherCount, max(0, rawIndex))
-    }
-
-    private func otherMediaIds(in rowId: String) -> [String] {
-        let sourceItems: [TierListItem] = {
-            if rowId == TierBoardPolicy.pool { return unranked }
-            return rows.first(where: { $0.id == rowId })?.items ?? []
-        }()
-        guard let draggedId = activeDraggedItem?.mediaId else {
-            return sourceItems.map(\.mediaId)
-        }
-        return sourceItems.compactMap { $0.mediaId == draggedId ? nil : $0.mediaId }
     }
 
     private func currentIndex(for mediaId: String, in rowId: String) -> Int? {
@@ -2311,6 +2046,13 @@ private final class TouchDownTrackerGestureRecognizer: UIGestureRecognizer {
         super.reset()
         endPressIfNeeded()
         initialWindowPoint = nil
+    }
+
+    func cancelPress() {
+        endPressIfNeeded()
+        if state == .possible {
+            state = .failed
+        }
     }
 
     private func endPressIfNeeded() {
@@ -2538,6 +2280,7 @@ private struct BoardDragGestureHost: UIViewRepresentable {
                 let windowPoint = gesture.location(in: window)
                 guard let (item, sourceRowId, cardFrame) = pendingHit ?? onHitTestItem(windowPoint) else { return }
 
+                touchDownRecognizer?.cancelPress()
                 isDraggingActive = true
                 cachedWindow = window
                 attachedScrollView?.panGestureRecognizer.isEnabled = false
