@@ -1,6 +1,5 @@
 import SwiftUI
 import UIKit
-import UIKit.UIGestureRecognizerSubclass
 
 // MARK: - Геометрия строк и сеток доски в глобальных координатах окна
 
@@ -57,7 +56,6 @@ private final class CardPhysicsLinkDriver {
         let proxy = CardPhysicsLinkProxy()
         proxy.onTick = onTick
         let link = CADisplayLink(target: proxy, selector: #selector(CardPhysicsLinkProxy.handleTick(_:)))
-        link.preferredFrameRateRange = CAFrameRateRange(minimum: 80, maximum: 120, preferred: 120)
         link.add(to: .main, forMode: .common)
         self.proxy = proxy
         self.displayLink = link
@@ -75,18 +73,7 @@ private final class CardPhysicsLinkDriver {
     }
 }
 
-// MARK: - Изолированный 120fps физический движок карточки (1 публикация за кадр, без перерисовки доски)
-
-private struct OverlayFrameState: Equatable {
-    var position: CGPoint = .zero
-    var liftYOffset: CGFloat = 0
-    var scale: CGFloat = 1.0
-    var altitude: Double = 0
-    var grabAnchor: CGPoint = .zero
-    var lagOffset: CGPoint = .zero
-    var stretchVector: CGPoint = .zero
-    var landingSquash: Double = 0
-}
+// MARK: - Изолированный 120fps физический движок карточки (упругая инерция + посадка, без перерисовки доски)
 
 @MainActor
 private final class TierBoardDragOverlayModel: ObservableObject {
@@ -105,27 +92,22 @@ private final class TierBoardDragOverlayModel: ObservableObject {
     }
 
     @Published var item: TierListItem?
-    @Published var frame = OverlayFrameState()
+    @Published var position: CGPoint = .zero
+    @Published var liftYOffset: CGFloat = 0
+    @Published var scale: CGFloat = 1.0
+    @Published var altitude: Double = 0
+    @Published var grabAnchor: CGPoint = .zero
+    @Published var lagOffset: CGPoint = .zero
+    @Published var stretchVector: CGPoint = .zero
+    @Published var landingSquash: Double = 0
     @Published var isVisible: Bool = false
     @Published var isLanding: Bool = false
     @Published var posterWidth: CGFloat = 68
     @Published var posterHeight: CGFloat = 100
     @Published private(set) var isReduceMotionEnabled: Bool = false
 
-    var currentLiftYOffset: CGFloat { simLiftYOffset }
-
     private let linkDriver = CardPhysicsLinkDriver()
     private var mode: PhysicsMode = .idle
-
-    // Неопубликованное состояние симуляции: все субшаги считаются локально без лишних Combine-уведомлений
-    private var simPosition: CGPoint = .zero
-    private var simLiftYOffset: CGFloat = 0
-    private var simScale: CGFloat = 1.0
-    private var simAltitude: Double = 0
-    private var simGrabAnchor: CGPoint = .zero
-    private var simLagOffset: CGPoint = .zero
-    private var simStretchVector: CGPoint = .zero
-    private var simLandingSquash: Double = 0
 
     private var targetPosition: CGPoint = .zero
     private var lastWindowPoint: CGPoint?
@@ -157,9 +139,9 @@ private final class TierBoardDragOverlayModel: ObservableObject {
         self.item = item
         self.posterWidth = width
         self.posterHeight = height
-        self.simPosition = localCenter
+        self.position = localCenter
         self.targetPosition = localCenter
-        self.simGrabAnchor = CGPoint(
+        self.grabAnchor = CGPoint(
             x: clampCG(grabOffset.x / max(1, width * 0.5), min: -0.85, max: 0.85),
             y: clampCG(grabOffset.y / max(1, height * 0.5), min: -0.85, max: 0.85)
         )
@@ -169,34 +151,33 @@ private final class TierBoardDragOverlayModel: ObservableObject {
         self.prevStepVelocity = .zero
         self.filteredAccel = .zero
         self.posVel = .zero
-        self.simLagOffset = .zero
+        self.lagOffset = .zero
         self.lagVel = .zero
-        self.simStretchVector = .zero
+        self.stretchVector = .zero
         self.stretchVel = .zero
 
-        self.simLiftYOffset = 0
-        self.simAltitude = 0
+        self.liftYOffset = 0
+        self.altitude = 0
         self.isLanding = false
         self.isVisible = true
 
         // Тактильный упругий отрыв самой карточки от доски без 3D-наклонов
         if reduceMotion {
-            self.simScale = 1.0
-            self.simLandingSquash = 0
+            self.scale = 1.0
+            self.landingSquash = 0
             self.scaleVel = 0
             self.liftVel = 0
             self.altitudeVel = 0
             self.squashVel = 0
         } else {
-            self.simScale = 0.94
-            self.simLandingSquash = -0.042
-            self.scaleVel = 3.4
+            self.scale = 0.96
+            self.landingSquash = -0.042
+            self.scaleVel = 3.2
             self.liftVel = -140
             self.altitudeVel = 5.2
             self.squashVel = -0.45
         }
 
-        publishFrameSnapshot()
         self.mode = .dragging
         ensureDisplayLinkRunning()
     }
@@ -222,8 +203,8 @@ private final class TierBoardDragOverlayModel: ObservableObject {
         let deltaX = localCenter.x - targetPosition.x
         let deltaY = localCenter.y - targetPosition.y
         targetPosition = localCenter
-        simPosition.x += deltaX
-        simPosition.y += deltaY
+        position.x += deltaX
+        position.y += deltaY
     }
 
     /// Мягкий кинетический микроимпульс самой карточки при проходе границы слота.
@@ -245,14 +226,13 @@ private final class TierBoardDragOverlayModel: ObservableObject {
         self.targetPosition = target
 
         if reduceMotion {
-            self.simPosition = target
-            self.simLiftYOffset = 0
-            self.simScale = 1.0
-            self.simAltitude = 0
-            self.simLagOffset = .zero
-            self.simStretchVector = .zero
-            self.simLandingSquash = 0
-            publishFrameSnapshot()
+            self.position = target
+            self.liftYOffset = 0
+            self.scale = 1.0
+            self.altitude = 0
+            self.lagOffset = .zero
+            self.stretchVector = .zero
+            self.landingSquash = 0
             self.mode = .idle
             self.isVisible = false
             self.isLanding = false
@@ -269,7 +249,7 @@ private final class TierBoardDragOverlayModel: ObservableObject {
             y: clampCG(posVel.y * 0.55 + screenVelocity.y * 0.25, min: -920, max: 920)
         )
         let releaseSpeed = hypot(Double(posVel.x), Double(posVel.y))
-        let flightDistance = hypot(Double(target.x - simPosition.x), Double(target.y - simPosition.y))
+        let flightDistance = hypot(Double(target.x - position.x), Double(target.y - position.y))
 
         self.mode = .landing(
             target: target,
@@ -288,15 +268,13 @@ private final class TierBoardDragOverlayModel: ObservableObject {
         item = nil
         isVisible = false
         isLanding = false
-        simPosition = .zero
-        simLiftYOffset = 0
-        simScale = 1.0
-        simAltitude = 0
-        simGrabAnchor = .zero
-        simLagOffset = .zero
-        simStretchVector = .zero
-        simLandingSquash = 0
-        frame = OverlayFrameState()
+        liftYOffset = 0
+        scale = 1.0
+        altitude = 0
+        grabAnchor = .zero
+        lagOffset = .zero
+        stretchVector = .zero
+        landingSquash = 0
         lastWindowPoint = nil
         screenVelocity = .zero
         prevStepVelocity = .zero
@@ -309,19 +287,6 @@ private final class TierBoardDragOverlayModel: ObservableObject {
         altitudeVel = 0
         squashVel = 0
         stopDisplayLinkIfIdle()
-    }
-
-    private func publishFrameSnapshot() {
-        frame = OverlayFrameState(
-            position: simPosition,
-            liftYOffset: simLiftYOffset,
-            scale: simScale,
-            altitude: simAltitude,
-            grabAnchor: simGrabAnchor,
-            lagOffset: simLagOffset,
-            stretchVector: simStretchVector,
-            landingSquash: simLandingSquash
-        )
     }
 
     private func ensureDisplayLinkRunning() {
@@ -345,15 +310,10 @@ private final class TierBoardDragOverlayModel: ObservableObject {
         let subSteps = max(1, min(4, Int(ceil(frameDt / (1.0 / 120.0)))))
         let dt = frameDt / Double(subSteps)
 
-        var stillActive = false
         for _ in 0..<subSteps {
-            stillActive = stepSubframe(dt: dt)
-            if !stillActive {
+            if !stepSubframe(dt: dt) {
                 break
             }
-        }
-        if stillActive {
-            publishFrameSnapshot()
         }
     }
 
@@ -384,26 +344,27 @@ private final class TierBoardDragOverlayModel: ObservableObject {
 
             if isReduceMotionEnabled {
                 let followAlpha = min(1.0, CGFloat(dt) * 42.0)
-                simPosition.x += (targetPosition.x - simPosition.x) * followAlpha
-                simPosition.y += (targetPosition.y - simPosition.y) * followAlpha
+                position.x += (targetPosition.x - position.x) * followAlpha
+                position.y += (targetPosition.y - position.y) * followAlpha
                 posVel = .zero
             } else {
                 // Упругая пружина позиции с velocity-feedforward: держится близко к пальцу, но несёт живой вес и инерцию
                 let ffVx = Double(screenVelocity.x) * 0.85
                 let ffVy = Double(screenVelocity.y) * 0.85
 
-                var px = Double(simPosition.x)
+                var px = Double(position.x)
                 var pvx = Double(posVel.x)
                 let ax = 540.0 * (Double(targetPosition.x) - px) + 34.0 * (ffVx - pvx)
                 pvx += ax * dt
                 px += pvx * dt
 
-                var py = Double(simPosition.y)
+                var py = Double(position.y)
                 var pvy = Double(posVel.y)
                 let ay = 540.0 * (Double(targetPosition.y) - py) + 34.0 * (ffVy - pvy)
                 pvy += ay * dt
                 py += pvy * dt
 
+                // Не даём карточке отрываться далеко от пальца даже при очень резком взмахе
                 let dx = px - Double(targetPosition.x)
                 let dy = py - Double(targetPosition.y)
                 let dist = hypot(dx, dy)
@@ -414,7 +375,7 @@ private final class TierBoardDragOverlayModel: ObservableObject {
                     py = Double(targetPosition.y) + dy * ratio
                 }
 
-                simPosition = CGPoint(x: px, y: py)
+                position = CGPoint(x: px, y: py)
                 posVel = CGPoint(x: pvx, y: pvy)
             }
 
@@ -422,34 +383,34 @@ private final class TierBoardDragOverlayModel: ObservableObject {
             let targetLift: Double = isReduceMotionEnabled ? -4.0 : -10.5
             let targetAlt: Double = 1.0
 
-            var s = Double(simScale)
+            var s = Double(scale)
             stepSpring(&s, &scaleVel, target: targetScale, stiffness: 300, damping: 20, dt: dt)
-            simScale = CGFloat(s)
+            scale = CGFloat(s)
 
-            var lift = Double(simLiftYOffset)
+            var lift = Double(liftYOffset)
             stepSpring(&lift, &liftVel, target: targetLift, stiffness: 270, damping: 19, dt: dt)
-            simLiftYOffset = CGFloat(lift)
+            liftYOffset = CGFloat(lift)
 
-            stepSpring(&simAltitude, &altitudeVel, target: targetAlt, stiffness: 250, damping: 20, dt: dt)
-            simAltitude = clampD(simAltitude, min: 0, max: 1.12)
+            stepSpring(&altitude, &altitudeVel, target: targetAlt, stiffness: 250, damping: 20, dt: dt)
+            altitude = clampD(altitude, min: 0, max: 1.12)
 
             if isReduceMotionEnabled {
-                simLagOffset = .zero
-                simStretchVector = .zero
-                simLandingSquash = 0
+                lagOffset = .zero
+                stretchVector = .zero
+                landingSquash = 0
             } else {
                 // Инерционный шлейф дальних частей карточки вокруг точки хвата
                 let rawLagX = -Double(screenVelocity.x) * 0.0095 - Double(filteredAccel.x) * 0.0014
                 let rawLagY = -Double(screenVelocity.y) * 0.0095 - Double(filteredAccel.y) * 0.0014
-                let targetLag = softKnee(x: rawLagX, y: rawLagY, maxRadius: 9.5)
+                let targetLag = softKnee(x: rawLagX, y: rawLagY, maxRadius: 10.5)
 
-                var lx = Double(simLagOffset.x)
+                var lx = Double(lagOffset.x)
                 var lvx = Double(lagVel.x)
                 stepSpring(&lx, &lvx, target: targetLag.x, stiffness: 245, damping: 14.0, dt: dt)
-                var ly = Double(simLagOffset.y)
+                var ly = Double(lagOffset.y)
                 var lvy = Double(lagVel.y)
                 stepSpring(&ly, &lvy, target: targetLag.y, stiffness: 245, damping: 14.0, dt: dt)
-                simLagOffset = CGPoint(x: lx, y: ly)
+                lagOffset = CGPoint(x: lx, y: ly)
                 lagVel = CGPoint(x: lvx, y: lvy)
 
                 // Направленное упругое растяжение вдоль вектора движения с сохранением площади
@@ -464,16 +425,17 @@ private final class TierBoardDragOverlayModel: ObservableObject {
                     targetStretchX = 0
                     targetStretchY = 0
                 }
-                var sx = Double(simStretchVector.x)
+                var sx = Double(stretchVector.x)
                 var svx = Double(stretchVel.x)
                 stepSpring(&sx, &svx, target: targetStretchX, stiffness: 280, damping: 17.5, dt: dt)
-                var sy = Double(simStretchVector.y)
+                var sy = Double(stretchVector.y)
                 var svy = Double(stretchVel.y)
                 stepSpring(&sy, &svy, target: targetStretchY, stiffness: 280, damping: 17.5, dt: dt)
-                simStretchVector = CGPoint(x: sx, y: sy)
+                stretchVector = CGPoint(x: sx, y: sy)
                 stretchVel = CGPoint(x: svx, y: svy)
 
-                stepSpring(&simLandingSquash, &squashVel, target: 0, stiffness: 300, damping: 16.5, dt: dt)
+                // Затухание стартового отрывного растяжения к 0
+                stepSpring(&landingSquash, &squashVel, target: 0, stiffness: 300, damping: 16.5, dt: dt)
             }
             return true
 
@@ -483,22 +445,22 @@ private final class TierBoardDragOverlayModel: ObservableObject {
             let posK = hasTouchedDown ? 480.0 : 380.0
             let posC = hasTouchedDown ? 34.0 : 28.5
 
-            var px = Double(simPosition.x)
+            var px = Double(position.x)
             var pvx = Double(posVel.x)
             stepSpring(&px, &pvx, target: Double(target.x), stiffness: posK, damping: posC, dt: dt)
-            simPosition.x = CGFloat(px)
+            position.x = CGFloat(px)
             posVel.x = CGFloat(pvx)
 
-            var py = Double(simPosition.y)
+            var py = Double(position.y)
             var pvy = Double(posVel.y)
             stepSpring(&py, &pvy, target: Double(target.y), stiffness: posK, damping: posC, dt: dt)
-            simPosition.y = CGFloat(py)
+            position.y = CGFloat(py)
             posVel.y = CGFloat(pvy)
 
-            let dist = hypot(Double(target.x - simPosition.x), Double(target.y - simPosition.y))
+            let dist = hypot(Double(target.x - position.x), Double(target.y - position.y))
 
             // Момент посадки: живое физическое «припечатывание» и отскок САМОЙ карточки (без волн и миганий строки)
-            if !hasTouchedDown && ((dist < 7.0 && simAltitude < 0.34) || elapsed > 0.32) {
+            if !hasTouchedDown && ((dist < 7.0 && altitude < 0.34) || elapsed > 0.32) {
                 hasTouchedDown = true
                 let impact = clampD(0.85 + releaseSpeed / 1500.0 + flightDistance / 650.0, min: 0.85, max: 1.35)
                 scaleVel = -2.35 * impact
@@ -509,14 +471,14 @@ private final class TierBoardDragOverlayModel: ObservableObject {
                 onTouchdown()
             }
 
-            var lift = Double(simLiftYOffset)
+            var lift = Double(liftYOffset)
             stepSpring(&lift, &liftVel, target: 0, stiffness: hasTouchedDown ? 360 : 310, damping: hasTouchedDown ? 19.0 : 24.0, dt: dt)
-            simLiftYOffset = CGFloat(lift)
+            liftYOffset = CGFloat(lift)
 
-            stepSpring(&simAltitude, &altitudeVel, target: 0, stiffness: hasTouchedDown ? 360 : 300, damping: hasTouchedDown ? 28 : 24, dt: dt)
-            simAltitude = clampD(simAltitude, min: 0, max: 1.0)
+            stepSpring(&altitude, &altitudeVel, target: 0, stiffness: hasTouchedDown ? 360 : 300, damping: hasTouchedDown ? 28 : 24, dt: dt)
+            altitude = clampD(altitude, min: 0, max: 1.0)
 
-            var s = Double(simScale)
+            var s = Double(scale)
             stepSpring(
                 &s,
                 &scaleVel,
@@ -525,10 +487,11 @@ private final class TierBoardDragOverlayModel: ObservableObject {
                 damping: hasTouchedDown ? 16.5 : 22.0,
                 dt: dt
             )
-            simScale = CGFloat(s)
+            scale = CGFloat(s)
 
-            stepSpring(&simLandingSquash, &squashVel, target: 0, stiffness: 340, damping: 15.0, dt: dt)
+            stepSpring(&landingSquash, &squashVel, target: 0, stiffness: 340, damping: 15.0, dt: dt)
 
+            // Во время полёта — лёгкий шлейф по траектории; после касания — плавный возврат в ноль
             let targetLag: (x: Double, y: Double)
             let targetStretchX: Double
             let targetStretchY: Double
@@ -549,22 +512,22 @@ private final class TierBoardDragOverlayModel: ObservableObject {
                 }
             }
 
-            var lx = Double(simLagOffset.x)
+            var lx = Double(lagOffset.x)
             var lvx = Double(lagVel.x)
             stepSpring(&lx, &lvx, target: targetLag.x, stiffness: hasTouchedDown ? 280 : 260, damping: hasTouchedDown ? 15.5 : 16.0, dt: dt)
-            var ly = Double(simLagOffset.y)
+            var ly = Double(lagOffset.y)
             var lvy = Double(lagVel.y)
             stepSpring(&ly, &lvy, target: targetLag.y, stiffness: hasTouchedDown ? 280 : 260, damping: hasTouchedDown ? 15.5 : 16.0, dt: dt)
-            simLagOffset = CGPoint(x: lx, y: ly)
+            lagOffset = CGPoint(x: lx, y: ly)
             lagVel = CGPoint(x: lvx, y: lvy)
 
-            var sx = Double(simStretchVector.x)
+            var sx = Double(stretchVector.x)
             var svx = Double(stretchVel.x)
             stepSpring(&sx, &svx, target: targetStretchX, stiffness: hasTouchedDown ? 320 : 280, damping: hasTouchedDown ? 20 : 18, dt: dt)
-            var sy = Double(simStretchVector.y)
+            var sy = Double(stretchVector.y)
             var svy = Double(stretchVel.y)
             stepSpring(&sy, &svy, target: targetStretchY, stiffness: hasTouchedDown ? 320 : 280, damping: hasTouchedDown ? 20 : 18, dt: dt)
-            simStretchVector = CGPoint(x: sx, y: sy)
+            stretchVector = CGPoint(x: sx, y: sy)
             stretchVel = CGPoint(x: svx, y: svy)
 
             let lagDist = hypot(lx, ly)
@@ -573,25 +536,24 @@ private final class TierBoardDragOverlayModel: ObservableObject {
                 && dist < 0.45
                 && abs(s - 1.0) < 0.003
                 && abs(scaleVel) < 0.04
-                && abs(simLandingSquash) < 0.003
+                && abs(landingSquash) < 0.003
                 && abs(squashVel) < 0.04
                 && lagDist < 0.15
                 && stretchDist < 0.002
                 && abs(lift) < 0.15
-                && simAltitude < 0.015
+                && altitude < 0.015
 
             if isSettled || elapsed > 0.62 {
                 if !hasTouchedDown {
                     onTouchdown()
                 }
-                simPosition = target
-                simLiftYOffset = 0
-                simScale = 1.0
-                simAltitude = 0
-                simLagOffset = .zero
-                simStretchVector = .zero
-                simLandingSquash = 0
-                publishFrameSnapshot()
+                position = target
+                liftYOffset = 0
+                scale = 1.0
+                altitude = 0
+                lagOffset = .zero
+                stretchVector = .zero
+                landingSquash = 0
                 mode = .idle
                 isVisible = false
                 isLanding = false
@@ -644,53 +606,13 @@ private final class TierBoardDragOverlayModel: ObservableObject {
     }
 }
 
-// MARK: - Хранилище неизменяемой при рендере геометрии и метаданных драга (0 перерисовок при движении пальца и скролле)
+// MARK: - Единая плитка постера (одинакова в сетке и в полёте — бесшовная стыковка)
 
-@MainActor
-private final class TierBoardRuntimeBox {
-    var rowGeometries: [BoardRowGeometry] = []
-    var gridGeometries: [BoardGridGeometry] = []
-    var boardGlobalFrame: CGRect = .zero
-    var poolHeaderHeight: CGFloat = 30
-
-    var draggedFromRowId: String?
-    var draggedFromIndex: Int = 0
-    var lastDragWindowPoint: CGPoint = .zero
-    var grabOffset: CGPoint = .zero
-    var dragSessionId: Int = 0
-    var landingGeneration: Int = 0
-    var landingWatchdogTask: Task<Void, Never>?
-    var recoilClearTask: Task<Void, Never>?
-    var pendingLanding: (mediaId: String, destinationRow: String, index: Int)?
-
-    nonisolated init() {}
-}
-
-private struct LandingRecoilState: Equatable {
-    let rowId: String
-    let index: Int
-}
-
-private struct TileLayoutMotion: Equatable {
-    let x: CGFloat
-    let y: CGFloat
-    let scale: CGFloat
-}
-
-// MARK: - Единая плитка постера (чистая, без обводок и лишних теней в сетке)
-
-private struct TierPosterTileView: View, Equatable {
+private struct TierPosterTileView: View {
     let item: TierListItem
     let width: CGFloat
     let height: CGFloat
-
-    static func == (lhs: TierPosterTileView, rhs: TierPosterTileView) -> Bool {
-        lhs.item.mediaId == rhs.item.mediaId &&
-        lhs.item.resolvedPosterURL == rhs.item.resolvedPosterURL &&
-        lhs.item.title == rhs.item.title &&
-        lhs.width == rhs.width &&
-        lhs.height == rhs.height
-    }
+    var includeRestingShadow: Bool = true
 
     var body: some View {
         let shape = RoundedRectangle(cornerRadius: 9, style: .continuous)
@@ -720,64 +642,57 @@ private struct TierPosterTileView: View, Equatable {
                 )
             }
             .clipShape(shape)
+            .shadow(
+                color: Color.black.opacity(includeRestingShadow ? 0.12 : 0),
+                radius: includeRestingShadow ? 2 : 0,
+                x: 0,
+                y: includeRestingShadow ? 1 : 0
+            )
     }
 }
 
 private struct DraggedCardOverlayView: View {
     @ObservedObject var model: TierBoardDragOverlayModel
 
-    private let shaderPad: CGFloat = 18
+    private let shaderPad: CGFloat = 24
 
     var body: some View {
         if model.isVisible, let item = model.item {
-            let f = model.frame
-            let alt = max(0, min(1.0, f.altitude))
-            let shadowX = -f.lagOffset.x * 0.42 * CGFloat(alt)
-            let shadowY = CGFloat(alt * 14) - f.lagOffset.y * 0.32 * CGFloat(alt)
-            let shadowRadius = 4 + CGFloat(alt * 16)
+            let alt = max(0, min(1.0, model.altitude))
+            let shadowX = -model.lagOffset.x * 0.42 * CGFloat(alt)
+            let shadowY = 1 + CGFloat(alt * 14) - model.lagOffset.y * 0.32 * CGFloat(alt)
+            let shadowRadius = 2 + CGFloat(alt * 20)
 
-            ZStack {
-                // Аналитическая тень от простого скруглённого прямоугольника (быстрый путь GPU без блюра Metal-текстуры)
-                if alt > 0.01 {
-                    RoundedRectangle(cornerRadius: 8, style: .continuous)
-                        .fill(Color(UIColor.tertiarySystemFill))
-                        .frame(
-                            width: max(8, model.posterWidth - 14),
-                            height: max(8, model.posterHeight - 14)
-                        )
-                        .shadow(
-                            color: Color.black.opacity(0.32 * alt),
-                            radius: shadowRadius,
-                            x: shadowX,
-                            y: shadowY
-                        )
-                }
-
-                TierPosterTileView(
-                    item: item,
-                    width: model.posterWidth,
-                    height: model.posterHeight
-                )
-                .equatable()
-                .padding(shaderPad)
-                .distortionEffect(
-                    ShaderLibrary.tierCardFluidPhysics(
-                        .float2(CGSize(width: model.posterWidth, height: model.posterHeight)),
-                        .float(Float(shaderPad)),
-                        .float2(f.grabAnchor),
-                        .float2(f.lagOffset),
-                        .float2(f.stretchVector),
-                        .float(Float(f.landingSquash))
-                    ),
-                    maxSampleOffset: CGSize(width: shaderPad, height: shaderPad),
-                    isEnabled: !model.isReduceMotionEnabled
-                )
-                .padding(-shaderPad)
-            }
-            .scaleEffect(f.scale)
+            TierPosterTileView(
+                item: item,
+                width: model.posterWidth,
+                height: model.posterHeight,
+                includeRestingShadow: false
+            )
+            .padding(shaderPad)
+            .distortionEffect(
+                ShaderLibrary.tierCardFluidPhysics(
+                    .float2(CGSize(width: model.posterWidth, height: model.posterHeight)),
+                    .float(Float(shaderPad)),
+                    .float2(model.grabAnchor),
+                    .float2(model.lagOffset),
+                    .float2(model.stretchVector),
+                    .float(Float(model.landingSquash))
+                ),
+                maxSampleOffset: CGSize(width: shaderPad, height: shaderPad),
+                isEnabled: !model.isReduceMotionEnabled
+            )
+            .padding(-shaderPad)
+            .shadow(
+                color: Color.black.opacity(0.12 + 0.30 * alt),
+                radius: shadowRadius,
+                x: shadowX,
+                y: shadowY
+            )
+            .scaleEffect(model.scale)
             .offset(
-                x: f.position.x - model.posterWidth * 0.5,
-                y: f.position.y - model.posterHeight * 0.5 + f.liftYOffset
+                x: model.position.x - model.posterWidth * 0.5,
+                y: model.position.y - model.posterHeight * 0.5 + model.liftYOffset
             )
             .allowsHitTesting(false)
         }
@@ -895,16 +810,25 @@ struct TierListBoardView: View {
     // MARK: - Состояние геометрии и взаимодействия
 
     @State private var overlayModel = TierBoardDragOverlayModel()
-    @State private var runtime = TierBoardRuntimeBox()
+    @State private var rowGeometries: [BoardRowGeometry] = []
+    @State private var gridGeometries: [BoardGridGeometry] = []
+    @State private var boardGlobalFrame: CGRect = .zero
     @State private var boardWidth: CGFloat = UIScreen.main.bounds.width
+    @State private var poolHeaderHeight: CGFloat = 30
 
     @State private var activeDraggedItem: TierListItem?
+    @State private var draggedFromRowId: String?
+    @State private var draggedFromIndex: Int = 0
     @State private var targetRowId: String?
     @State private var targetIndex: Int = 0
+    @State private var lastDragWindowPoint: CGPoint = .zero
+    @State private var grabOffset: CGPoint = .zero
     @State private var isDragging = false
     @State private var isLanding = false
-    @State private var pressedMediaId: String?
-    @State private var landingRecoil: LandingRecoilState?
+    @State private var dragSessionId: Int = 0
+    @State private var landingGeneration: Int = 0
+    @State private var landingWatchdogTask: Task<Void, Never>?
+    @State private var pendingLanding: (mediaId: String, destinationRow: String, index: Int)?
 
     // MARK: - Адаптивные пропорции доски (единые 16pt поля и ровные 4 колонки)
 
@@ -940,9 +864,9 @@ struct TierListBoardView: View {
 
     var body: some View {
         boardStack
-            .onPreferenceChange(BoardRowGeometryKey.self) { runtime.rowGeometries = $0 }
-            .onPreferenceChange(BoardGridGeometryKey.self) { runtime.gridGeometries = $0 }
-            .onPreferenceChange(PoolHeaderHeightKey.self) { runtime.poolHeaderHeight = $0 }
+            .onPreferenceChange(BoardRowGeometryKey.self) { rowGeometries = $0 }
+            .onPreferenceChange(BoardGridGeometryKey.self) { gridGeometries = $0 }
+            .onPreferenceChange(PoolHeaderHeightKey.self) { poolHeaderHeight = $0 }
             .overlay(alignment: .topLeading) {
                 DraggedCardOverlayView(model: overlayModel)
                     .zIndex(999)
@@ -952,16 +876,16 @@ struct TierListBoardView: View {
                     let frame = geo.frame(in: .global)
                     Color.clear
                         .onAppear {
-                            runtime.boardGlobalFrame = frame
-                            if frame.width > 100 && abs(boardWidth - frame.width) > 0.5 { boardWidth = frame.width }
+                            boardGlobalFrame = frame
+                            if frame.width > 100 { boardWidth = frame.width }
                         }
                         .onChange(of: frame) { _, newFrame in
-                            runtime.boardGlobalFrame = newFrame
-                            if newFrame.width > 100 && abs(boardWidth - newFrame.width) > 0.5 { boardWidth = newFrame.width }
-                            if activeDraggedItem != nil && !isLanding && runtime.lastDragWindowPoint != .zero {
+                            boardGlobalFrame = newFrame
+                            if newFrame.width > 100 { boardWidth = newFrame.width }
+                            if activeDraggedItem != nil && !isLanding && lastDragWindowPoint != .zero {
                                 let localPoint = CGPoint(
-                                    x: runtime.lastDragWindowPoint.x - newFrame.minX - runtime.grabOffset.x,
-                                    y: runtime.lastDragWindowPoint.y - newFrame.minY - runtime.grabOffset.y
+                                    x: lastDragWindowPoint.x - newFrame.minX - grabOffset.x,
+                                    y: lastDragWindowPoint.y - newFrame.minY - grabOffset.y
                                 )
                                 overlayModel.syncAutoScrollPosition(localPoint)
                             }
@@ -973,12 +897,6 @@ struct TierListBoardView: View {
                     BoardDragGestureHost(
                         onHitTestItem: { windowPoint in
                             hitTestItem(at: windowPoint)
-                        },
-                        onTouchDown: { windowPoint in
-                            handleTouchDown(at: windowPoint)
-                        },
-                        onTouchUp: {
-                            handleTouchUp()
                         },
                         onLift: { item, sourceRowId, cardFrame, windowPoint, liveBoardOrigin in
                             startDragging(
@@ -1052,11 +970,12 @@ struct TierListBoardView: View {
                 .fill(Color(UIColor.secondarySystemGroupedBackground))
                 .overlay(
                     RoundedRectangle(cornerRadius: 16, style: .continuous)
-                        .fill(isTargeted ? Color.primary.opacity(0.035) : .clear)
+                        .fill(isTargeted ? Color.primary.opacity(0.03) : .clear)
                 )
         )
-        .opacity(isReceded ? 0.56 : 1.0)
-        .scaleEffect(isReceded && !reduceMotion ? 0.988 : 1.0)
+        .opacity(isReceded ? 0.54 : 1.0)
+        .blur(radius: isReceded && !reduceMotion ? 1.3 : 0)
+        .scaleEffect(isReceded && !reduceMotion ? 0.986 : 1.0)
         .animation(
             reduceMotion ? .easeOut(duration: 0.16) : .spring(duration: 0.30, bounce: 0.08),
             value: isReceded
@@ -1146,7 +1065,7 @@ struct TierListBoardView: View {
                 let px = CGFloat(pIdx % columnsCount) * stepX
                 let py = CGFloat(pIdx / columnsCount) * stepY
                 RoundedRectangle(cornerRadius: 9, style: .continuous)
-                    .fill(Color.primary.opacity(0.08))
+                    .fill(Color.primary.opacity(0.075))
                     .frame(width: posterWidth, height: posterHeight)
                     .scaleEffect(isDragging ? 1.0 : 0.94)
                     .opacity(isDragging ? 1.0 : 0.0)
@@ -1158,19 +1077,12 @@ struct TierListBoardView: View {
 
             ForEach(Array(otherItems.enumerated()), id: \.element.mediaId) { index, item in
                 let visualIndex = (placeholderIndex != nil && index >= placeholderIndex!) ? index + 1 : index
-                let computed = tileMotion(
-                    rowId: rowId,
-                    mediaId: item.mediaId,
-                    visualIndex: visualIndex,
-                    placeholderIndex: placeholderIndex,
-                    stepX: stepX,
-                    stepY: stepY
-                )
+                let x = CGFloat(visualIndex % columnsCount) * stepX
+                let y = CGFloat(visualIndex / columnsCount) * stepY
 
                 itemCell(item: item)
-                    .scaleEffect(computed.motion.scale)
-                    .offset(x: computed.motion.x, y: computed.motion.y)
-                    .animation(computed.animation, value: computed.motion)
+                    .offset(x: x, y: y)
+                    .animation(slotSpring, value: visualIndex)
                     .transition(.opacity.combined(with: .scale(scale: 0.92)))
             }
         }
@@ -1186,72 +1098,6 @@ struct TierListBoardView: View {
         )
     }
 
-    private func tileMotion(
-        rowId: String,
-        mediaId: String,
-        visualIndex: Int,
-        placeholderIndex: Int?,
-        stepX: CGFloat,
-        stepY: CGFloat
-    ) -> (motion: TileLayoutMotion, animation: Animation?) {
-        let baseX = CGFloat(visualIndex % columnsCount) * stepX
-        let baseY = CGFloat(visualIndex / columnsCount) * stepY
-
-        guard !reduceMotion else {
-            return (TileLayoutMotion(x: baseX, y: baseY, scale: 1.0), nil)
-        }
-
-        let isPressed = pressedMediaId == mediaId
-        var extraX: CGFloat = 0
-        var extraY: CGFloat = 0
-        var scale: CGFloat = isPressed ? 0.94 : 1.0
-
-        // Деликатное расступание ближайших соседей вокруг открытого слота (событийно, без 120Hz polling)
-        if isDragging, let pIdx = placeholderIndex {
-            let dCol = (visualIndex % columnsCount) - (pIdx % columnsCount)
-            let dLine = (visualIndex / columnsCount) - (pIdx / columnsCount)
-            if dLine == 0 && abs(dCol) == 1 {
-                extraX += CGFloat(dCol) * 2.8
-                scale *= 0.974
-            } else if dCol == 0 && abs(dLine) == 1 {
-                extraY += CGFloat(dLine) * 2.0
-                scale *= 0.986
-            }
-        }
-
-        // Физическая отдача ближайших соседей в момент посадки карточки в слот
-        let isRecoilingRow = (landingRecoil?.rowId == rowId)
-        if let recoil = landingRecoil, recoil.rowId == rowId {
-            let dCol = (visualIndex % columnsCount) - (recoil.index % columnsCount)
-            let dLine = (visualIndex / columnsCount) - (recoil.index / columnsCount)
-            if dLine == 0 && abs(dCol) == 1 {
-                extraX += CGFloat(dCol) * 4.0
-                scale *= 0.972
-            } else if dLine == 0 && abs(dCol) == 2 {
-                extraX += CGFloat(dCol > 0 ? 1 : -1) * 1.4
-                scale *= 0.990
-            } else if dCol == 0 && abs(dLine) == 1 {
-                extraY += CGFloat(dLine) * 2.8
-                scale *= 0.982
-            }
-        }
-
-        let animation: Animation
-        if isPressed {
-            animation = .spring(duration: 0.18, bounce: 0.0)
-        } else if isRecoilingRow {
-            animation = .spring(duration: 0.14, bounce: 0.12)
-        } else if let pIdx = placeholderIndex {
-            let slotDist = abs(visualIndex - pIdx)
-            let waveDelay = min(Double(max(0, slotDist - 1)) * 0.016, 0.064)
-            animation = .spring(duration: 0.34, bounce: 0.18).delay(waveDelay)
-        } else {
-            animation = .spring(duration: 0.32, bounce: 0.24)
-        }
-
-        return (TileLayoutMotion(x: baseX + extraX, y: baseY + extraY, scale: scale), animation)
-    }
-
     // MARK: - Ячейка постера
 
     @ViewBuilder
@@ -1259,9 +1105,9 @@ struct TierListBoardView: View {
         TierPosterTileView(
             item: item,
             width: posterWidth,
-            height: posterHeight
+            height: posterHeight,
+            includeRestingShadow: true
         )
-        .equatable()
         .contentShape(Rectangle())
         .onTapGesture {
             guard !isInteracting else { return }
@@ -1373,7 +1219,7 @@ struct TierListBoardView: View {
                             .fill(Color(UIColor.secondarySystemGroupedBackground))
                             .overlay(
                                 RoundedRectangle(cornerRadius: 16, style: .continuous)
-                                    .fill(isTargeted ? Color.primary.opacity(0.035) : .clear)
+                                    .fill(isTargeted ? Color.primary.opacity(0.03) : .clear)
                             )
                     )
                 }
@@ -1412,14 +1258,15 @@ struct TierListBoardView: View {
                         .fill(Color(UIColor.secondarySystemGroupedBackground).opacity(0.75))
                         .overlay(
                             RoundedRectangle(cornerRadius: 16, style: .continuous)
-                                .fill(isTargeted ? Color.primary.opacity(0.035) : .clear)
+                                .fill(isTargeted ? Color.primary.opacity(0.03) : .clear)
                         )
                 )
                 .id(TierBoardPolicy.pool)
             }
         }
-        .opacity(isReceded ? 0.56 : 1.0)
-        .scaleEffect(isReceded && !reduceMotion ? 0.988 : 1.0)
+        .opacity(isReceded ? 0.54 : 1.0)
+        .blur(radius: isReceded && !reduceMotion ? 1.3 : 0)
+        .scaleEffect(isReceded && !reduceMotion ? 0.986 : 1.0)
         .animation(
             reduceMotion ? .easeOut(duration: 0.16) : .spring(duration: 0.30, bounce: 0.08),
             value: isReceded
@@ -1437,8 +1284,8 @@ struct TierListBoardView: View {
 
     // MARK: - Математический hit-test по сетке (без 60 PreferenceKey на карточках)
 
-    private func hitTestItem(at windowPoint: CGPoint, flushLanding: Bool = true) -> (TierListItem, String, CGRect)? {
-        if flushLanding && isLanding {
+    private func hitTestItem(at windowPoint: CGPoint) -> (TierListItem, String, CGRect)? {
+        if isLanding {
             flushPendingLandingIfNeeded()
         }
         guard activeDraggedItem == nil else { return nil }
@@ -1446,7 +1293,7 @@ struct TierListBoardView: View {
         let stepX = posterWidth + itemSpacing
         let stepY = posterHeight + itemSpacing
 
-        for grid in runtime.gridGeometries {
+        for grid in gridGeometries {
             guard grid.frame.insetBy(dx: -4, dy: -4).contains(windowPoint) else { continue }
             let items: [TierListItem] = {
                 if grid.rowId == TierBoardPolicy.pool { return unranked }
@@ -1477,21 +1324,6 @@ struct TierListBoardView: View {
 
     // MARK: - Подъём, ведение и живое физическое приземление карточки
 
-    private func handleTouchDown(at windowPoint: CGPoint) {
-        guard !reduceMotion, !isInteracting else { return }
-        if let (item, _, _) = hitTestItem(at: windowPoint, flushLanding: false) {
-            if pressedMediaId != item.mediaId {
-                pressedMediaId = item.mediaId
-            }
-        }
-    }
-
-    private func handleTouchUp() {
-        if pressedMediaId != nil {
-            pressedMediaId = nil
-        }
-    }
-
     private func startDragging(
         item: TierListItem,
         sourceRowId: String,
@@ -1499,18 +1331,14 @@ struct TierListBoardView: View {
         windowPoint: CGPoint,
         liveBoardOrigin: CGPoint?
     ) {
-        runtime.recoilClearTask?.cancel()
-        runtime.recoilClearTask = nil
-        if landingRecoil != nil { landingRecoil = nil }
-        if pressedMediaId != nil { pressedMediaId = nil }
         flushPendingLandingIfNeeded()
 
         UIApplication.shared.sendAction(#selector(UIResponder.resignFirstResponder), to: nil, from: nil, for: nil)
         UIImpactFeedbackGenerator(style: .medium).impactOccurred()
 
-        let boardOrigin = liveBoardOrigin ?? runtime.boardGlobalFrame.origin
+        let boardOrigin = liveBoardOrigin ?? boardGlobalFrame.origin
         let computedGrabOffset = CGPoint(x: windowPoint.x - cardFrame.midX, y: windowPoint.y - cardFrame.midY)
-        runtime.grabOffset = computedGrabOffset
+        grabOffset = computedGrabOffset
 
         let startIndex = currentIndex(for: item.mediaId, in: sourceRowId) ?? 0
         let cardLocalCenter = CGPoint(
@@ -1518,17 +1346,17 @@ struct TierListBoardView: View {
             y: cardFrame.midY - boardOrigin.y
         )
 
-        runtime.lastDragWindowPoint = windowPoint
-        runtime.dragSessionId += 1
-        let session = runtime.dragSessionId
+        lastDragWindowPoint = windowPoint
+        dragSessionId += 1
+        let session = dragSessionId
 
         // Атомарная подмена в пиксель + запуск 120Hz упругой физики отрыва карточки
         var tx = Transaction()
         tx.disablesAnimations = true
         withTransaction(tx) {
             activeDraggedItem = item
-            runtime.draggedFromRowId = sourceRowId
-            runtime.draggedFromIndex = startIndex
+            draggedFromRowId = sourceRowId
+            draggedFromIndex = startIndex
             targetRowId = sourceRowId
             targetIndex = startIndex
             isDragging = false
@@ -1545,9 +1373,9 @@ struct TierListBoardView: View {
             )
         }
 
-        // Следующий тик: плавное появление кармана и мягкий фокус на активном уровне
+        // Следующий тик: плавное появление кармана и мягкое размытие неактивных уровней
         DispatchQueue.main.async {
-            guard runtime.dragSessionId == session, activeDraggedItem?.mediaId == item.mediaId, !isLanding else { return }
+            guard dragSessionId == session, activeDraggedItem?.mediaId == item.mediaId, !isLanding else { return }
             withAnimation(reduceMotion ? .easeOut(duration: 0.16) : .spring(duration: 0.28, bounce: 0.16)) {
                 isDragging = true
             }
@@ -1557,18 +1385,18 @@ struct TierListBoardView: View {
     private func handleDragMoved(windowPoint: CGPoint, liveBoardOrigin: CGPoint?) {
         guard activeDraggedItem != nil, !isLanding else { return }
 
-        runtime.lastDragWindowPoint = windowPoint
-        let boardOrigin = liveBoardOrigin ?? runtime.boardGlobalFrame.origin
+        lastDragWindowPoint = windowPoint
+        let boardOrigin = liveBoardOrigin ?? boardGlobalFrame.origin
         let localPoint = CGPoint(
-            x: windowPoint.x - boardOrigin.x - runtime.grabOffset.x,
-            y: windowPoint.y - boardOrigin.y - runtime.grabOffset.y
+            x: windowPoint.x - boardOrigin.x - grabOffset.x,
+            y: windowPoint.y - boardOrigin.y - grabOffset.y
         )
         overlayModel.updateFingerTarget(localPoint, windowPoint: windowPoint)
 
         // Точный визуальный центр поднятой карточки в координатах окна
         let aimPoint = CGPoint(
-            x: windowPoint.x - runtime.grabOffset.x,
-            y: windowPoint.y - runtime.grabOffset.y + overlayModel.currentLiftYOffset
+            x: windowPoint.x - grabOffset.x,
+            y: windowPoint.y - grabOffset.y + overlayModel.liftYOffset
         )
 
         guard let newTargetRowId = findTargetRow(at: aimPoint) else { return }
@@ -1602,9 +1430,9 @@ struct TierListBoardView: View {
             return
         }
 
-        runtime.dragSessionId += 1
-        let destinationRow = targetRowId ?? runtime.draggedFromRowId ?? TierBoardPolicy.pool
-        let finalIndex = targetRowId != nil ? targetIndex : runtime.draggedFromIndex
+        dragSessionId += 1
+        let destinationRow = targetRowId ?? draggedFromRowId ?? TierBoardPolicy.pool
+        let finalIndex = targetRowId != nil ? targetIndex : draggedFromIndex
 
         let targetLocalCenter = slotLocalCenter(rowId: destinationRow, index: finalIndex)
         startPhysicalLanding(
@@ -1622,9 +1450,9 @@ struct TierListBoardView: View {
             return
         }
 
-        runtime.dragSessionId += 1
-        let originRow = runtime.draggedFromRowId ?? targetRowId ?? TierBoardPolicy.pool
-        let originIndex = runtime.draggedFromIndex
+        dragSessionId += 1
+        let originRow = draggedFromRowId ?? targetRowId ?? TierBoardPolicy.pool
+        let originIndex = draggedFromIndex
 
         let originCenter = slotLocalCenter(rowId: originRow, index: originIndex)
         startPhysicalLanding(
@@ -1643,10 +1471,9 @@ struct TierListBoardView: View {
         targetCenter: CGPoint,
         triggerTouchdownHaptic: Bool
     ) {
-        runtime.landingGeneration += 1
-        let generation = runtime.landingGeneration
-        runtime.pendingLanding = (mediaId: mediaId, destinationRow: destinationRow, index: index)
-        if pressedMediaId != nil { pressedMediaId = nil }
+        landingGeneration += 1
+        let generation = landingGeneration
+        pendingLanding = (mediaId: mediaId, destinationRow: destinationRow, index: index)
 
         // Плавно возвращаем фокус всем строкам синхронно с полётом карточки в слот
         withAnimation(reduceMotion ? nil : .spring(duration: 0.30, bounce: 0.12)) {
@@ -1660,62 +1487,49 @@ struct TierListBoardView: View {
             to: targetCenter,
             reduceMotion: reduceMotion,
             onTouchdown: {
-                guard runtime.landingGeneration == generation else { return }
+                guard landingGeneration == generation else { return }
                 if triggerTouchdownHaptic {
                     UIImpactFeedbackGenerator(style: .soft).impactOccurred(intensity: 0.88)
-                    if !reduceMotion {
-                        triggerNeighborRecoil(rowId: destinationRow, landedIndex: index)
-                    }
                 }
             },
             onComplete: {
-                guard runtime.landingGeneration == generation else { return }
-                runtime.landingWatchdogTask?.cancel()
-                runtime.landingWatchdogTask = nil
-                runtime.pendingLanding = nil
+                guard landingGeneration == generation else { return }
+                landingWatchdogTask?.cancel()
+                landingWatchdogTask = nil
+                pendingLanding = nil
                 finalizeCommit(mediaId: mediaId, destinationRow: destinationRow, index: index)
             }
         )
 
         // Защитный таймер на крайний случай системного прерывания
-        runtime.landingWatchdogTask?.cancel()
-        if runtime.pendingLanding != nil {
-            runtime.landingWatchdogTask = Task { @MainActor in
+        landingWatchdogTask?.cancel()
+        if pendingLanding != nil {
+            landingWatchdogTask = Task { @MainActor in
                 try? await Task.sleep(nanoseconds: 720_000_000)
-                guard !Task.isCancelled, runtime.landingGeneration == generation, let pending = runtime.pendingLanding else { return }
-                runtime.pendingLanding = nil
+                guard !Task.isCancelled, landingGeneration == generation, let pending = pendingLanding else { return }
+                pendingLanding = nil
                 finalizeCommit(mediaId: pending.mediaId, destinationRow: pending.destinationRow, index: pending.index)
             }
         }
     }
 
-    private func triggerNeighborRecoil(rowId: String, landedIndex: Int) {
-        runtime.recoilClearTask?.cancel()
-        landingRecoil = LandingRecoilState(rowId: rowId, index: landedIndex)
-        runtime.recoilClearTask = Task { @MainActor in
-            try? await Task.sleep(nanoseconds: 85_000_000)
-            guard !Task.isCancelled else { return }
-            landingRecoil = nil
-        }
-    }
-
     private func flushPendingLandingIfNeeded() {
-        runtime.landingWatchdogTask?.cancel()
-        runtime.landingWatchdogTask = nil
-        guard let pending = runtime.pendingLanding else { return }
-        runtime.landingGeneration += 1
-        runtime.pendingLanding = nil
+        landingWatchdogTask?.cancel()
+        landingWatchdogTask = nil
+        guard let pending = pendingLanding else { return }
+        landingGeneration += 1
+        pendingLanding = nil
         finalizeCommit(mediaId: pending.mediaId, destinationRow: pending.destinationRow, index: pending.index)
     }
 
     private func finalizeCommit(mediaId: String, destinationRow: String, index: Int) {
-        runtime.dragSessionId += 1
+        dragSessionId += 1
         var tx = Transaction()
         tx.disablesAnimations = true
         withTransaction(tx) {
             TierBoardPolicy.move(mediaId, to: destinationRow, at: index, rows: &rows, unranked: &unranked)
             activeDraggedItem = nil
-            runtime.draggedFromRowId = nil
+            draggedFromRowId = nil
             targetRowId = nil
             isDragging = false
             isLanding = false
@@ -1725,16 +1539,12 @@ struct TierListBoardView: View {
     }
 
     private func cancelDragImmediately() {
-        runtime.dragSessionId += 1
-        runtime.landingWatchdogTask?.cancel()
-        runtime.landingWatchdogTask = nil
-        runtime.recoilClearTask?.cancel()
-        runtime.recoilClearTask = nil
-        if pressedMediaId != nil { pressedMediaId = nil }
-        if landingRecoil != nil { landingRecoil = nil }
-        if let pending = runtime.pendingLanding {
-            runtime.landingGeneration += 1
-            runtime.pendingLanding = nil
+        dragSessionId += 1
+        landingWatchdogTask?.cancel()
+        landingWatchdogTask = nil
+        if let pending = pendingLanding {
+            landingGeneration += 1
+            pendingLanding = nil
             finalizeCommit(mediaId: pending.mediaId, destinationRow: pending.destinationRow, index: pending.index)
             return
         }
@@ -1742,12 +1552,12 @@ struct TierListBoardView: View {
             overlayModel.reset()
             return
         }
-        runtime.landingGeneration += 1
+        landingGeneration += 1
         var tx = Transaction()
         tx.disablesAnimations = true
         withTransaction(tx) {
             activeDraggedItem = nil
-            runtime.draggedFromRowId = nil
+            draggedFromRowId = nil
             targetRowId = nil
             isDragging = false
             isLanding = false
@@ -1803,7 +1613,7 @@ struct TierListBoardView: View {
         if !rows.isEmpty {
             cursorY += rowSpacing
         }
-        cursorY += poolTopPadding + runtime.poolHeaderHeight + poolHeaderSpacing
+        cursorY += poolTopPadding + poolHeaderHeight + poolHeaderSpacing
         let y = cursorY + rowInnerPadding + CGFloat(line) * stepY + posterHeight * 0.5
         return CGPoint(x: x, y: y)
     }
@@ -1811,22 +1621,21 @@ struct TierListBoardView: View {
     // MARK: - Симметричный hit-test по строкам и колонкам (одинаковый триггер во все 4 стороны)
 
     private func findTargetRow(at aimPoint: CGPoint) -> String? {
-        let geometries = runtime.rowGeometries
-        guard !geometries.isEmpty else { return targetRowId ?? rows.first?.id ?? TierBoardPolicy.pool }
+        guard !rowGeometries.isEmpty else { return targetRowId ?? rows.first?.id ?? TierBoardPolicy.pool }
 
         // Симметричный гистерезис ±4pt вокруг текущей строки (при зазоре 10pt между строками)
         if let currentId = targetRowId,
-           let currentRow = geometries.first(where: { $0.rowId == currentId }),
+           let currentRow = rowGeometries.first(where: { $0.rowId == currentId }),
            aimPoint.y >= currentRow.frame.minY - 4,
            aimPoint.y <= currentRow.frame.maxY + 4 {
             return currentId
         }
 
-        if let exact = geometries.first(where: { aimPoint.y >= $0.frame.minY && aimPoint.y <= $0.frame.maxY }) {
+        if let exact = rowGeometries.first(where: { aimPoint.y >= $0.frame.minY && aimPoint.y <= $0.frame.maxY }) {
             return exact.rowId
         }
 
-        return geometries.min(by: {
+        return rowGeometries.min(by: {
             abs($0.frame.midY - aimPoint.y) < abs($1.frame.midY - aimPoint.y)
         })?.rowId
     }
@@ -1839,7 +1648,7 @@ struct TierListBoardView: View {
         let otherCount = sourceItems.filter { $0.mediaId != activeDraggedItem?.mediaId }.count
         guard otherCount > 0 else { return 0 }
 
-        guard let gridFrame = runtime.gridGeometries.first(where: { $0.rowId == rowId })?.frame,
+        guard let gridFrame = gridGeometries.first(where: { $0.rowId == rowId })?.frame,
               gridFrame.width > 1 else {
             return otherCount
         }
@@ -1921,7 +1730,6 @@ final class TierListAutoScroller {
         let proxy = TierListDisplayLinkProxy(target: self)
         self.proxy = proxy
         let link = CADisplayLink(target: proxy, selector: #selector(TierListDisplayLinkProxy.handleTick(_:)))
-        link.preferredFrameRateRange = CAFrameRateRange(minimum: 80, maximum: 120, preferred: 120)
         link.add(to: .main, forMode: .common)
         self.displayLink = link
     }
@@ -1990,84 +1798,10 @@ final class TierListAutoScroller {
     }
 }
 
-// MARK: - Неблокирующий наблюдатель касания для упругого «вдавливания» до отрыва
-
-private final class TouchDownTrackerGestureRecognizer: UIGestureRecognizer {
-    var onTouchDown: ((CGPoint) -> Void)?
-    var onTouchUp: (() -> Void)?
-
-    private var initialWindowPoint: CGPoint?
-    private var isPressing = false
-    private let maxMovement: CGFloat = 10
-
-    override init(target: Any?, action: Selector?) {
-        super.init(target: target, action: action)
-        cancelsTouchesInView = false
-        delaysTouchesBegan = false
-        delaysTouchesEnded = false
-    }
-
-    override func touchesBegan(_ touches: Set<UITouch>, with event: UIEvent) {
-        super.touchesBegan(touches, with: event)
-        guard touches.count == 1, let touch = touches.first, let window = view?.window else {
-            endPressIfNeeded()
-            state = .failed
-            return
-        }
-        let point = touch.location(in: window)
-        initialWindowPoint = point
-        isPressing = true
-        onTouchDown?(point)
-    }
-
-    override func touchesMoved(_ touches: Set<UITouch>, with event: UIEvent) {
-        super.touchesMoved(touches, with: event)
-        guard isPressing, let touch = touches.first, let start = initialWindowPoint, let window = view?.window else { return }
-        let point = touch.location(in: window)
-        if hypot(point.x - start.x, point.y - start.y) > maxMovement {
-            endPressIfNeeded()
-            state = .failed
-        }
-    }
-
-    override func touchesEnded(_ touches: Set<UITouch>, with event: UIEvent) {
-        super.touchesEnded(touches, with: event)
-        endPressIfNeeded()
-        state = .failed
-    }
-
-    override func touchesCancelled(_ touches: Set<UITouch>, with event: UIEvent) {
-        super.touchesCancelled(touches, with: event)
-        endPressIfNeeded()
-        state = .failed
-    }
-
-    override func reset() {
-        super.reset()
-        endPressIfNeeded()
-        initialWindowPoint = nil
-    }
-
-    func cancelPress() {
-        endPressIfNeeded()
-        if state == .possible {
-            state = .failed
-        }
-    }
-
-    private func endPressIfNeeded() {
-        guard isPressing else { return }
-        isPressing = false
-        onTouchUp?()
-    }
-}
-
 // MARK: - Единый UIKit-распознаватель перетаскивания с синхронным чтением координат доски
 
 private struct BoardDragGestureHost: UIViewRepresentable {
     var onHitTestItem: (CGPoint) -> (TierListItem, String, CGRect)?
-    var onTouchDown: (CGPoint) -> Void
-    var onTouchUp: () -> Void
     var onLift: (TierListItem, String, CGRect, CGPoint, CGPoint?) -> Void
     var onMove: (CGPoint, CGPoint?) -> Void
     var onDrop: () -> Void
@@ -2085,8 +1819,6 @@ private struct BoardDragGestureHost: UIViewRepresentable {
 
     func updateUIView(_ uiView: BoardDragAnchorView, context: Context) {
         context.coordinator.onHitTestItem = onHitTestItem
-        context.coordinator.onTouchDown = onTouchDown
-        context.coordinator.onTouchUp = onTouchUp
         context.coordinator.onLift = onLift
         context.coordinator.onMove = onMove
         context.coordinator.onDrop = onDrop
@@ -2101,8 +1833,6 @@ private struct BoardDragGestureHost: UIViewRepresentable {
     func makeCoordinator() -> Coordinator {
         Coordinator(
             onHitTestItem: onHitTestItem,
-            onTouchDown: onTouchDown,
-            onTouchUp: onTouchUp,
             onLift: onLift,
             onMove: onMove,
             onDrop: onDrop,
@@ -2123,8 +1853,6 @@ private struct BoardDragGestureHost: UIViewRepresentable {
 
     final class Coordinator: NSObject, UIGestureRecognizerDelegate {
         var onHitTestItem: (CGPoint) -> (TierListItem, String, CGRect)?
-        var onTouchDown: (CGPoint) -> Void
-        var onTouchUp: () -> Void
         var onLift: (TierListItem, String, CGRect, CGPoint, CGPoint?) -> Void
         var onMove: (CGPoint, CGPoint?) -> Void
         var onDrop: () -> Void
@@ -2134,7 +1862,6 @@ private struct BoardDragGestureHost: UIViewRepresentable {
         private weak var attachedScrollView: UIScrollView?
         private weak var cachedWindow: UIWindow?
         private var recognizer: UILongPressGestureRecognizer?
-        private var touchDownRecognizer: TouchDownTrackerGestureRecognizer?
         private var pendingHit: (TierListItem, String, CGRect)?
         private(set) var isDraggingActive = false
         private let autoScroller = TierListAutoScroller()
@@ -2143,16 +1870,12 @@ private struct BoardDragGestureHost: UIViewRepresentable {
 
         init(
             onHitTestItem: @escaping (CGPoint) -> (TierListItem, String, CGRect)?,
-            onTouchDown: @escaping (CGPoint) -> Void,
-            onTouchUp: @escaping () -> Void,
             onLift: @escaping (TierListItem, String, CGRect, CGPoint, CGPoint?) -> Void,
             onMove: @escaping (CGPoint, CGPoint?) -> Void,
             onDrop: @escaping () -> Void,
             onCancel: @escaping () -> Void
         ) {
             self.onHitTestItem = onHitTestItem
-            self.onTouchDown = onTouchDown
-            self.onTouchUp = onTouchUp
             self.onLift = onLift
             self.onMove = onMove
             self.onDrop = onDrop
@@ -2172,15 +1895,11 @@ private struct BoardDragGestureHost: UIViewRepresentable {
             autoScroller.stop()
             let scroll = attachedScrollView
             let rec = recognizer
-            let touchRec = touchDownRecognizer
             let wasDragging = isDraggingActive
             let cancelBlock = onCancel
-            let touchUpBlock = onTouchUp
             DispatchQueue.main.async {
                 if let rec { scroll?.removeGestureRecognizer(rec) }
-                if let touchRec { scroll?.removeGestureRecognizer(touchRec) }
                 scroll?.panGestureRecognizer.isEnabled = true
-                touchUpBlock()
                 if wasDragging { cancelBlock() }
             }
         }
@@ -2188,7 +1907,7 @@ private struct BoardDragGestureHost: UIViewRepresentable {
         func attachIfNeeded(from anchor: UIView) {
             self.anchorView = anchor
             guard let scrollView = anchor.findParentScrollView() else { return }
-            if attachedScrollView === scrollView, recognizer != nil, touchDownRecognizer != nil { return }
+            if attachedScrollView === scrollView, recognizer != nil { return }
             detach()
 
             let rec = UILongPressGestureRecognizer(target: self, action: #selector(handleLongPress(_:)))
@@ -2198,20 +1917,9 @@ private struct BoardDragGestureHost: UIViewRepresentable {
             rec.delegate = self
             scrollView.addGestureRecognizer(rec)
 
-            let touchRec = TouchDownTrackerGestureRecognizer(target: nil, action: nil)
-            touchRec.delegate = self
-            touchRec.onTouchDown = { [weak self] point in
-                self?.onTouchDown(point)
-            }
-            touchRec.onTouchUp = { [weak self] in
-                self?.onTouchUp()
-            }
-            scrollView.addGestureRecognizer(touchRec)
-
             self.anchorView = anchor
             self.attachedScrollView = scrollView
             self.recognizer = rec
-            self.touchDownRecognizer = touchRec
         }
 
         func detach() {
@@ -2219,11 +1927,7 @@ private struct BoardDragGestureHost: UIViewRepresentable {
             if let rec = recognizer, let scroll = attachedScrollView {
                 scroll.removeGestureRecognizer(rec)
             }
-            if let touchRec = touchDownRecognizer, let scroll = attachedScrollView {
-                scroll.removeGestureRecognizer(touchRec)
-            }
             recognizer = nil
-            touchDownRecognizer = nil
             attachedScrollView = nil
             anchorView = nil
         }
@@ -2232,7 +1936,6 @@ private struct BoardDragGestureHost: UIViewRepresentable {
             autoScroller.stop()
             attachedScrollView?.panGestureRecognizer.isEnabled = true
             pendingHit = nil
-            onTouchUp()
             guard isDraggingActive else { return }
             isDraggingActive = false
             let cancel = onCancel
@@ -2258,9 +1961,6 @@ private struct BoardDragGestureHost: UIViewRepresentable {
         }
 
         func gestureRecognizerShouldBegin(_ gestureRecognizer: UIGestureRecognizer) -> Bool {
-            if gestureRecognizer === touchDownRecognizer {
-                return true
-            }
             guard let window = attachedScrollView?.window ?? activeKeyWindow() else { return false }
             let windowPoint = gestureRecognizer.location(in: window)
             if let hit = onHitTestItem(windowPoint) {
@@ -2280,7 +1980,6 @@ private struct BoardDragGestureHost: UIViewRepresentable {
                 let windowPoint = gesture.location(in: window)
                 guard let (item, sourceRowId, cardFrame) = pendingHit ?? onHitTestItem(windowPoint) else { return }
 
-                touchDownRecognizer?.cancelPress()
                 isDraggingActive = true
                 cachedWindow = window
                 attachedScrollView?.panGestureRecognizer.isEnabled = false
@@ -2322,9 +2021,6 @@ private struct BoardDragGestureHost: UIViewRepresentable {
             _ gestureRecognizer: UIGestureRecognizer,
             shouldRecognizeSimultaneouslyWith otherGestureRecognizer: UIGestureRecognizer
         ) -> Bool {
-            if gestureRecognizer === touchDownRecognizer || otherGestureRecognizer === touchDownRecognizer {
-                return true
-            }
             if gestureRecognizer.state == .began || gestureRecognizer.state == .changed {
                 return false
             }
