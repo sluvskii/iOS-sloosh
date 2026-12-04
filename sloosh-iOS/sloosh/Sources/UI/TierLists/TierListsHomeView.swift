@@ -28,7 +28,29 @@ struct TierListsHomeView: View {
         previewPosterWidth * 3 + previewPosterSpacing * 2
     }
 
+    private var actionErrorBinding: Binding<Bool> {
+        Binding(
+            get: { actionError != nil },
+            set: { if !$0 { actionError = nil } }
+        )
+    }
+
     var body: some View {
+        syncedList
+            .alert("Не удалось выполнить действие", isPresented: actionErrorBinding) {
+                Button("Понятно", role: .cancel) {}
+            } message: {
+                Text(actionError ?? "")
+            }
+            .navigationDestination(item: $editorDraft) { draft in
+                editorDestination(draft)
+            }
+            .navigationDestination(item: $viewerList) { list in
+                TierListViewerView(listId: list.id, initialList: list)
+            }
+    }
+
+    private var styledList: some View {
         listContent
             .scrollIndicators(.hidden)
             .scrollEdgeEffectStyle(.soft, for: .all)
@@ -36,41 +58,47 @@ struct TierListsHomeView: View {
             .navigationTitle("")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar { toolbarContent }
+    }
+
+    private var syncedList: some View {
+        styledList
             .task(id: auth.currentUser?.id) {
-                let uid = auth.currentUser?.id ?? ""
-                let primedDrafts = repo.loadDrafts()
-                let primedLists = repo.cachedLists(forAuthorId: uid)
-                myDrafts = primedDrafts
-                myLists = primedLists
-                isLoadingMine = primedDrafts.isEmpty && primedLists.isEmpty
-                await reload(force: false)
+                await loadInitialForCurrentUser()
             }
-            .onChange(of: repo.authorListsById) { _, map in
+            .onReceive(repo.$authorListsById) { map in
                 syncMyListsFromAuthorMap(map)
             }
-            .onChange(of: repo.publicLists) { _, lists in
+            .onReceive(repo.$publicLists) { lists in
                 syncMyListsFromPublicFeed(lists)
             }
-            .alert("Не удалось выполнить действие", isPresented: Binding(get: { actionError != nil }, set: { if !$0 { actionError = nil } })) {
-                Button("Понятно", role: .cancel) {}
-            } message: { Text(actionError ?? "") }
-            .refreshable { await reload(force: true) }
-            .navigationDestination(item: $editorDraft) { draft in
-                TierListEditorView(
-                    draft: draft,
-                    onPublished: { published in
-                        myLists.removeAll { $0.id == published.id }
-                        myLists.insert(published, at: 0)
-                        myDrafts = repo.loadDrafts()
-                        viewerList = published
-                    },
-                    onDismiss: {}
-                )
-                .onDisappear { myDrafts = repo.loadDrafts() }
+            .refreshable {
+                await reload(force: true)
             }
-            .navigationDestination(item: $viewerList) { list in
-                TierListViewerView(listId: list.id, initialList: list)
-            }
+    }
+
+    private func loadInitialForCurrentUser() async {
+        let uid = auth.currentUser?.id ?? ""
+        let primedDrafts = repo.loadDrafts()
+        let primedLists = repo.cachedLists(forAuthorId: uid)
+        myDrafts = primedDrafts
+        myLists = primedLists
+        isLoadingMine = primedDrafts.isEmpty && primedLists.isEmpty
+        await reload(force: false)
+    }
+
+    @ViewBuilder
+    private func editorDestination(_ draft: TierList) -> some View {
+        TierListEditorView(
+            draft: draft,
+            onPublished: { published in
+                myLists.removeAll { $0.id == published.id }
+                myLists.insert(published, at: 0)
+                myDrafts = repo.loadDrafts()
+                viewerList = published
+            },
+            onDismiss: {}
+        )
+        .onDisappear { myDrafts = repo.loadDrafts() }
     }
 
     @ViewBuilder
