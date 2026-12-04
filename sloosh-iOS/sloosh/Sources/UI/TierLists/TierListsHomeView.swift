@@ -29,6 +29,52 @@ struct TierListsHomeView: View {
     }
 
     var body: some View {
+        listContent
+            .scrollIndicators(.hidden)
+            .scrollEdgeEffectStyle(.soft, for: .all)
+            .tint(.primary)
+            .navigationTitle("")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar { toolbarContent }
+            .task(id: auth.currentUser?.id) {
+                let uid = auth.currentUser?.id ?? ""
+                let primedDrafts = repo.loadDrafts()
+                let primedLists = repo.cachedLists(forAuthorId: uid)
+                myDrafts = primedDrafts
+                myLists = primedLists
+                isLoadingMine = primedDrafts.isEmpty && primedLists.isEmpty
+                await reload(force: false)
+            }
+            .onChange(of: repo.authorListsById) { _, map in
+                syncMyListsFromAuthorMap(map)
+            }
+            .onChange(of: repo.publicLists) { _, lists in
+                syncMyListsFromPublicFeed(lists)
+            }
+            .alert("Не удалось выполнить действие", isPresented: Binding(get: { actionError != nil }, set: { if !$0 { actionError = nil } })) {
+                Button("Понятно", role: .cancel) {}
+            } message: { Text(actionError ?? "") }
+            .refreshable { await reload(force: true) }
+            .navigationDestination(item: $editorDraft) { draft in
+                TierListEditorView(
+                    draft: draft,
+                    onPublished: { published in
+                        myLists.removeAll { $0.id == published.id }
+                        myLists.insert(published, at: 0)
+                        myDrafts = repo.loadDrafts()
+                        viewerList = published
+                    },
+                    onDismiss: {}
+                )
+                .onDisappear { myDrafts = repo.loadDrafts() }
+            }
+            .navigationDestination(item: $viewerList) { list in
+                TierListViewerView(listId: list.id, initialList: list)
+            }
+    }
+
+    @ViewBuilder
+    private var listContent: some View {
         List {
             if let error = repo.lastError {
                 Section {
@@ -38,221 +84,209 @@ struct TierListsHomeView: View {
                 }
             }
 
-            Section("Мои тир-листы") {
-                if isLoadingMine && myDrafts.isEmpty && myLists.isEmpty {
-                    ForEach(0..<2, id: \.self) { _ in
-                        skeletonRow
-                    }
-                } else if myDrafts.isEmpty && myLists.isEmpty {
+            myListsSection
+            templatesSection
+            popularSection
+        }
+    }
+
+    @ViewBuilder
+    private var myListsSection: some View {
+        Section("Мои тир-листы") {
+            if isLoadingMine && myDrafts.isEmpty && myLists.isEmpty {
+                ForEach(0..<2, id: \.self) { _ in
+                    skeletonRow
+                }
+            } else if myDrafts.isEmpty && myLists.isEmpty {
+                emptyCreateRow
+            } else {
+                ForEach(myDrafts) { draft in
                     Button {
-                        UIImpactFeedbackGenerator(style: .light).impactOccurred()
-                        editorDraft = TierListsRepository.shared.makeDraft()
+                        editorDraft = draft
                     } label: {
-                        HStack(spacing: 12) {
-                            ZStack {
-                                RoundedRectangle(cornerRadius: 8, style: .continuous)
-                                    .fill(Color(UIColor.tertiarySystemFill))
-                                Image(systemName: "plus")
-                                    .font(.system(size: 18, weight: .semibold))
-                                    .foregroundStyle(.primary)
-                            }
-                            .frame(width: previewTotalWidth, height: previewPosterHeight)
-
-                            VStack(alignment: .leading, spacing: 2) {
-                                Text("Создать первый тир-лист")
-                                    .font(.body.weight(.medium))
-                                    .foregroundStyle(.primary)
-                                Text("Расставьте фильмы по уровням и сохраните картинку")
-                                    .font(.caption)
-                                    .foregroundStyle(.secondary)
-                                    .lineLimit(2)
-                            }
-                            Spacer(minLength: 0)
-                        }
-                        .padding(.vertical, 2)
-                        .contentShape(Rectangle())
+                        row(
+                            title: draft.title,
+                            detail: TierTextFormatter.titlesCount(draft.itemsCount),
+                            badge: "Черновик",
+                            posters: draft.allItems.compactMap(\.resolvedPosterURL)
+                        )
                     }
-                    .tint(.primary)
-                } else {
-                    ForEach(myDrafts) { draft in
-                        Button {
-                            editorDraft = draft
-                        } label: {
-                            row(
-                                title: draft.title,
-                                detail: TierTextFormatter.titlesCount(draft.itemsCount),
-                                badge: "Черновик",
-                                posters: draft.allItems.compactMap(\.resolvedPosterURL)
-                            )
-                        }
-                        .buttonStyle(.plain)
-                        .swipeActions(edge: .trailing) {
-                            Button(role: .destructive) {
-                                repo.deleteDraft(id: draft.id)
-                                withAnimation(.easeInOut(duration: 0.2)) {
-                                    myDrafts = repo.loadDrafts()
-                                }
-                            } label: {
-                                Label("Удалить", systemImage: "trash")
+                    .buttonStyle(.plain)
+                    .swipeActions(edge: .trailing) {
+                        Button(role: .destructive) {
+                            repo.deleteDraft(id: draft.id)
+                            withAnimation(.easeInOut(duration: 0.2)) {
+                                myDrafts = repo.loadDrafts()
                             }
-                            .tint(.red)
-                        }
-                    }
-
-                    ForEach(myLists) { list in
-                        Button {
-                            viewerList = list
                         } label: {
-                            row(
-                                title: list.title,
-                                detail: TierTextFormatter.titlesCount(list.itemsCount),
-                                likesCount: list.likesCount,
-                                posters: list.allItems.compactMap(\.resolvedPosterURL)
-                            )
+                            Label("Удалить", systemImage: "trash")
                         }
-                        .buttonStyle(.plain)
-                        .swipeActions(edge: .trailing) {
-                            Button(role: .destructive) {
-                                Task {
-                                    do {
-                                        try await repo.deleteList(id: list.id)
-                                        withAnimation(.easeInOut(duration: 0.2)) {
-                                            myLists.removeAll { $0.id == list.id }
-                                        }
-                                    } catch {
-                                        actionError = "Не удалось удалить тир-лист. Повторите попытку."
+                        .tint(.red)
+                    }
+                }
+
+                ForEach(myLists) { list in
+                    Button {
+                        viewerList = list
+                    } label: {
+                        row(
+                            title: list.title,
+                            detail: TierTextFormatter.titlesCount(list.itemsCount),
+                            likesCount: list.likesCount,
+                            posters: list.allItems.compactMap(\.resolvedPosterURL)
+                        )
+                    }
+                    .buttonStyle(.plain)
+                    .swipeActions(edge: .trailing) {
+                        Button(role: .destructive) {
+                            Task {
+                                do {
+                                    try await repo.deleteList(id: list.id)
+                                    withAnimation(.easeInOut(duration: 0.2)) {
+                                        myLists.removeAll { $0.id == list.id }
                                     }
+                                } catch {
+                                    actionError = "Не удалось удалить тир-лист. Повторите попытку."
                                 }
-                            } label: {
-                                Label("Удалить", systemImage: "trash")
                             }
-                            .tint(.red)
-                        }
-                    }
-                }
-            }
-
-            Section("Шаблоны") {
-                if repo.templates.isEmpty && isLoadingMine {
-                    ForEach(0..<2, id: \.self) { _ in
-                        skeletonRow
-                    }
-                } else if repo.templates.isEmpty {
-                    Text("Шаблоны пока недоступны. Можно создать свой тир-лист.")
-                        .font(.subheadline)
-                        .foregroundStyle(.secondary)
-                } else {
-                    ForEach(repo.templates) { template in
-                        Button {
-                            UIImpactFeedbackGenerator(style: .light).impactOccurred()
-                            editorDraft = TierListsRepository.shared.makeDraft(from: template)
                         } label: {
-                            row(
-                                title: template.title,
-                                detail: template.subtitle ?? TierTextFormatter.titlesCount(template.items.count),
-                                posters: template.items.compactMap(\.resolvedPosterURL)
-                            )
+                            Label("Удалить", systemImage: "trash")
                         }
-                        .buttonStyle(.plain)
-                    }
-                }
-            }
-
-            Section("Популярные") {
-                let ranked = repo.rankLists(repo.publicLists)
-                if ranked.isEmpty && isLoadingMine {
-                    ForEach(0..<3, id: \.self) { _ in
-                        skeletonRow
-                    }
-                } else if ranked.isEmpty {
-                    Text("Пока нет публичных тир-листов")
-                        .font(.subheadline)
-                        .foregroundStyle(.secondary)
-                } else {
-                    ForEach(ranked) { list in
-                        Button {
-                            viewerList = list
-                        } label: {
-                            row(
-                                title: list.title,
-                                detail: list.authorName,
-                                likesCount: list.likesCount,
-                                posters: list.allItems.compactMap(\.resolvedPosterURL)
-                            )
-                        }
-                        .buttonStyle(.plain)
+                        .tint(.red)
                     }
                 }
             }
         }
-        .scrollIndicators(.hidden)
-        .scrollEdgeEffectStyle(.soft, for: .all)
-        .tint(.primary)
-        .navigationTitle("")
-        .navigationBarTitleDisplayMode(.inline)
-        .toolbar {
-            ToolbarItem(placement: .principal) {
-                ToolbarScreenTitle("Тир-листы")
-            }
-            ToolbarItem(placement: .primaryAction) {
-                Button {
-                    UIImpactFeedbackGenerator(style: .light).impactOccurred()
-                    editorDraft = TierListsRepository.shared.makeDraft()
-                } label: {
+    }
+
+    @ViewBuilder
+    private var emptyCreateRow: some View {
+        Button {
+            UIImpactFeedbackGenerator(style: .light).impactOccurred()
+            editorDraft = TierListsRepository.shared.makeDraft()
+        } label: {
+            HStack(spacing: 12) {
+                ZStack {
+                    RoundedRectangle(cornerRadius: 8, style: .continuous)
+                        .fill(Color(UIColor.tertiarySystemFill))
                     Image(systemName: "plus")
-                        .symbolRenderingMode(.monochrome)
-                        .font(.system(size: 17, weight: .semibold))
+                        .font(.system(size: 18, weight: .semibold))
                         .foregroundStyle(.primary)
                 }
-                .tint(.primary)
-                .accessibilityLabel("Новый тир-лист")
+                .frame(width: previewTotalWidth, height: previewPosterHeight)
+
+                VStack(alignment: .leading, spacing: 2) {
+                    Text("Создать первый тир-лист")
+                        .font(.body.weight(.medium))
+                        .foregroundStyle(.primary)
+                    Text("Расставьте фильмы по уровням и сохраните картинку")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                        .lineLimit(2)
+                }
+                Spacer(minLength: 0)
+            }
+            .padding(.vertical, 2)
+            .contentShape(Rectangle())
+        }
+        .tint(.primary)
+    }
+
+    @ViewBuilder
+    private var templatesSection: some View {
+        Section("Шаблоны") {
+            if repo.templates.isEmpty && isLoadingMine {
+                ForEach(0..<2, id: \.self) { _ in
+                    skeletonRow
+                }
+            } else if repo.templates.isEmpty {
+                Text("Шаблоны пока недоступны. Можно создать свой тир-лист.")
+                    .font(.subheadline)
+                    .foregroundStyle(.secondary)
+            } else {
+                ForEach(repo.templates) { template in
+                    Button {
+                        UIImpactFeedbackGenerator(style: .light).impactOccurred()
+                        editorDraft = TierListsRepository.shared.makeDraft(from: template)
+                    } label: {
+                        row(
+                            title: template.title,
+                            detail: template.subtitle ?? TierTextFormatter.titlesCount(template.items.count),
+                            posters: template.items.compactMap(\.resolvedPosterURL)
+                        )
+                    }
+                    .buttonStyle(.plain)
+                }
             }
         }
-        .task(id: auth.currentUser?.id) {
-            let uid = auth.currentUser?.id ?? ""
-            let primedDrafts = repo.loadDrafts()
-            let primedLists = repo.cachedLists(forAuthorId: uid)
-            myDrafts = primedDrafts
-            myLists = primedLists
-            isLoadingMine = primedDrafts.isEmpty && primedLists.isEmpty
-            await reload(force: false)
-        }
-        .onChange(of: repo.authorListsById) { _, map in
-            guard let uid = auth.currentUser?.id, !uid.isEmpty,
-                  let updated = map[uid] else { return }
-            myLists = updated
-        }
-        .onChange(of: repo.publicLists) { _, lists in
-            guard let uid = auth.currentUser?.id, !uid.isEmpty else { return }
-            if let authoritative = repo.authorListsById[uid] {
-                myLists = authoritative
-                return
+    }
+
+    @ViewBuilder
+    private var popularSection: some View {
+        Section("Популярные") {
+            let ranked = repo.rankLists(repo.publicLists)
+            if ranked.isEmpty && isLoadingMine {
+                ForEach(0..<3, id: \.self) { _ in
+                    skeletonRow
+                }
+            } else if ranked.isEmpty {
+                Text("Пока нет публичных тир-листов")
+                    .font(.subheadline)
+                    .foregroundStyle(.secondary)
+            } else {
+                ForEach(ranked) { list in
+                    Button {
+                        viewerList = list
+                    } label: {
+                        row(
+                            title: list.title,
+                            detail: list.authorName,
+                            likesCount: list.likesCount,
+                            posters: list.allItems.compactMap(\.resolvedPosterURL)
+                        )
+                    }
+                    .buttonStyle(.plain)
+                }
             }
-            let fresh = lists.filter { $0.authorId == uid }
-            for list in fresh {
-                if let i = myLists.firstIndex(where: { $0.id == list.id }) { myLists[i] = list }
-                else { myLists.insert(list, at: 0) }
+        }
+    }
+
+    @ToolbarContentBuilder
+    private var toolbarContent: some ToolbarContent {
+        ToolbarItem(placement: .principal) {
+            ToolbarScreenTitle("Тир-листы")
+        }
+        ToolbarItem(placement: .primaryAction) {
+            Button {
+                UIImpactFeedbackGenerator(style: .light).impactOccurred()
+                editorDraft = TierListsRepository.shared.makeDraft()
+            } label: {
+                Image(systemName: "plus")
+                    .symbolRenderingMode(.monochrome)
+                    .font(.system(size: 17, weight: .semibold))
+                    .foregroundStyle(.primary)
             }
+            .tint(.primary)
+            .accessibilityLabel("Новый тир-лист")
         }
-        .alert("Не удалось выполнить действие", isPresented: Binding(get: { actionError != nil }, set: { if !$0 { actionError = nil } })) {
-            Button("Понятно", role: .cancel) {}
-        } message: { Text(actionError ?? "") }
-        .refreshable { await reload(force: true) }
-        .navigationDestination(item: $editorDraft) { draft in
-            TierListEditorView(
-                draft: draft,
-                onPublished: { published in
-                    myLists.removeAll { $0.id == published.id }
-                    myLists.insert(published, at: 0)
-                    myDrafts = repo.loadDrafts()
-                    viewerList = published
-                },
-                onDismiss: {}
-            )
-            .onDisappear { myDrafts = repo.loadDrafts() }
+    }
+
+    private func syncMyListsFromAuthorMap(_ map: [String: [TierList]]) {
+        guard let uid = auth.currentUser?.id, !uid.isEmpty,
+              let updated = map[uid] else { return }
+        myLists = updated
+    }
+
+    private func syncMyListsFromPublicFeed(_ lists: [TierList]) {
+        guard let uid = auth.currentUser?.id, !uid.isEmpty else { return }
+        if let authoritative = repo.authorListsById[uid] {
+            myLists = authoritative
+            return
         }
-        .navigationDestination(item: $viewerList) { list in
-            TierListViewerView(listId: list.id, initialList: list)
+        let fresh = lists.filter { $0.authorId == uid }
+        for list in fresh {
+            if let i = myLists.firstIndex(where: { $0.id == list.id }) { myLists[i] = list }
+            else { myLists.insert(list, at: 0) }
         }
     }
 
