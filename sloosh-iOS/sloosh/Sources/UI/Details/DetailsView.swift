@@ -1,4 +1,5 @@
 import SwiftUI
+import Combine
 import Photos
 import ImageIO
 
@@ -727,11 +728,13 @@ struct DetailsView: View {
             }
         }
 
-        Divider()
-        Button {
-            showArtworkPickerSheet = true
-        } label: {
-            Label("Настроить оформление", systemImage: "paintbrush.fill")
+        if AuthRepository.shared.isAdmin {
+            Divider()
+            Button {
+                showArtworkPickerSheet = true
+            } label: {
+                Label("Настроить оформление", systemImage: "paintbrush.fill")
+            }
         }
 
         Divider()
@@ -963,7 +966,6 @@ struct DetailsView: View {
             }
             .onAppear {
                 NotificationCenter.default.post(name: NSNotification.Name("SlooshMainPlayerWillStart"), object: nil)
-                CloudSyncService.shared.syncAllData()
                 if !hasSeenSourceSelectionTooltip {
                     DispatchQueue.main.asyncAfter(deadline: .now() + 1.0) {
                         showTooltip = true
@@ -1113,6 +1115,8 @@ struct DetailsView: View {
                             backupAllohaResult: playerBackupAllohaResult,
                             backupCollapsResult: playerBackupCollapsResult
                         )
+                        .environment(\.colorScheme, .dark)
+                        .preferredColorScheme(.dark)
                     } else if let streamUrl = playerStreamUrl {
                         PlayerView(
                             iframeUrl: "",
@@ -1137,22 +1141,22 @@ struct DetailsView: View {
                             backupAllohaResult: playerBackupAllohaResult,
                             backupCollapsResult: playerBackupCollapsResult
                         )
+                        .environment(\.colorScheme, .dark)
+                        .preferredColorScheme(.dark)
                     } else {
                         ZStack {
                             Color.black.ignoresSafeArea()
-                            VStack(spacing: 20) {
-                                Text("Видео не найдено")
-                                    .foregroundColor(.white)
-                                    .font(.headline)
-                                Button("Закрыть") {
+                            AppEmptyStateView(
+                                icon: "film",
+                                title: "Видео не найдено",
+                                description: "Не удалось получить ссылку для воспроизведения",
+                                action: .init(label: "Закрыть", style: .glass) {
                                     showPlayer = false
                                 }
-                                .foregroundColor(.white)
-                                .padding()
-                                .background(Color.white.opacity(0.2))
-                                .cornerRadius(8)
-                            }
+                            )
                         }
+                        .environment(\.colorScheme, .dark)
+                        .preferredColorScheme(.dark)
                     }
                 }
             }
@@ -1517,7 +1521,7 @@ struct DetailsView: View {
 
             ScrollView {
                 VStack(spacing: 0) {
-                    if viewModel.isLoading {
+                    if viewModel.isLoading && viewModel.details == nil {
                         DetailsSkeletonView(backgroundColor: effectiveBackgroundColor, topInset: topInset)
                             .transition(.opacity)
                     } else if let details = viewModel.details {
@@ -1705,7 +1709,7 @@ struct DetailsView: View {
 
             ScrollView {
                 VStack(spacing: 0) {
-                    if viewModel.isLoading {
+                    if viewModel.isLoading && viewModel.details == nil {
                         DetailsSkeletonView(backgroundColor: effectiveBackgroundColor, topInset: topInset)
                             .transition(.opacity)
                     } else if let details = viewModel.details {
@@ -2666,6 +2670,7 @@ struct EpisodeDetailsSheet: View {
                     .padding(.bottom, 16)
                 }
             }
+            .scrollEdgeEffectStyle(.soft, for: .all)
             .onScrollGeometryChange(for: CGFloat.self) { geometry in
                 geometry.contentOffset.y + geometry.contentInsets.top
             } action: { _, newOffset in
@@ -3214,24 +3219,7 @@ struct EpisodeCellView: View {
             isLoading = true
             meta = nil
             do {
-                var fetchedMeta: TvEpisodeDetailsDto? = nil
-                let candidateIds = [movieId].compactMap { $0 }.filter { !$0.isEmpty }
-                
-                for candidateId in candidateIds {
-                    do {
-                        let result = try await MoviesRepository.shared.getEpisodeDetails(id: candidateId, season: season, episode: episode)
-                        if result?.name != nil || result?.overview != nil || result?.ratings?.tmdb != nil || result?.ratings?.imdb != nil {
-                            fetchedMeta = result
-                            break
-                        }
-                    } catch {
-                        continue
-                    }
-                }
-                
-                if let fetchedMeta = fetchedMeta {
-                    meta = fetchedMeta
-                } else {
+                if !movieId.isEmpty {
                     meta = try await MoviesRepository.shared.getEpisodeDetails(id: movieId, season: season, episode: episode)
                 }
             } catch {
@@ -3391,7 +3379,6 @@ struct InlineEpisodesSection: View {
             .environmentObject(viewModel)
             .presentationDetents([.medium, .large])
             .presentationDragIndicator(.visible)
-            .presentationBackground { Color.clear.glassEffect(in: .rect) }
             .environment(\.colorScheme, .dark)
             .preferredColorScheme(.dark)
         }
@@ -3599,6 +3586,8 @@ class DetailsViewModel: ObservableObject {
     @Published var isFavorite: Bool = false
 
     private let allohaTranslationPreferenceKey = "alloha_last_translation_name"
+    private var favoritesCancellable: AnyCancellable?
+    private var sourceFetchGeneration = 0
 
     init(id: String? = nil, type: String? = nil) {
         if let id = id, let cached = MoviesRepository.shared.getCachedDetails(id: id, type: type) {
@@ -3606,6 +3595,11 @@ class DetailsViewModel: ObservableObject {
             self.isLoading = false
             self.checkFavoriteStatus()
         }
+        favoritesCancellable = FavoritesRepository.shared.$favorites
+            .receive(on: DispatchQueue.main)
+            .sink { [weak self] _ in
+                self?.checkFavoriteStatus()
+            }
     }
 
     // MARK: - Sources cache (5 min TTL)
@@ -3613,6 +3607,7 @@ class DetailsViewModel: ObservableObject {
     private let sourcesCacheTtl: TimeInterval = 5 * 60
 
     func prepareSourceSheet(kpId: Int, tmdbId: Int? = nil, isTv: Bool? = nil) {
+        sourceFetchGeneration += 1
         let isTvResolved: Bool = {
             if let isTv = isTv { return isTv }
             if let type = details?.type?.lowercased() {
@@ -3640,6 +3635,7 @@ class DetailsViewModel: ObservableObject {
     }
 
     func resetSourceSheet() {
+        sourceFetchGeneration += 1
         sourceResultWrapper = nil
         isFetchingSources = false
         hasFinishedSourceFetch = false
@@ -3653,48 +3649,69 @@ class DetailsViewModel: ObservableObject {
 
     func loadDetails(id: String, type: String? = nil, force: Bool = false, studio: StudioBrand? = nil) async {
         let inferredType = type ?? (id.hasPrefix("tv_") ? "tv" : (id.hasPrefix("movie_") ? "movie" : nil))
-        if !force && details != nil && (details?.id == id || details?.ids?.kp?.description == id.replacingOccurrences(of: "kp_", with: "")) && (inferredType == nil || details?.type == inferredType) {
+        let hasMatchingDetails = details != nil
+            && (details?.id == id || details?.ids?.kp?.description == id.replacingOccurrences(of: "kp_", with: ""))
+            && (inferredType == nil || details?.type == inferredType)
+
+        if !force && hasMatchingDetails {
+            checkFavoriteStatus()
+            loadSecondarySectionsIfNeeded(id: id, inferredType: inferredType, studio: studio, force: false)
             return
         }
 
-        isLoading = true
-        defer { isLoading = false }
+        if details == nil {
+            isLoading = true
+        }
 
         do {
-            details = try await MoviesRepository.shared.getDetails(id: id, type: inferredType)
-            if let details {
-                PlaybackProgressStore.shared.saveMetadata(details: details)
+            let loaded = try await MoviesRepository.shared.getDetails(id: id, type: inferredType, force: force)
+            if let loaded {
+                details = loaded
+                PlaybackProgressStore.shared.saveMetadata(details: loaded)
             }
             checkFavoriteStatus()
+            isLoading = false
+            loadSecondarySectionsIfNeeded(id: id, inferredType: inferredType, studio: studio, force: force)
+        } catch {
+            print("Error loading details: \(error)")
+            isLoading = false
+        }
+    }
 
-            let isTv = details?.type == "tv" || inferredType == "tv"
-            let effectiveKpId = details?.ids?.kp ?? details?.externalIds?.kp ?? (id.hasPrefix("kp_") ? Int(id.replacingOccurrences(of: "kp_", with: "")) : nil)
-            let tmdbId = details?.externalIds?.tmdb ?? details?.ids?.tmdb ?? Int(details?.id ?? "")
-            let effectiveImdbId = details?.externalIds?.imdb ?? details?.ids?.imdb
+    private func loadSecondarySectionsIfNeeded(id: String, inferredType: String?, studio: StudioBrand?, force: Bool) {
+        guard let currentDetails = details else { return }
+        let isTv = currentDetails.type == "tv" || inferredType == "tv"
+        let effectiveKpId = currentDetails.ids?.kp ?? currentDetails.externalIds?.kp ?? (id.hasPrefix("kp_") ? Int(id.replacingOccurrences(of: "kp_", with: "")) : nil)
+        let tmdbId = currentDetails.externalIds?.tmdb ?? currentDetails.ids?.tmdb ?? Int(currentDetails.id ?? "")
+        let effectiveImdbId = currentDetails.externalIds?.imdb ?? currentDetails.ids?.imdb
 
-            if isTv, ((effectiveKpId ?? 0) > 0 || (tmdbId ?? 0) > 0 || effectiveImdbId != nil || !(details?.title ?? "").isEmpty) {
-                await fetchInlineSeasons(
+        if isTv,
+           (force || inlineSourceWrapper == nil),
+           !isFetchingInlineSeasons,
+           ((effectiveKpId ?? 0) > 0 || (tmdbId ?? 0) > 0 || effectiveImdbId != nil || !(currentDetails.title ?? "").isEmpty) {
+            Task { [weak self] in
+                await self?.fetchInlineSeasons(
                     kpId: effectiveKpId ?? 0,
                     tmdbId: tmdbId,
                     imdbId: effectiveImdbId,
-                    title: details?.title,
-                    originalTitle: details?.originalTitle,
-                    year: details?.year
+                    title: currentDetails.title,
+                    originalTitle: currentDetails.originalTitle,
+                    year: currentDetails.year
                 )
             }
+        }
 
-            let studioToFetch = details?.identifiedStudio ?? studio
-            let resolvedType = details?.type ?? inferredType ?? "movie"
-            Task {
-                await self.fetchRelatedByStudio(type: resolvedType, id: id, studio: studioToFetch)
+        let studioToFetch = currentDetails.identifiedStudio ?? studio
+        let resolvedType = currentDetails.type ?? inferredType ?? "movie"
+        if force || relatedStudio == nil {
+            Task { [weak self] in
+                await self?.fetchRelatedByStudio(type: resolvedType, id: id, studio: studioToFetch)
             }
-            if !isTv {
-                Task {
-                    await self.fetchMovieCollection(id: id)
-                }
+        }
+        if !isTv && (force || movieCollection == nil) {
+            Task { [weak self] in
+                await self?.fetchMovieCollection(id: id)
             }
-        } catch {
-            print("Error loading details: \(error)")
         }
     }
 
@@ -3887,6 +3904,9 @@ class DetailsViewModel: ObservableObject {
         let typeSuffix = isTvResolved ? "_tv" : "_movie"
         let cacheKey = baseKey.isEmpty ? "" : (baseKey + typeSuffix)
 
+        sourceFetchGeneration += 1
+        let generation = sourceFetchGeneration
+
         // Кэш на 5 минут — повторный тап «Смотреть» возвращает результат мгновенно
         if !cacheKey.isEmpty, let cached = sourcesCache[cacheKey], cached.expiresAt > Date() {
             sourceResultWrapper = cached.wrapper
@@ -3916,6 +3936,7 @@ class DetailsViewModel: ObservableObject {
 
         @MainActor
         func publishSnapshot() {
+            guard !Task.isCancelled, self.sourceFetchGeneration == generation else { return }
             let wrapper = SourceResultWrapper(
                 allohaResult: state.allohaResult,
                 collapsResult: state.collapsResult,
@@ -3929,7 +3950,7 @@ class DetailsViewModel: ObservableObject {
 
         @MainActor
         func unlockIfReady() {
-            guard !state.unlocked else { return }
+            guard !Task.isCancelled, self.sourceFetchGeneration == generation, !state.unlocked else { return }
             let bothDone = state.allohaFinished && state.collapsFinished
             let preferredReady = preferCollaps
                 ? (state.collapsFinished && state.collapsResult != nil)
@@ -3944,11 +3965,11 @@ class DetailsViewModel: ObservableObject {
         // Если предпочитаемый источник задерживается дольше 0.9s, а второй уже принес рабочие данные — открываем шторку сразу
         let graceUnlockTask = Task { @MainActor [weak self] in
             try? await Task.sleep(for: .milliseconds(900))
-            guard self != nil, !Task.isCancelled, !state.unlocked else { return }
+            guard let self, !Task.isCancelled, self.sourceFetchGeneration == generation, !state.unlocked else { return }
             if state.allohaResult != nil || state.collapsResult != nil {
                 state.unlocked = true
-                self?.isFetchingSources = false
-                self?.hasFinishedSourceFetch = true
+                self.isFetchingSources = false
+                self.hasFinishedSourceFetch = true
             }
         }
 
@@ -3968,6 +3989,7 @@ class DetailsViewModel: ObservableObject {
                     else if isTvResolved && !al.isSerial { raw = nil }
                 }
                 await MainActor.run {
+                    guard !Task.isCancelled, self.sourceFetchGeneration == generation else { return }
                     state.allohaResult = raw
                     state.allohaFinished = true
                     publishSnapshot()
@@ -3987,6 +4009,7 @@ class DetailsViewModel: ObservableObject {
                     else if isTvResolved && !col.apiResult.isSerial { raw = nil }
                 }
                 await MainActor.run {
+                    guard !Task.isCancelled, self.sourceFetchGeneration == generation else { return }
                     state.collapsResult = raw
                     state.collapsFinished = true
                     publishSnapshot()
@@ -3996,6 +4019,7 @@ class DetailsViewModel: ObservableObject {
         }
 
         graceUnlockTask.cancel()
+        guard !Task.isCancelled, sourceFetchGeneration == generation else { return }
         publishSnapshot()
         isFetchingSources = false
         hasFinishedSourceFetch = true

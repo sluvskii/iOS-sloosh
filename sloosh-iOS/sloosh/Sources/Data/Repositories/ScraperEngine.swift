@@ -10,7 +10,7 @@ final class ScraperEngine: @unchecked Sendable {
     private let lock = NSLock()
     private var inMemoryScripts: [String: String] = [:]
 
-    private lazy var session: URLSession = {
+    private let session: URLSession = {
         let config = URLSessionConfiguration.ephemeral
         config.timeoutIntervalForRequest = 15
         config.timeoutIntervalForResource = 30

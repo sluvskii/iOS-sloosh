@@ -33,6 +33,8 @@ public struct ChatDetailView: View {
         self.peerUser = peerUser
         let cached = UserPresenceService.shared.getCachedPresence(userId: peerUser.id) ?? (peerUser.isCurrentlyOnline, peerUser.lastSeenMs)
         _livePresence = State(initialValue: cached)
+        let chatId = MessengerRepository.shared.getOrCreateChatId(peerUserId: peerUser.id)
+        _messages = State(initialValue: MessengerRepository.shared.loadMessagesFromDisk(chatId: chatId))
     }
 
     public var body: some View {
@@ -163,10 +165,16 @@ public struct ChatDetailView: View {
                 startPolling()
             }
         }
+        .onAppear {
+            if activePlayerConfig == nil && scenePhase == .active {
+                startPolling()
+            }
+        }
         .onDisappear {
             let chatId = repo.getOrCreateChatId(peerUserId: peerUser.id)
             UserPresenceService.shared.clearTyping(chatId: chatId)
             pollTask?.cancel()
+            pollTask = nil
         }
         .fullWidthSwipeBack()
         .tint(Color.primary)
@@ -677,11 +685,9 @@ public struct ChatDetailView: View {
         }
 
         let chatId = repo.getOrCreateChatId(peerUserId: peerUser.id)
-        repo.saveMessagesToDisk(self.messages, chatId: chatId)
 
         Task {
             _ = await repo.toggleChatMessageReaction(chatId: chatId, messageId: msg.id, emoji: emoji)
-            _ = await repo.postMessageToFirebase(chatId: chatId, message: updatedMsg)
         }
     }
 
@@ -877,7 +883,9 @@ private struct PeakMessageBubbleView: View {
             }, onPlayDirectly: { payload in
                 onPlayDirectly(payload)
             }, onOpenTierList: { tierId in
-                DeepLinkManager.shared.handleURL(URL(string: "sloosh://tier?id=\(tierId)")!)
+                if let url = DeepLinkManager.makeTierURL(id: tierId) {
+                    DeepLinkManager.shared.handleURL(url)
+                }
             })
             .contextMenu {
                 Group {

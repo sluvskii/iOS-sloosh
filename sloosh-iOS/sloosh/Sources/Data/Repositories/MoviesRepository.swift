@@ -5,7 +5,7 @@ import UIKit
 class MoviesRepository: ObservableObject {
     static let shared = MoviesRepository()
 
-    // MARK: - List caches (in-memory, session-scoped)
+    // MARK: - List caches (in-memory, session-scoped + SWR timestamps)
     private var popularCache: [Int: [MediaDto]] = [:]
     private var topMoviesCache: [Int: [MediaDto]] = [:]
     private var popularTvCache: [Int: [MediaDto]] = [:]
@@ -14,16 +14,50 @@ class MoviesRepository: ObservableObject {
     private var popularAnimeCache: [Int: [MediaDto]] = [:]
     private var topAnimeCache: [Int: [MediaDto]] = [:]
     private var trendingCache: [Int: [MediaDto]] = [:]
+    private var listFetchedAt: [String: Date] = [:]
     private var episodeCache: [String: TvEpisodeDetailsDto] = [:]
     private var seasonCache: [String: TvSeasonDto] = [:]
+    private var categoriesCache: [CategorySectionDto]?
+    private var categoriesFetchedAt: Date?
+    private var collectionCache: [String: CollectionCachePayload] = [:]
+    private var collectionFetchedAt: [String: Date] = [:]
+    private var relatedByStudioCache: [String: RelatedStudioResponse] = [:]
+    private var movieCollectionCache: [String: MovieCollectionDto] = [:]
     private var memoryWarningToken: Any?
 
-    // MARK: - Details cache (memory + disk, 24h TTL)
+    // In-flight request coalescing (prevents duplicate network calls for the same resource)
+    private var inFlightLists: [String: Task<[MediaDto], Error>] = [:]
+    private var inFlightDetails: [String: Task<MediaDetailsDto?, Error>] = [:]
+    private var inFlightPersons: [Int: Task<PersonDetailsDto?, Error>] = [:]
+    private var inFlightSeasons: [String: Task<TvSeasonDto?, Error>] = [:]
+    private var inFlightEpisodes: [String: Task<TvEpisodeDetailsDto?, Error>] = [:]
+    private var inFlightCollections: [String: Task<CollectionCachePayload, Error>] = [:]
+    private var inFlightRelatedByStudio: [String: Task<RelatedStudioResponse?, Never>] = [:]
+    private var inFlightMovieCollections: [String: Task<MovieCollectionDto?, Never>] = [:]
+    private var inFlightCategories: Task<[CategorySectionDto], Never>?
+
+    private struct CollectionCachePayload: Codable {
+        let items: [MediaDto]
+        let totalPages: Int
+    }
+
+    // MARK: - Details cache (memory + disk SWR)
     private var detailsMemory: [String: MediaDetailsDto] = [:]
+    private var detailsFetchedAt: [String: Date] = [:]
     private var personMemory: [Int: PersonDetailsDto] = [:]
+    private var personFetchedAt: [Int: Date] = [:]
     private let detailsDiskCache = MediaDetailsDiskCache()
     private let listDiskCache = MediaListDiskCache()
     private let personDiskCache = PersonDetailsDiskCache()
+    private let auxDiskCache = SlooshDiskCache(namespace: "sloosh.catalog_aux", maxEntries: 100)
+
+    private let listMemoryFreshTTL: TimeInterval = 10 * 60
+    private let detailsMemoryFreshTTL: TimeInterval = 30 * 60
+    private let personMemoryFreshTTL: TimeInterval = 30 * 60
+    private let collectionFreshTTL: TimeInterval = 30 * 60
+    private let categoriesFreshTTL: TimeInterval = 6 * 60 * 60
+    private let relatedFreshTTL: TimeInterval = 6 * 60 * 60
+    private let movieCollectionFreshTTL: TimeInterval = 12 * 60 * 60
 
     private init() {
         memoryWarningToken = NotificationCenter.default.addObserver(
@@ -47,10 +81,19 @@ class MoviesRepository: ObservableObject {
         popularAnimeCache.removeAll()
         topAnimeCache.removeAll()
         trendingCache.removeAll()
+        listFetchedAt.removeAll()
         episodeCache.removeAll()
         seasonCache.removeAll()
+        categoriesCache = nil
+        categoriesFetchedAt = nil
+        collectionCache.removeAll()
+        collectionFetchedAt.removeAll()
+        relatedByStudioCache.removeAll()
+        movieCollectionCache.removeAll()
         detailsMemory.removeAll()
+        detailsFetchedAt.removeAll()
         personMemory.removeAll()
+        personFetchedAt.removeAll()
         Task {
             await detailsDiskCache.cleanUpExpired()
             await listDiskCache.cleanUpExpired()
@@ -58,102 +101,165 @@ class MoviesRepository: ObservableObject {
         }
     }
 
+    @MainActor
+    func clearAllCaches() {
+        inFlightLists.values.forEach { $0.cancel() }
+        inFlightLists.removeAll()
+        inFlightDetails.values.forEach { $0.cancel() }
+        inFlightDetails.removeAll()
+        inFlightPersons.values.forEach { $0.cancel() }
+        inFlightPersons.removeAll()
+        inFlightSeasons.values.forEach { $0.cancel() }
+        inFlightSeasons.removeAll()
+        inFlightEpisodes.values.forEach { $0.cancel() }
+        inFlightEpisodes.removeAll()
+        inFlightCollections.values.forEach { $0.cancel() }
+        inFlightCollections.removeAll()
+        inFlightRelatedByStudio.values.forEach { $0.cancel() }
+        inFlightRelatedByStudio.removeAll()
+        inFlightMovieCollections.values.forEach { $0.cancel() }
+        inFlightMovieCollections.removeAll()
+        inFlightCategories?.cancel()
+        inFlightCategories = nil
+        clearMemoryCache()
+        auxDiskCache.clearAll()
+        Task {
+            await detailsDiskCache.clearAll()
+            await listDiskCache.clearAll()
+            await personDiskCache.clearAll()
+        }
+    }
+
+    // MARK: - Generic List SWR Helper
+
+    private func fetchListSWR(
+        key: String,
+        force: Bool,
+        readMemory: @escaping @MainActor () -> [MediaDto]?,
+        writeMemory: @escaping @MainActor ([MediaDto]) -> Void,
+        networkFetch: @escaping () async throws -> [MediaDto]
+    ) async throws -> [MediaDto] {
+        if !force {
+            if let cached = readMemory(), !cached.isEmpty {
+                let isFresh = listFetchedAt[key].map { Date().timeIntervalSince($0) < listMemoryFreshTTL } ?? false
+                if !isFresh && inFlightLists[key] == nil {
+                    triggerBackgroundListRefresh(key: key, writeMemory: writeMemory, networkFetch: networkFetch)
+                }
+                return cached
+            }
+            if let snapshot = await listDiskCache.loadSnapshot(key: key), !snapshot.items.isEmpty {
+                writeMemory(snapshot.items)
+                if snapshot.isFresh {
+                    listFetchedAt[key] = snapshot.savedAt
+                } else if inFlightLists[key] == nil {
+                    triggerBackgroundListRefresh(key: key, writeMemory: writeMemory, networkFetch: networkFetch)
+                }
+                return snapshot.items
+            }
+        }
+
+        if !force, let existing = inFlightLists[key] {
+            return try await existing.value
+        }
+
+        let task = Task<[MediaDto], Error> {
+            try await networkFetch()
+        }
+        inFlightLists[key] = task
+
+        do {
+            let results = try await task.value
+            inFlightLists.removeValue(forKey: key)
+            if !results.isEmpty {
+                writeMemory(results)
+                listFetchedAt[key] = Date()
+                await listDiskCache.save(results, key: key)
+            }
+            return results
+        } catch {
+            inFlightLists.removeValue(forKey: key)
+            if let cached = readMemory(), !cached.isEmpty { return cached }
+            if let stale = await listDiskCache.loadSnapshot(key: key), !stale.items.isEmpty {
+                writeMemory(stale.items)
+                return stale.items
+            }
+            throw error
+        }
+    }
+
+    private func triggerBackgroundListRefresh(
+        key: String,
+        writeMemory: @escaping @MainActor ([MediaDto]) -> Void,
+        networkFetch: @escaping () async throws -> [MediaDto]
+    ) {
+        let task = Task<[MediaDto], Error> {
+            try await networkFetch()
+        }
+        inFlightLists[key] = task
+        Task { @MainActor [weak self] in
+            defer { self?.inFlightLists.removeValue(forKey: key) }
+            if let results = try? await task.value, !results.isEmpty {
+                writeMemory(results)
+                self?.listFetchedAt[key] = Date()
+                await self?.listDiskCache.save(results, key: key)
+            }
+        }
+    }
+
     // MARK: - Lists
 
     func getPopularMovies(page: Int = 1, force: Bool = false) async throws -> [MediaDto] {
-        if !force {
-            if let cached = popularCache[page] { return cached }
-            if let diskCached = await listDiskCache.load(key: "popular_\(page)") {
-                popularCache[page] = diskCached
-                return diskCached
+        try await fetchListSWR(
+            key: "popular_\(page)",
+            force: force,
+            readMemory: { self.popularCache[page] },
+            writeMemory: { self.popularCache[page] = $0 },
+            networkFetch: {
+                let response = try await MoviesApi.shared.getPopularMovies(page: page)
+                return response.data?.results ?? []
             }
-        }
-        do {
-            let response = try await MoviesApi.shared.getPopularMovies(page: page)
-            let results = response.data?.results ?? []
-            if !results.isEmpty {
-                popularCache[page] = results
-                await listDiskCache.save(results, key: "popular_\(page)")
-            }
-            return results
-        } catch {
-            if let cached = popularCache[page] { return cached }
-            if let diskCached = await listDiskCache.load(key: "popular_\(page)") {
-                popularCache[page] = diskCached
-                return diskCached
-            }
-            throw error
-        }
+        )
     }
 
     func getTopMovies(page: Int = 1, force: Bool = false) async throws -> [MediaDto] {
-        if !force {
-            if let cached = topMoviesCache[page] { return cached }
-            if let diskCached = await listDiskCache.load(key: "topMovies_\(page)") {
-                topMoviesCache[page] = diskCached
-                return diskCached
+        try await fetchListSWR(
+            key: "topMovies_\(page)",
+            force: force,
+            readMemory: { self.topMoviesCache[page] },
+            writeMemory: { self.topMoviesCache[page] = $0 },
+            networkFetch: {
+                let response = try await MoviesApi.shared.getTopMovies(page: page)
+                return response.data?.results ?? []
             }
-        }
-        do {
-            let response = try await MoviesApi.shared.getTopMovies(page: page)
-            let results = response.data?.results ?? []
-            if !results.isEmpty {
-                topMoviesCache[page] = results
-                await listDiskCache.save(results, key: "topMovies_\(page)")
-            }
-            return results
-        } catch {
-            if let cached = topMoviesCache[page] { return cached }
-            if let diskCached = await listDiskCache.load(key: "topMovies_\(page)") {
-                topMoviesCache[page] = diskCached
-                return diskCached
-            }
-            throw error
-        }
+        )
     }
 
     func getTopTv(page: Int = 1, force: Bool = false) async throws -> [MediaDto] {
-        if !force {
-            if let cached = topTvCache[page] { return cached }
-            if let diskCached = await listDiskCache.load(key: "topTv_\(page)") {
-                topTvCache[page] = diskCached
-                return diskCached
+        try await fetchListSWR(
+            key: "topTv_\(page)",
+            force: force,
+            readMemory: { self.topTvCache[page] },
+            writeMemory: { self.topTvCache[page] = $0 },
+            networkFetch: {
+                let response = try await MoviesApi.shared.getTopTv(page: page)
+                return response.data?.results ?? []
             }
-        }
-        do {
-            let response = try await MoviesApi.shared.getTopTv(page: page)
-            let results = response.data?.results ?? []
-            if !results.isEmpty {
-                topTvCache[page] = results
-                await listDiskCache.save(results, key: "topTv_\(page)")
-            }
-            return results
-        } catch {
-            if let cached = topTvCache[page] { return cached }
-            if let diskCached = await listDiskCache.load(key: "topTv_\(page)") {
-                topTvCache[page] = diskCached
-                return diskCached
-            }
-            throw error
-        }
+        )
     }
 
     func getPopularTv(page: Int = 1, force: Bool = false) async throws -> [MediaDto] {
-        if !force {
-            if let cached = popularTvCache[page] { return cached }
-            if let diskCached = await listDiskCache.load(key: "tv_popular_\(page)") {
-                popularTvCache[page] = diskCached
-                return diskCached
-            }
-        }
         do {
-            let response = try await MoviesApi.shared.getPopularTv(page: page)
-            let results = response.data?.results ?? []
-            if !results.isEmpty {
-                popularTvCache[page] = results
-                await listDiskCache.save(results, key: "tv_popular_\(page)")
-                return results
-            }
+            let results = try await fetchListSWR(
+                key: "tv_popular_\(page)",
+                force: force,
+                readMemory: { self.popularTvCache[page] },
+                writeMemory: { self.popularTvCache[page] = $0 },
+                networkFetch: {
+                    let response = try await MoviesApi.shared.getPopularTv(page: page)
+                    return response.data?.results ?? []
+                }
+            )
+            if !results.isEmpty { return results }
         } catch {
             // Fallback to top TV if popular endpoint is unavailable
         }
@@ -161,110 +267,58 @@ class MoviesRepository: ObservableObject {
     }
 
     func getCartoons(page: Int = 1, force: Bool = false) async throws -> [MediaDto] {
-        if !force {
-            if let cached = cartoonsCache[page] { return cached }
-            if let diskCached = await listDiskCache.load(key: "cartoons_\(page)") {
-                cartoonsCache[page] = diskCached
-                return diskCached
+        try await fetchListSWR(
+            key: "cartoons_\(page)",
+            force: force,
+            readMemory: { self.cartoonsCache[page] },
+            writeMemory: { self.cartoonsCache[page] = $0 },
+            networkFetch: {
+                let response = try await MoviesApi.shared.getCartoons(page: page)
+                return response.data?.results ?? []
             }
-        }
-        do {
-            let response = try await MoviesApi.shared.getCartoons(page: page)
-            let results = response.data?.results ?? []
-            if !results.isEmpty {
-                cartoonsCache[page] = results
-                await listDiskCache.save(results, key: "cartoons_\(page)")
-            }
-            return results
-        } catch {
-            if let cached = cartoonsCache[page] { return cached }
-            if let diskCached = await listDiskCache.load(key: "cartoons_\(page)") {
-                cartoonsCache[page] = diskCached
-                return diskCached
-            }
-            throw error
-        }
+        )
     }
 
     func getPopularAnime(page: Int = 1, force: Bool = false) async throws -> [MediaDto] {
-        if !force {
-            if let cached = popularAnimeCache[page] { return cached }
-            if let diskCached = await listDiskCache.load(key: "anime_popular_\(page)") {
-                popularAnimeCache[page] = diskCached
-                return diskCached
+        try await fetchListSWR(
+            key: "anime_popular_\(page)",
+            force: force,
+            readMemory: { self.popularAnimeCache[page] },
+            writeMemory: { self.popularAnimeCache[page] = $0 },
+            networkFetch: {
+                let response = try await MoviesApi.shared.getAnime(page: page, order: "popular")
+                return response.data?.results ?? []
             }
-        }
-        do {
-            let response = try await MoviesApi.shared.getAnime(page: page, order: "popular")
-            let results = response.data?.results ?? []
-            if !results.isEmpty {
-                popularAnimeCache[page] = results
-                await listDiskCache.save(results, key: "anime_popular_\(page)")
-            }
-            return results
-        } catch {
-            if let cached = popularAnimeCache[page] { return cached }
-            if let diskCached = await listDiskCache.load(key: "anime_popular_\(page)") {
-                popularAnimeCache[page] = diskCached
-                return diskCached
-            }
-            throw error
-        }
+        )
     }
 
     func getTopAnime(page: Int = 1, force: Bool = false) async throws -> [MediaDto] {
-        if !force {
-            if let cached = topAnimeCache[page] { return cached }
-            if let diskCached = await listDiskCache.load(key: "anime_top_\(page)") {
-                topAnimeCache[page] = diskCached
-                return diskCached
+        try await fetchListSWR(
+            key: "anime_top_\(page)",
+            force: force,
+            readMemory: { self.topAnimeCache[page] },
+            writeMemory: { self.topAnimeCache[page] = $0 },
+            networkFetch: {
+                let response = try await MoviesApi.shared.getAnime(page: page, order: "top")
+                return response.data?.results ?? []
             }
-        }
-        do {
-            let response = try await MoviesApi.shared.getAnime(page: page, order: "top")
-            let results = response.data?.results ?? []
-            if !results.isEmpty {
-                topAnimeCache[page] = results
-                await listDiskCache.save(results, key: "anime_top_\(page)")
-            }
-            return results
-        } catch {
-            if let cached = topAnimeCache[page] { return cached }
-            if let diskCached = await listDiskCache.load(key: "anime_top_\(page)") {
-                topAnimeCache[page] = diskCached
-                return diskCached
-            }
-            throw error
-        }
+        )
     }
 
     func getTrending(page: Int = 1, force: Bool = false) async throws -> [MediaDto] {
-        if !force {
-            if let cached = trendingCache[page] { return cached }
-            if let diskCached = await listDiskCache.load(key: "trending_\(page)") {
-                trendingCache[page] = diskCached
-                return diskCached
+        try await fetchListSWR(
+            key: "trending_\(page)",
+            force: force,
+            readMemory: { self.trendingCache[page] },
+            writeMemory: { self.trendingCache[page] = $0 },
+            networkFetch: {
+                let response = try await MoviesApi.shared.getTrending(page: page)
+                return response.data?.allItems ?? response.data?.results ?? []
             }
-        }
-        do {
-            let response = try await MoviesApi.shared.getTrending(page: page)
-            let results = response.data?.allItems ?? response.data?.results ?? []
-            if !results.isEmpty {
-                trendingCache[page] = results
-                await listDiskCache.save(results, key: "trending_\(page)")
-            }
-            return results
-        } catch {
-            if let cached = trendingCache[page] { return cached }
-            if let diskCached = await listDiskCache.load(key: "trending_\(page)") {
-                trendingCache[page] = diskCached
-                return diskCached
-            }
-            throw error
-        }
+        )
     }
 
-    // MARK: - Details (two-level: memory → disk → network)
+    // MARK: - Details (two-level SWR: memory → disk → coalesced network)
 
     func getCachedDetails(id: String, type: String? = nil) -> MediaDetailsDto? {
         let inferredType = type ?? (id.hasPrefix("tv_") ? "tv" : (id.hasPrefix("movie_") ? "movie" : nil))
@@ -274,32 +328,87 @@ class MoviesRepository: ObservableObject {
         return nil
     }
 
-    func getDetails(id: String, type: String? = nil) async throws -> MediaDetailsDto? {
+    func getDetails(id: String, type: String? = nil, force: Bool = false) async throws -> MediaDetailsDto? {
         let inferredType = type ?? (id.hasPrefix("tv_") ? "tv" : (id.hasPrefix("movie_") ? "movie" : nil))
         let cacheKey = inferredType != nil ? "\(inferredType!)_\(id)" : id
 
-        // 1. Memory hit
-        if let hit = detailsMemory[cacheKey] { return hit }
-        if let hit = detailsMemory[id], (inferredType == nil || hit.type == inferredType) { return hit }
+        if !force {
+            // 1. Memory hit (with lazy SWR refresh if stale)
+            if let hit = detailsMemory[cacheKey] ?? (detailsMemory[id].flatMap { inferredType == nil || $0.type == inferredType ? $0 : nil }) {
+                let isFresh = detailsFetchedAt[cacheKey].map { Date().timeIntervalSince($0) < detailsMemoryFreshTTL } ?? false
+                if !isFresh && inFlightDetails[cacheKey] == nil {
+                    triggerBackgroundDetailsRefresh(id: id, inferredType: inferredType, cacheKey: cacheKey)
+                }
+                return hit
+            }
 
-        // 2. Disk hit
-        if let hit = await detailsDiskCache.load(id: cacheKey) {
-            detailsMemory[cacheKey] = hit
-            return hit
-        }
-        if let hit = await detailsDiskCache.load(id: id), (inferredType == nil || hit.type == inferredType) {
-            detailsMemory[cacheKey] = hit
-            return hit
+            // 2. Disk hit (even stale -> instant UI + background revalidation)
+            if let snapshot = await detailsDiskCache.loadSnapshot(id: cacheKey) {
+                detailsMemory[cacheKey] = snapshot.details
+                if snapshot.isFresh {
+                    detailsFetchedAt[cacheKey] = snapshot.savedAt
+                } else if inFlightDetails[cacheKey] == nil {
+                    triggerBackgroundDetailsRefresh(id: id, inferredType: inferredType, cacheKey: cacheKey)
+                }
+                return snapshot.details
+            }
+            if let snapshot = await detailsDiskCache.loadSnapshot(id: id),
+               (inferredType == nil || snapshot.details.type == inferredType) {
+                detailsMemory[cacheKey] = snapshot.details
+                if snapshot.isFresh {
+                    detailsFetchedAt[cacheKey] = snapshot.savedAt
+                } else if inFlightDetails[cacheKey] == nil {
+                    triggerBackgroundDetailsRefresh(id: id, inferredType: inferredType, cacheKey: cacheKey)
+                }
+                return snapshot.details
+            }
+
+            if let existing = inFlightDetails[cacheKey] {
+                return try await existing.value
+            }
         }
 
-        // 3. Network
-        let response = try await MoviesApi.shared.getDetails(id: id, type: inferredType)
-        if let details = response.data {
-            detailsMemory[cacheKey] = details
-            await detailsDiskCache.save(details, id: cacheKey)
+        // 3. Network (coalesced)
+        let task = Task<MediaDetailsDto?, Error> {
+            let response = try await MoviesApi.shared.getDetails(id: id, type: inferredType)
+            return response.data
+        }
+        inFlightDetails[cacheKey] = task
+
+        do {
+            let details = try await task.value
+            inFlightDetails.removeValue(forKey: cacheKey)
+            if let details {
+                detailsMemory[cacheKey] = details
+                detailsFetchedAt[cacheKey] = Date()
+                await detailsDiskCache.save(details, id: cacheKey)
+            }
             return details
+        } catch {
+            inFlightDetails.removeValue(forKey: cacheKey)
+            if let cached = getCachedDetails(id: id, type: inferredType) { return cached }
+            if let stale = await detailsDiskCache.loadSnapshot(id: cacheKey)?.details {
+                detailsMemory[cacheKey] = stale
+                return stale
+            }
+            throw error
         }
-        return response.data
+    }
+
+    private func triggerBackgroundDetailsRefresh(id: String, inferredType: String?, cacheKey: String) {
+        let task = Task<MediaDetailsDto?, Error> {
+            let response = try await MoviesApi.shared.getDetails(id: id, type: inferredType)
+            return response.data
+        }
+        inFlightDetails[cacheKey] = task
+        Task { @MainActor [weak self] in
+            defer { self?.inFlightDetails.removeValue(forKey: cacheKey) }
+            if let details = try? await task.value {
+                self?.detailsMemory[cacheKey] = details
+                self?.detailsFetchedAt[cacheKey] = Date()
+                await self?.detailsDiskCache.save(details, id: cacheKey)
+            }
+        }
     }
 
     // MARK: - Seasons & Episodes
@@ -307,38 +416,102 @@ class MoviesRepository: ObservableObject {
     func getSeason(id: String, season: Int) async throws -> TvSeasonDto? {
         let cacheKey = "\(id)-\(season)"
         if let cached = seasonCache[cacheKey] { return cached }
-        let response = try await MoviesApi.shared.getSeason(id: id, season: season)
-        if let data = response.data {
-            seasonCache[cacheKey] = data
+        if let existing = inFlightSeasons[cacheKey] { return try await existing.value }
+        let task = Task<TvSeasonDto?, Error> {
+            let response = try await MoviesApi.shared.getSeason(id: id, season: season)
+            return response.data
         }
-        return response.data
+        inFlightSeasons[cacheKey] = task
+        defer { inFlightSeasons.removeValue(forKey: cacheKey) }
+        let data = try await task.value
+        if let data { seasonCache[cacheKey] = data }
+        return data
     }
 
     func getEpisodeDetails(id: String, season: Int, episode: Int) async throws -> TvEpisodeDetailsDto? {
         let cacheKey = "\(id)-\(season)-\(episode)"
         if let cached = episodeCache[cacheKey] { return cached }
-        let response = try await MoviesApi.shared.getEpisodeDetails(id: id, season: season, episode: episode)
-        if let data = response.data {
-            episodeCache[cacheKey] = data
+        if let existing = inFlightEpisodes[cacheKey] { return try await existing.value }
+        let task = Task<TvEpisodeDetailsDto?, Error> {
+            let response = try await MoviesApi.shared.getEpisodeDetails(id: id, season: season, episode: episode)
+            return response.data
         }
-        return response.data
+        inFlightEpisodes[cacheKey] = task
+        defer { inFlightEpisodes.removeValue(forKey: cacheKey) }
+        let data = try await task.value
+        if let data { episodeCache[cacheKey] = data }
+        return data
     }
 
     // MARK: - Person Details
 
-    func getPersonDetails(id: Int) async throws -> PersonDetailsDto? {
-        if let hit = personMemory[id] { return hit }
-        if let diskHit = await personDiskCache.load(id: id) {
-            personMemory[id] = diskHit
-            return diskHit
+    func getCachedPersonDetails(id: Int) -> PersonDetailsDto? {
+        personMemory[id]
+    }
+
+    func getPersonDetails(id: Int, force: Bool = false) async throws -> PersonDetailsDto? {
+        if !force {
+            if let hit = personMemory[id] {
+                let isFresh = personFetchedAt[id].map { Date().timeIntervalSince($0) < personMemoryFreshTTL } ?? false
+                if !isFresh && inFlightPersons[id] == nil {
+                    triggerBackgroundPersonRefresh(id: id)
+                }
+                return hit
+            }
+            if let snapshot = await personDiskCache.loadSnapshot(id: id) {
+                personMemory[id] = snapshot.details
+                if snapshot.isFresh {
+                    personFetchedAt[id] = snapshot.savedAt
+                } else if inFlightPersons[id] == nil {
+                    triggerBackgroundPersonRefresh(id: id)
+                }
+                return snapshot.details
+            }
+            if let existing = inFlightPersons[id] {
+                return try await existing.value
+            }
         }
-        let response = try await MoviesApi.shared.getPersonDetails(id: id)
-        if let details = response.data {
-            personMemory[id] = details
-            await personDiskCache.save(details, id: id)
+
+        let task = Task<PersonDetailsDto?, Error> {
+            let response = try await MoviesApi.shared.getPersonDetails(id: id)
+            return response.data
+        }
+        inFlightPersons[id] = task
+
+        do {
+            let details = try await task.value
+            inFlightPersons.removeValue(forKey: id)
+            if let details {
+                personMemory[id] = details
+                personFetchedAt[id] = Date()
+                await personDiskCache.save(details, id: id)
+            }
             return details
+        } catch {
+            inFlightPersons.removeValue(forKey: id)
+            if let cached = personMemory[id] { return cached }
+            if let stale = await personDiskCache.loadSnapshot(id: id)?.details {
+                personMemory[id] = stale
+                return stale
+            }
+            throw error
         }
-        return response.data
+    }
+
+    private func triggerBackgroundPersonRefresh(id: Int) {
+        let task = Task<PersonDetailsDto?, Error> {
+            let response = try await MoviesApi.shared.getPersonDetails(id: id)
+            return response.data
+        }
+        inFlightPersons[id] = task
+        Task { @MainActor [weak self] in
+            defer { self?.inFlightPersons.removeValue(forKey: id) }
+            if let details = try? await task.value {
+                self?.personMemory[id] = details
+                self?.personFetchedAt[id] = Date()
+                await self?.personDiskCache.save(details, id: id)
+            }
+        }
     }
 
     // MARK: - Search
@@ -380,17 +553,64 @@ class MoviesRepository: ObservableObject {
 
     // MARK: - Categories, Studios & Collections
 
-    func getCategories() async -> [CategorySectionDto] {
+    func getCategories(force: Bool = false) async -> [CategorySectionDto] {
+        if !force {
+            if let cached = categoriesCache, !cached.isEmpty {
+                let isFresh = categoriesFetchedAt.map { Date().timeIntervalSince($0) < categoriesFreshTTL } ?? false
+                if !isFresh && inFlightCategories == nil {
+                    let bgTask = Task<[CategorySectionDto], Never> { await self.fetchCategoriesFromNetwork() }
+                    inFlightCategories = bgTask
+                    Task { @MainActor [weak self] in
+                        let sections = await bgTask.value
+                        self?.inFlightCategories = nil
+                        if !sections.isEmpty {
+                            self?.categoriesCache = sections
+                            self?.categoriesFetchedAt = Date()
+                            self?.auxDiskCache.save(sections, key: "categories_v1")
+                        }
+                    }
+                }
+                return cached
+            }
+            if let snapshot = await auxDiskCache.load([CategorySectionDto].self, key: "categories_v1", freshTTL: categoriesFreshTTL),
+               !snapshot.value.isEmpty {
+                categoriesCache = snapshot.value
+                if snapshot.isFresh { categoriesFetchedAt = snapshot.savedAt }
+                return snapshot.value
+            }
+            if let existing = inFlightCategories {
+                return await existing.value
+            }
+        }
+
+        let task = Task<[CategorySectionDto], Never> { await self.fetchCategoriesFromNetwork() }
+        inFlightCategories = task
+        let sections = await task.value
+        inFlightCategories = nil
+        if !sections.isEmpty {
+            categoriesCache = sections
+            categoriesFetchedAt = Date()
+            auxDiskCache.save(sections, key: "categories_v1")
+            return sections
+        }
+        if let cached = categoriesCache, !cached.isEmpty { return cached }
+        return Self.fallbackCategories()
+    }
+
+    private func fetchCategoriesFromNetwork() async -> [CategorySectionDto] {
         do {
             let response = try await MoviesApi.shared.getCategories()
             if let sections = response.data, !sections.isEmpty {
                 return sections
             }
         } catch {
-            // Graceful fallback: built-in studios and networks
+            // Graceful fallback
         }
-        
-        return [
+        return []
+    }
+
+    private static func fallbackCategories() -> [CategorySectionDto] {
+        [
             CategorySectionDto(
                 section: "Studios",
                 items: StudioBrand.all.filter { !$0.isNetwork }.map {
@@ -406,28 +626,110 @@ class MoviesRepository: ObservableObject {
         ]
     }
 
-    func getCollection(id: String, page: Int = 1) async throws -> (items: [MediaDto], totalPages: Int) {
+    func getCachedCollection(id: String, page: Int = 1) -> (items: [MediaDto], totalPages: Int)? {
+        let key = "collection_\(id)_\(page)"
+        if let cached = collectionCache[key] {
+            return (cached.items, cached.totalPages)
+        }
+        if let snapshot = auxDiskCache.loadSync(CollectionCachePayload.self, key: key, freshTTL: collectionFreshTTL),
+           !snapshot.value.items.isEmpty {
+            collectionCache[key] = snapshot.value
+            if snapshot.isFresh { collectionFetchedAt[key] = snapshot.savedAt }
+            return (snapshot.value.items, snapshot.value.totalPages)
+        }
+        return nil
+    }
+
+    func getCollection(id: String, page: Int = 1, force: Bool = false) async throws -> (items: [MediaDto], totalPages: Int) {
+        let key = "collection_\(id)_\(page)"
+        if !force {
+            if let cached = collectionCache[key], !cached.items.isEmpty {
+                let isFresh = collectionFetchedAt[key].map { Date().timeIntervalSince($0) < collectionFreshTTL } ?? false
+                if !isFresh && inFlightCollections[key] == nil {
+                    triggerBackgroundCollectionRefresh(id: id, page: page, key: key)
+                }
+                return (cached.items, cached.totalPages)
+            }
+            if let snapshot = await auxDiskCache.load(CollectionCachePayload.self, key: key, freshTTL: collectionFreshTTL),
+               !snapshot.value.items.isEmpty {
+                collectionCache[key] = snapshot.value
+                if snapshot.isFresh {
+                    collectionFetchedAt[key] = snapshot.savedAt
+                } else if inFlightCollections[key] == nil {
+                    triggerBackgroundCollectionRefresh(id: id, page: page, key: key)
+                }
+                return (snapshot.value.items, snapshot.value.totalPages)
+            }
+            if let existing = inFlightCollections[key] {
+                let payload = try await existing.value
+                return (payload.items, payload.totalPages)
+            }
+        }
+
+        let task = Task<CollectionCachePayload, Error> {
+            try await self.fetchCollectionFromNetwork(id: id, page: page)
+        }
+        inFlightCollections[key] = task
+
+        do {
+            let payload = try await task.value
+            inFlightCollections.removeValue(forKey: key)
+            if !payload.items.isEmpty {
+                collectionCache[key] = payload
+                collectionFetchedAt[key] = Date()
+                auxDiskCache.save(payload, key: key)
+            }
+            return (payload.items, payload.totalPages)
+        } catch {
+            inFlightCollections.removeValue(forKey: key)
+            if let cached = collectionCache[key], !cached.items.isEmpty {
+                return (cached.items, cached.totalPages)
+            }
+            if let stale = await auxDiskCache.load(CollectionCachePayload.self, key: key, freshTTL: collectionFreshTTL)?.value,
+               !stale.items.isEmpty {
+                collectionCache[key] = stale
+                return (stale.items, stale.totalPages)
+            }
+            throw error
+        }
+    }
+
+    private func triggerBackgroundCollectionRefresh(id: String, page: Int, key: String) {
+        let task = Task<CollectionCachePayload, Error> {
+            try await self.fetchCollectionFromNetwork(id: id, page: page)
+        }
+        inFlightCollections[key] = task
+        Task { @MainActor [weak self] in
+            defer { self?.inFlightCollections.removeValue(forKey: key) }
+            if let payload = try? await task.value, !payload.items.isEmpty {
+                self?.collectionCache[key] = payload
+                self?.collectionFetchedAt[key] = Date()
+                self?.auxDiskCache.save(payload, key: key)
+            }
+        }
+    }
+
+    private func fetchCollectionFromNetwork(id: String, page: Int) async throws -> CollectionCachePayload {
         do {
             let response = try await MoviesApi.shared.getCollection(id: id, page: page)
             let items = response.data?.allItems ?? []
             let totalPages = response.data?.effectiveTotalPages ?? 1
             if !items.isEmpty {
                 let cleaned = items.filter { Self.isQualityStudioItem($0) }
-                return (cleaned.isEmpty ? items : cleaned, totalPages)
+                return CollectionCachePayload(items: cleaned.isEmpty ? items : cleaned, totalPages: totalPages)
             }
         } catch {
             // Fallback for search
         }
-        
-        // Fallback: search by studio brand directly through API
+
         if let brand = StudioBrand.find(by: id) {
             let searchRes = try await searchMoviesResponse(query: brand.name, page: page)
             let rawItems = searchRes.allItems
             let cleaned = rawItems.filter { Self.isQualityStudioItem($0) }
-            return (cleaned, searchRes.effectiveTotalPages)
+            return CollectionCachePayload(items: cleaned, totalPages: searchRes.effectiveTotalPages)
         }
-        
-        return ([], 1)
+
+        return CollectionCachePayload(items: [], totalPages: 1)
     }
 
     nonisolated private static func isQualityStudioItem(_ item: MediaDto) -> Bool {
@@ -513,21 +815,59 @@ class MoviesRepository: ObservableObject {
     }
 
     func getRelatedByStudio(type: String, id: String, page: Int = 1) async -> RelatedStudioResponse? {
-        do {
-            let response = try await MoviesApi.shared.getRelatedByStudio(type: type, id: id, page: page)
-            return response.data
-        } catch {
-            return nil
+        let key = "related_\(type)_\(id)_\(page)"
+        if let cached = relatedByStudioCache[key] { return cached }
+        if let snapshot = await auxDiskCache.load(RelatedStudioResponse.self, key: key, freshTTL: relatedFreshTTL) {
+            relatedByStudioCache[key] = snapshot.value
+            return snapshot.value
         }
+        if let existing = inFlightRelatedByStudio[key] {
+            return await existing.value
+        }
+        let task = Task<RelatedStudioResponse?, Never> {
+            do {
+                let response = try await MoviesApi.shared.getRelatedByStudio(type: type, id: id, page: page)
+                return response.data
+            } catch {
+                return nil
+            }
+        }
+        inFlightRelatedByStudio[key] = task
+        let data = await task.value
+        inFlightRelatedByStudio.removeValue(forKey: key)
+        if let data {
+            relatedByStudioCache[key] = data
+            auxDiskCache.save(data, key: key)
+        }
+        return data
     }
 
     func getMovieCollection(id: String) async -> MovieCollectionDto? {
-        do {
-            let response = try await MoviesApi.shared.getMovieCollection(id: id)
-            return response.data
-        } catch {
-            return nil
+        let key = "movie_col_\(id)"
+        if let cached = movieCollectionCache[key] { return cached }
+        if let snapshot = await auxDiskCache.load(MovieCollectionDto.self, key: key, freshTTL: movieCollectionFreshTTL) {
+            movieCollectionCache[key] = snapshot.value
+            return snapshot.value
         }
+        if let existing = inFlightMovieCollections[key] {
+            return await existing.value
+        }
+        let task = Task<MovieCollectionDto?, Never> {
+            do {
+                let response = try await MoviesApi.shared.getMovieCollection(id: id)
+                return response.data
+            } catch {
+                return nil
+            }
+        }
+        inFlightMovieCollections[key] = task
+        let data = await task.value
+        inFlightMovieCollections.removeValue(forKey: key)
+        if let data {
+            movieCollectionCache[key] = data
+            auxDiskCache.save(data, key: key)
+        }
+        return data
     }
 
 
@@ -572,11 +912,21 @@ actor MediaDetailsDiskCache {
         return cacheDir?.appendingPathComponent("\(safe).json")
     }
 
+    struct Snapshot {
+        let details: MediaDetailsDto
+        let savedAt: Date
+        let isFresh: Bool
+    }
+
     func load(id: String) -> MediaDetailsDto? {
+        guard let snap = loadSnapshot(id: id), snap.isFresh else { return nil }
+        return snap.details
+    }
+
+    func loadSnapshot(id: String) -> Snapshot? {
         guard let url = fileURL(for: id) else { return nil }
         guard let data = try? Data(contentsOf: url) else { return nil }
-        guard let entry = try? JSONDecoder().decode(Entry.self, from: data) else { return nil }
-        guard Date().timeIntervalSince(entry.savedAt) < ttl else {
+        guard let entry = try? JSONDecoder().decode(Entry.self, from: data) else {
             try? FileManager.default.removeItem(at: url)
             return nil
         }
@@ -595,14 +945,24 @@ actor MediaDetailsDiskCache {
             try? FileManager.default.removeItem(at: url)
             return nil
         }
-        return entry.details
+        let isFresh = Date().timeIntervalSince(entry.savedAt) < ttl
+        return Snapshot(details: entry.details, savedAt: entry.savedAt, isFresh: isFresh)
     }
 
     func save(_ details: MediaDetailsDto, id: String) {
+        if let dir = cacheDir, !FileManager.default.fileExists(atPath: dir.path) {
+            try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        }
         guard let url = fileURL(for: id) else { return }
         let entry = Entry(savedAt: Date(), details: details)
         guard let data = try? JSONEncoder().encode(entry) else { return }
         try? data.write(to: url, options: .atomic)
+    }
+
+    func clearAll() {
+        guard let dir = cacheDir else { return }
+        try? FileManager.default.removeItem(at: dir)
+        try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
     }
 
     func cleanUpExpired() {
@@ -651,22 +1011,42 @@ actor MediaListDiskCache {
         return cacheDir?.appendingPathComponent("\(key).json")
     }
 
+    struct Snapshot {
+        let items: [MediaDto]
+        let savedAt: Date
+        let isFresh: Bool
+    }
+
     func load(key: String) -> [MediaDto]? {
+        guard let snap = loadSnapshot(key: key), snap.isFresh else { return nil }
+        return snap.items
+    }
+
+    func loadSnapshot(key: String) -> Snapshot? {
         guard let url = fileURL(for: key) else { return nil }
         guard let data = try? Data(contentsOf: url) else { return nil }
-        guard let entry = try? JSONDecoder().decode(Entry.self, from: data) else { return nil }
-        guard Date().timeIntervalSince(entry.savedAt) < ttl else {
+        guard let entry = try? JSONDecoder().decode(Entry.self, from: data) else {
             try? FileManager.default.removeItem(at: url)
             return nil
         }
-        return entry.items
+        let isFresh = Date().timeIntervalSince(entry.savedAt) < ttl
+        return Snapshot(items: entry.items, savedAt: entry.savedAt, isFresh: isFresh)
     }
 
     func save(_ items: [MediaDto], key: String) {
+        if let dir = cacheDir, !FileManager.default.fileExists(atPath: dir.path) {
+            try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        }
         guard let url = fileURL(for: key) else { return }
         let entry = Entry(savedAt: Date(), items: items)
         guard let data = try? JSONEncoder().encode(entry) else { return }
         try? data.write(to: url, options: .atomic)
+    }
+
+    func clearAll() {
+        guard let dir = cacheDir else { return }
+        try? FileManager.default.removeItem(at: dir)
+        try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
     }
 
     func cleanUpExpired() {
@@ -710,22 +1090,42 @@ actor PersonDetailsDiskCache {
         return cacheDir?.appendingPathComponent("\(id).json")
     }
 
+    struct Snapshot {
+        let details: PersonDetailsDto
+        let savedAt: Date
+        let isFresh: Bool
+    }
+
     func load(id: Int) -> PersonDetailsDto? {
+        guard let snap = loadSnapshot(id: id), snap.isFresh else { return nil }
+        return snap.details
+    }
+
+    func loadSnapshot(id: Int) -> Snapshot? {
         guard let url = fileURL(for: id) else { return nil }
         guard let data = try? Data(contentsOf: url) else { return nil }
-        guard let entry = try? JSONDecoder().decode(Entry.self, from: data) else { return nil }
-        guard Date().timeIntervalSince(entry.savedAt) < ttl else {
+        guard let entry = try? JSONDecoder().decode(Entry.self, from: data) else {
             try? FileManager.default.removeItem(at: url)
             return nil
         }
-        return entry.details
+        let isFresh = Date().timeIntervalSince(entry.savedAt) < ttl
+        return Snapshot(details: entry.details, savedAt: entry.savedAt, isFresh: isFresh)
     }
 
     func save(_ details: PersonDetailsDto, id: Int) {
+        if let dir = cacheDir, !FileManager.default.fileExists(atPath: dir.path) {
+            try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        }
         guard let url = fileURL(for: id) else { return }
         let entry = Entry(savedAt: Date(), details: details)
         guard let data = try? JSONEncoder().encode(entry) else { return }
         try? data.write(to: url, options: .atomic)
+    }
+
+    func clearAll() {
+        guard let dir = cacheDir else { return }
+        try? FileManager.default.removeItem(at: dir)
+        try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
     }
 
     func cleanUpExpired() {

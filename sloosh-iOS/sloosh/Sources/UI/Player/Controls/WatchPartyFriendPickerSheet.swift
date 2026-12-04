@@ -22,7 +22,7 @@ struct WatchPartyFriendPickerSheet: View {
     var body: some View {
         NavigationStack {
             ZStack {
-                Color(UIColor.systemBackground).ignoresSafeArea()
+                Color.clear.ignoresSafeArea()
 
                 if messengerRepo.conversations.isEmpty {
                     emptyStateView
@@ -57,6 +57,7 @@ struct WatchPartyFriendPickerSheet: View {
         }
         .presentationDetents([.medium, .fraction(0.75)])
         .presentationDragIndicator(.visible)
+        .presentationBackground { Color.clear.glassEffect(in: .rect) }
         .environment(\.colorScheme, .dark)
         .preferredColorScheme(.dark)
         .task {

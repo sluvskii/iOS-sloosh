@@ -1021,6 +1021,9 @@ class HomeViewModel: ObservableObject {
 
     private var cachedCursors: [HomeCacheKey: InfiniteCursor] = [:]
     private var cachedCanLoadMore: [HomeCacheKey: Bool] = [:]
+    private var categoryFetchedAt: [HomeCacheKey: Date] = [:]
+    private var inFlightKeys: Set<HomeCacheKey> = []
+    private let homeFreshTTL: TimeInterval = 5 * 60
     private var hasPerformedInitialLoad = false
     private var prefetchTask: Task<Void, Never>? = nil
 
@@ -1033,6 +1036,13 @@ class HomeViewModel: ObservableObject {
         } else if !hasPerformedInitialLoad {
             hasPerformedInitialLoad = true
         } else if let cached = cachedItems[key], !cached.isEmpty {
+            let isFresh = categoryFetchedAt[key].map { Date().timeIntervalSince($0) < homeFreshTTL } ?? false
+            if !isFresh {
+                let categoryToRefresh = selectedCategory
+                Task(priority: .utility) { [weak self] in
+                    await self?.loadData(for: categoryToRefresh, force: true, prefetchAdjacent: false)
+                }
+            }
             return
         }
 
@@ -1043,9 +1053,8 @@ class HomeViewModel: ObservableObject {
         let key = HomeCacheKey(category: category, filter: selectedFilter, searchFilters: searchFilters)
         cachedCursors[key] = nil
         cachedCanLoadMore[key] = true
-        async let configSync: Void = MoviesApi.shared.loadRemoteConfig()
-        async let dataLoad: Void = loadData(for: category, force: true)
-        _ = await (configSync, dataLoad)
+        await MoviesApi.shared.loadRemoteConfig()
+        await loadData(for: category, force: true)
     }
     
     private func initialCursor(for key: HomeCacheKey) -> InfiniteCursor {
@@ -1076,11 +1085,12 @@ class HomeViewModel: ObservableObject {
         let isCurrentlyLoading = isLoading[key] ?? false
         let isCurrentlyLoadingMore = isLoadingMore[key] ?? false
         if !force {
-            guard !isCurrentlyLoading, !isCurrentlyLoadingMore else { return }
+            guard !isCurrentlyLoading, !isCurrentlyLoadingMore, !inFlightKeys.contains(key) else { return }
         } else {
-            guard !isCurrentlyLoading else { return }
+            guard !isCurrentlyLoading, !inFlightKeys.contains(key) else { return }
         }
 
+        inFlightKeys.insert(key)
         let existingItems = cachedItems[key] ?? []
         if existingItems.isEmpty {
             isLoading[key] = true
@@ -1089,6 +1099,7 @@ class HomeViewModel: ObservableObject {
         }
 
         defer {
+            inFlightKeys.remove(key)
             isLoading[key] = false
             isLoadingMore[key] = false
         }
@@ -1097,11 +1108,15 @@ class HomeViewModel: ObservableObject {
             var newItems: [MediaDto] = []
             var cursor = (force ? nil : cachedCursors[key]) ?? initialCursor(for: key)
             var canLoad = force ? true : currentCanLoadMore
+            var emptyPageAttempts = 0
+            let maxEmptyPageAttempts = 4
 
-            while newItems.isEmpty && canLoad {
+            while newItems.isEmpty && canLoad && !Task.isCancelled && emptyPageAttempts < maxEmptyPageAttempts {
                 let fetched = try await fetchPage(cursor, category: cat, filter: key.filter, searchFilters: key.searchFilters, force: force && cursor.page == 1)
+                try Task.checkCancellation()
                 
                 if fetched.isEmpty {
+                    emptyPageAttempts += 1
                     if !advanceCursor(&cursor, key: key) {
                         canLoad = false
                         break
@@ -1111,12 +1126,17 @@ class HomeViewModel: ObservableObject {
 
                 let validFetched = filterValidItems(fetched)
                 newItems.append(contentsOf: filterItemsForSelectedCategory(validFetched, category: cat))
+                if newItems.isEmpty {
+                    emptyPageAttempts += 1
+                }
 
                 cursor.page += 1
             }
 
             if force {
-                cachedItems[key] = newItems
+                if !newItems.isEmpty || (cachedItems[key]?.isEmpty ?? true) {
+                    cachedItems[key] = newItems
+                }
             } else {
                 let currentItems = cachedItems[key] ?? []
                 let existingIds = Set(currentItems.map { $0.id })
@@ -1144,6 +1164,9 @@ class HomeViewModel: ObservableObject {
             }
             cachedCursors[key] = cursor
             cachedCanLoadMore[key] = canLoad
+            if !newItems.isEmpty {
+                categoryFetchedAt[key] = Date()
+            }
 
             if prefetchAdjacent {
                 prefetchTask?.cancel()

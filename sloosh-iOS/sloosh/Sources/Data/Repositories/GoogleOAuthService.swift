@@ -143,7 +143,9 @@ public final class GoogleOAuthService: NSObject {
             session?.presentationContextProvider = contextProvider
             // false = Safari покажет уже вошедшие аккаунты Google (не ephemeral/инкогнито)
             session?.prefersEphemeralWebBrowserSession = false
-            session?.start()
+            if session?.start() != true {
+                continuation.resume(throwing: GoogleOAuthError.webSessionFailed("Не удалось открыть браузер для входа"))
+            }
         }
     }
 
@@ -189,8 +191,10 @@ public final class GoogleOAuthService: NSObject {
             ("grant_type", "authorization_code")
         ]
 
+        var formAllowed = CharacterSet.alphanumerics
+        formAllowed.insert(charactersIn: "-._~")
         request.httpBody = params
-            .map { "\($0.0)=\($0.1.addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed) ?? $0.1)" }
+            .map { "\($0.0)=\($0.1.addingPercentEncoding(withAllowedCharacters: formAllowed) ?? $0.1)" }
             .joined(separator: "&")
             .data(using: .utf8)
 
@@ -225,8 +229,12 @@ public final class GoogleOAuthService: NSObject {
         request.setValue("application/json", forHTTPHeaderField: "Content-Type")
         request.timeoutInterval = 15
 
-        // postBody — формат Firebase для Google IdP
-        let postBody = "id_token=\(idToken)&access_token=\(accessToken)&providerId=google.com"
+        // postBody — формат Firebase для Google IdP (RFC 3986 form encoding)
+        var formAllowed = CharacterSet.alphanumerics
+        formAllowed.insert(charactersIn: "-._~")
+        let encodedIdToken = idToken.addingPercentEncoding(withAllowedCharacters: formAllowed) ?? idToken
+        let encodedAccessToken = accessToken.addingPercentEncoding(withAllowedCharacters: formAllowed) ?? accessToken
+        let postBody = "id_token=\(encodedIdToken)&access_token=\(encodedAccessToken)&providerId=google.com"
 
         let body: [String: Any] = [
             "postBody": postBody,

@@ -30,6 +30,7 @@ public struct UserProfileDetailView: View {
     @StateObject private var repo = MessengerRepository.shared
     @StateObject private var authRepo = AuthRepository.shared
     @StateObject private var clipsRepo = ClipsRepository.shared
+    @StateObject private var tierListsRepo = TierListsRepository.shared
 
     private var columns: [GridItem] {
         let spacing: CGFloat = cardDensity == .compact ? 8 : 16
@@ -56,6 +57,14 @@ public struct UserProfileDetailView: View {
         _user = State(initialValue: user)
         let cached = UserPresenceService.shared.getCachedPresence(userId: user.id) ?? (user.isCurrentlyOnline, user.lastSeenMs)
         _livePresence = State(initialValue: cached)
+        let primedClips = ClipsRepository.shared.clips
+            .filter { $0.authorId == user.id }
+            .sorted { $0.createdAtMs > $1.createdAtMs }
+        _authorClips = State(initialValue: primedClips)
+        _isLoadingClips = State(initialValue: primedClips.isEmpty)
+        let primedTiers = TierListsRepository.shared.cachedLists(forAuthorId: user.id)
+        _authorTierLists = State(initialValue: primedTiers)
+        _isLoadingTierLists = State(initialValue: primedTiers.isEmpty)
     }
 
     public init(peerUser: SlooshUser, chatContext: Bool = true) {
@@ -98,16 +107,20 @@ public struct UserProfileDetailView: View {
             }
             .scrollDismissesKeyboard(.interactively)
             .refreshable {
-                async let userTask = repo.fetchUser(userId: user.id)
+                async let userTask = repo.fetchUser(userId: user.id, force: true)
                 async let presenceTask = UserPresenceService.shared.fetchUserPresence(userId: user.id)
                 async let clipsTask = clipsRepo.fetchClips(forAuthorId: user.id, forceRefresh: true)
+                async let tiersTask = tierListsRepo.fetchLists(forAuthorId: user.id, force: true)
 
-                let (freshUser, freshPresence, freshClips) = await (userTask, presenceTask, clipsTask)
+                let (freshUser, freshPresence, freshClips, freshTiers) = await (userTask, presenceTask, clipsTask, tiersTask)
                 if let freshUser {
                     self.user = freshUser
                 }
                 self.livePresence = freshPresence
                 self.authorClips = freshClips
+                self.authorTierLists = freshTiers
+                self.isLoadingClips = false
+                self.isLoadingTierLists = false
             }
             .scrollEdgeEffectStyle(.soft, for: .all)
         }
@@ -124,53 +137,34 @@ public struct UserProfileDetailView: View {
         }
         .fullWidthSwipeBack()
         .task {
-            // 1. Fetch fresh user profile
-            if let fresh = await repo.fetchUser(userId: user.id) {
-                await MainActor.run {
-                    self.user = fresh
-                }
-            }
+            async let userTask = repo.fetchUser(userId: user.id, force: false)
+            async let presenceTask = UserPresenceService.shared.fetchUserPresence(userId: user.id)
+            async let clipsTask = clipsRepo.fetchClips(forAuthorId: user.id, forceRefresh: false)
+            async let tiersTask = tierListsRepo.fetchLists(forAuthorId: user.id, force: false)
 
-            // 2. Fetch live presence
-            let presence = await UserPresenceService.shared.fetchUserPresence(userId: user.id)
+            let (freshUser, presence, clips, tiers) = await (userTask, presenceTask, clipsTask, tiersTask)
+            guard !Task.isCancelled else { return }
+            if let freshUser {
+                self.user = freshUser
+            }
             self.livePresence = presence
-
-            // 3. Fetch author's published clips (show cached immediately, then refresh from network)
-            let cached = clipsRepo.clips.filter { $0.authorId == user.id }.sorted { $0.createdAtMs > $1.createdAtMs }
-            if !cached.isEmpty {
-                self.authorClips = cached
-                self.isLoadingClips = false
-            }
-            let clips = await clipsRepo.fetchClips(forAuthorId: user.id, forceRefresh: true)
-            await MainActor.run {
-                self.authorClips = clips
-                self.isLoadingClips = false
-            }
-
-            // 3b. Авторские тир-листы
-            let tiers = await TierListsRepository.shared.fetchLists(forAuthorId: user.id)
-            await MainActor.run {
-                self.authorTierLists = tiers
-                self.isLoadingTierLists = false
-            }
-
-            // 4. Real-time presence polling (every 2.5s)
-            pollTask?.cancel()
-            pollTask = Task {
-                while !Task.isCancelled {
-                    try? await Task.sleep(nanoseconds: 2_500_000_000)
-                    if Task.isCancelled { break }
-                    let fresh = await UserPresenceService.shared.fetchUserPresence(userId: user.id)
-                    await MainActor.run {
-                        withAnimation(.easeInOut(duration: 0.2)) {
-                            self.livePresence = fresh
-                        }
-                    }
-                }
-            }
+            self.authorClips = clips
+            self.isLoadingClips = false
+            self.authorTierLists = tiers
+            self.isLoadingTierLists = false
+        }
+        .onAppear {
+            startPresencePolling()
         }
         .onDisappear {
             pollTask?.cancel()
+            pollTask = nil
+        }
+        .onChange(of: tierListsRepo.authorListsById) { _, map in
+            if let updated = map[user.id] {
+                authorTierLists = updated
+                isLoadingTierLists = false
+            }
         }
         .navigationDestination(isPresented: $showDirectChat) {
             ChatDetailView(peerUser: user)
@@ -357,55 +351,73 @@ public struct UserProfileDetailView: View {
 
     // MARK: - Published Clips Shelf (Adaptive Poster Grid Matching App Catalog)
 
-    // MARK: Тир-листы автора
-
-    private var authorTierListsSection: some View {
-        VStack(alignment: .leading, spacing: 14) {
-            HStack(spacing: 8) {
-                Text("Тир-листы")
-                    .font(.system(size: 18, weight: .bold))
-                    .foregroundStyle(.white)
-
-                if !isLoadingTierLists && !authorTierLists.isEmpty {
-                    Text("\(authorTierLists.count)")
-                        .font(.system(size: 11, weight: .bold))
-                        .foregroundStyle(.white.opacity(0.6))
-                        .padding(.horizontal, 8)
-                        .padding(.vertical, 3)
-                        .glassEffect(.regular, in: Capsule())
-                }
-
-                Spacer()
-            }
-            .padding(.top, 6)
-
-            if isLoadingTierLists {
-                LazyVGrid(columns: [GridItem(.adaptive(minimum: 150), spacing: 14)], spacing: 16) {
-                    ForEach(0..<4, id: \.self) { _ in
-                        RoundedRectangle(cornerRadius: 12, style: .continuous)
-                            .fill(Color.white.opacity(0.06))
-                            .frame(height: 140)
-                            .shimmer()
+    private func startPresencePolling() {
+        pollTask?.cancel()
+        let targetUserId = user.id
+        pollTask = Task {
+            while !Task.isCancelled {
+                try? await Task.sleep(nanoseconds: 2_500_000_000)
+                if Task.isCancelled { break }
+                let fresh = await UserPresenceService.shared.fetchUserPresence(userId: targetUserId)
+                await MainActor.run {
+                    withAnimation(.easeInOut(duration: 0.2)) {
+                        self.livePresence = fresh
                     }
                 }
-            } else if authorTierLists.isEmpty {
-                EmptyView()
-            } else {
-                LazyVGrid(columns: [GridItem(.adaptive(minimum: 150), spacing: 14)], spacing: 16) {
-                    ForEach(authorTierLists) { list in
-                        Button {
-                            UIImpactFeedbackGenerator(style: .medium).impactOccurred()
-                            openedTierList = list
-                        } label: {
-                            TierListCardView(
-                                title: list.title,
-                                subtitle: "\(list.itemsCount) фильмов",
-                                posterUrls: list.allItems.compactMap(\.posterUrl),
-                                badge: nil,
-                                likesCount: list.likesCount
-                            )
+            }
+        }
+    }
+
+    // MARK: Тир-листы автора
+
+    @ViewBuilder
+    private var authorTierListsSection: some View {
+        if isLoadingTierLists || !authorTierLists.isEmpty {
+            VStack(alignment: .leading, spacing: 14) {
+                HStack(spacing: 8) {
+                    Text("Тир-листы")
+                        .font(.system(size: 18, weight: .bold))
+                        .foregroundStyle(.white)
+
+                    if !isLoadingTierLists && !authorTierLists.isEmpty {
+                        Text("\(authorTierLists.count)")
+                            .font(.system(size: 11, weight: .bold))
+                            .foregroundStyle(.white.opacity(0.6))
+                            .padding(.horizontal, 8)
+                            .padding(.vertical, 3)
+                            .glassEffect(.regular, in: Capsule())
+                    }
+
+                    Spacer()
+                }
+                .padding(.top, 6)
+
+                if isLoadingTierLists && authorTierLists.isEmpty {
+                    LazyVGrid(columns: [GridItem(.adaptive(minimum: 150), spacing: 14)], spacing: 16) {
+                        ForEach(0..<4, id: \.self) { _ in
+                            RoundedRectangle(cornerRadius: 12, style: .continuous)
+                                .fill(Color.white.opacity(0.06))
+                                .frame(height: 140)
+                                .shimmer()
                         }
-                        .buttonStyle(.plain)
+                    }
+                } else {
+                    LazyVGrid(columns: [GridItem(.adaptive(minimum: 150), spacing: 14)], spacing: 16) {
+                        ForEach(authorTierLists) { list in
+                            Button {
+                                UIImpactFeedbackGenerator(style: .medium).impactOccurred()
+                                openedTierList = list
+                            } label: {
+                                TierListCardView(
+                                    title: list.title,
+                                    subtitle: TierTextFormatter.titlesCount(list.itemsCount),
+                                    posterUrls: list.allItems.compactMap(\.resolvedPosterURL),
+                                    badge: nil,
+                                    likesCount: list.likesCount
+                                )
+                            }
+                            .buttonStyle(.plain)
+                        }
                     }
                 }
             }
@@ -457,24 +469,13 @@ public struct UserProfileDetailView: View {
                     }
                 }
             } else if authorClips.isEmpty {
-                // Empty state
-                VStack(spacing: 12) {
-                    Image(systemName: "sparkles.tv")
-                        .font(.system(size: 36))
-                        .foregroundStyle(.white.opacity(0.3))
-
-                    Text("Нет опубликованных моментов")
-                        .font(.system(size: 15, weight: .semibold))
-                        .foregroundStyle(.white)
-
-                    Text("Пользователь пока не публиковал моменты из фильмов и сериалов")
-                        .font(.system(size: 13))
-                        .foregroundStyle(.white.opacity(0.5))
-                        .multilineTextAlignment(.center)
-                        .padding(.horizontal, 24)
-                }
-                .frame(maxWidth: .infinity)
-                .padding(.vertical, 40)
+                AppEmptyStateView(
+                    icon: "sparkles.tv",
+                    title: "Нет опубликованных моментов",
+                    description: "Пользователь пока не публиковал моменты из фильмов и сериалов",
+                    style: .compact
+                )
+                .padding(.vertical, 36)
             } else {
                 // Adaptive grid respecting cardDensity & cardStyle
                 LazyVGrid(columns: columns, spacing: gridSpacing) {

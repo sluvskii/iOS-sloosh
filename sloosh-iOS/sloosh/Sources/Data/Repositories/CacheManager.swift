@@ -117,9 +117,14 @@ public final class CacheManager: ObservableObject {
         let generator = UINotificationFeedbackGenerator()
         generator.prepare()
 
-        // 1. Clear in-memory caches
+        // 1. Clear in-memory and managed disk caches
         ImageCache.shared.clear()
-        MoviesRepository.shared.clearMemoryCache()
+        MoviesRepository.shared.clearAllCaches()
+        TierListsRepository.shared.clearMemoryCache()
+        ClipsRepository.shared.clearMemoryCache()
+        MediaCommentsRepository.shared.clearMemoryCache()
+        CatalogLogoRepository.shared.invalidate()
+        ClipStreamResolver.shared.clearCache()
         URLCache.shared.removeAllCachedResponses()
 
         // 2. Clear WebKit website data (Alloha iframe resolver cache)
@@ -138,9 +143,10 @@ public final class CacheManager: ObservableObject {
                         }
                     }
                 }
-                // Re-create necessary directories for MoviesRepository
-                try? fm.createDirectory(at: cacheDir.appendingPathComponent("sloosh.mediadetails.v8"), withIntermediateDirectories: true)
-                try? fm.createDirectory(at: cacheDir.appendingPathComponent("sloosh.medialist"), withIntermediateDirectories: true)
+                // Re-create active cache directories for MoviesRepository
+                try? fm.createDirectory(at: cacheDir.appendingPathComponent("sloosh.mediadetails.v11"), withIntermediateDirectories: true)
+                try? fm.createDirectory(at: cacheDir.appendingPathComponent("sloosh.medialist.v5"), withIntermediateDirectories: true)
+                try? fm.createDirectory(at: cacheDir.appendingPathComponent("sloosh.persondetails.v1"), withIntermediateDirectories: true)
             }
 
             // Also clear temporary directory

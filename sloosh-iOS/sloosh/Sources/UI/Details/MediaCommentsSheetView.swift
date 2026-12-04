@@ -106,6 +106,9 @@ struct MediaCommentsSheetView: View {
                     }
                     .scrollDismissesKeyboard(.interactively)
                     .scrollEdgeEffectStyle(.soft, for: .all)
+                    .refreshable {
+                        await repo.fetch(mediaKey: mediaKey, force: true)
+                    }
                 }
             }
             .safeAreaInset(edge: .bottom) {

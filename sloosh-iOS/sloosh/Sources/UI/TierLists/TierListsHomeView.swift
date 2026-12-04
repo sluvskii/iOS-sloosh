@@ -8,9 +8,18 @@ struct TierListsHomeView: View {
     @State private var actionError: String?
     @State private var editorDraft: TierList?
     @State private var viewerList: TierList?
-    @State private var myLists: [TierList] = []
-    @State private var myDrafts: [TierList] = []
-    @State private var isLoadingMine = true
+    @State private var myLists: [TierList]
+    @State private var myDrafts: [TierList]
+    @State private var isLoadingMine: Bool
+
+    init() {
+        let uid = AuthRepository.shared.currentUser?.id ?? ""
+        let initialDrafts = TierListsRepository.shared.loadDrafts()
+        let initialMine = TierListsRepository.shared.cachedLists(forAuthorId: uid)
+        _myDrafts = State(initialValue: initialDrafts)
+        _myLists = State(initialValue: initialMine)
+        _isLoadingMine = State(initialValue: initialDrafts.isEmpty && initialMine.isEmpty)
+    }
 
     private let previewPosterWidth: CGFloat = 30
     private let previewPosterHeight: CGFloat = 45
@@ -30,7 +39,7 @@ struct TierListsHomeView: View {
             }
 
             Section("Мои тир-листы") {
-                if isLoadingMine {
+                if isLoadingMine && myDrafts.isEmpty && myLists.isEmpty {
                     ForEach(0..<2, id: \.self) { _ in
                         skeletonRow
                     }
@@ -200,13 +209,26 @@ struct TierListsHomeView: View {
             }
         }
         .task(id: auth.currentUser?.id) {
-            myLists = []
-            myDrafts = []
-            isLoadingMine = true
-            await reload()
+            let uid = auth.currentUser?.id ?? ""
+            let primedDrafts = repo.loadDrafts()
+            let primedLists = repo.cachedLists(forAuthorId: uid)
+            myDrafts = primedDrafts
+            myLists = primedLists
+            isLoadingMine = primedDrafts.isEmpty && primedLists.isEmpty
+            await reload(force: false)
+        }
+        .onChange(of: repo.authorListsById) { _, map in
+            guard let uid = auth.currentUser?.id, !uid.isEmpty,
+                  let updated = map[uid] else { return }
+            myLists = updated
         }
         .onChange(of: repo.publicLists) { _, lists in
-            let fresh = lists.filter { $0.authorId == auth.currentUser?.id }
+            guard let uid = auth.currentUser?.id, !uid.isEmpty else { return }
+            if let authoritative = repo.authorListsById[uid] {
+                myLists = authoritative
+                return
+            }
+            let fresh = lists.filter { $0.authorId == uid }
             for list in fresh {
                 if let i = myLists.firstIndex(where: { $0.id == list.id }) { myLists[i] = list }
                 else { myLists.insert(list, at: 0) }
@@ -235,12 +257,15 @@ struct TierListsHomeView: View {
     }
 
     private func reload(force: Bool = false) async {
-        let userId = auth.currentUser?.id
+        let userId = auth.currentUser?.id ?? ""
         myDrafts = repo.loadDrafts()
-        _ = await repo.fetchPublicLists(force: force)
-        let mine = await repo.fetchLists(forAuthorId: userId ?? "")
-        _ = await repo.fetchTemplates(force: true)
-        guard !Task.isCancelled, userId == auth.currentUser?.id else { return }
+        async let publicTask = repo.fetchPublicLists(force: force)
+        async let mineTask = repo.fetchLists(forAuthorId: userId, force: force)
+        async let templatesTask = repo.fetchTemplates(force: force)
+        _ = await publicTask
+        let mine = await mineTask
+        _ = await templatesTask
+        guard !Task.isCancelled, userId == (auth.currentUser?.id ?? "") else { return }
         myLists = mine
         isLoadingMine = false
     }

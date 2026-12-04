@@ -237,7 +237,10 @@ struct DownloadsView: View {
             } catch {
                 await MainActor.run {
                     self.isExporting = false
-                    ToastManager.shared.show(title: error.localizedDescription, icon: "exclamationmark.triangle.fill")
+                    ToastManager.shared.show(
+                        title: UserFacingError.message(for: error, fallback: "Не удалось экспортировать видео."),
+                        icon: "exclamationmark.triangle.fill"
+                    )
                     AppDiagnostics.shared.log("Failed to export download item: \(error.localizedDescription)")
                 }
             }
@@ -263,7 +266,10 @@ struct DownloadsView: View {
             } catch {
                 await MainActor.run {
                     self.isExporting = false
-                    ToastManager.shared.show(title: error.localizedDescription, icon: "exclamationmark.triangle.fill")
+                    ToastManager.shared.show(
+                        title: UserFacingError.message(for: error, fallback: "Не удалось сохранить видео в Фото."),
+                        icon: "exclamationmark.triangle.fill"
+                    )
                     AppDiagnostics.shared.log("Failed to save to Photos: \(error.localizedDescription)")
                 }
             }

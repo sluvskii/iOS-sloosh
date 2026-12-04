@@ -25,6 +25,10 @@ public struct ClipCommentsSheetView: View {
     public init(clip: MovieClip, onSelectAuthor: ((SlooshUser) -> Void)? = nil) {
         self.clip = clip
         self.onSelectAuthor = onSelectAuthor
+        if let cached = ClipsRepository.shared.cachedComments(for: clip.id) {
+            _comments = State(initialValue: cached)
+            _isLoading = State(initialValue: false)
+        }
     }
 
     private var hasTextToSending: Bool {
@@ -59,7 +63,7 @@ public struct ClipCommentsSheetView: View {
     public var body: some View {
         NavigationStack {
             ZStack {
-                if isLoading {
+                if isLoading && comments.isEmpty {
                     ProgressView()
                         .tint(.white)
                         .frame(maxWidth: .infinity, maxHeight: .infinity)
@@ -79,6 +83,9 @@ public struct ClipCommentsSheetView: View {
                     }
                     .scrollDismissesKeyboard(.interactively)
                     .scrollEdgeEffectStyle(.soft, for: .all)
+                    .refreshable {
+                        await loadComments(force: true)
+                    }
                 }
             }
             .safeAreaInset(edge: .bottom) {
@@ -344,9 +351,11 @@ public struct ClipCommentsSheetView: View {
 
     // MARK: - Actions
 
-    private func loadComments() async {
-        isLoading = true
-        let fetched = await clipsRepo.fetchComments(for: clip.id)
+    private func loadComments(force: Bool = false) async {
+        if comments.isEmpty {
+            isLoading = true
+        }
+        let fetched = await clipsRepo.fetchComments(for: clip.id, force: force)
         self.comments = fetched
         self.isLoading = false
     }

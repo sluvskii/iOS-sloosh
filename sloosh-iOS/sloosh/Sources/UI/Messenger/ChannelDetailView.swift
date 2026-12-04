@@ -33,6 +33,7 @@ public struct ChannelDetailView: View {
     public init(channel: ChannelModel) {
         self.channel = channel
         self._currentChannel = State(initialValue: channel)
+        self._posts = State(initialValue: MessengerRepository.shared.loadChannelPostsFromDisk(channelId: channel.id))
     }
 
     private var isOwner: Bool {
@@ -237,8 +238,12 @@ public struct ChannelDetailView: View {
             await loadPosts()
             startPolling()
         }
+        .onAppear {
+            startPolling()
+        }
         .onDisappear {
             pollTask?.cancel()
+            pollTask = nil
         }
         .tint(Color.primary)
     }
@@ -590,7 +595,6 @@ public struct ChannelDetailView: View {
     private func deletePostAction(_ post: ChannelPost) {
         UIImpactFeedbackGenerator(style: .medium).impactOccurred()
         self.posts.removeAll(where: { $0.id == post.id })
-        repo.saveChannelPostsToDisk(self.posts, channelId: currentChannel.id)
 
         Task {
             _ = await repo.deleteChannelPost(channelId: currentChannel.id, postId: post.id)

@@ -145,11 +145,11 @@ final class SearchViewModel: ObservableObject {
         await performSearch(reset: true)
     }
 
-    func performSearch(reset: Bool, saveHistory: Bool = false) async {
+    func performSearch(reset: Bool, saveHistory: Bool = false, preserveResults: Bool = false) async {
         if saveHistory { rememberCurrentQuery() }
         let request = Request(query: CatalogSearchQuery.text(searchQuery), filters: searchFilters.normalized)
         observedRequest = request
-        start(request: request, reset: reset, delayed: false)
+        start(request: request, reset: reset, delayed: false, preserveResultsOverride: preserveResults)
         await task?.value
     }
 
@@ -164,12 +164,12 @@ final class SearchViewModel: ObservableObject {
     }
 
     @discardableResult
-    private func start(request: Request, reset: Bool, delayed: Bool) -> Task<Void, Never>? {
+    private func start(request: Request, reset: Bool, delayed: Bool, preserveResultsOverride: Bool = false) -> Task<Void, Never>? {
         if reset {
             generation += 1
             task?.cancel()
             let filtersChanged = request.filters != activeFilters
-            let preserveResultsWhileTyping = delayed && !request.query.isEmpty && !filtersChanged && !results.isEmpty
+            let preserveResultsWhileTyping = (preserveResultsOverride || (delayed && !request.query.isEmpty)) && !filtersChanged && !results.isEmpty
             activeFilters = request.filters
             if !preserveResultsWhileTyping {
                 results = []

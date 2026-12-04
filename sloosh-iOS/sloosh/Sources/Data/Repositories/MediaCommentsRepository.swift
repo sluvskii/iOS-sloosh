@@ -57,6 +57,7 @@ public final class MediaCommentsRepository: ObservableObject {
     private let databaseBaseURL = "https://sloosh-77434-default-rtdb.firebaseio.com"
     private let diskKeyPrefix = "sloosh_media_comments_v1_"
     private let lastSentPrefix = "sloosh_media_comment_last_sent_"
+    private let diskCache = SlooshDiskCache(namespace: "sloosh.comments", maxEntries: 60)
     private var inFlight: [String: Task<[MediaComment], Never>] = [:]
     private var lastFetchedAt: [String: Date] = [:]
     /// Свежесть кэша между открытиями: в пределах TTL сеть не дёргаем.
@@ -68,6 +69,28 @@ public final class MediaCommentsRepository: ObservableObject {
     private let encoder = JSONEncoder()
 
     private init() {}
+
+    public func clearMemoryCache() {
+        inFlight.values.forEach { $0.cancel() }
+        inFlight.removeAll()
+        commentsByKey.removeAll()
+        loadingKeys.removeAll()
+        errorByKey.removeAll()
+        lastFetchedAt.removeAll()
+        mediaMetaCache.removeAll()
+        diskCache.clearAll()
+    }
+
+    public func resetSessionForAccountChange() {
+        inFlight.values.forEach { $0.cancel() }
+        inFlight.removeAll()
+        reports = []
+        isLoadingReports = false
+        reportsError = nil
+        hasServerAdminAccess = nil
+        lastModerationError = nil
+        errorByKey.removeAll()
+    }
 
     // MARK: - Reads
 
@@ -87,25 +110,32 @@ public final class MediaCommentsRepository: ObservableObject {
     /// с контентом, пока летит сетевой запрос.
     public func primeFromDisk(mediaKey: String) {
         guard commentsByKey[mediaKey] == nil, !mediaKey.isEmpty else { return }
-        guard let data = UserDefaults.standard.data(forKey: diskKeyPrefix + mediaKey),
-              let list = try? decoder.decode([MediaComment].self, from: data) else { return }
-        commentsByKey[mediaKey] = list
+        guard let snapshot = diskCache.migrateFromUserDefaultsIfNeeded(
+            [MediaComment].self,
+            key: mediaKey,
+            defaultsKey: diskKeyPrefix + mediaKey,
+            freshTTL: cacheTTL
+        ) else { return }
+        commentsByKey[mediaKey] = snapshot.value
+        if snapshot.isFresh {
+            lastFetchedAt[mediaKey] = snapshot.savedAt
+        }
     }
 
     @discardableResult
     public func fetch(mediaKey: String, force: Bool = false) async -> [MediaComment] {
         guard !mediaKey.isEmpty else { return [] }
 
-        if !force, let cached = commentsByKey[mediaKey], !cached.isEmpty,
+        primeFromDisk(mediaKey: mediaKey)
+
+        if !force, let cached = commentsByKey[mediaKey],
            let fetchedAt = lastFetchedAt[mediaKey],
            Date().timeIntervalSince(fetchedAt) < cacheTTL {
             return cached
         }
-        if let existing = inFlight[mediaKey] {
+        if !force, let existing = inFlight[mediaKey] {
             return await existing.value
         }
-
-        primeFromDisk(mediaKey: mediaKey)
 
         let task = Task { await self.performFetch(mediaKey: mediaKey) }
         inFlight[mediaKey] = task
@@ -144,6 +174,7 @@ public final class MediaCommentsRepository: ObservableObject {
             // Пустой узел приходит как `null`.
             if data.isEmpty || String(data: data, encoding: .utf8)?.trimmingCharacters(in: .whitespacesAndNewlines) == "null" {
                 commentsByKey[mediaKey] = []
+                errorByKey[mediaKey] = nil
                 lastFetchedAt[mediaKey] = Date()
                 saveToDisk(mediaKey: mediaKey, comments: [])
                 return []
@@ -666,8 +697,7 @@ public final class MediaCommentsRepository: ObservableObject {
     private func saveToDisk(mediaKey: String, comments: [MediaComment]) {
         guard !mediaKey.isEmpty else { return }
         let snapshot = Array(comments.prefix(100))
-        guard let data = try? encoder.encode(snapshot) else { return }
-        UserDefaults.standard.set(data, forKey: diskKeyPrefix + mediaKey)
+        diskCache.save(snapshot, key: mediaKey)
     }
 
     private func makeURL(path: String, query: [URLQueryItem] = []) async -> URL? {

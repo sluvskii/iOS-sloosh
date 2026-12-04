@@ -31,7 +31,7 @@ final class CollapsRepository: @unchecked Sendable {
     private let cacheTtl: TimeInterval = 5 * 60 // 5 minutes
     private var lastHealthyHost: String? = UserDefaults.standard.string(forKey: healthyHostDefaultsKey)
 
-    private lazy var session: URLSession = {
+    private let session: URLSession = {
         let config = URLSessionConfiguration.ephemeral
         config.timeoutIntervalForRequest = 6
         config.timeoutIntervalForResource = 12

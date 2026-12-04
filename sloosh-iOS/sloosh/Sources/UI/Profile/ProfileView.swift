@@ -225,7 +225,6 @@ struct ProfileView: View {
             .onAppear {
                 Task {
                     await CloudSyncService.shared.syncAllDataAsync()
-                    favoritesRepo.reloadFromDb()
                 }
             }
         }
@@ -259,7 +258,7 @@ struct ProfileView: View {
 
                 Button {
                     Task {
-                        await CloudSyncService.shared.syncAllDataAsync()
+                        await CloudSyncService.shared.syncAllDataAsync(force: true)
                         favoritesRepo.reloadFromDb()
                     }
                 } label: {

@@ -1007,7 +1007,8 @@ private struct PublishMomentSheet: View {
             }
             .scrollDismissesKeyboard(.interactively)
             .scrollEdgeEffectStyle(.soft, for: .all)
-            .background(Color.black.opacity(0.94))
+            .scrollContentBackground(.hidden)
+            .background(Color.clear)
             .onScrollGeometryChange(for: CGFloat.self) { geometry in
                 geometry.contentOffset.y + geometry.contentInsets.top
             } action: { _, newOffset in
@@ -1020,7 +1021,8 @@ private struct PublishMomentSheet: View {
                     Button("Отмена") {
                         dismiss()
                     }
-                    .foregroundStyle(.white.opacity(0.8))
+                    .foregroundStyle(.primary)
+                    .tint(.primary)
                 }
 
                 ToolbarItem(placement: .confirmationAction) {
@@ -1029,23 +1031,22 @@ private struct PublishMomentSheet: View {
                     } label: {
                         if vm.isClipPublishing {
                             ProgressView()
-                                .tint(.black)
+                                .controlSize(.small)
+                                .tint(.primary)
                         } else {
                             Text("Опубликовать")
-                                .font(.system(size: 14, weight: .bold))
-                                .foregroundStyle(.black)
-                                .padding(.horizontal, 14)
-                                .padding(.vertical, 6)
-                                .background(Color.white)
-                                .clipShape(Capsule())
+                                .font(.body.weight(.semibold))
+                                .foregroundStyle(.primary)
                         }
                     }
+                    .tint(.primary)
                     .disabled(vm.isClipPublishing)
                 }
             }
         }
         .presentationDetents([.medium, .large])
         .presentationDragIndicator(.visible)
+        .presentationBackground { Color.clear.glassEffect(in: .rect) }
         .preferredColorScheme(.dark)
         .environment(\.colorScheme, .dark)
     }

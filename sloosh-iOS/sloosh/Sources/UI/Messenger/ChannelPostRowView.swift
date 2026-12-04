@@ -102,7 +102,9 @@ public struct ChannelPostRowView: View {
                 onOpenDetails: onOpenDetails,
                 onPlayDirectly: onPlayDirectly,
                 onOpenTierList: { tierId in
-                    DeepLinkManager.shared.handleURL(URL(string: "sloosh://tier?id=\(tierId)")!)
+                    if let url = DeepLinkManager.makeTierURL(id: tierId) {
+                        DeepLinkManager.shared.handleURL(url)
+                    }
                 }
             )
             .contextMenu {

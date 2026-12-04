@@ -149,6 +149,7 @@ public final class PlaybackProgressStore: ObservableObject {
         isLastVoiceoverCacheLoaded = false
         metadataCache.removeAll()
         isMetadataCacheLoaded = false
+        tombstonesCache = nil
     }
 
     private func ensureRecordCacheLoaded() {
@@ -181,6 +182,9 @@ public final class PlaybackProgressStore: ObservableObject {
     }
 
     public func handleUserChanged(force: Bool = false) {
+        cloudPushTask?.cancel()
+        cloudPushTask = nil
+        lastCloudProgressPushDate = nil
         invalidateMemoryCaches()
         let user = AuthRepository.shared.currentUser
         if AuthRepository.shared.isAuthenticated, let user = user {
@@ -228,8 +232,8 @@ public final class PlaybackProgressStore: ObservableObject {
 
     private var lastDiskSaveDate: Date = .distantPast
 
-    // MARK: - Persistent Tombstones
-    private let tombstonesKey = "sloosh_deleted_progress_tombstones_v1"
+    // MARK: - Persistent Tombstones (per-account isolated)
+    private var tombstonesKey: String { "sloosh_deleted_progress_tombstones_v2_\(currentUserId)" }
     private let tombstoneRetentionSeconds: TimeInterval = 14 * 86400 // 14 days
 
     private func loadTombstones() -> [String: TimeInterval] {
@@ -817,6 +821,10 @@ public final class PlaybackProgressStore: ObservableObject {
         }
         
         if didDelete {
+            lastPlayedCache.removeAll()
+            isLastPlayedCacheLoaded = false
+            lastVoiceoverCache.removeAll()
+            isLastVoiceoverCacheLoaded = false
             try? context.save()
             scheduleCloudProgressPush(force: true)
         }

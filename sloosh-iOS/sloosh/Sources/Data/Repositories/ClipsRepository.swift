@@ -13,9 +13,26 @@ public final class ClipsRepository: ObservableObject {
     @Published public var errorMessage: String? = nil
 
     private let databaseBaseURL = "https://sloosh-77434-default-rtdb.firebaseio.com"
-    private let likedClipsStorageKey = "sloosh_liked_clips_v1"
-    private let viewedClipsStorageKey = "sloosh_viewed_clips_v1"
+    private let legacyLikedClipsKey = "sloosh_liked_clips_v1"
+    private let legacyViewedClipsKey = "sloosh_viewed_clips_v1"
     private let feedDiskCacheKey = "sloosh_cached_clips_v1"
+    private let diskCache = SlooshDiskCache(namespace: "sloosh.clips", maxEntries: 40)
+    private let feedFreshTTL: TimeInterval = 60
+    private let commentsFreshTTL: TimeInterval = 45
+
+    private var accountScope: String {
+        AuthRepository.shared.currentUser?.id ?? "guest"
+    }
+    private var likedClipsStorageKey: String { "sloosh_liked_clips_v2_\(accountScope)" }
+    private var viewedClipsStorageKey: String { "sloosh_viewed_clips_v2_\(accountScope)" }
+
+    private var lastFeedFetchDate: Date?
+    private var inFlightFeed: Task<Void, Never>?
+    private var inFlightFeedForced = false
+    private var feedGeneration = 0
+    private var commentsCache: [String: (comments: [ClipComment], fetchedAt: Date)] = [:]
+    private var inFlightComments: [String: Task<[ClipComment], Never>] = [:]
+    private var cancellables = Set<AnyCancellable>()
 
     @Published public private(set) var viewedClipIds: Set<String> = []
 
@@ -23,6 +40,39 @@ public final class ClipsRepository: ObservableObject {
         loadLikedClipsFromDisk()
         loadViewedClipsFromDisk()
         loadFeedFromDisk()
+
+        AuthRepository.shared.$currentUser
+            .receive(on: RunLoop.main)
+            .sink { [weak self] _ in
+                self?.loadLikedClipsFromDisk()
+                self?.loadViewedClipsFromDisk()
+            }
+            .store(in: &cancellables)
+    }
+
+    public func clearMemoryCache() {
+        feedGeneration += 1
+        inFlightFeed?.cancel()
+        inFlightFeed = nil
+        inFlightFeedForced = false
+        inFlightComments.values.forEach { $0.cancel() }
+        inFlightComments.removeAll()
+        commentsCache.removeAll()
+        clips = []
+        lastFeedFetchDate = nil
+        errorMessage = nil
+        diskCache.clearAll()
+        UserDefaults.standard.removeObject(forKey: feedDiskCacheKey)
+    }
+
+    public func resetSessionForAccountChange() {
+        inFlightComments.values.forEach { $0.cancel() }
+        inFlightComments.removeAll()
+        commentsCache.removeAll()
+        lastFeedFetchDate = nil
+        errorMessage = nil
+        loadLikedClipsFromDisk()
+        loadViewedClipsFromDisk()
     }
 
     // MARK: - URLs & Auth
@@ -39,78 +89,120 @@ public final class ClipsRepository: ObservableObject {
     // MARK: - Feed Management
 
     public func loadFeedFromDisk() {
-        guard let data = UserDefaults.standard.data(forKey: feedDiskCacheKey),
-              let list = try? JSONDecoder().decode([MovieClip].self, from: data), !list.isEmpty else {
+        guard let snapshot = diskCache.migrateFromUserDefaultsIfNeeded(
+            [MovieClip].self,
+            key: "feed",
+            defaultsKey: feedDiskCacheKey,
+            freshTTL: feedFreshTTL
+        ), !snapshot.value.isEmpty else {
             return
         }
-        self.clips = rankClips(list)
+        self.clips = rankClips(snapshot.value)
+        if snapshot.isFresh {
+            self.lastFeedFetchDate = snapshot.savedAt
+        }
     }
 
     public func saveFeedToDisk(_ list: [MovieClip]) {
-        if let data = try? JSONEncoder().encode(list) {
-            UserDefaults.standard.set(data, forKey: feedDiskCacheKey)
-        }
+        diskCache.save(list, key: "feed")
     }
 
     public func fetchFeed(forceRefresh: Bool = false) async {
-        if clips.isEmpty || forceRefresh {
-            isLoading = true
-        }
-        defer { isLoading = false }
-
-        guard let url = await makeURL(path: "media_stats/clips") else { return }
-
-        do {
-            var request = URLRequest(url: url)
-            request.httpMethod = "GET"
-            request.timeoutInterval = 10.0
-            request.cachePolicy = .reloadIgnoringLocalCacheData
-
-            let (data, response) = try await URLSession.shared.data(for: request)
-            guard let http = response as? HTTPURLResponse, (200...299).contains(http.statusCode) else {
-                let status = (response as? HTTPURLResponse)?.statusCode ?? -1
-                AppDiagnostics.shared.log("[ClipsRepository] fetchFeed non-2xx status: \(status)")
+        if let existing = inFlightFeed {
+            if !forceRefresh || inFlightFeedForced {
+                await existing.value
                 return
             }
+            existing.cancel()
+            inFlightFeed = nil
+            inFlightFeedForced = false
+        }
 
-            // RTDB возвращает словарь [id: узел] или null.
-            // Декодируем каждый клип ПО ОТДЕЛЬНОСТИ: один битый/осколочный узел
-            // (например, «воскрешённый» лайком после удаления — узел из одного
-            // likesCount) больше не роняет декодирование всего фида.
-            var valid: [MovieClip] = []
-            var shardIds: [String] = []
+        if !forceRefresh,
+           let lastFetch = lastFeedFetchDate,
+           Date().timeIntervalSince(lastFetch) < feedFreshTTL,
+           !clips.isEmpty {
+            return
+        }
 
-            if let raw = try? JSONSerialization.jsonObject(with: data),
-               let dict = raw as? [String: Any] {
-                for (key, value) in dict {
-                    guard let node = value as? [String: Any] else { continue }
-                    guard node["title"] != nil else {
-                        // Осколок без данных клипа — подлежит очистке из базы
-                        shardIds.append(key)
-                        continue
-                    }
-                    guard let nodeData = try? JSONSerialization.data(withJSONObject: node),
-                          let clip = try? JSONDecoder().decode(MovieClip.self, from: nodeData) else {
-                        continue // битый, но не осколок — не показываем и не трогаем
-                    }
-                    valid.append(clip)
-                }
-            } else if let array = try? JSONDecoder().decode([MovieClip].self, from: data) {
-                valid = array
+        feedGeneration += 1
+        let generation = feedGeneration
+
+        let task = Task<Void, Never> { [weak self] in
+            guard let self else { return }
+            if self.clips.isEmpty || forceRefresh {
+                self.isLoading = true
             }
-
-            // Мусорщик: убираем осколки из базы, чтобы они не попадали никому в фид
-            if !shardIds.isEmpty {
-                Task { [weak self] in
-                    await self?.deleteShardNodes(shardIds)
+            defer {
+                if generation == self.feedGeneration {
+                    self.isLoading = false
                 }
             }
 
-            let fetched = rankClips(valid)
-            self.clips = fetched
-            saveFeedToDisk(fetched)
-        } catch {
-            AppDiagnostics.shared.log("[ClipsRepository] fetchFeed error: \(error.localizedDescription)")
+            guard let url = await self.makeURL(path: "media_stats/clips") else { return }
+
+            do {
+                var request = URLRequest(url: url)
+                request.httpMethod = "GET"
+                request.timeoutInterval = 10.0
+                request.cachePolicy = .reloadIgnoringLocalCacheData
+
+                let (data, response) = try await URLSession.shared.data(for: request)
+                guard !Task.isCancelled, generation == self.feedGeneration else { return }
+                guard let http = response as? HTTPURLResponse, (200...299).contains(http.statusCode) else {
+                    let status = (response as? HTTPURLResponse)?.statusCode ?? -1
+                    AppDiagnostics.shared.log("[ClipsRepository] fetchFeed non-2xx status: \(status)")
+                    return
+                }
+
+                // RTDB возвращает словарь [id: узел] или null.
+                // Декодируем каждый клип ПО ОТДЕЛЬНОСТИ: один битый/осколочный узел
+                // (например, «воскрешённый» лайком после удаления — узел из одного
+                // likesCount) больше не роняет декодирование всего фида.
+                var valid: [MovieClip] = []
+                var shardIds: [String] = []
+
+                if let raw = try? JSONSerialization.jsonObject(with: data),
+                   let dict = raw as? [String: Any] {
+                    for (key, value) in dict {
+                        guard let node = value as? [String: Any] else { continue }
+                        guard node["title"] != nil else {
+                            // Осколок без данных клипа — подлежит очистке из базы
+                            shardIds.append(key)
+                            continue
+                        }
+                        guard let nodeData = try? JSONSerialization.data(withJSONObject: node),
+                              let clip = try? JSONDecoder().decode(MovieClip.self, from: nodeData) else {
+                            continue // битый, но не осколок — не показываем и не трогаем
+                        }
+                        valid.append(clip)
+                    }
+                } else if let array = try? JSONDecoder().decode([MovieClip].self, from: data) {
+                    valid = array
+                }
+
+                // Мусорщик: убираем осколки из базы, чтобы они не попадали никому в фид
+                if !shardIds.isEmpty {
+                    Task { [weak self] in
+                        await self?.deleteShardNodes(shardIds)
+                    }
+                }
+
+                let fetched = self.rankClips(valid)
+                guard !Task.isCancelled, generation == self.feedGeneration else { return }
+                self.clips = fetched
+                self.lastFeedFetchDate = Date()
+                self.saveFeedToDisk(fetched)
+            } catch {
+                AppDiagnostics.shared.log("[ClipsRepository] fetchFeed error: \(error.localizedDescription)")
+            }
+        }
+        inFlightFeed = task
+        inFlightFeedForced = forceRefresh
+        await task.value
+        if generation == feedGeneration {
+            inFlightFeed = nil
+            inFlightFeedForced = false
         }
     }
 
@@ -220,6 +312,12 @@ public final class ClipsRepository: ObservableObject {
     private func loadLikedClipsFromDisk() {
         if let array = UserDefaults.standard.stringArray(forKey: likedClipsStorageKey) {
             self.likedClipIds = Set(array)
+        } else if let legacy = UserDefaults.standard.stringArray(forKey: legacyLikedClipsKey), accountScope != "guest" {
+            self.likedClipIds = Set(legacy)
+            UserDefaults.standard.set(legacy, forKey: likedClipsStorageKey)
+            UserDefaults.standard.removeObject(forKey: legacyLikedClipsKey)
+        } else {
+            self.likedClipIds = []
         }
     }
 
@@ -285,6 +383,12 @@ public final class ClipsRepository: ObservableObject {
     private func loadViewedClipsFromDisk() {
         if let array = UserDefaults.standard.stringArray(forKey: viewedClipsStorageKey) {
             self.viewedClipIds = Set(array)
+        } else if let legacy = UserDefaults.standard.stringArray(forKey: legacyViewedClipsKey), accountScope != "guest" {
+            self.viewedClipIds = Set(legacy)
+            UserDefaults.standard.set(legacy, forKey: viewedClipsStorageKey)
+            UserDefaults.standard.removeObject(forKey: legacyViewedClipsKey)
+        } else {
+            self.viewedClipIds = []
         }
     }
 
@@ -341,28 +445,59 @@ public final class ClipsRepository: ObservableObject {
 
     // MARK: - Comments
 
-    public func fetchComments(for clipId: String) async -> [ClipComment] {
-        guard let url = await makeURL(path: "media_stats/clips_comments/\(clipId)") else { return [] }
+    public func cachedComments(for clipId: String) -> [ClipComment]? {
+        commentsCache[clipId]?.comments
+    }
 
-        do {
-            var request = URLRequest(url: url)
-            request.httpMethod = "GET"
-            request.timeoutInterval = 8.0
-
-            let (data, response) = try await URLSession.shared.data(for: request)
-            guard let http = response as? HTTPURLResponse, (200...299).contains(http.statusCode) else {
-                return []
-            }
-
-            if let dict = try? JSONDecoder().decode([String: ClipComment].self, from: data) {
-                return Array(dict.values).sorted { $0.createdAtMs < $1.createdAtMs }
-            } else if let array = try? JSONDecoder().decode([ClipComment].self, from: data) {
-                return array.sorted { $0.createdAtMs < $1.createdAtMs }
-            }
-        } catch {
-            print("[ClipsRepository] fetchComments error: \(error.localizedDescription)")
+    public func fetchComments(for clipId: String, force: Bool = false) async -> [ClipComment] {
+        guard !clipId.isEmpty else { return [] }
+        if !force,
+           let cached = commentsCache[clipId],
+           Date().timeIntervalSince(cached.fetchedAt) < commentsFreshTTL {
+            return cached.comments
         }
-        return []
+        if !force, let inFlight = inFlightComments[clipId] {
+            return await inFlight.value
+        }
+
+        let task = Task<[ClipComment], Never> { [weak self] in
+            guard let self else { return [] }
+            guard let url = await self.makeURL(path: "media_stats/clips_comments/\(clipId)") else {
+                return self.commentsCache[clipId]?.comments ?? []
+            }
+
+            do {
+                var request = URLRequest(url: url)
+                request.httpMethod = "GET"
+                request.timeoutInterval = 8.0
+
+                let (data, response) = try await URLSession.shared.data(for: request)
+                guard let http = response as? HTTPURLResponse, (200...299).contains(http.statusCode) else {
+                    return self.commentsCache[clipId]?.comments ?? []
+                }
+
+                let decoded: [ClipComment]
+                if data.isEmpty || String(data: data, encoding: .utf8)?.trimmingCharacters(in: .whitespacesAndNewlines) == "null" {
+                    decoded = []
+                } else if let dict = try? JSONDecoder().decode([String: ClipComment].self, from: data) {
+                    decoded = Array(dict.values).sorted { $0.createdAtMs < $1.createdAtMs }
+                } else if let array = try? JSONDecoder().decode([ClipComment].self, from: data) {
+                    decoded = array.sorted { $0.createdAtMs < $1.createdAtMs }
+                } else {
+                    decoded = self.commentsCache[clipId]?.comments ?? []
+                }
+
+                self.commentsCache[clipId] = (decoded, Date())
+                return decoded
+            } catch {
+                print("[ClipsRepository] fetchComments error: \(error.localizedDescription)")
+                return self.commentsCache[clipId]?.comments ?? []
+            }
+        }
+        inFlightComments[clipId] = task
+        let result = await task.value
+        inFlightComments.removeValue(forKey: clipId)
+        return result
     }
 
     public func addComment(clipId: String, text: String) async throws -> ClipComment {
@@ -392,6 +527,11 @@ public final class ClipsRepository: ObservableObject {
         guard let http = response as? HTTPURLResponse, (200...299).contains(http.statusCode) else {
             throw URLError(.badServerResponse)
         }
+
+        // Update local comments cache & feed count
+        var updatedComments = commentsCache[clipId]?.comments ?? []
+        updatedComments.append(comment)
+        commentsCache[clipId] = (updatedComments, Date())
 
         // Update local and remote commentsCount
         if let idx = clips.firstIndex(where: { $0.id == clipId }) {
@@ -427,6 +567,7 @@ public final class ClipsRepository: ObservableObject {
         }
 
         clips.removeAll { $0.id == clipId }
+        commentsCache.removeValue(forKey: clipId)
         saveFeedToDisk(clips)
 
         // Гигиена: чистим лайки/просмотры/комментарии удалённого клипа, чтобы

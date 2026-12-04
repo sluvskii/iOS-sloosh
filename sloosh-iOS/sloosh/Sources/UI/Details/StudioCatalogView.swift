@@ -16,25 +16,30 @@ final class StudioCatalogViewModel: ObservableObject {
     init(studioId: String, studioName: String) {
         self.studioId = studioId
         self.studioName = studioName
+        if let cached = MoviesRepository.shared.getCachedCollection(id: studioId, page: 1) {
+            self.items = cached.items
+            self.totalPages = cached.totalPages
+        }
         Task {
-            await loadInitial()
+            await loadInitial(force: false)
         }
     }
     
     func loadInitial(force: Bool = false) async {
         guard !isLoading else { return }
         isLoading = true
-        currentPage = 1
+        defer { isLoading = false }
         
         do {
-            let result = try await MoviesRepository.shared.getCollection(id: studioId, page: 1)
-            self.items = result.items
+            let result = try await MoviesRepository.shared.getCollection(id: studioId, page: 1, force: force)
+            if !result.items.isEmpty || self.items.isEmpty {
+                self.items = result.items
+            }
+            self.currentPage = 1
             self.totalPages = result.totalPages
         } catch {
-            self.items = []
+            // Preserve existing cached items on transient failure
         }
-        
-        isLoading = false
     }
     
     func loadNextPage() async {
@@ -143,6 +148,9 @@ struct StudioCatalogView: View {
             }
         }
         .scrollEdgeEffectStyle(.soft, for: .all)
+        .refreshable {
+            await viewModel.loadInitial(force: true)
+        }
         .navigationTitle("")
         .navigationBarTitleDisplayMode(.inline)
         .toolbar {

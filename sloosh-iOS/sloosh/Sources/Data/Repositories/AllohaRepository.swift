@@ -232,8 +232,8 @@ final class AllohaRepository: @unchecked Sendable {
         }
     }
 
-    // Create a URLSession that ignores SSL certificate errors
-    private lazy var session: URLSession = {
+    // Create a URLSession that ignores SSL certificate errors (eager `let` for thread safety)
+    private let session: URLSession = {
         let configuration = URLSessionConfiguration.default
         // Таймаут «простоя»: если балансер заблокирован провайдером, соединение висит
         // до системных 60 с — на это время зависает вся карточка фильма.

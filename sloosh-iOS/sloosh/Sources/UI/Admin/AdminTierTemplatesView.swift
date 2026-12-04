@@ -42,7 +42,7 @@ struct AdminTierTemplatesView: View {
                             } label: {
                                 VStack(alignment: .leading, spacing: 4) {
                                     Text(template.title).foregroundStyle(.primary)
-                                    Text("\(template.items.count) фильмов · Приоритет \(template.priority ?? 0)")
+                                    Text("\(TierTextFormatter.titlesCount(template.items.count)) · Приоритет \(template.priority ?? 0)")
                                         .font(.footnote).foregroundStyle(.secondary)
                                 }
                                 .padding(.vertical, 4)
@@ -55,7 +55,7 @@ struct AdminTierTemplatesView: View {
                                     Task {
                                         defer { isDeleting = false }
                                         do { try await repo.deleteTemplate(template) }
-                                        catch { self.error = error.localizedDescription }
+                                        catch { self.error = UserFacingError.message(for: error, fallback: "Не удалось удалить шаблон.") }
                                     }
                                 } label: {
                                     Label("Удалить", systemImage: "trash")
@@ -226,6 +226,8 @@ private struct AdminTierTemplateEditor: View {
             } message: { Text(error ?? "") }
         }
         .interactiveDismissDisabled(isSaving || session.hasUnsavedWork)
+        .presentationDragIndicator(.visible)
+        .presentationBackground { Color.clear.glassEffect(in: .rect) }
     }
 
     private func save() async {
@@ -236,6 +238,6 @@ private struct AdminTierTemplateEditor: View {
         do {
             try await TierListsRepository.shared.saveTemplate(session.value, expected: original)
             onFinish()
-        } catch { self.error = error.localizedDescription }
+        } catch { self.error = UserFacingError.message(for: error, fallback: "Не удалось сохранить шаблон.") }
     }
 }

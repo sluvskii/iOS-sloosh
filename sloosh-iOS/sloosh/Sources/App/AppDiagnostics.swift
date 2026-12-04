@@ -10,7 +10,8 @@ class AppDiagnostics: ObservableObject {
     private let logsFileURL: URL
     private let crashFileURL: URL
     private let ioQueue = DispatchQueue(label: "ru.sloosh.appdiagnostics.io", qos: .utility)
-    private static let dateFormatter = ISO8601DateFormatter()
+    /// Accessed exclusively on `ioQueue` (ISO8601DateFormatter is not thread-safe).
+    private let ioDateFormatter = ISO8601DateFormatter()
     
     private init() {
         let paths = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)
@@ -30,15 +31,17 @@ class AppDiagnostics: ObservableObject {
     /// Записывает сообщение в скрытый файл логов.
     func log(_ message: String, file: String = #file, function: String = #function, line: Int = #line) {
         let fileName = (file as NSString).lastPathComponent
-        let timestamp = Self.dateFormatter.string(from: Date())
-        let logMessage = "[\(timestamp)] [\(fileName):\(line)] \(function) -> \(message)\n"
-        
-        #if DEBUG
-        print(logMessage, terminator: "")
-        #endif
-        
+        let now = Date()
+
         ioQueue.async { [weak self] in
             guard let self = self else { return }
+            let timestamp = self.ioDateFormatter.string(from: now)
+            let logMessage = "[\(timestamp)] [\(fileName):\(line)] \(function) -> \(message)\n"
+
+            #if DEBUG
+            print(logMessage, terminator: "")
+            #endif
+
             guard let data = logMessage.data(using: .utf8) else { return }
             if FileManager.default.fileExists(atPath: self.logsFileURL.path) {
                 // Prevent single session log file from exceeding 2MB
@@ -66,7 +69,7 @@ class AppDiagnostics: ObservableObject {
     func startCrashMonitoring() {
         NSSetUncaughtExceptionHandler { exception in
             let stack = exception.callStackSymbols.joined(separator: "\n")
-            let timestamp = AppDiagnostics.dateFormatter.string(from: Date())
+            let timestamp = ISO8601DateFormatter().string(from: Date())
             let crashMessage = """
             --- CRASH REPORT ---
             Time: \(timestamp)
@@ -122,21 +125,23 @@ class AppDiagnostics: ObservableObject {
     
     /// Получить последние строки логов для админ-панели
     public var recentLogs: [String] {
-        var result: [String] = []
+        ioQueue.sync {
+            var result: [String] = []
 
-        if FileManager.default.fileExists(atPath: crashFileURL.path),
-           let crashContent = try? String(contentsOf: crashFileURL, encoding: .utf8) {
-            let lines = crashContent.components(separatedBy: .newlines).filter { !$0.isEmpty }
-            result.append(contentsOf: lines.prefix(15))
+            if FileManager.default.fileExists(atPath: crashFileURL.path),
+               let crashContent = try? String(contentsOf: crashFileURL, encoding: .utf8) {
+                let lines = crashContent.components(separatedBy: .newlines).filter { !$0.isEmpty }
+                result.append(contentsOf: lines.prefix(15))
+            }
+
+            if FileManager.default.fileExists(atPath: logsFileURL.path),
+               let logsContent = try? String(contentsOf: logsFileURL, encoding: .utf8) {
+                let lines = logsContent.components(separatedBy: .newlines).filter { !$0.isEmpty }
+                result.append(contentsOf: lines.suffix(30).reversed())
+            }
+
+            return result
         }
-
-        if FileManager.default.fileExists(atPath: logsFileURL.path),
-           let logsContent = try? String(contentsOf: logsFileURL, encoding: .utf8) {
-            let lines = logsContent.components(separatedBy: .newlines).filter { !$0.isEmpty }
-            result.append(contentsOf: lines.suffix(30).reversed())
-        }
-
-        return result
     }
 
     /// Очистить обычные логи (если разрослись)

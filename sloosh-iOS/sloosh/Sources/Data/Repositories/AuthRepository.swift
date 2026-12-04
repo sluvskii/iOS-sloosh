@@ -17,6 +17,8 @@ public final class AuthRepository: ObservableObject {
     private let userDefaultsKey = "sloosh_user_profile"
     private var tokenLastRefreshedAt: Date = .distantPast
     private let tokenRefreshCooldown: TimeInterval = 3000 // 50 минут (Firebase ID token валиден 60 мин)
+    private var inFlightTokenRefresh: Task<String?, Never>?
+    private var tokenRefreshGeneration = 0
 
     // API_KEY читается из GoogleService-Info.plist, который уже есть в проекте
     private var firebaseApiKey: String {
@@ -470,13 +472,15 @@ public final class AuthRepository: ObservableObject {
                 return (false, check.message)
             }
 
-            // Release old tag if existed
+            // Claim new tag BEFORE releasing the old one so failed claims never orphan the user's tag
+            let claimed = await MessengerRepository.shared.claimUserTag(newTag, userId: user.id)
+            guard claimed else {
+                return (false, "Не удалось закрепить никнейм. Проверьте подключение и попробуйте снова.")
+            }
+
             if let old = oldTag, !old.isEmpty && old != newTag {
                 await MessengerRepository.shared.releaseUserTag(old)
             }
-
-            // Claim new tag
-            await MessengerRepository.shared.claimUserTag(newTag, userId: user.id)
         } else if newTag.isEmpty && oldTag != nil && !oldTag!.isEmpty {
             // User cleared tag
             await MessengerRepository.shared.releaseUserTag(oldTag!)
@@ -515,10 +519,28 @@ public final class AuthRepository: ObservableObject {
     // MARK: - Выход из аккаунта
 
     public func signOut() {
+        // Сначала отправляем статус офлайн, пока авторизация ещё активна
+        UserPresenceService.shared.setOffline()
+        WatchPartyRepository.shared.leaveSession()
+
+        tokenRefreshGeneration += 1
+        inFlightTokenRefresh?.cancel()
+        inFlightTokenRefresh = nil
+        tokenLastRefreshedAt = .distantPast
+
         self.currentUser = nil
         self.isAdmin = false
         UserDefaults.standard.removeObject(forKey: userDefaultsKey)
         lastError = nil
+
+        // Изолируем все пользовательские кэши и фоновые задачи
+        CloudSyncService.shared.resetForAccountChange()
+        TierListsRepository.shared.resetSessionForAccountChange()
+        ClipsRepository.shared.resetSessionForAccountChange()
+        MediaCommentsRepository.shared.resetSessionForAccountChange()
+        AdminRepository.shared.resetForAccountChange()
+        MessengerRepository.shared.resetSessionForAccountChange()
+
         ToastManager.shared.show(
             title: "Выход выполнен",
             subtitle: "Вы вышли из аккаунта",
@@ -559,51 +581,77 @@ public final class AuthRepository: ObservableObject {
             return token
         }
 
+        if let existing = inFlightTokenRefresh {
+            return await existing.value
+        }
+
         guard let url = URL(string: "https://securetoken.googleapis.com/v1/token?key=\(firebaseApiKey)") else {
             return user.idToken
         }
 
-        var request = URLRequest(url: url)
-        request.httpMethod = "POST"
-        request.setValue("application/x-www-form-urlencoded", forHTTPHeaderField: "Content-Type")
-        request.timeoutInterval = 10
+        let targetUserId = user.id
+        let generation = tokenRefreshGeneration
+        let fallbackToken = user.idToken
 
-        var formCharacters = CharacterSet.alphanumerics
-        formCharacters.insert(charactersIn: "-._~")
-        guard let encodedRefreshToken = refreshToken.addingPercentEncoding(withAllowedCharacters: formCharacters) else {
-            return user.idToken
-        }
-        let bodyString = "grant_type=refresh_token&refresh_token=\(encodedRefreshToken)"
-        request.httpBody = bodyString.data(using: .utf8)
+        let task = Task<String?, Never> { [weak self] in
+            var request = URLRequest(url: url)
+            request.httpMethod = "POST"
+            request.setValue("application/x-www-form-urlencoded", forHTTPHeaderField: "Content-Type")
+            request.timeoutInterval = 10
 
-        do {
-            let (data, response) = try await URLSession.shared.data(for: request)
-            guard let httpResp = response as? HTTPURLResponse, httpResp.statusCode == 200,
-                  let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
-                  let newIdToken = json["id_token"] as? String else {
-                return user.idToken
+            var formCharacters = CharacterSet.alphanumerics
+            formCharacters.insert(charactersIn: "-._~")
+            guard let encodedRefreshToken = refreshToken.addingPercentEncoding(withAllowedCharacters: formCharacters) else {
+                return fallbackToken
             }
+            let bodyString = "grant_type=refresh_token&refresh_token=\(encodedRefreshToken)"
+            request.httpBody = bodyString.data(using: .utf8)
 
-            tokenLastRefreshedAt = Date()
-            let newRefreshToken = (json["refresh_token"] as? String) ?? refreshToken
+            do {
+                let (data, response) = try await URLSession.shared.data(for: request)
+                guard let self,
+                      !Task.isCancelled,
+                      self.tokenRefreshGeneration == generation,
+                      let liveUser = self.currentUser,
+                      liveUser.id == targetUserId else {
+                    return nil
+                }
+                guard let httpResp = response as? HTTPURLResponse, httpResp.statusCode == 200,
+                      let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+                      let newIdToken = json["id_token"] as? String else {
+                    return liveUser.idToken
+                }
 
-            let updatedUser = UserProfile(
-                id: user.id,
-                email: user.email,
-                displayName: user.displayName,
-                tag: user.tag,
-                photoURL: user.photoURL,
-                isAnonymous: user.isAnonymous,
-                provider: user.provider,
-                idToken: newIdToken,
-                refreshToken: newRefreshToken,
-                createdAt: user.createdAt
-            )
-            saveUser(updatedUser)
-            return newIdToken
-        } catch {
-            return user.idToken
+                self.tokenLastRefreshedAt = Date()
+                let newRefreshToken = (json["refresh_token"] as? String) ?? liveUser.refreshToken ?? refreshToken
+
+                // Сохраняем актуальные поля профиля (имя, тег, аватар), обновляя только токены
+                let updatedUser = UserProfile(
+                    id: liveUser.id,
+                    email: liveUser.email,
+                    displayName: liveUser.displayName,
+                    tag: liveUser.tag,
+                    photoURL: liveUser.photoURL,
+                    isAnonymous: liveUser.isAnonymous,
+                    provider: liveUser.provider,
+                    idToken: newIdToken,
+                    refreshToken: newRefreshToken,
+                    createdAt: liveUser.createdAt
+                )
+                self.saveUser(updatedUser)
+                return newIdToken
+            } catch {
+                guard let self, self.currentUser?.id == targetUserId else { return nil }
+                return self.currentUser?.idToken
+            }
         }
+
+        inFlightTokenRefresh = task
+        let token = await task.value
+        if tokenRefreshGeneration == generation {
+            inFlightTokenRefresh = nil
+        }
+        return token
     }
 
     private func parseFirebaseError(_ json: [String: Any]) -> String {

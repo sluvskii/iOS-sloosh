@@ -409,7 +409,10 @@ final class MiniPlayerGenieDirector: ObservableObject {
 
     private func ensureDisplayLinkRunning() {
         if displayLink == nil {
-            let link = CADisplayLink(target: self, selector: #selector(handleDisplayLink(_:)))
+            let proxy = GenieDisplayLinkProxy { [weak self] link in
+                self?.handleDisplayLink(link)
+            }
+            let link = CADisplayLink(target: proxy, selector: #selector(GenieDisplayLinkProxy.tick(_:)))
             link.preferredFrameRateRange = CAFrameRateRange(minimum: 60, maximum: 120, preferred: 120)
             link.add(to: .main, forMode: .common)
             displayLink = link
@@ -417,7 +420,7 @@ final class MiniPlayerGenieDirector: ObservableObject {
         }
     }
 
-    @objc private func handleDisplayLink(_ link: CADisplayLink) {
+    private func handleDisplayLink(_ link: CADisplayLink) {
         let now = link.timestamp
         let dt = min(1.0 / 30.0, max(1.0 / 240.0, now - lastTimestamp))
         lastTimestamp = now
@@ -812,5 +815,17 @@ final class MiniPlayerGenieRenderer: NSObject {
             let offsetY = (1.0 - scaleH) * 0.5
             return SIMD4<Float>(0, offsetY, 1, scaleH)
         }
+    }
+}
+
+private final class GenieDisplayLinkProxy: NSObject {
+    private let onTick: (CADisplayLink) -> Void
+
+    init(onTick: @escaping (CADisplayLink) -> Void) {
+        self.onTick = onTick
+    }
+
+    @objc func tick(_ link: CADisplayLink) {
+        onTick(link)
     }
 }

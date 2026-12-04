@@ -162,9 +162,12 @@ class MoviesApi {
     nonisolated(unsafe) static var lastRemoteConfigAttemptDate: Date?
     static let remoteConfigAttemptCooldown: TimeInterval = 60
     
-    /// Активное системное объявление / статус обслуживания
-    public private(set) var currentNotice: RemoteNotice?
-    private var lastRemoteConfigCheckDate: Date?
+    /// Активное системное объявление / статус обслуживания (синхронизировано под `configLock`)
+    private var _currentNotice: RemoteNotice?
+    public var currentNotice: RemoteNotice? {
+        MoviesApi.configLock.withLock { _currentNotice }
+    }
+    private var _lastRemoteConfigCheckDate: Date?
     private let remoteConfigTtl: TimeInterval = 300 // 5 минут кэша между проверками
     
     private let session: URLSession
@@ -181,7 +184,8 @@ class MoviesApi {
     /// Проверяет удалённый конфиг, если прошло больше 5 минут с последней проверки
     public func loadRemoteConfigIfNeeded() async {
         let now = Date()
-        if let last = lastRemoteConfigCheckDate, now.timeIntervalSince(last) < remoteConfigTtl {
+        let last = MoviesApi.configLock.withLock { _lastRemoteConfigCheckDate }
+        if let last, now.timeIntervalSince(last) < remoteConfigTtl {
             return
         }
         await loadRemoteConfig()
@@ -239,8 +243,10 @@ class MoviesApi {
             return
         }
 
-        MoviesApi.lastRemoteConfigSuccessDate = Date()
-        self.lastRemoteConfigCheckDate = Date()
+        MoviesApi.configLock.withLock {
+            MoviesApi.lastRemoteConfigSuccessDate = Date()
+            self._lastRemoteConfigCheckDate = Date()
+        }
 
         // 1. API Base URL
         if let remoteBase = (json["apiBaseUrl"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines),
@@ -285,10 +291,11 @@ class MoviesApi {
             let type = noticeDict["type"] as? String
             let actionUrl = noticeDict["actionUrl"] as? String
             let notice = RemoteNotice(id: id, title: title, message: message, type: type, actionUrl: actionUrl)
-            self.currentNotice = notice
+            MoviesApi.configLock.withLock { self._currentNotice = notice }
 
             let dismissedKey = "sloosh_dismissed_notice_\(id)"
             if !UserDefaults.standard.bool(forKey: dismissedKey) {
+                UserDefaults.standard.set(true, forKey: dismissedKey)
                 let icon: String
                 let color: Color
                 switch type {
@@ -313,7 +320,7 @@ class MoviesApi {
                 }
             }
         } else {
-            self.currentNotice = nil
+            MoviesApi.configLock.withLock { self._currentNotice = nil }
         }
 
         // Editorial campaigns are independently decoded: malformed
@@ -414,7 +421,7 @@ class MoviesApi {
                 if attempt > 0 {
                     // Экспоненциальная задержка: 0.4с, 0.8с
                     let delay = UInt64(400_000_000) * UInt64(1 << (attempt - 1))
-                    try? await Task.sleep(nanoseconds: delay)
+                    try await Task.sleep(nanoseconds: delay)
                 }
                 
                 do {
@@ -485,6 +492,8 @@ class MoviesApi {
                     sawConnectivityFailure = true
                     lastError = (urlError.code == .timedOut) ? NetworkError.timeout : NetworkError.noInternetConnection
                     break
+                } catch is CancellationError {
+                    throw CancellationError()
                 } catch {
                     print("Decoding error: \(error)")
                     throw NetworkError.decodingError

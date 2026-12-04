@@ -86,9 +86,18 @@ public final class WatchPartyRepository: ObservableObject {
 
     // MARK: - Helpers
 
+    private var scheduledPlayTask: Task<Void, Never>?
+
     private var authQueryParam: String {
         guard let token = AuthRepository.shared.currentUser?.idToken, !token.isEmpty else {
             return ""
+        }
+        return "?auth=\(token)"
+    }
+
+    private func freshAuthQueryParam(force: Bool = false) async -> String {
+        guard let token = await AuthRepository.shared.ensureFreshToken(force: force), !token.isEmpty else {
+            return authQueryParam
         }
         return "?auth=\(token)"
     }
@@ -366,6 +375,8 @@ public final class WatchPartyRepository: ObservableObject {
         realtimeStreamTask = nil
         pollingTask?.cancel()
         pollingTask = nil
+        scheduledPlayTask?.cancel()
+        scheduledPlayTask = nil
         smoothedDrift = 0.0
         currentAppliedRate = 1.0
 
@@ -697,9 +708,13 @@ public final class WatchPartyRepository: ObservableObject {
 
         // 1. High-speed Real-Time SSE Stream (Sub-50ms latency)
         realtimeStreamTask = Task { [weak self] in
+            var forceTokenRefreshNext = false
             while !Task.isCancelled {
                 guard let self else { break }
-                let urlString = "\(self.databaseBaseURL)/chats/\(chatId)/watch_party.json\(self.authQueryParam)"
+                let query = await self.freshAuthQueryParam(force: forceTokenRefreshNext)
+                forceTokenRefreshNext = false
+                if Task.isCancelled { break }
+                let urlString = "\(self.databaseBaseURL)/chats/\(chatId)/watch_party.json\(query)"
                 guard let streamUrl = URL(string: urlString) else { break }
 
                 var req = URLRequest(url: streamUrl)
@@ -709,6 +724,11 @@ public final class WatchPartyRepository: ObservableObject {
                 do {
                     let (asyncBytes, response) = try await URLSession.shared.bytes(for: req)
                     self.syncServerTime(from: response)
+                    if let http = response as? HTTPURLResponse, http.statusCode == 401 || http.statusCode == 403 {
+                        forceTokenRefreshNext = true
+                        try? await Task.sleep(nanoseconds: 2_000_000_000)
+                        continue
+                    }
 
                     var currentEvent = ""
                     for try await line in asyncBytes.lines {
@@ -782,8 +802,9 @@ public final class WatchPartyRepository: ObservableObject {
 
     private func pollSessionState(chatId: String, partyId: String) async {
         // Poll primary chat path first, fallback to watch_parties/{partyId}
-        let primaryUrl = URL(string: "\(databaseBaseURL)/chats/\(chatId)/watch_party.json\(authQueryParam)")
-        let fallbackUrl = URL(string: "\(databaseBaseURL)/watch_parties/\(partyId).json\(authQueryParam)")
+        let query = await freshAuthQueryParam()
+        let primaryUrl = URL(string: "\(databaseBaseURL)/chats/\(chatId)/watch_party.json\(query)")
+        let fallbackUrl = URL(string: "\(databaseBaseURL)/watch_parties/\(partyId).json\(query)")
 
         var fetchedData: Data?
         if let primaryUrl {
@@ -827,8 +848,12 @@ public final class WatchPartyRepository: ObservableObject {
             self.activeSession = nil
             self.peerUser = nil
             self.isConnected = false
+            realtimeStreamTask?.cancel()
+            realtimeStreamTask = nil
             pollingTask?.cancel()
             pollingTask = nil
+            scheduledPlayTask?.cancel()
+            scheduledPlayTask = nil
             onSessionEnded?()
             return
         }
@@ -944,11 +969,20 @@ public final class WatchPartyRepository: ObservableObject {
             }
             if let scheduledStart = action.scheduledStartMs {
                 let delayMs = max(0, scheduledStart - nowMs)
-                let delaySec = Double(delayMs) / 1000.0
-                DispatchQueue.main.asyncAfter(deadline: .now() + delaySec) { [weak self] in
-                    self?.onRemotePlay?()
+                let expectedSessionId = remote.id
+                scheduledPlayTask?.cancel()
+                scheduledPlayTask = Task { @MainActor [weak self] in
+                    if delayMs > 0 {
+                        try? await Task.sleep(nanoseconds: UInt64(delayMs) * 1_000_000)
+                    }
+                    guard let self, !Task.isCancelled, self.activeSession?.id == expectedSessionId else { return }
+                    self.isApplyingRemoteAction = true
+                    defer { self.isApplyingRemoteAction = false }
+                    self.onRemotePlay?()
                 }
             } else {
+                scheduledPlayTask?.cancel()
+                scheduledPlayTask = nil
                 onRemotePlay?()
             }
         } else if action.actionType == .seek {
@@ -959,14 +993,25 @@ public final class WatchPartyRepository: ObservableObject {
             if action.isPlaying {
                 if let scheduledStart = action.scheduledStartMs {
                     let delayMs = max(0, scheduledStart - nowMs)
-                    let delaySec = Double(delayMs) / 1000.0
-                    DispatchQueue.main.asyncAfter(deadline: .now() + delaySec) { [weak self] in
-                        self?.onRemotePlay?()
+                    let expectedSessionId = remote.id
+                    scheduledPlayTask?.cancel()
+                    scheduledPlayTask = Task { @MainActor [weak self] in
+                        if delayMs > 0 {
+                            try? await Task.sleep(nanoseconds: UInt64(delayMs) * 1_000_000)
+                        }
+                        guard let self, !Task.isCancelled, self.activeSession?.id == expectedSessionId else { return }
+                        self.isApplyingRemoteAction = true
+                        defer { self.isApplyingRemoteAction = false }
+                        self.onRemotePlay?()
                     }
                 } else {
+                    scheduledPlayTask?.cancel()
+                    scheduledPlayTask = nil
                     onRemotePlay?()
                 }
             } else {
+                scheduledPlayTask?.cancel()
+                scheduledPlayTask = nil
                 onRemotePause?()
             }
         }

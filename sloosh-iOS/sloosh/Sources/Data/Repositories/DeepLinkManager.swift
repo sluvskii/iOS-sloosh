@@ -15,6 +15,17 @@ final class DeepLinkManager: ObservableObject {
     
     private init() {}
     
+    /// Безопасное построение deep link URL для тир-листа без force-unwrap.
+    static func makeTierURL(id: String) -> URL? {
+        let cleanId = id.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !cleanId.isEmpty else { return nil }
+        var components = URLComponents()
+        components.scheme = "sloosh"
+        components.host = "tier"
+        components.queryItems = [URLQueryItem(name: "id", value: cleanId)]
+        return components.url
+    }
+
     /// Handles incoming deep links such as `https://sluvskii.github.io/iOS-sloosh/details?id=301`, `?clipId=abc`, or `sloosh://...`.
     func handleURL(_ url: URL) {
         AppDiagnostics.shared.log("DeepLinkManager: handleURL called with \(url.absoluteString)")
@@ -22,10 +33,12 @@ final class DeepLinkManager: ObservableObject {
         guard let components = URLComponents(url: url, resolvingAgainstBaseURL: true) else {
             return
         }
-        
-        // 1. Check clip parameters/paths first
+
+        let pathComponents = components.path.components(separatedBy: "/").filter { !$0.isEmpty }
+
+        // 1. Check clip parameters/paths/host first
         if let queryItems = components.queryItems,
-           let clipId = queryItems.first(where: { $0.name == "clipId" || $0.name == "clip" })?.value,
+           let clipId = queryItems.first(where: { $0.name == "clipId" || $0.name == "clip" || (components.host == "clip" && $0.name == "id") })?.value,
            !clipId.isEmpty {
             let cleanClipId = clipId.trimmingCharacters(in: .whitespacesAndNewlines)
             AppDiagnostics.shared.log("DeepLinkManager: extracted clipId=\(cleanClipId)")
@@ -35,7 +48,19 @@ final class DeepLinkManager: ObservableObject {
             return
         }
 
-        // 1b. Тир-листы: query `tier` или путь `/tier/{id}`
+        // 1b. Тир-листы: query `tier`/`tierId`, host `sloosh://tier?id=...` или путь `/tier/{id}`
+        if components.host == "tier" {
+            let candidate = components.queryItems?.first(where: { $0.name == "id" || $0.name == "tier" || $0.name == "tierId" })?.value
+                ?? pathComponents.first
+            if let tierId = candidate?.trimmingCharacters(in: .whitespacesAndNewlines), !tierId.isEmpty {
+                AppDiagnostics.shared.log("DeepLinkManager: extracted tierId from host=\(tierId)")
+                withAnimation(.spring(response: 0.35, dampingFraction: 0.85)) {
+                    self.targetTierId = tierId
+                }
+                return
+            }
+        }
+
         if let queryItems = components.queryItems,
            let tierId = queryItems.first(where: { $0.name == "tier" || $0.name == "tierId" })?.value,
            !tierId.isEmpty {
@@ -47,7 +72,6 @@ final class DeepLinkManager: ObservableObject {
             return
         }
 
-        let pathComponents = components.path.components(separatedBy: "/").filter { !$0.isEmpty }
         if let tierIdx = pathComponents.firstIndex(of: "tier"), tierIdx + 1 < pathComponents.count {
             let tierId = pathComponents[tierIdx + 1].trimmingCharacters(in: .whitespacesAndNewlines)
             if !tierId.isEmpty {
@@ -70,7 +94,7 @@ final class DeepLinkManager: ObservableObject {
         if rawId == nil || rawId?.isEmpty == true {
             if let last = pathComponents.last, last != "sloosh" && last != "iOS-sloosh" && last != "details" && last != "index.html" && last != "clip" {
                 rawId = last
-            } else if let host = components.host, host != "details" && host != "movie" && host != "tv" && host != "clip" && host != "sluvskii.github.io" && host != "sloosh.vercel.app" {
+            } else if let host = components.host, host != "details" && host != "movie" && host != "tv" && host != "clip" && host != "tier" && host != "sluvskii.github.io" && host != "sloosh.vercel.app" {
                 rawId = host
             }
         }

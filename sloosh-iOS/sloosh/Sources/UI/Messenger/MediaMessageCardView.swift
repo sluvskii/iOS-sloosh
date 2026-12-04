@@ -58,16 +58,18 @@ public struct MediaMessageCardView: View {
         Button {
             let generator = UIImpactFeedbackGenerator(style: .medium)
             generator.impactOccurred()
-            if let onPlayDirectly = onPlayDirectly {
+            if media.isTierList, let tierId = media.tierList?.tierListId {
+                onOpenTierList?(tierId)
+            } else if let onPlayDirectly = onPlayDirectly {
                 onPlayDirectly(media)
             } else {
                 onOpenDetails?(media.mediaId)
             }
         } label: {
             HStack(spacing: 6) {
-                Image(systemName: "play.fill")
+                Image(systemName: media.isTierList ? "list.star" : "play.fill")
                     .font(.system(size: 13, weight: .black))
-                Text("Смотреть")
+                Text(media.isTierList ? "Открыть" : "Смотреть")
                     .font(.system(size: 14.5, weight: .heavy))
             }
             .foregroundColor(.black)

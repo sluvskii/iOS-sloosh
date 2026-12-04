@@ -127,33 +127,33 @@ class HlsProxyServer {
     )] = [:]
     private let playlistCacheLock = NSLock()
 
-    // We use a custom delegate to bypass SSL issues like in Android's buildTrustingClient
-    private lazy var session: URLSession = {
-        let config = URLSessionConfiguration.ephemeral
-        config.httpMaximumConnectionsPerHost = 32
-        config.timeoutIntervalForRequest = 25
-        config.timeoutIntervalForResource = 90
-        config.waitsForConnectivity = true
-        config.httpShouldUsePipelining = true
-        config.urlCache = URLCache(memoryCapacity: 64 * 1024 * 1024, diskCapacity: 0, diskPath: nil)
-        config.requestCachePolicy = .useProtocolCachePolicy
-        return URLSession(configuration: config, delegate: sessionDelegate, delegateQueue: nil)
-    }()
-
+    // We use a custom delegate to bypass SSL issues like in Android's buildTrustingClient.
+    // Eager `let` initialization guarantees thread safety across concurrent NWConnection queues.
+    private let session: URLSession
     /// Isolated uncached session for failover segment retries (avoids reusing a poisoned socket/worker).
-    private lazy var failoverSession: URLSession = {
-        let config = URLSessionConfiguration.ephemeral
-        config.httpMaximumConnectionsPerHost = 6
-        config.timeoutIntervalForRequest = 12
-        config.timeoutIntervalForResource = 45
-        config.waitsForConnectivity = true
-        config.httpShouldUsePipelining = false
-        config.urlCache = nil
-        config.requestCachePolicy = .reloadIgnoringLocalCacheData
-        return URLSession(configuration: config, delegate: sessionDelegate, delegateQueue: nil)
-    }()
+    private let failoverSession: URLSession
 
     private init() {
+        let primaryConfig = URLSessionConfiguration.ephemeral
+        primaryConfig.httpMaximumConnectionsPerHost = 32
+        primaryConfig.timeoutIntervalForRequest = 25
+        primaryConfig.timeoutIntervalForResource = 90
+        primaryConfig.waitsForConnectivity = true
+        primaryConfig.httpShouldUsePipelining = true
+        primaryConfig.urlCache = URLCache(memoryCapacity: 64 * 1024 * 1024, diskCapacity: 0, diskPath: nil)
+        primaryConfig.requestCachePolicy = .useProtocolCachePolicy
+        self.session = URLSession(configuration: primaryConfig, delegate: sessionDelegate, delegateQueue: nil)
+
+        let failoverConfig = URLSessionConfiguration.ephemeral
+        failoverConfig.httpMaximumConnectionsPerHost = 6
+        failoverConfig.timeoutIntervalForRequest = 12
+        failoverConfig.timeoutIntervalForResource = 45
+        failoverConfig.waitsForConnectivity = true
+        failoverConfig.httpShouldUsePipelining = false
+        failoverConfig.urlCache = nil
+        failoverConfig.requestCachePolicy = .reloadIgnoringLocalCacheData
+        self.failoverSession = URLSession(configuration: failoverConfig, delegate: sessionDelegate, delegateQueue: nil)
+
         let savedFps = UserDefaults.standard
             .stringArray(forKey: Self.persistedAudioAdFingerprintsKey)?
             .compactMap { UInt64($0) } ?? []
@@ -221,17 +221,31 @@ class HlsProxyServer {
     }
 
     private func beginBackgroundTaskIfNeeded() {
-        guard backgroundTaskId == .invalid else { return }
-        backgroundTaskId = UIApplication.shared.beginBackgroundTask(withName: "HlsProxyServer") { [weak self] in
+        let shouldBegin = stateLock.withLock { backgroundTaskId == .invalid }
+        guard shouldBegin else { return }
+        let newTaskId = UIApplication.shared.beginBackgroundTask(withName: "HlsProxyServer") { [weak self] in
             // Истёк лимит фонового времени — завершаем задачу
             self?.endBackgroundTaskIfNeeded()
+        }
+        let duplicateToEnd: UIBackgroundTaskIdentifier? = stateLock.withLock {
+            if backgroundTaskId == .invalid {
+                backgroundTaskId = newTaskId
+                return nil
+            }
+            return newTaskId
+        }
+        if let duplicateToEnd, duplicateToEnd != .invalid {
+            UIApplication.shared.endBackgroundTask(duplicateToEnd)
         }
     }
 
     private func endBackgroundTaskIfNeeded() {
-        let taskId = backgroundTaskId
+        let taskId: UIBackgroundTaskIdentifier = stateLock.withLock {
+            let current = backgroundTaskId
+            backgroundTaskId = .invalid
+            return current
+        }
         guard taskId != .invalid else { return }
-        backgroundTaskId = .invalid
         UIApplication.shared.endBackgroundTask(taskId)
     }
 
@@ -1938,7 +1952,7 @@ final class ProxyStreamContext: @unchecked Sendable {
 
         var taskId: Int {
             switch self {
-            case .urlSession(let t, _, _, _, _): return t.taskIdentifier
+            case .urlSession(let t, _, _, _, _): return Int(bitPattern: ObjectIdentifier(t))
             case .directEdge(let t, _, _, _, _): return t.taskId
             }
         }
@@ -2130,24 +2144,23 @@ final class ProxyStreamContext: @unchecked Sendable {
             return
         }
         if case .urlSession(let task, _, _, _, _) = handle {
-            sessionDelegate?.register(taskId: task.taskIdentifier, context: self)
+            sessionDelegate?.register(task: task, context: self)
         }
         handle.resume()
     }
 
     func cancel() {
-        let (handleToCancel, oldId): (ActiveHandle?, Int) = lock.withLock {
+        let handleToCancel: ActiveHandle? = lock.withLock {
             isCancelled = true
             let current = activeHandle
-            let prevId = activeTaskId
             activeHandle = nil
             activeTaskId = -1
             pendingHeaderData = nil
             pendingBuffer.removeAll()
-            return (current, prevId)
+            return current
         }
-        if oldId >= 0 {
-            sessionDelegate?.unregister(taskId: oldId)
+        if case .urlSession(let task, _, _, _, _) = handleToCancel {
+            sessionDelegate?.unregister(task: task)
         }
         handleToCancel?.cancel()
         finishVideoInspectionOnce()
@@ -2165,7 +2178,7 @@ final class ProxyStreamContext: @unchecked Sendable {
         if shouldResume {
             handle.resume()
         } else if case .urlSession(let task, _, _, _, _) = handle {
-            sessionDelegate?.unregister(taskId: task.taskIdentifier)
+            sessionDelegate?.unregister(task: task)
         }
     }
 
@@ -2191,9 +2204,12 @@ final class ProxyStreamContext: @unchecked Sendable {
         switch result {
         case .launched(let newHandle, let oldHandle, let delayMs):
             if case .urlSession(let task, _, _, _, _) = newHandle {
-                sessionDelegate?.register(taskId: task.taskIdentifier, context: self)
+                sessionDelegate?.register(task: task, context: self)
             }
             if cancelOldTask {
+                if case .urlSession(let oldTask, _, _, _, _) = oldHandle {
+                    sessionDelegate?.unregister(task: oldTask)
+                }
                 oldHandle?.cancel()
             }
             if delayMs > 0 {
@@ -2880,17 +2896,21 @@ final class ProxyStreamContext: @unchecked Sendable {
 
 final class ProxyTrustAllSessionDelegate: NSObject, @preconcurrency URLSessionDelegate, URLSessionTaskDelegate, URLSessionDataDelegate, @unchecked Sendable {
     private let contextsLock = NSLock()
-    private var streamContexts: [Int: ProxyStreamContext] = [:]
+    /// Keyed by `ObjectIdentifier(task)` instead of `task.taskIdentifier` so primary
+    /// and failover `URLSession`s sharing this delegate can never collide.
+    private var streamContexts: [ObjectIdentifier: ProxyStreamContext] = [:]
 
-    func register(taskId: Int, context: ProxyStreamContext) {
+    func register(task: URLSessionTask, context: ProxyStreamContext) {
+        let key = ObjectIdentifier(task)
         contextsLock.withLock {
-            streamContexts[taskId] = context
+            streamContexts[key] = context
         }
     }
 
-    func unregister(taskId: Int) {
+    func unregister(task: URLSessionTask) {
+        let key = ObjectIdentifier(task)
         contextsLock.withLock {
-            _ = streamContexts.removeValue(forKey: taskId)
+            _ = streamContexts.removeValue(forKey: key)
         }
     }
 
@@ -2900,9 +2920,10 @@ final class ProxyTrustAllSessionDelegate: NSObject, @preconcurrency URLSessionDe
         didReceive response: URLResponse,
         completionHandler: @escaping @Sendable (URLSession.ResponseDisposition) -> Void
     ) {
-        let context = contextsLock.withLock { streamContexts[dataTask.taskIdentifier] }
+        let key = ObjectIdentifier(dataTask)
+        let context = contextsLock.withLock { streamContexts[key] }
         if let context = context {
-            context.didReceiveResponse(taskId: dataTask.taskIdentifier, response: response, completionHandler: completionHandler)
+            context.didReceiveResponse(taskId: Int(bitPattern: key), response: response, completionHandler: completionHandler)
         } else {
             completionHandler(.allow)
         }
@@ -2913,8 +2934,9 @@ final class ProxyTrustAllSessionDelegate: NSObject, @preconcurrency URLSessionDe
         dataTask: URLSessionDataTask,
         didReceive data: Data
     ) {
-        let context = contextsLock.withLock { streamContexts[dataTask.taskIdentifier] }
-        context?.didReceiveData(taskId: dataTask.taskIdentifier, data: data)
+        let key = ObjectIdentifier(dataTask)
+        let context = contextsLock.withLock { streamContexts[key] }
+        context?.didReceiveData(taskId: Int(bitPattern: key), data: data)
     }
 
     func urlSession(
@@ -2922,8 +2944,9 @@ final class ProxyTrustAllSessionDelegate: NSObject, @preconcurrency URLSessionDe
         task: URLSessionTask,
         didCompleteWithError error: Error?
     ) {
-        let context = contextsLock.withLock { streamContexts.removeValue(forKey: task.taskIdentifier) }
-        context?.didComplete(taskId: task.taskIdentifier, error: error)
+        let key = ObjectIdentifier(task)
+        let context = contextsLock.withLock { streamContexts.removeValue(forKey: key) }
+        context?.didComplete(taskId: Int(bitPattern: key), error: error)
     }
 
     nonisolated func urlSession(

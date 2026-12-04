@@ -134,6 +134,16 @@ public final class AdminRepository: ObservableObject {
 
     private init() {}
 
+    public func resetForAccountChange() {
+        stats = AdminOverviewStats()
+        users = []
+        channels = []
+        liveSessions = []
+        mediaAnalytics = []
+        globalTranslations = []
+        isLoading = false
+    }
+
     private func makeURL(path: String) async -> URL? {
         await MessengerRepository.shared.makeURL(path: path)
     }

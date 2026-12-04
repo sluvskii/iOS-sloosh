@@ -295,7 +295,7 @@ private struct MessengerUserRow: View {
                         .font(.system(size: 14, weight: .medium))
                         .foregroundColor(.secondary)
                 } else {
-                    Text("Пользователь Sloosh")
+                    Text("Пользователь sloosh")
                         .font(.system(size: 14))
                         .foregroundColor(.secondary)
                 }

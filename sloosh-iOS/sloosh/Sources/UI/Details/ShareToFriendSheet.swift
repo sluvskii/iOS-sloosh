@@ -40,12 +40,15 @@ struct ShareToFriendSheet: View {
                 // 2. Горизонтальная лента друзей
                 friendsSection
 
-                // 3. Нижняя секция: Карточка фильма / момента ИЛИ ввод сообщения и кнопка "Отправить"
+                // 3. Нижняя секция: Карточка фильма / момента / тир-листа ИЛИ ввод сообщения и кнопка "Отправить"
                 if !selectedUsers.isEmpty {
                     sendMessageSection
                         .transition(.opacity.combined(with: .move(edge: .bottom)))
                 } else if let clip {
                     clipPreviewCard(clip)
+                        .transition(.opacity.combined(with: .move(edge: .bottom)))
+                } else if let tierList {
+                    tierListPreviewCard(tierList)
                         .transition(.opacity.combined(with: .move(edge: .bottom)))
                 } else if let movie {
                     moviePreviewCard(movie)
@@ -55,7 +58,7 @@ struct ShareToFriendSheet: View {
             .padding(.horizontal, 16)
             .padding(.top, 8)
             .padding(.bottom, 16)
-            .navigationTitle(clip != nil ? "Поделиться моментом" : "Отправить")
+            .navigationTitle(clip != nil ? "Поделиться моментом" : (tierList != nil ? "Поделиться тир-листом" : "Отправить"))
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 // Кнопка Закрыть
@@ -91,6 +94,10 @@ struct ShareToFriendSheet: View {
                 if let clip {
                     let shareUrl = DeepLinkManager.shared.createClipShareURL(for: clip.id)
                     let text = DeepLinkManager.shared.createClipShareMessage(title: clip.title, clipId: clip.id, caption: clip.caption)
+                    ShareSheet(items: [text, shareUrl])
+                } else if let tierList {
+                    let shareUrl = DeepLinkManager.shared.createTierShareURL(for: tierList.id)
+                    let text = DeepLinkManager.shared.createTierShareMessage(title: tierList.title, listId: tierList.id)
                     ShareSheet(items: [text, shareUrl])
                 } else if let movie, let shareUrl = movieShareUrl {
                     ShareSheet(items: [shareUrl, movie.title ?? movie.originalTitle ?? "Фильм"])
@@ -335,6 +342,70 @@ struct ShareToFriendSheet: View {
         .glassEffect(.regular.interactive(), in: RoundedRectangle(cornerRadius: 18, style: .continuous))
     }
 
+    // MARK: - Tier List Preview Card
+
+    private func tierListPreviewCard(_ list: TierList) -> some View {
+        HStack(spacing: 12) {
+            if let poster = list.allItems.compactMap(\.resolvedPosterURL).first, !poster.isEmpty {
+                AsyncCachedImage(urlString: poster) {
+                    Rectangle().fill(Color.secondary.opacity(0.16))
+                } content: { image in
+                    Image(uiImage: image)
+                        .resizable()
+                        .aspectRatio(contentMode: .fill)
+                }
+                .frame(width: 44, height: 62)
+                .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
+                .shadow(color: .black.opacity(0.35), radius: 4, x: 0, y: 2)
+            } else {
+                RoundedRectangle(cornerRadius: 10, style: .continuous)
+                    .fill(Color.secondary.opacity(0.16))
+                    .frame(width: 44, height: 62)
+                    .overlay(
+                        Image(systemName: "list.star")
+                            .font(.system(size: 16, weight: .semibold))
+                            .foregroundStyle(.secondary)
+                    )
+            }
+
+            VStack(alignment: .leading, spacing: 4) {
+                HStack(spacing: 6) {
+                    HStack(spacing: 3) {
+                        Image(systemName: "list.star")
+                            .font(.system(size: 8.5, weight: .semibold))
+                        Text("Тир-лист")
+                            .font(.system(size: 9, weight: .semibold))
+                    }
+                    .foregroundStyle(.primary)
+                    .glassForeground()
+                    .padding(.horizontal, 6)
+                    .padding(.vertical, 2)
+                    .glassEffect(.regular, in: Capsule())
+
+                    Text(TierTextFormatter.titlesCount(list.itemsCount))
+                        .font(.system(size: 11, weight: .bold))
+                        .foregroundStyle(.secondary)
+                }
+
+                Text(list.title)
+                    .font(.system(size: 14, weight: .bold))
+                    .foregroundStyle(.primary)
+                    .lineLimit(1)
+
+                if !list.authorName.isEmpty {
+                    Text(list.authorName)
+                        .font(.system(size: 11.5, weight: .regular))
+                        .foregroundStyle(.secondary)
+                        .lineLimit(1)
+                }
+            }
+
+            Spacer(minLength: 0)
+        }
+        .padding(12)
+        .glassEffect(.regular.interactive(), in: RoundedRectangle(cornerRadius: 18, style: .continuous))
+    }
+
     // MARK: - Send Message Section
 
     private var sendMessageSection: some View {
@@ -460,16 +531,16 @@ struct ShareToFriendSheet: View {
                 tierListId: tierList.id,
                 title: tierList.title,
                 authorName: tierList.authorName,
-                posterUrls: Array(tierList.allItems.compactMap(\.posterUrl).prefix(4)),
+                posterUrls: Array(tierList.allItems.compactMap(\.resolvedPosterURL).prefix(4)),
                 likesCount: tierList.likesCount
             )
             mediaPayload = MediaCardPayload(
                 mediaId: "tier_\(tierList.id)",
                 type: "tierList",
                 title: "Тир-лист: \(tierList.title)",
-                posterUrl: tierList.allItems.compactMap(\.posterUrl).first,
+                posterUrl: tierList.allItems.compactMap(\.resolvedPosterURL).first,
                 rating: nil,
-                year: "\(tierList.itemsCount) фильмов",
+                year: TierTextFormatter.titlesCount(tierList.itemsCount),
                 tierList: payload
             )
             toastTitle = "Тир-лист отправлен! 🏆"

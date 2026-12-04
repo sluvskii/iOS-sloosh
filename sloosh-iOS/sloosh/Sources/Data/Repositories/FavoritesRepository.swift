@@ -77,7 +77,7 @@ public final class FavoritesRepository: ObservableObject {
                 genres = try? JSONDecoder().decode([GenreDto].self, from: data)
             }
             return FavoriteDto(
-                id: UUID().uuidString,
+                id: model.userMediaIdTypeKey,
                 mediaId: model.mediaId,
                 type: model.type,
                 title: model.title,
@@ -99,8 +99,10 @@ public final class FavoritesRepository: ObservableObject {
     }
     
     public func addToFavorites(mediaId: String, mediaType: String, title: String?, posterUrl: String?, rating: Double?, year: String? = nil, genres: [GenreDto]? = nil, releaseDate: String? = nil) {
+        let activeUserId = currentUserId
+        let compositeKey = "\(activeUserId)_\(mediaId)_\(mediaType)"
+        recentlyDeletedKeys.remove(compositeKey)
         if !isFavorite(mediaId: mediaId, mediaType: mediaType) {
-            let activeUserId = currentUserId
             let genresRaw = try? String(data: JSONEncoder().encode(genres), encoding: .utf8)
             let model = FavoriteModel(
                 userId: activeUserId,
@@ -159,23 +161,27 @@ public final class FavoritesRepository: ObservableObject {
         guard !userId.isEmpty else { return }
         let predicate = #Predicate<FavoriteModel> { $0.userId == userId }
         let existing = (try? context.fetch(FetchDescriptor<FavoriteModel>(predicate: predicate))) ?? []
-        var existingByMediaId: [String: FavoriteModel] = [:]
+        var existingByTypedKey: [String: FavoriteModel] = [:]
         for model in existing {
-            existingByMediaId[model.mediaId] = model
+            existingByTypedKey["\(model.type)_\(model.mediaId)"] = model
         }
 
-        let remoteMediaIds = Set(remoteFavorites.compactMap { $0.mediaId }.filter { !$0.isEmpty })
+        let remoteTypedKeys = Set(remoteFavorites.compactMap { dto -> String? in
+            guard let mid = dto.mediaId, !mid.isEmpty, let type = dto.type, !type.isEmpty else { return nil }
+            return "\(type)_\(mid)"
+        })
         var hasLocalOnlyOrDeletedItems = false
         let lastSync = CloudSyncService.shared.lastSyncDate ?? .distantPast
 
         // 1. Проверяем локальные элементы, которых нет в облаке
         for model in existing {
             let compositeKey = "\(userId)_\(model.mediaId)_\(model.type)"
+            let typedKey = "\(model.type)_\(model.mediaId)"
             if recentlyDeletedKeys.contains(compositeKey) {
                 // Пользователь явно удалил этот элемент локально
                 context.delete(model)
                 hasLocalOnlyOrDeletedItems = true
-            } else if !remoteMediaIds.contains(model.mediaId) {
+            } else if !remoteTypedKeys.contains(typedKey) {
                 // Если элемент добавлен локально после последней синхронизации (или за последние 24ч) — сохраняем (офлайн-добавление)
                 if model.addedAt >= lastSync || Date().timeIntervalSince(model.addedAt) < 86400 {
                     hasLocalOnlyOrDeletedItems = true
@@ -193,13 +199,14 @@ public final class FavoritesRepository: ObservableObject {
             guard !mediaId.isEmpty, !type.isEmpty else { continue }
 
             let compositeKey = "\(userId)_\(mediaId)_\(type)"
+            let typedKey = "\(type)_\(mediaId)"
             // Если фильм был явно удалён на этом девайсе во время сессии, не воскрешаем его из облака
             if recentlyDeletedKeys.contains(compositeKey) {
                 hasLocalOnlyOrDeletedItems = true
                 continue
             }
 
-            if let local = existingByMediaId[mediaId] {
+            if let local = existingByTypedKey[typedKey] {
                 if let t = dto.title { local.title = t }
                 if let p = dto.posterUrl { local.posterUrl = p }
                 if let r = dto.rating { local.rating = r }
@@ -254,7 +261,8 @@ public final class FavoritesRepository: ObservableObject {
             guard favorite.rating == nil || favorite.rating == 0 || favorite.year == nil || favorite.genres == nil else { continue }
 
             do {
-                guard let details = try await MoviesRepository.shared.getDetails(id: mediaId) else {
+                let inferredType = (favorite.type?.lowercased() == "tv" || favorite.type?.lowercased() == "series") ? "tv" : (favorite.type?.lowercased() == "movie" ? "movie" : nil)
+                guard let details = try await MoviesRepository.shared.getDetails(id: mediaId, type: inferredType) else {
                     continue
                 }
 

@@ -152,21 +152,19 @@ class GenreCatalogViewModel: ObservableObject {
 
     func loadInitial(force: Bool = false) async {
         guard !isLoading else { return }
-        if force {
-            page = 1
-            canLoadMore = true
-            items = []
-        }
         isLoading = true
         defer { isLoading = false }
 
         do {
             let filters = SearchFilters(type: mediaType, genres: genre)
             let response = try await MoviesRepository.shared.searchMoviesResponse(query: "", page: 1, filters: filters)
-            let valid = filterValidItems(response.results ?? [])
-            items = valid
+            let raw = response.results ?? []
+            let valid = filterValidItems(raw)
+            if !valid.isEmpty || items.isEmpty {
+                items = valid
+            }
             page = 1
-            canLoadMore = !(response.results ?? []).isEmpty
+            canLoadMore = !raw.isEmpty
         } catch {
             print("Failed to load genre catalog: \(error)")
         }

@@ -15,13 +15,22 @@ public final class MessengerRepository: ObservableObject {
     private let databaseBaseURL = "https://sloosh-77434-default-rtdb.firebaseio.com"
     private let knownUsersKey = "sloosh_messenger_known_users"
 
-    private let deletedMessageIdsKey = "sloosh_messenger_deleted_message_ids"
-    private let outboxKey = "sloosh_messenger_outbox_queue"
+    private let legacyDeletedMessageIdsKey = "sloosh_messenger_deleted_message_ids"
+    private let legacyOutboxKey = "sloosh_messenger_outbox_queue"
+    private var accountScope: String { AuthRepository.shared.currentUser?.id ?? "guest" }
+    private var deletedMessageIdsKey: String { "sloosh_messenger_deleted_message_ids_v2_\(accountScope)" }
+    private var outboxKey: String { "sloosh_messenger_outbox_queue_v2_\(accountScope)" }
 
     private var cancellables = Set<AnyCancellable>()
     private var lastKnownUserId: String? = nil
     private var deletedMessageIds: Set<String> = []
     private var outboxQueue: [String: [ChatMessage]] = [:]
+    private var hasUnreadIncomingByChat: [String: Bool] = [:]
+    private var knownUserFetchedAt: [String: Date] = [:]
+    private let userProfileFreshTTL: TimeInterval = 5 * 60
+    private var lastProfileSyncAt: Date = .distantPast
+    private var lastProfileSyncUserId: String?
+    private var inFlightConversations: Task<Void, Never>?
     private var lastMonotonicTimestampMs: Int64 = {
         let stored = UserDefaults.standard.object(forKey: "sloosh_last_monotonic_ts") as? NSNumber
         return stored?.int64Value ?? 0
@@ -44,6 +53,12 @@ public final class MessengerRepository: ObservableObject {
     private func loadDeletedMessageIds() {
         if let array = UserDefaults.standard.stringArray(forKey: deletedMessageIdsKey) {
             deletedMessageIds = Set(array)
+        } else if let legacy = UserDefaults.standard.stringArray(forKey: legacyDeletedMessageIdsKey), accountScope != "guest" {
+            deletedMessageIds = Set(legacy)
+            saveDeletedMessageIds()
+            UserDefaults.standard.removeObject(forKey: legacyDeletedMessageIdsKey)
+        } else {
+            deletedMessageIds = []
         }
     }
 
@@ -60,6 +75,14 @@ public final class MessengerRepository: ObservableObject {
         if let data = UserDefaults.standard.data(forKey: outboxKey),
            let decoded = try? JSONDecoder().decode([String: [ChatMessage]].self, from: data) {
             self.outboxQueue = decoded
+        } else if let legacyData = UserDefaults.standard.data(forKey: legacyOutboxKey),
+                  accountScope != "guest",
+                  let decoded = try? JSONDecoder().decode([String: [ChatMessage]].self, from: legacyData) {
+            self.outboxQueue = decoded
+            saveOutboxToDisk()
+            UserDefaults.standard.removeObject(forKey: legacyOutboxKey)
+        } else {
+            self.outboxQueue = [:]
         }
     }
 
@@ -147,17 +170,43 @@ public final class MessengerRepository: ObservableObject {
         guard newId != lastKnownUserId else { return }
         lastKnownUserId = newId
 
+        inFlightConversations?.cancel()
+        inFlightConversations = nil
+        hasUnreadIncomingByChat.removeAll()
+        lastProfileSyncAt = .distantPast
+        lastProfileSyncUserId = nil
+
         // Clear in-memory user-specific state & reload scoped data
+        loadDeletedMessageIds()
+        loadOutboxFromDisk()
         self.conversations = loadConversationsFromDisk(userId: newId)
         self.subscribedChannels = loadSubscribedChannelsFromDisk(userId: newId)
         self.searchResults = []
 
         if let user = newUser, !user.isAnonymous {
             Task {
-                await self.syncCurrentUserProfile()
+                await self.syncCurrentUserProfile(force: true)
                 await self.fetchConversations()
             }
+        } else {
+            stopConversationsPolling()
         }
+    }
+
+    public func resetSessionForAccountChange() {
+        stopConversationsPolling()
+        inFlightConversations?.cancel()
+        inFlightConversations = nil
+        hasUnreadIncomingByChat.removeAll()
+        knownUserFetchedAt.removeAll()
+        lastProfileSyncAt = .distantPast
+        lastProfileSyncUserId = nil
+        conversations = []
+        subscribedChannels = []
+        searchResults = []
+        deletedMessageIds = []
+        outboxQueue = [:]
+        lastKnownUserId = "guest"
     }
 
     // MARK: - Disk Persistence (User-Scoped Instant Cold Start)
@@ -245,6 +294,7 @@ public final class MessengerRepository: ObservableObject {
         let sorted = messages
             .filter { !deletedMessageIds.contains($0.id) }
             .sorted { $0.timestampMs < $1.timestampMs || ($0.timestampMs == $1.timestampMs && $0.id < $1.id) }
+        hasUnreadIncomingByChat[chatId] = sorted.contains(where: { $0.senderId != uid && $0.isRead != true })
         if let data = try? JSONEncoder().encode(sorted) {
             UserDefaults.standard.set(data, forKey: key)
         }
@@ -255,11 +305,13 @@ public final class MessengerRepository: ObservableObject {
         let key = "sloosh_messenger_messages_v2_\(uid)_\(chatId)"
         guard let data = UserDefaults.standard.data(forKey: key),
               let list = try? JSONDecoder().decode([ChatMessage].self, from: data) else {
+            hasUnreadIncomingByChat[chatId] = false
             return []
         }
         let sorted = list
             .filter { !deletedMessageIds.contains($0.id) }
             .sorted { $0.timestampMs < $1.timestampMs || ($0.timestampMs == $1.timestampMs && $0.id < $1.id) }
+        hasUnreadIncomingByChat[chatId] = sorted.contains(where: { $0.senderId != uid && $0.isRead != true })
         if let maxTs = sorted.map(\.timestampMs).max() {
             updateMonotonicBaseline(with: maxTs)
         }
@@ -381,14 +433,19 @@ public final class MessengerRepository: ObservableObject {
         _ = try? await URLSession.shared.data(for: req)
     }
 
-    public func claimUserTag(_ tag: String, userId: String) async {
+    @discardableResult
+    public func claimUserTag(_ tag: String, userId: String) async -> Bool {
         let clean = TagValidator.sanitize(tag)
-        guard !clean.isEmpty, let url = await makeURL(path: "userTags/\(clean)") else { return }
+        guard !clean.isEmpty, let url = await makeURL(path: "userTags/\(clean)") else { return false }
         var req = URLRequest(url: url)
         req.httpMethod = "PUT"
         req.setValue("application/json", forHTTPHeaderField: "Content-Type")
         req.httpBody = try? JSONEncoder().encode(userId)
-        _ = try? await URLSession.shared.data(for: req)
+        guard let (_, resp) = try? await URLSession.shared.data(for: req),
+              let http = resp as? HTTPURLResponse, (200...299).contains(http.statusCode) else {
+            return false
+        }
+        return true
     }
 
     public func releaseUserTag(_ tag: String) async {
@@ -538,16 +595,22 @@ public final class MessengerRepository: ObservableObject {
         return nil
     }
 
-    public func fetchUser(userId: String) async -> SlooshUser? {
-        if let user = getLocalKnownUsers()[userId] {
-            return user
+    public func fetchUser(userId: String, force: Bool = false) async -> SlooshUser? {
+        guard !userId.isEmpty else { return nil }
+        let cached = getLocalKnownUsers()[userId]
+        if !force,
+           let cached,
+           let fetchedAt = knownUserFetchedAt[userId],
+           Date().timeIntervalSince(fetchedAt) < userProfileFreshTTL {
+            return cached
         }
-        guard let pUrl = await makeURL(path: "user_profiles/\(userId)") else { return nil }
+        guard let pUrl = await makeURL(path: "user_profiles/\(userId)") else { return cached }
         guard let (pData, pResp) = try? await URLSession.shared.data(from: pUrl),
               let httpPResp = pResp as? HTTPURLResponse, (200...299).contains(httpPResp.statusCode),
               let user = try? JSONDecoder().decode(SlooshUser.self, from: pData) else {
-            return nil
+            return cached
         }
+        knownUserFetchedAt[userId] = Date()
         saveLocalKnownUser(user)
         return user
     }
@@ -555,8 +618,13 @@ public final class MessengerRepository: ObservableObject {
     // MARK: - User Registration, Sanitized Sync & Channel Propagation
 
 
-    public func syncCurrentUserProfile() async {
+    public func syncCurrentUserProfile(force: Bool = false) async {
         guard let user = AuthRepository.shared.currentUser, !user.isAnonymous else { return }
+        if !force && lastProfileSyncUserId == user.id && Date().timeIntervalSince(lastProfileSyncAt) < 30.0 {
+            return
+        }
+        lastProfileSyncUserId = user.id
+        lastProfileSyncAt = Date()
 
         // Auto-assign user tag from display title if tag is empty
         var effectiveTag = user.tag
@@ -934,129 +1002,155 @@ public final class MessengerRepository: ObservableObject {
     }
 
     public func fetchConversations() async {
-        guard let currentUser = AuthRepository.shared.currentUser, !currentUser.isAnonymous else {
-            self.conversations = []
+        if let existing = inFlightConversations {
+            await existing.value
             return
         }
 
-        if self.conversations.isEmpty {
-            self.conversations = loadConversationsFromDisk()
-        }
-
-        guard let url = await makeURL(path: "user_chats/\(currentUser.id)") else { return }
-
-        if self.conversations.isEmpty {
-            isLoading = true
-        }
-        defer { isLoading = false }
-
-        do {
-            let (data, response) = try await URLSession.shared.data(from: url)
-            syncServerTime(from: response)
-            guard let httpResp = response as? HTTPURLResponse, (200...299).contains(httpResp.statusCode) else {
+        let task = Task<Void, Never> { [weak self] in
+            guard let self else { return }
+            guard let currentUser = AuthRepository.shared.currentUser, !currentUser.isAnonymous else {
+                if !self.conversations.isEmpty {
+                    self.conversations = []
+                }
                 return
             }
+            let targetUserId = currentUser.id
 
-            if data.isEmpty || String(data: data, encoding: .utf8) == "null" {
-                self.conversations = []
-                saveConversationsToDisk([])
-                return
-            }
-
-            struct RawChatEntry: Codable {
-                let chatId: String
-                let peerUser: SlooshUser
-                let lastMessageText: String
-                let unreadCount: Int?
-                let updatedAtMs: Int64
-            }
-
-            let chatsDict = try JSONDecoder().decode([String: RawChatEntry].self, from: data)
-            let previousConvs = self.conversations
-            let list = chatsDict.values.map { raw -> ChatConversation in
-                let cachedMsgs = self.loadMessagesFromDisk(chatId: raw.chatId)
-                let currentUserId = AuthRepository.shared.currentUser?.id ?? ""
-                let hasUnreadIncoming = cachedMsgs.contains(where: { $0.senderId != currentUserId && $0.isRead != true })
-                let serverUnread = raw.unreadCount ?? 0
-                let finalUnread = serverUnread > 0 ? serverUnread : (hasUnreadIncoming ? 1 : 0)
-
-                return ChatConversation(
-                    chatId: raw.chatId,
-                    peerUser: raw.peerUser,
-                    lastMessageText: raw.lastMessageText,
-                    unreadCount: finalUnread,
-                    updatedAtMs: raw.updatedAtMs
-                )
-            }.sorted { $0.updatedAtMs > $1.updatedAtMs }
-
-            self.conversations = list
-            saveConversationsToDisk(list)
-
-            // Check for new incoming Watch Party invite
-            for item in list {
-                if item.unreadCount > 0 && (item.lastMessageText.contains("Смотреть вместе") || item.lastMessageText.contains("Приглашение")) {
-                    let nowMs = Int64(Date().timeIntervalSince1970 * 1000) + serverClockOffsetMs
-                    let notificationKey = "sloosh_watch_party_notified_\(currentUser.id)"
-                    var notified = UserDefaults.standard.dictionary(forKey: notificationKey) ?? [:]
-                    let lastNotified = (notified[item.chatId] as? NSNumber)?.int64Value ?? 0
-                    guard item.updatedAtMs > lastNotified,
-                          WatchPartyInviteNotificationPolicy.isFresh(timestampMs: item.updatedAtMs, nowMs: nowMs),
-                          let partyURL = await makeURL(path: "chats/\(item.chatId)/watch_party") else { continue }
-                    var partyRequest = URLRequest(url: partyURL)
-                    partyRequest.timeoutInterval = 4
-                    partyRequest.cachePolicy = .reloadIgnoringLocalCacheData
-                    guard let (partyData, partyResponse) = try? await URLSession.shared.data(for: partyRequest),
-                          let http = partyResponse as? HTTPURLResponse, http.statusCode == 200,
-                          let party = try? JSONDecoder().decode(WatchPartySession.self, from: partyData),
-                          party.status == .active, party.hostUid == item.peerUser.id,
-                          party.guestUid == nil,
-                          WatchPartyInviteNotificationPolicy.isFresh(
-                            timestampMs: party.createdAtMs,
-                            nowMs: Int64(Date().timeIntervalSince1970 * 1000) + serverClockOffsetMs
-                          ),
-                          AuthRepository.shared.currentUser?.id == currentUser.id else { continue }
-                    // Another overlapping refresh may already have displayed this invitation.
-                    notified = UserDefaults.standard.dictionary(forKey: notificationKey) ?? [:]
-                    if item.updatedAtMs > ((notified[item.chatId] as? NSNumber)?.int64Value ?? 0) {
-                        notified[item.chatId] = NSNumber(value: item.updatedAtMs)
-                        UserDefaults.standard.set(notified, forKey: notificationKey)
-                        let senderName = item.peerUser.displayName
-                        let targetChatId = item.chatId
-                        ToastManager.shared.show(
-                            title: "Смотреть вместе",
-                            subtitle: "\(senderName) приглашает вас к просмотру",
-                            icon: "shareplay",
-                            iconColor: .green,
-                            duration: 8.0,
-                            action: { [weak self] in
-                                guard AuthRepository.shared.currentUser?.id == currentUser.id else { return }
-                                if let self, let idx = self.conversations.firstIndex(where: { $0.chatId == targetChatId }) {
-                                    let old = self.conversations[idx]
-                                    self.conversations[idx] = ChatConversation(
-                                        chatId: old.chatId,
-                                        peerUser: old.peerUser,
-                                        lastMessageText: old.lastMessageText,
-                                        unreadCount: 0,
-                                        updatedAtMs: old.updatedAtMs
-                                    )
-                                }
-                                WatchPartyRepository.shared.acceptInviteFromChat(partyId: party.id, chatId: targetChatId)
-                            }
-                        )
-                    }
+            if self.conversations.isEmpty {
+                let disk = self.loadConversationsFromDisk(userId: targetUserId)
+                if !disk.isEmpty {
+                    self.conversations = disk
                 }
             }
 
-            for item in list {
-                UserPresenceService.shared.updateCache(
-                    userId: item.peerUser.id,
-                    isOnline: item.peerUser.isCurrentlyOnline,
-                    lastSeenMs: item.peerUser.lastSeenMs
-                )
+            guard let url = await self.makeURL(path: "user_chats/\(targetUserId)") else { return }
+
+            if self.conversations.isEmpty {
+                self.isLoading = true
             }
-        } catch {
-            AppDiagnostics.shared.log("MessengerRepository fetchConversations error: \(error.localizedDescription)")
+            defer { self.isLoading = false }
+
+            do {
+                let (data, response) = try await URLSession.shared.data(from: url)
+                guard !Task.isCancelled, AuthRepository.shared.currentUser?.id == targetUserId else { return }
+                self.syncServerTime(from: response)
+                guard let httpResp = response as? HTTPURLResponse, (200...299).contains(httpResp.statusCode) else {
+                    return
+                }
+
+                if data.isEmpty || String(data: data, encoding: .utf8) == "null" {
+                    if !self.conversations.isEmpty {
+                        self.conversations = []
+                        self.saveConversationsToDisk([], userId: targetUserId)
+                    }
+                    return
+                }
+
+                struct RawChatEntry: Codable {
+                    let chatId: String
+                    let peerUser: SlooshUser
+                    let lastMessageText: String
+                    let unreadCount: Int?
+                    let updatedAtMs: Int64
+                }
+
+                let chatsDict = try JSONDecoder().decode([String: RawChatEntry].self, from: data)
+                let previousConvs = self.conversations
+                let list = chatsDict.values.map { raw -> ChatConversation in
+                    let hasUnreadIncoming: Bool
+                    if let memo = self.hasUnreadIncomingByChat[raw.chatId] {
+                        hasUnreadIncoming = memo
+                    } else {
+                        let cachedMsgs = self.loadMessagesFromDisk(chatId: raw.chatId, userId: targetUserId)
+                        hasUnreadIncoming = cachedMsgs.contains(where: { $0.senderId != targetUserId && $0.isRead != true })
+                    }
+                    let serverUnread = raw.unreadCount ?? 0
+                    let finalUnread = serverUnread > 0 ? serverUnread : (hasUnreadIncoming ? 1 : 0)
+
+                    return ChatConversation(
+                        chatId: raw.chatId,
+                        peerUser: raw.peerUser,
+                        lastMessageText: raw.lastMessageText,
+                        unreadCount: finalUnread,
+                        updatedAtMs: raw.updatedAtMs
+                    )
+                }.sorted { $0.updatedAtMs > $1.updatedAtMs }
+
+                if list != previousConvs {
+                    self.conversations = list
+                    self.saveConversationsToDisk(list, userId: targetUserId)
+                }
+
+                // Check for new incoming Watch Party invite
+                for item in list {
+                    if item.unreadCount > 0 && (item.lastMessageText.contains("Смотреть вместе") || item.lastMessageText.contains("Приглашение")) {
+                        let nowMs = Int64(Date().timeIntervalSince1970 * 1000) + self.serverClockOffsetMs
+                        let notificationKey = "sloosh_watch_party_notified_\(targetUserId)"
+                        var notified = UserDefaults.standard.dictionary(forKey: notificationKey) ?? [:]
+                        let lastNotified = (notified[item.chatId] as? NSNumber)?.int64Value ?? 0
+                        guard item.updatedAtMs > lastNotified,
+                              WatchPartyInviteNotificationPolicy.isFresh(timestampMs: item.updatedAtMs, nowMs: nowMs),
+                              let partyURL = await self.makeURL(path: "chats/\(item.chatId)/watch_party") else { continue }
+                        var partyRequest = URLRequest(url: partyURL)
+                        partyRequest.timeoutInterval = 4
+                        partyRequest.cachePolicy = .reloadIgnoringLocalCacheData
+                        guard let (partyData, partyResponse) = try? await URLSession.shared.data(for: partyRequest),
+                              let http = partyResponse as? HTTPURLResponse, http.statusCode == 200,
+                              let party = try? JSONDecoder().decode(WatchPartySession.self, from: partyData),
+                              party.status == .active, party.hostUid == item.peerUser.id,
+                              party.guestUid == nil,
+                              WatchPartyInviteNotificationPolicy.isFresh(
+                                timestampMs: party.createdAtMs,
+                                nowMs: Int64(Date().timeIntervalSince1970 * 1000) + self.serverClockOffsetMs
+                              ),
+                              AuthRepository.shared.currentUser?.id == targetUserId else { continue }
+                        // Another overlapping refresh may already have displayed this invitation.
+                        notified = UserDefaults.standard.dictionary(forKey: notificationKey) ?? [:]
+                        if item.updatedAtMs > ((notified[item.chatId] as? NSNumber)?.int64Value ?? 0) {
+                            notified[item.chatId] = NSNumber(value: item.updatedAtMs)
+                            UserDefaults.standard.set(notified, forKey: notificationKey)
+                            let senderName = item.peerUser.displayName
+                            let targetChatId = item.chatId
+                            ToastManager.shared.show(
+                                title: "Смотреть вместе",
+                                subtitle: "\(senderName) приглашает вас к просмотру",
+                                icon: "shareplay",
+                                iconColor: .green,
+                                duration: 8.0,
+                                action: { [weak self] in
+                                    guard AuthRepository.shared.currentUser?.id == targetUserId else { return }
+                                    if let self, let idx = self.conversations.firstIndex(where: { $0.chatId == targetChatId }) {
+                                        let old = self.conversations[idx]
+                                        self.conversations[idx] = ChatConversation(
+                                            chatId: old.chatId,
+                                            peerUser: old.peerUser,
+                                            lastMessageText: old.lastMessageText,
+                                            unreadCount: 0,
+                                            updatedAtMs: old.updatedAtMs
+                                        )
+                                    }
+                                    WatchPartyRepository.shared.acceptInviteFromChat(partyId: party.id, chatId: targetChatId)
+                                }
+                            )
+                        }
+                    }
+                }
+
+                for item in list {
+                    UserPresenceService.shared.updateCache(
+                        userId: item.peerUser.id,
+                        isOnline: item.peerUser.isCurrentlyOnline,
+                        lastSeenMs: item.peerUser.lastSeenMs
+                    )
+                }
+            } catch {
+                AppDiagnostics.shared.log("MessengerRepository fetchConversations error: \(error.localizedDescription)")
+            }
         }
+        inFlightConversations = task
+        await task.value
+        inFlightConversations = nil
     }
 
     // MARK: - Messages
@@ -2497,11 +2591,15 @@ public final class MessengerRepository: ObservableObject {
 
     public func deleteChannelPost(channelId: String, postId: String) async -> Bool {
         var currentPosts = loadChannelPostsFromDisk(channelId: channelId)
-        guard let idx = currentPosts.firstIndex(where: { $0.id == postId }) else { return false }
-
-        let wasPinned = currentPosts[idx].isPinned
-        currentPosts.remove(at: idx)
-        saveChannelPostsToDisk(currentPosts, channelId: channelId)
+        let wasPinned: Bool
+        if let idx = currentPosts.firstIndex(where: { $0.id == postId }) {
+            wasPinned = currentPosts[idx].isPinned
+            currentPosts.remove(at: idx)
+            saveChannelPostsToDisk(currentPosts, channelId: channelId)
+        } else {
+            wasPinned = subscribedChannels.first(where: { $0.id == channelId })?.pinnedPostId == postId
+                || publicChannels.first(where: { $0.id == channelId })?.pinnedPostId == postId
+        }
 
         let lastPost = currentPosts.last
         let previewText: String? = lastPost?.media != nil ? "🎬 \(lastPost!.media!.title)" : lastPost?.text

@@ -9,8 +9,8 @@ struct TierListViewerView: View {
     @Environment(\.dismiss) private var dismiss
     @StateObject private var repo = TierListsRepository.shared
     @State private var list: TierList?
-    @State private var isLoading = true
-    @State private var isLiked = false
+    @State private var isLoading: Bool
+    @State private var isLiked: Bool
     @State private var showAuthorProfile = false
     @State private var editorList: TierList?
     @State private var isLiking = false
@@ -19,6 +19,15 @@ struct TierListViewerView: View {
     @State private var showFriendSheet = false
     @State private var showExportSheet = false
     @State private var detailsItem: TierListItem?
+
+    init(listId: String, initialList: TierList? = nil) {
+        self.listId = listId
+        self.initialList = initialList
+        let primed = initialList ?? TierListsRepository.shared.cachedList(id: listId)
+        _list = State(initialValue: primed)
+        _isLoading = State(initialValue: primed == nil)
+        _isLiked = State(initialValue: TierListsRepository.shared.isLiked(listId))
+    }
 
     private var isAuthor: Bool {
         guard let current = list, let uid = AuthRepository.shared.currentUser?.id else { return false }
@@ -37,9 +46,14 @@ struct TierListViewerView: View {
                 }
                 trailingToolbarItems
             }
-            .task { await load() }
+            .task(id: listId) { await load(force: false) }
             .onChange(of: repo.publicLists) { _, updated in
                 syncFromFeed(updated)
+            }
+            .onChange(of: repo.authorListsById) { _, map in
+                if let authorId = list?.authorId, let authorLists = map[authorId] {
+                    syncFromFeed(authorLists)
+                }
             }
             .navigationDestination(item: $detailsItem) { item in
                 detailsDestination(item)
@@ -107,6 +121,9 @@ struct TierListViewerView: View {
         }
         .scrollIndicators(.hidden)
         .scrollEdgeEffectStyle(.soft, for: .all)
+        .refreshable {
+            await load(force: true)
+        }
     }
 
     @ViewBuilder
@@ -302,16 +319,25 @@ struct TierListViewerView: View {
 
     // MARK: - Логика
 
-    private func load() async {
-        list = initialList
-        let loaded = await repo.fetchList(id: listId, force: true) ?? initialList
-        guard !Task.isCancelled else { return }
-        list = loaded
-        isLoading = false
-        if let loaded {
-            isLiked = TierListsRepository.shared.isLiked(loaded.id)
-            TierListsRepository.shared.recordView(loaded.id)
+    private func load(force: Bool) async {
+        if list == nil {
+            list = initialList ?? repo.cachedList(id: listId)
         }
+        if let current = list {
+            isLoading = false
+            isLiked = repo.isLiked(current.id)
+            repo.recordView(current.id)
+        }
+        let loaded = await repo.fetchList(id: listId, force: force)
+        guard !Task.isCancelled else { return }
+        if let loaded {
+            list = loaded
+            isLiked = repo.isLiked(loaded.id)
+            repo.recordView(loaded.id)
+        } else if list == nil {
+            list = initialList
+        }
+        isLoading = false
     }
 
     private func syncFromFeed(_ updated: [TierList]) {
@@ -324,12 +350,22 @@ struct TierListViewerView: View {
         guard !isLiking, let current = list else { return }
         isLiking = true
         defer { isLiking = false }
+
+        let previousLiked = isLiked
+        let previousCount = current.likesCount ?? 0
+        let optimisticLiked = !previousLiked
+        let optimisticCount = max(0, previousCount + (optimisticLiked ? 1 : -1))
+        isLiked = optimisticLiked
+        list?.likesCount = optimisticCount
+        UIImpactFeedbackGenerator(style: .light).impactOccurred()
+
         do {
             let (liked, count) = try await repo.toggleLike(current)
             isLiked = liked
             list?.likesCount = count
-            UIImpactFeedbackGenerator(style: .light).impactOccurred()
         } catch {
+            isLiked = previousLiked
+            list?.likesCount = previousCount
             actionError = "Лайк не сохранён. Проверьте подключение и повторите попытку."
         }
     }

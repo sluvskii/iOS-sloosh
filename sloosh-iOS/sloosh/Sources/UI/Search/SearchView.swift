@@ -238,7 +238,7 @@ struct SearchView: View {
             scrollOffset = newOffset
         }
         .refreshable {
-            await viewModel.performSearch(reset: true)
+            await viewModel.performSearch(reset: true, preserveResults: true)
         }
     }
 
@@ -562,6 +562,13 @@ struct SearchDiscoveryView: View {
         }
         .scrollDismissesKeyboard(.interactively)
         .scrollEdgeEffectStyle(.soft, for: .all)
+        .refreshable {
+            if let trending = try? await MoviesRepository.shared.getTrending(page: 1, force: true), !trending.isEmpty {
+                viewModel.setDiscoveryMovies(trending)
+            } else if let popular = try? await MoviesRepository.shared.getPopularMovies(page: 1, force: true), !popular.isEmpty {
+                viewModel.setDiscoveryMovies(popular)
+            }
+        }
         .onScrollGeometryChange(for: CGFloat.self) { geometry in
             geometry.contentOffset.y + geometry.contentInsets.top
         } action: { _, newOffset in

@@ -189,7 +189,7 @@ public struct EditProfileSheet: View {
                         .font(.system(size: 16, weight: .bold))
                         .foregroundColor(.secondary)
 
-                    TextField("username", text: $tag)
+                    TextField("никнейм", text: $tag)
                         .font(.system(size: 16))
                         .autocorrectionDisabled()
                         .textInputAutocapitalization(.never)

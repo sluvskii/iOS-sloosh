@@ -736,10 +736,16 @@ public struct ClipsFeedView: View {
 
     private var activeClips: [MovieClip] {
         if let customClips, !customClips.isEmpty {
-            return customClips
+            let repoById = Dictionary(uniqueKeysWithValues: clipsRepo.clips.map { ($0.id, $0) })
+            return customClips.compactMap { clip -> MovieClip? in
+                if deletedModalClipIds.contains(clip.id) { return nil }
+                return repoById[clip.id] ?? clip
+            }
         }
         return clipsRepo.clips
     }
+
+    @State private var deletedModalClipIds: Set<String> = []
 
     @State private var isInterfaceHidden: Bool = false
     @State private var currentClipId: String?
@@ -801,6 +807,8 @@ public struct ClipsFeedView: View {
                     } else if activeClips.isEmpty {
                         emptyStateView
                             .frame(maxWidth: .infinity, maxHeight: .infinity)
+
+                        momentsHeaderView(width: fullWidth, topSafeArea: topSafeArea, fullHeight: fullHeight)
                     } else {
                         feedScrollView(width: fullWidth, height: fullHeight, topSafeArea: topSafeArea, bottomSafeArea: bottomSafeArea)
 
@@ -883,14 +891,11 @@ public struct ClipsFeedView: View {
                 clipToDelete = nil
             }
             Button("Удалить", role: .destructive) {
+                deletedModalClipIds.insert(clip.id)
                 executeDeleteClip(clip)
             }
         } message: { _ in
             Text("Вы уверены, что хотите удалить этот момент? Это действие нельзя отменить.")
-        }
-        .onDisappear {
-            isScreenVisible = false
-            playback.setPlaybackEnabled(false)
         }
         .onChange(of: autoScrollNext) { _, _ in
             setupPlaybackCallbacks()

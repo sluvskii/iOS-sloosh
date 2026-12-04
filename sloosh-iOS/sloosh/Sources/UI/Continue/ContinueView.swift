@@ -69,6 +69,7 @@ struct ContinueView: View {
             }
             .onAppear {
                 Task {
+                    await viewModel.reload()
                     await CloudSyncService.shared.syncAllDataAsync()
                     await viewModel.reload()
                 }
@@ -116,7 +117,7 @@ struct ContinueView: View {
                 }
             }
             .alert("Не удалось начать воспроизведение", isPresented: launchErrorBinding) {
-                Button("OK", role: .cancel) {
+                Button("Понятно", role: .cancel) {
                     viewModel.launchErrorMessage = nil
                 }
             } message: {
@@ -629,46 +630,68 @@ private final class ContinueViewModel: ObservableObject {
     private let store = PlaybackProgressStore.shared
     private var metadataBackfillAttempted = Set<String>()
     private var isReloading = false
+    private var hasPendingReload = false
+    private var pendingForceMetadataRefresh = false
+
+    init() {
+        let records = filteredRecords()
+        let (initialItems, _) = makeItems(from: records)
+        self.items = initialItems
+    }
 
     func reload(forceMetadataRefresh: Bool = false) async {
-        if isReloading { return }
-        isReloading = true
-        let showSpinner = items.isEmpty
-        if showSpinner {
-            isLoading = true
+        if isReloading {
+            hasPendingReload = true
+            pendingForceMetadataRefresh = pendingForceMetadataRefresh || forceMetadataRefresh
+            return
         }
-        defer {
-            isReloading = false
+        isReloading = true
+        var currentForceMetadata = forceMetadataRefresh
+
+        repeat {
+            hasPendingReload = false
+            let showSpinner = items.isEmpty
+            if showSpinner {
+                isLoading = true
+            }
+
+            let records = filteredRecords()
+            let (initialItems, missingMetadataKeys) = makeItems(from: records)
+            if itemsChanged(items, initialItems) {
+                items = initialItems
+            }
             if isLoading {
                 isLoading = false
             }
+            prefetchArtwork(for: items)
+
+            let keysToRefresh: Set<String>
+            if currentForceMetadata {
+                keysToRefresh = Set(initialItems.map(\.rootMediaKey))
+            } else {
+                keysToRefresh = missingMetadataKeys.subtracting(metadataBackfillAttempted)
+            }
+
+            if !keysToRefresh.isEmpty {
+                metadataBackfillAttempted.formUnion(keysToRefresh)
+                await backfillMetadata(for: keysToRefresh, records: records)
+
+                let freshRecords = filteredRecords()
+                let (refreshedItems, _) = makeItems(from: freshRecords)
+                if itemsChanged(items, refreshedItems) {
+                    items = refreshedItems
+                }
+                prefetchArtwork(for: items)
+            }
+
+            currentForceMetadata = pendingForceMetadataRefresh
+            pendingForceMetadataRefresh = false
+        } while hasPendingReload
+
+        isReloading = false
+        if isLoading {
+            isLoading = false
         }
-
-        let records = filteredRecords()
-        let (initialItems, missingMetadataKeys) = makeItems(from: records)
-        if (!initialItems.isEmpty || items.isEmpty) && itemsChanged(items, initialItems) {
-            items = initialItems
-        }
-        prefetchArtwork(for: items)
-
-        let keysToRefresh: Set<String>
-        if forceMetadataRefresh {
-            keysToRefresh = Set(initialItems.map(\.rootMediaKey))
-        } else {
-            keysToRefresh = missingMetadataKeys.subtracting(metadataBackfillAttempted)
-        }
-
-        guard !keysToRefresh.isEmpty else { return }
-        metadataBackfillAttempted.formUnion(keysToRefresh)
-
-        await backfillMetadata(for: keysToRefresh)
-
-        let freshRecords = filteredRecords()
-        let (refreshedItems, _) = makeItems(from: freshRecords)
-        if (!refreshedItems.isEmpty || freshRecords.isEmpty) && itemsChanged(items, refreshedItems) {
-            items = refreshedItems
-        }
-        prefetchArtwork(for: items)
     }
 
     private func itemsChanged(_ lhs: [ContinueWatchingItem], _ rhs: [ContinueWatchingItem]) -> Bool {
@@ -877,7 +900,8 @@ private final class ContinueViewModel: ObservableObject {
         )
     }
 
-    private func backfillMetadata(for keys: Set<String>) async {
+    private func backfillMetadata(for keys: Set<String>, records: [PlaybackProgressRecord]) async {
+        let tvRootKeys = Set(records.filter(\.isEpisode).map(\.rootMediaKey))
         for key in keys {
             let queryId: String
             if key.hasPrefix("kp_") {
@@ -887,8 +911,9 @@ private final class ContinueViewModel: ObservableObject {
             } else {
                 queryId = key
             }
+            let inferredType = tvRootKeys.contains(key) ? "tv" : "movie"
             do {
-                if let details = try await MoviesRepository.shared.getDetails(id: queryId) {
+                if let details = try await MoviesRepository.shared.getDetails(id: queryId, type: inferredType) {
                     store.saveMetadata(details: details)
                 }
             } catch {

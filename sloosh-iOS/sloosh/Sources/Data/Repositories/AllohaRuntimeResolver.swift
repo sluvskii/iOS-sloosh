@@ -60,11 +60,14 @@ final class AllohaRuntimeResolver: NSObject, WKNavigationDelegate, WKScriptMessa
         }
         return try await withTaskCancellationHandler {
             try await withCheckedThrowingContinuation { continuation in
-                self.continuation = continuation
-                Task { @MainActor in
-                    self.baseURL = url
-                    self.start(with: url)
+                if didFinish || Task.isCancelled {
+                    didFinish = true
+                    continuation.resume(throwing: CancellationError())
+                    return
                 }
+                self.continuation = continuation
+                self.baseURL = url
+                self.start(with: url)
             }
         } onCancel: {
             Task { @MainActor [weak self] in
@@ -80,6 +83,7 @@ final class AllohaRuntimeResolver: NSObject, WKNavigationDelegate, WKScriptMessa
 
     @MainActor
     private func start(with url: URL) {
+        guard !didFinish else { return }
         let provider = SharedWebViewProvider.shared
         let webView = provider.createIsolatedWebView(for: self, delegate: self)
         self.webView = webView
@@ -359,11 +363,9 @@ final class AllohaRuntimeResolver: NSObject, WKNavigationDelegate, WKScriptMessa
         fallbackTask?.cancel()
         timeoutTask = nil
         fallbackTask = nil
-        Task { @MainActor in
-            let wv = self.webView
-            self.webView = nil
-            SharedWebViewProvider.shared.recycle(wv)
-        }
+        let wv = self.webView
+        self.webView = nil
+        SharedWebViewProvider.shared.recycle(wv)
     }
 
     private static func stringDictionary(from value: Any?) -> [String: String]? {

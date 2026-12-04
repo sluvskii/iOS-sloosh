@@ -224,7 +224,7 @@ final class DownloadManager: NSObject, ObservableObject, URLSessionDownloadDeleg
             guard let docs = fm.urls(for: .documentDirectory, in: .userDomainMask).first else { return }
             
             let currentDownloads = await MainActor.run { DownloadManager.shared.downloads }
-            var updatedSizes: [String: Int64] = [:]
+            var updatedSizes: [String: (size: Int64, fileName: String)] = [:]
             
             for item in currentDownloads where item.status == .completed {
                 let taskDir = docs.appendingPathComponent(item.localDirectory)
@@ -233,11 +233,14 @@ final class DownloadManager: NSObject, ObservableObject, URLSessionDownloadDeleg
                     if let attrs = try? fm.attributesOfItem(atPath: finalMp4.path),
                        let s = attrs[.size] as? Int64, s > 0 {
                         if item.totalBytes != s || item.localPlayableFileName != "video.mp4" {
-                            updatedSizes[item.id] = s
+                            updatedSizes[item.id] = (s, "video.mp4")
                         }
                     }
                 } else if let files = try? fm.contentsOfDirectory(atPath: taskDir.path), files.contains(where: { $0.hasPrefix("segment_") }) {
-                    await DownloadManager.shared.finalizeAndAssembleMP4(for: item.id)
+                    // Only attempt silent assembly if item hasn't already settled on local.m3u8
+                    if item.localPlayableFileName != "local.m3u8" {
+                        await DownloadManager.shared.finalizeAndAssembleMP4(for: item.id, silent: true)
+                    }
                     if !fm.fileExists(atPath: finalMp4.path) {
                         var totalDisk: Int64 = 0
                         for f in files {
@@ -246,8 +249,11 @@ final class DownloadManager: NSObject, ObservableObject, URLSessionDownloadDeleg
                                 totalDisk += s
                             }
                         }
-                        if totalDisk > 0 && item.totalBytes != totalDisk {
-                            updatedSizes[item.id] = totalDisk
+                        let playableName = fm.fileExists(atPath: taskDir.appendingPathComponent("local.m3u8").path)
+                            ? "local.m3u8"
+                            : (item.localPlayableFileName ?? "local.m3u8")
+                        if totalDisk > 0 && (item.totalBytes != totalDisk || item.localPlayableFileName != playableName) {
+                            updatedSizes[item.id] = (totalDisk, playableName)
                         }
                     }
                 } else if let files = try? fm.contentsOfDirectory(atPath: taskDir.path), !files.isEmpty {
@@ -258,8 +264,9 @@ final class DownloadManager: NSObject, ObservableObject, URLSessionDownloadDeleg
                             totalDisk += s
                         }
                     }
+                    let playableName = item.localPlayableFileName ?? files.first(where: { $0.hasSuffix(".mp4") }) ?? "video.mp4"
                     if totalDisk > 0 && item.totalBytes != totalDisk {
-                        updatedSizes[item.id] = totalDisk
+                        updatedSizes[item.id] = (totalDisk, playableName)
                     }
                 }
             }
@@ -267,11 +274,11 @@ final class DownloadManager: NSObject, ObservableObject, URLSessionDownloadDeleg
             if !updatedSizes.isEmpty {
                 let finalSizes = updatedSizes
                 await MainActor.run {
-                    for (id, size) in finalSizes {
+                    for (id, info) in finalSizes {
                         DownloadManager.shared.updateItem(id: id) {
-                            $0.localPlayableFileName = "video.mp4"
-                            $0.downloadedBytes = size
-                            $0.totalBytes = size
+                            $0.localPlayableFileName = info.fileName
+                            $0.downloadedBytes = info.size
+                            $0.totalBytes = info.size
                         }
                     }
                 }
@@ -482,6 +489,7 @@ final class DownloadManager: NSObject, ObservableObject, URLSessionDownloadDeleg
             try? FileManager.default.removeItem(at: taskDir)
         }
         activeManifests.removeValue(forKey: id)
+        downloadedSegmentsCache.removeValue(forKey: id)
     }
     
     private func makeItemId(kpId: Int, season: Int?, episode: Int?) -> String {
@@ -762,6 +770,15 @@ final class DownloadManager: NSObject, ObservableObject, URLSessionDownloadDeleg
     
     private func enqueueNextBatch(for itemId: String) async {
         guard let item = downloads.first(where: { $0.id == itemId }), item.status == .downloading || item.status == .pending else { return }
+        if activeManifests[itemId] == nil {
+            if let docs = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask).first {
+                let manifestUrl = docs.appendingPathComponent(item.localDirectory).appendingPathComponent("manifest.json")
+                if let data = try? Data(contentsOf: manifestUrl),
+                   let restored = try? JSONDecoder().decode(DownloadManifest.self, from: data) {
+                    activeManifests[itemId] = restored
+                }
+            }
+        }
         guard let manifest = activeManifests[itemId] else { return }
         
         let docs = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask).first!
@@ -923,9 +940,8 @@ final class DownloadManager: NSObject, ObservableObject, URLSessionDownloadDeleg
             }
             if self.downloadedSegmentsCache[comps.itemId] != nil {
                 self.downloadedSegmentsCache[comps.itemId]?.insert(comps.index)
-            } else {
-                self.downloadedSegmentsCache[comps.itemId] = [comps.index]
             }
+            // If nil (e.g., background relaunch), leave nil so `enqueueNextBatch` scans disk accurately instead of overwriting with a 1-item set.
             await self.enqueueNextBatch(for: comps.itemId)
         }
     }
@@ -973,7 +989,11 @@ final class DownloadManager: NSObject, ObservableObject, URLSessionDownloadDeleg
                 }
             }
             
-            guard let manifest = self.activeManifests[comps.itemId] else { return }
+            guard let manifest = self.activeManifests[comps.itemId],
+                  manifest.segmentUrls.indices.contains(comps.index) else {
+                await finishWithError(id: comps.itemId, message: "Не удалось восстановить список фрагментов загрузки")
+                return
+            }
             let url = manifest.segmentUrls[comps.index]
             var request = URLRequest(url: url)
             for (k, v) in manifest.headers { request.setValue(v, forHTTPHeaderField: k) }
@@ -1428,21 +1448,145 @@ final class DownloadManager: NSObject, ObservableObject, URLSessionDownloadDeleg
         throw NSError(domain: "ru.sloosh.export", code: 404, userInfo: [NSLocalizedDescriptionKey: "Ошибка создания чистого MP4"])
     }
 
-    func finalizeAndAssembleMP4(for itemId: String) async {
+    func finalizeAndAssembleMP4(for itemId: String, silent: Bool = false) async {
         guard !assemblingItemIds.contains(itemId) else { return }
         assemblingItemIds.insert(itemId)
         defer { assemblingItemIds.remove(itemId) }
         
         guard let item = downloads.first(where: { $0.id == itemId }) else { return }
-        let fm = FileManager.default
-        guard let docs = fm.urls(for: .documentDirectory, in: .userDomainMask).first else { return }
-        let taskDir = docs.appendingPathComponent(item.localDirectory)
-        let finalMp4Url = taskDir.appendingPathComponent("video.mp4")
-        
-        // If already assembled, update item properties and return
-        if fm.fileExists(atPath: finalMp4Url.path),
-           let size = (try? fm.attributesOfItem(atPath: finalMp4Url.path)[.size]) as? Int64,
-           size > 1000 {
+        let localDirectory = item.localDirectory
+        let itemTitle = item.title
+
+        enum AssemblyOutcome {
+            case alreadyAssembled(Int64)
+            case assembledMp4(Int64)
+            case readyTs(Int64)
+            case skipped
+        }
+
+        let outcome: AssemblyOutcome = await Task.detached(priority: .utility) {
+            let fm = FileManager.default
+            guard let docs = fm.urls(for: .documentDirectory, in: .userDomainMask).first else { return .skipped }
+            let taskDir = docs.appendingPathComponent(localDirectory)
+            let finalMp4Url = taskDir.appendingPathComponent("video.mp4")
+
+            if fm.fileExists(atPath: finalMp4Url.path),
+               let size = (try? fm.attributesOfItem(atPath: finalMp4Url.path)[.size]) as? Int64,
+               size > 1000 {
+                return .alreadyAssembled(size)
+            }
+
+            let files = (try? fm.contentsOfDirectory(atPath: taskDir.path)) ?? []
+            var segmentFiles: [String] = []
+            let manifestUrl = taskDir.appendingPathComponent("manifest.json")
+            if let mData = try? Data(contentsOf: manifestUrl),
+               let manifest = try? JSONDecoder().decode(DownloadManifest.self, from: mData) {
+                let totalCount = manifest.segmentUrls.count
+                for i in 0..<totalCount {
+                    let name = "segment_\(i).ts"
+                    if fm.fileExists(atPath: taskDir.appendingPathComponent(name).path) {
+                        segmentFiles.append(name)
+                    }
+                }
+            }
+
+            if segmentFiles.isEmpty {
+                segmentFiles = files.filter { $0.hasPrefix("segment_") }
+                    .sorted { a, b in
+                        let numA = Int(a.components(separatedBy: CharacterSet.decimalDigits.inverted).joined()) ?? 0
+                        let numB = Int(b.components(separatedBy: CharacterSet.decimalDigits.inverted).joined()) ?? 0
+                        return numA < numB
+                    }
+            }
+
+            guard !segmentFiles.isEmpty else { return .skipped }
+
+            var totalSegmentBytes: Int64 = 0
+            for segName in segmentFiles {
+                if let attrs = try? fm.attributesOfItem(atPath: taskDir.appendingPathComponent(segName).path),
+                   let s = attrs[.size] as? Int64 {
+                    totalSegmentBytes += s
+                }
+            }
+
+            let freeBytes: Int64 = {
+                if let values = try? docs.resourceValues(forKeys: [.volumeAvailableCapacityForImportantUsageKey]),
+                   let avail = values.volumeAvailableCapacityForImportantUsage {
+                    return avail
+                }
+                if let attrs = try? fm.attributesOfFileSystem(forPath: docs.path),
+                   let free = attrs[.systemFreeSize] as? Int64 {
+                    return free
+                }
+                return Int64.max
+            }()
+
+            if totalSegmentBytes > 0 && freeBytes < (totalSegmentBytes + 50_000_000) {
+                AppDiagnostics.shared.log("finalizeAndAssembleMP4: Недостаточно места на устройстве (свободно ~\(freeBytes / 1_000_000) МБ, требуется ~\(totalSegmentBytes / 1_000_000) МБ). Сборка MP4 отложена.")
+                return .skipped
+            }
+
+            func isFmp4Header(_ data: Data) -> Bool {
+                guard data.count >= 8 else { return false }
+                let marker = String(data: data.subdata(in: 4..<8), encoding: .ascii) ?? ""
+                return marker == "ftyp" || marker == "styp" || marker == "moov" || marker == "moof"
+            }
+
+            let initFile = taskDir.appendingPathComponent("init.mp4")
+            let initData = try? Data(contentsOf: initFile)
+            let keyFile = taskDir.appendingPathComponent("key.bin")
+            let keyData = try? Data(contentsOf: keyFile)
+            let isFmp4Init = (initData != nil && isFmp4Header(initData!)) || (keyData != nil && (isFmp4Header(keyData!) || keyData!.count > 16))
+            let firstSegData = (try? Data(contentsOf: taskDir.appendingPathComponent(segmentFiles[0]))) ?? Data()
+            let isFmp4Segments = isFmp4Init || isFmp4Header(firstSegData)
+
+            if isFmp4Segments {
+                let tempStitchedUrl = fm.temporaryDirectory.appendingPathComponent("\(UUID().uuidString).mp4")
+                fm.createFile(atPath: tempStitchedUrl.path, contents: nil)
+                var writeSuccess = false
+                if let fileHandle = try? FileHandle(forWritingTo: tempStitchedUrl) {
+                    defer { try? fileHandle.close() }
+                    do {
+                        if let initData {
+                            try fileHandle.write(contentsOf: initData)
+                        } else if let keyData, isFmp4Header(keyData) {
+                            try fileHandle.write(contentsOf: keyData)
+                        }
+                        for segName in segmentFiles {
+                            let segUrl = taskDir.appendingPathComponent(segName)
+                            if let segData = try? Data(contentsOf: segUrl) {
+                                try fileHandle.write(contentsOf: segData)
+                            }
+                        }
+                        writeSuccess = true
+                    } catch {
+                        AppDiagnostics.shared.log("finalizeAndAssembleMP4 fmp4 write error: \(error.localizedDescription)")
+                    }
+                }
+
+                if writeSuccess {
+                    try? fm.removeItem(at: finalMp4Url)
+                    try? fm.moveItem(at: tempStitchedUrl, to: finalMp4Url)
+                    let exactSize = ((try? fm.attributesOfItem(atPath: finalMp4Url.path))?[.size] as? Int64) ?? 0
+                    if fm.fileExists(atPath: finalMp4Url.path) && exactSize > 1000 {
+                        for segName in segmentFiles {
+                            try? fm.removeItem(at: taskDir.appendingPathComponent(segName))
+                        }
+                        try? fm.removeItem(at: keyFile)
+                        try? fm.removeItem(at: initFile)
+                        try? fm.removeItem(at: taskDir.appendingPathComponent("local.m3u8"))
+                        return .assembledMp4(exactSize)
+                    }
+                } else {
+                    try? fm.removeItem(at: tempStitchedUrl)
+                }
+            }
+
+            return .readyTs(totalSegmentBytes)
+        }.value
+
+        switch outcome {
+        case .alreadyAssembled(let size):
             updateItem(id: itemId) {
                 $0.localPlayableFileName = "video.mp4"
                 $0.downloadedBytes = size
@@ -1450,158 +1594,39 @@ final class DownloadManager: NSObject, ObservableObject, URLSessionDownloadDeleg
                 $0.status = .completed
                 $0.progress = 1.0
             }
-            return
-        }
-        
-        // Calculate true duration from local.m3u8 if available
-        var playlistDurationSec: Double? = nil
-        if let playlistStr = try? String(contentsOf: taskDir.appendingPathComponent("local.m3u8")) {
-            var sum: Double = 0
-            for line in playlistStr.components(separatedBy: .newlines) {
-                let trimmed = line.trimmingCharacters(in: .whitespacesAndNewlines)
-                if trimmed.hasPrefix("#EXTINF:") {
-                    let valStr = trimmed.replacingOccurrences(of: "#EXTINF:", with: "").components(separatedBy: ",")[0]
-                    if let d = Double(valStr) {
-                        sum += d
-                    }
-                }
+        case .assembledMp4(let exactSize):
+            updateItem(id: itemId) {
+                $0.localPlayableFileName = "video.mp4"
+                $0.downloadedBytes = exactSize
+                $0.totalBytes = exactSize
+                $0.status = .completed
+                $0.progress = 1.0
             }
-            if sum > 0 {
-                playlistDurationSec = sum
+            if !silent {
+                ToastManager.shared.show(
+                    title: "Загрузка завершена",
+                    subtitle: "«\(itemTitle)» сохранено",
+                    icon: "checkmark.circle.fill"
+                )
             }
-        }
-        
-        let files = (try? fm.contentsOfDirectory(atPath: taskDir.path)) ?? []
-        var segmentFiles: [String] = []
-        let manifestUrl = taskDir.appendingPathComponent("manifest.json")
-        if let mData = try? Data(contentsOf: manifestUrl),
-           let manifest = try? JSONDecoder().decode(DownloadManifest.self, from: mData) {
-            let totalCount = manifest.segmentUrls.count
-            for i in 0..<totalCount {
-                let name = "segment_\(i).ts"
-                if fm.fileExists(atPath: taskDir.appendingPathComponent(name).path) {
-                    segmentFiles.append(name)
-                }
+        case .readyTs(let totalSegmentBytes):
+            updateItem(id: itemId) {
+                $0.localPlayableFileName = "local.m3u8"
+                $0.downloadedBytes = totalSegmentBytes
+                $0.totalBytes = totalSegmentBytes
+                $0.status = .completed
+                $0.progress = 1.0
             }
-        }
-        
-        if segmentFiles.isEmpty {
-            segmentFiles = files.filter { $0.hasPrefix("segment_") }
-                .sorted { a, b in
-                    let numA = Int(a.components(separatedBy: CharacterSet.decimalDigits.inverted).joined()) ?? 0
-                    let numB = Int(b.components(separatedBy: CharacterSet.decimalDigits.inverted).joined()) ?? 0
-                    return numA < numB
-                }
-        }
-        
-        guard !segmentFiles.isEmpty else { return }
-        
-        // Check available disk space to prevent filling disk or failing midway
-        var totalSegmentBytes: Int64 = 0
-        for segName in segmentFiles {
-            if let attrs = try? fm.attributesOfItem(atPath: taskDir.appendingPathComponent(segName).path),
-               let s = attrs[.size] as? Int64 {
-                totalSegmentBytes += s
+            if !silent {
+                ToastManager.shared.show(
+                    title: "Загрузка завершена",
+                    subtitle: "«\(itemTitle)» сохранено",
+                    icon: "checkmark.circle.fill"
+                )
             }
+        case .skipped:
+            break
         }
-        
-        let freeBytes: Int64 = {
-            if let values = try? docs.resourceValues(forKeys: [.volumeAvailableCapacityForImportantUsageKey]),
-               let avail = values.volumeAvailableCapacityForImportantUsage {
-                return avail
-            }
-            if let attrs = try? fm.attributesOfFileSystem(forPath: docs.path),
-               let free = attrs[.systemFreeSize] as? Int64 {
-                return free
-            }
-            return Int64.max
-        }()
-        
-        if totalSegmentBytes > 0 && freeBytes < (totalSegmentBytes + 50_000_000) {
-            AppDiagnostics.shared.log("finalizeAndAssembleMP4: Недостаточно места на устройстве (свободно ~\(freeBytes / 1_000_000) МБ, требуется ~\(totalSegmentBytes / 1_000_000) МБ). Сборка MP4 отложена.")
-            return
-        }
-        
-        let initFile = taskDir.appendingPathComponent("init.mp4")
-        let initData = (try? Data(contentsOf: initFile))
-        let keyFile = taskDir.appendingPathComponent("key.bin")
-        let keyData = (try? Data(contentsOf: keyFile))
-        let isFmp4Init = (initData != nil && isFmp4Data(initData!)) || (keyData != nil && (isFmp4Data(keyData!) || keyData!.count > 16))
-        let firstSegData = (try? Data(contentsOf: taskDir.appendingPathComponent(segmentFiles[0]))) ?? Data()
-        let isFmp4Segments = isFmp4Init || isFmp4Data(firstSegData)
-        
-        let tempDir = FileManager.default.temporaryDirectory
-        
-        if isFmp4Segments {
-            let tempStitchedUrl = tempDir.appendingPathComponent("\(UUID().uuidString).mp4")
-            fm.createFile(atPath: tempStitchedUrl.path, contents: nil)
-            var writeSuccess = false
-            if let fileHandle = try? FileHandle(forWritingTo: tempStitchedUrl) {
-                defer { try? fileHandle.close() }
-                do {
-                    if let initData {
-                        try fileHandle.write(contentsOf: initData)
-                    } else if let keyData, isFmp4Data(keyData) {
-                        try fileHandle.write(contentsOf: keyData)
-                    }
-                    for segName in segmentFiles {
-                        let segUrl = taskDir.appendingPathComponent(segName)
-                        if let segData = try? Data(contentsOf: segUrl) {
-                            try fileHandle.write(contentsOf: segData)
-                        }
-                    }
-                    writeSuccess = true
-                } catch {
-                    AppDiagnostics.shared.log("finalizeAndAssembleMP4 fmp4 write error: \(error.localizedDescription)")
-                }
-            }
-            
-            if writeSuccess {
-                try? fm.removeItem(at: finalMp4Url)
-                try? fm.moveItem(at: tempStitchedUrl, to: finalMp4Url)
-                let exactSize = ((try? fm.attributesOfItem(atPath: finalMp4Url.path))?[.size] as? Int64) ?? 0
-                if fm.fileExists(atPath: finalMp4Url.path) && exactSize > 1000 {
-                    for segName in segmentFiles {
-                        try? fm.removeItem(at: taskDir.appendingPathComponent(segName))
-                    }
-                    try? fm.removeItem(at: keyFile)
-                    try? fm.removeItem(at: initFile)
-                    try? fm.removeItem(at: taskDir.appendingPathComponent("local.m3u8"))
-                    
-                    updateItem(id: itemId) {
-                        $0.localPlayableFileName = "video.mp4"
-                        $0.downloadedBytes = exactSize
-                        $0.totalBytes = exactSize
-                        $0.status = .completed
-                        $0.progress = 1.0
-                    }
-                    
-                    ToastManager.shared.show(
-                        title: "Загрузка завершена",
-                        subtitle: "«\(item.title)» сохранено",
-                        icon: "checkmark.circle.fill"
-                    )
-                    return
-                }
-            } else {
-                try? fm.removeItem(at: tempStitchedUrl)
-            }
-        }
-        
-        // For TS streams: local.m3u8 with downloaded segments is complete and playable offline
-        updateItem(id: itemId) {
-            $0.localPlayableFileName = "local.m3u8"
-            $0.downloadedBytes = totalSegmentBytes
-            $0.totalBytes = totalSegmentBytes
-            $0.status = .completed
-            $0.progress = 1.0
-        }
-        
-        ToastManager.shared.show(
-            title: "Загрузка завершена",
-            subtitle: "«\(item.title)» сохранено",
-            icon: "checkmark.circle.fill"
-        )
     }
 
     func exportAsMP4(item: DownloadItem) async throws -> URL {
@@ -1629,17 +1654,21 @@ final class DownloadManager: NSObject, ObservableObject, URLSessionDownloadDeleg
         let exportUrl = tempDir.appendingPathComponent("\(filename).mp4")
         try? fm.removeItem(at: exportUrl)
         
-        // 1. Direct copy if video.mp4 is already assembled
+        // 1. Direct copy if video.mp4 is already assembled (offloaded off MainActor)
         if fm.fileExists(atPath: finalMp4Url.path) {
-            try fm.copyItem(at: finalMp4Url, to: exportUrl)
+            try await Task.detached(priority: .userInitiated) {
+                try FileManager.default.copyItem(at: finalMp4Url, to: exportUrl)
+            }.value
             return exportUrl
         }
         
-        // 2. Direct copy if any other mp4 exists
+        // 2. Direct copy if any other mp4 exists (offloaded off MainActor)
         let files = (try? fm.contentsOfDirectory(atPath: taskDir.path)) ?? []
         if let firstMp4 = files.first(where: { $0.hasSuffix(".mp4") }) {
             let srcUrl = taskDir.appendingPathComponent(firstMp4)
-            try fm.copyItem(at: srcUrl, to: exportUrl)
+            try await Task.detached(priority: .userInitiated) {
+                try FileManager.default.copyItem(at: srcUrl, to: exportUrl)
+            }.value
             return exportUrl
         }
         
@@ -1673,9 +1702,11 @@ final class DownloadManager: NSObject, ObservableObject, URLSessionDownloadDeleg
         }
         
         // 4. Fallback for legacy items: assemble into video.mp4 now
-        await finalizeAndAssembleMP4(for: item.id)
+        await finalizeAndAssembleMP4(for: item.id, silent: true)
         if fm.fileExists(atPath: finalMp4Url.path) {
-            try fm.copyItem(at: finalMp4Url, to: exportUrl)
+            try await Task.detached(priority: .userInitiated) {
+                try FileManager.default.copyItem(at: finalMp4Url, to: exportUrl)
+            }.value
             return exportUrl
         }
         

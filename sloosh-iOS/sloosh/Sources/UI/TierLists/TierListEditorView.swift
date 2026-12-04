@@ -120,8 +120,15 @@ struct TierListEditorView: View {
                             Button(role: .destructive) {
                                 resetAllToPool()
                             } label: {
-                                Label("Вернуть всё в пул", systemImage: "arrow.counterclockwise")
+                                Label {
+                                    Text("Вернуть всё в пул")
+                                        .foregroundStyle(Color.red)
+                                } icon: {
+                                    Image(systemName: "arrow.counterclockwise")
+                                        .foregroundStyle(Color.red)
+                                }
                             }
+                            .foregroundStyle(Color.red)
                             .tint(.red)
                         }
                     } label: {
@@ -203,6 +210,7 @@ struct TierListEditorView: View {
                 )
                 .presentationDetents([.height(292)])
                 .presentationDragIndicator(.visible)
+                .presentationBackground { Color.clear.glassEffect(in: .rect) }
             }
             .alert("Не удалось опубликовать", isPresented: Binding(get: { publishError != nil }, set: { if !$0 { publishError = nil } })) {
                 Button("Понятно", role: .cancel) {}
@@ -406,7 +414,7 @@ struct TierListEditorView: View {
                 publishError = "Нужно войти в аккаунт"
             }
         } catch {
-            publishError = "Не удалось опубликовать: \(error.localizedDescription)"
+            publishError = UserFacingError.message(for: error, fallback: "Не удалось опубликовать тир-лист. Попробуйте позже.")
         }
         isPublishing = false
     }
@@ -834,5 +842,7 @@ struct TierRowEditSheet: View {
                 }
             }
         }
+        .presentationDragIndicator(.visible)
+        .presentationBackground { Color.clear.glassEffect(in: .rect) }
     }
 }

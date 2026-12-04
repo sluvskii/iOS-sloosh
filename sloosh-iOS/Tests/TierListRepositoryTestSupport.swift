@@ -112,6 +112,11 @@ enum TierListRepositoryTests {
         }
         let mine = await repo.fetchLists(forAuthorId: "alice")
         check(pages == 2 && mine.count == 204, "Author history spans global pages, filters other authors and removes inclusive cursor duplicate")
+        check(repo.cachedLists(forAuthorId: "alice").count == 204, "Author lists are immediately available from synchronous SWR cache")
+        let cachedMine = await repo.fetchLists(forAuthorId: "alice")
+        check(pages == 2 && cachedMine.count == 204, "Repeated author list visits within TTL serve from cache without re-scanning RTDB")
+        let forcedMine = await repo.fetchLists(forAuthorId: "alice", force: true)
+        check(pages == 4 && forcedMine.count == 204, "Explicit pull-to-refresh bypasses fresh author cache TTL")
 
         TierTestURLProtocol.handle = { _ in (200, [:], Data("null".utf8)) }
         let empty = await repo.fetchPublicLists(force: true)

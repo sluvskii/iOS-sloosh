@@ -13,10 +13,22 @@ public final class CloudSyncService: ObservableObject {
 
     private var lastSyncAttempt: Date = .distantPast
     private let minSyncInterval: TimeInterval = 30.0
+    private var activeSyncTask: Task<Void, Never>?
 
     private let databaseBaseURL = "https://sloosh-77434-default-rtdb.firebaseio.com/users"
 
     private init() {}
+
+    /// Сбрасывает состояние синхронизации при смене или выходе из аккаунта.
+    public func resetForAccountChange() {
+        activeSyncTask?.cancel()
+        activeSyncTask = nil
+        isSyncing = false
+        hasPendingFavoritesPush = false
+        hasPendingProgressPush = false
+        lastSyncDate = nil
+        lastSyncAttempt = .distantPast
+    }
 
     /// Умный декодер списка: поддерживает как нативный JSON-массив [T], так и словарь [String: T] (формат Firebase RTDB при разреженных ключах)
     private func decodeFlexibleList<T: Decodable>(_ type: T.Type, from data: Data) -> [T]? {
@@ -38,37 +50,52 @@ public final class CloudSyncService: ObservableObject {
 
     public func syncAllDataAsync(force: Bool = false) async {
         guard AuthRepository.shared.isAuthenticated, let user = AuthRepository.shared.currentUser else { return }
+        if let active = activeSyncTask {
+            await active.value
+            if !force { return }
+        }
         let now = Date()
         if !force && now.timeIntervalSince(lastSyncAttempt) < minSyncInterval {
             return
         }
         lastSyncAttempt = now
 
-        // 0. Если были неотправленные данные (офлайн/сбой сети), повторяем их выгрузку
-        if hasPendingFavoritesPush {
-            await FavoritesRepository.shared.pushLocalFavoritesToCloud()
-        }
-        if hasPendingProgressPush {
-            await PlaybackProgressStore.shared.pushLocalProgressToCloud()
-        }
+        let syncUserId = user.id
+        let syncToken = user.idToken
+        let task = Task<Void, Never> { @MainActor [weak self] in
+            guard let self else { return }
+            // 0. Если были неотправленные данные (офлайн/сбой сети), повторяем их выгрузку
+            if self.hasPendingFavoritesPush {
+                await FavoritesRepository.shared.pushLocalFavoritesToCloud()
+            }
+            if self.hasPendingProgressPush {
+                await PlaybackProgressStore.shared.pushLocalProgressToCloud()
+            }
+            guard !Task.isCancelled, AuthRepository.shared.currentUser?.id == syncUserId else { return }
 
-        // 1. Синхронизируем избранное с облаком Firebase
-        if let remoteFavorites = await fetchRemoteFavorites(userId: user.id, idToken: user.idToken) {
-            await FavoritesRepository.shared.syncRemoteFavoritesToLocal(remoteFavorites, userId: user.id)
-        }
+            // 1–3. Параллельно забираем избранное, прогресс и метаданные из облака
+            async let remoteFavoritesTask = self.fetchRemoteFavorites(userId: syncUserId, idToken: syncToken)
+            async let remoteProgressTask = self.fetchRemoteProgress(userId: syncUserId, idToken: syncToken)
+            async let remoteMetadataTask = self.fetchRemoteMetadata(userId: syncUserId, idToken: syncToken)
+            let (remoteFavorites, remoteProgress, remoteMetadata) = await (remoteFavoritesTask, remoteProgressTask, remoteMetadataTask)
 
-        // 2. Синхронизируем прогресс просмотров ("Продолжить смотреть") с облаком Firebase
-        if let remoteProgress = await fetchRemoteProgress(userId: user.id, idToken: user.idToken) {
-            await PlaybackProgressStore.shared.syncRemoteProgressToLocal(remoteProgress, userId: user.id)
-        }
+            guard !Task.isCancelled, AuthRepository.shared.currentUser?.id == syncUserId else { return }
+            if let remoteFavorites {
+                await FavoritesRepository.shared.syncRemoteFavoritesToLocal(remoteFavorites, userId: syncUserId)
+            }
+            if let remoteProgress {
+                await PlaybackProgressStore.shared.syncRemoteProgressToLocal(remoteProgress, userId: syncUserId)
+            }
+            if let remoteMetadata {
+                await PlaybackProgressStore.shared.syncRemoteMetadataToLocal(remoteMetadata, userId: syncUserId)
+            }
 
-        // 3. Синхронизируем метаданные (постеры, названия) с облаком Firebase
-        if let remoteMetadata = await fetchRemoteMetadata(userId: user.id, idToken: user.idToken) {
-            await PlaybackProgressStore.shared.syncRemoteMetadataToLocal(remoteMetadata, userId: user.id)
+            // 4. Синхронизируем профиль пользователя для мессенджера
+            await MessengerRepository.shared.syncCurrentUserProfile()
         }
-
-        // 4. Синхронизируем профиль пользователя для мессенджера
-        await MessengerRepository.shared.syncCurrentUserProfile()
+        activeSyncTask = task
+        await task.value
+        activeSyncTask = nil
     }
 
     public func makeURL(path: String, idToken: String? = nil) async -> URL? {

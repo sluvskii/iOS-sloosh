@@ -326,23 +326,13 @@ struct SourceSelectionView: View {
 
     @ViewBuilder
     private var emptyContentView: some View {
-        VStack(spacing: 16) {
-            Image(systemName: "film.stack")
-                .font(.system(size: 42, weight: .semibold))
-                .foregroundStyle(.secondary)
-
-            Text("Видео пока недоступно")
-                .font(.system(size: 20, weight: .bold))
-                .foregroundStyle(.primary)
-
-            Text("Этот проект пока отсутствует в источниках стриминга или еще не вышел в релиз.")
-                .font(.system(size: 15, weight: .medium))
-                .foregroundStyle(.secondary)
-                .multilineTextAlignment(.center)
-                .padding(.horizontal, 32)
-        }
-        .frame(maxWidth: .infinity, maxHeight: .infinity)
-        .padding(.vertical, 80)
+        AppEmptyStateView(
+            icon: "film.stack",
+            title: "Видео пока недоступно",
+            description: "Этот проект пока отсутствует в источниках стриминга или еще не вышел в релиз.",
+            style: .compact
+        )
+        .padding(.vertical, 64)
     }
 
     @ViewBuilder
@@ -607,37 +597,20 @@ struct SourceSelectionView: View {
     @ViewBuilder
     private func sourceUnavailableView(for source: MediaStreamSource) -> some View {
         let alternate = (source == .source1) ? MediaStreamSource.source2 : MediaStreamSource.source1
-        VStack(spacing: 16) {
-            Image(systemName: "film.stack")
-                .font(.system(size: 46))
-                .foregroundStyle(.secondary.opacity(0.7))
-            Text("В источнике видео пока недоступно")
-                .font(.system(size: 18, weight: .bold))
-                .foregroundStyle(.primary)
-            Text("Пожалуйста, переключитесь на \(alternate.title)")
-                .font(.system(size: 14))
-                .foregroundStyle(.secondary)
-                .multilineTextAlignment(.center)
-                .padding(.horizontal, 32)
-            
-            if isSourceAvailable(alternate) {
-                Button {
+        AppEmptyStateView(
+            icon: "film.stack",
+            title: "В источнике видео пока недоступно",
+            description: "Пожалуйста, переключитесь на \(alternate.title)",
+            style: .compact,
+            action: isSourceAvailable(alternate)
+                ? .init(label: "Переключиться на \(alternate.title)", style: .glass) {
                     withAnimation(.spring(response: 0.35, dampingFraction: 0.8)) {
                         selectSource(alternate)
                     }
-                } label: {
-                    Text("Переключиться на \(alternate.title)")
-                        .font(.system(size: 14, weight: .semibold))
-                        .padding(.horizontal, 16)
-                        .padding(.vertical, 10)
                 }
-                .buttonStyle(.borderedProminent)
-                .tint(Color.slooshAccent)
-                .padding(.top, 8)
-            }
-        }
-        .frame(maxWidth: .infinity, maxHeight: .infinity)
-        .padding(.vertical, 80)
+                : nil
+        )
+        .padding(.vertical, 64)
     }
 }
 

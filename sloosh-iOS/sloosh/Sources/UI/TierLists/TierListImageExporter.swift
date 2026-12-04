@@ -878,6 +878,8 @@ struct TierListExportSheet: View {
             }
         }
         .tint(.primary)
+        .presentationDragIndicator(.visible)
+        .presentationBackground { Color.clear.glassEffect(in: .rect) }
     }
 
     private func preparePostersAndRender() async {
@@ -930,7 +932,7 @@ struct TierListExportSheet: View {
             )
             dismiss()
         } catch {
-            saveError = error.localizedDescription
+            saveError = UserFacingError.message(for: error, fallback: "Не удалось сохранить картинку в Фото.")
         }
     }
 }

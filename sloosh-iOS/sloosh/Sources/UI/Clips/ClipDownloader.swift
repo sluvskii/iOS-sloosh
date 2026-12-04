@@ -120,18 +120,34 @@ public final class ClipDownloader: ObservableObject {
         var req = URLRequest(url: targetUrl)
         for (k, v) in headers { req.setValue(v, forHTTPHeaderField: k) }
 
-        let (data, response) = try await session.data(for: req)
+        let (tempDownloadUrl, response) = try await session.download(for: req)
+        let fm = FileManager.default
+        defer { try? fm.removeItem(at: tempDownloadUrl) }
+
         guard let httpResp = response as? HTTPURLResponse, (200...299).contains(httpResp.statusCode) else {
             throw NSError(domain: "sloosh.clip", code: -4, userInfo: [NSLocalizedDescriptionKey: "Сервер вернул ошибку при запросе потока"])
         }
 
-        let playlistText = String(data: data, encoding: .utf8) ?? ""
+        // Peek first 1 KB from disk without loading multi-hundred-MB MP4 files into RAM
+        let headerBytes: Data = {
+            guard let fh = try? FileHandle(forReadingFrom: tempDownloadUrl) else { return Data() }
+            defer { try? fh.close() }
+            return (try? fh.read(upToCount: 1024)) ?? Data()
+        }()
+        let headerPrefix = String(data: headerBytes, encoding: .utf8) ?? ""
 
-        if !playlistText.contains("#EXTM3U") {
-            // Direct MP4 / media stream
-            try await handleDirectVideoStream(data: data, clip: clip, outputUrl: outputUrl)
+        if !headerPrefix.contains("#EXTM3U") {
+            // Direct MP4 / media stream: move downloaded file directly on disk (zero RAM spike)
+            let directUrl = fm.temporaryDirectory.appendingPathComponent("direct_\(UUID().uuidString).mp4")
+            try? fm.removeItem(at: directUrl)
+            try fm.moveItem(at: tempDownloadUrl, to: directUrl)
+            defer { try? fm.removeItem(at: directUrl) }
+            try await handleDirectVideoFile(inputUrl: directUrl, clip: clip, outputUrl: outputUrl)
             return
         }
+
+        let data = try Data(contentsOf: tempDownloadUrl)
+        let playlistText = String(data: data, encoding: .utf8) ?? ""
 
         // HLS Playlist
         let mediaPlaylistUrl: URL
@@ -164,7 +180,7 @@ public final class ClipDownloader: ObservableObject {
         )
     }
 
-    private struct HlsSegment {
+    private struct HlsSegment: Sendable {
         let url: URL
         let duration: Double
         let startTime: Double
@@ -260,7 +276,13 @@ public final class ClipDownloader: ObservableObject {
             return segEnd >= clipStart && seg.startTime <= clipEnd
         }
 
-        let chosenSegments = targetSegments.isEmpty ? segments : targetSegments
+        guard !targetSegments.isEmpty else {
+            throw NSError(domain: "sloosh.clip", code: -8, userInfo: [NSLocalizedDescriptionKey: "Не найдены фрагменты для выбранного отрезка"])
+        }
+        guard targetSegments.count <= 80 else {
+            throw NSError(domain: "sloosh.clip", code: -8, userInfo: [NSLocalizedDescriptionKey: "Выбранный отрезок слишком длинный для экспорта"])
+        }
+        let chosenSegments = targetSegments
         guard let firstSeg = chosenSegments.first else {
             throw NSError(domain: "sloosh.clip", code: -8, userInfo: [NSLocalizedDescriptionKey: "Не найдены фрагменты для момента"])
         }
@@ -298,32 +320,49 @@ public final class ClipDownloader: ObservableObject {
             }
         }
 
-        // 3. Download and decrypt segments concurrently
-        let downloadedChunks: [Data] = try await withThrowingTaskGroup(of: (Int, Data).self) { group in
-            for (index, seg) in chosenSegments.enumerated() {
-                group.addTask {
-                    var sReq = URLRequest(url: seg.url)
-                    for (k, v) in headers { sReq.setValue(v, forHTTPHeaderField: k) }
-                    let (sData, sResp) = try await session.data(for: sReq)
-                    guard (sResp as? HTTPURLResponse)?.statusCode == 200 else {
-                        throw NSError(domain: "sloosh.clip", code: -9, userInfo: [NSLocalizedDescriptionKey: "Ошибка загрузки сегмента"])
-                    }
-                    if let kUrl = seg.keyUrl, let kData = keysCache[kUrl] {
-                        let decrypted = Self.decryptHlsSegment(
-                            data: sData,
-                            key: kData,
-                            sequence: seg.sequenceNumber,
-                            customIv: seg.ivData
-                        ) ?? sData
-                        return (index, decrypted)
-                    } else {
-                        return (index, sData)
-                    }
-                }
+        // 3. Download and decrypt segments with bounded concurrency (max 4 in flight)
+        let maxConcurrentSegments = 4
+        let keysSnapshot = keysCache
+        let headersSnapshot = headers
+        let fetchSegment: @Sendable (Int, HlsSegment) async throws -> (Int, Data) = { index, seg in
+            var sReq = URLRequest(url: seg.url)
+            for (k, v) in headersSnapshot { sReq.setValue(v, forHTTPHeaderField: k) }
+            let (sData, sResp) = try await session.data(for: sReq)
+            guard (sResp as? HTTPURLResponse)?.statusCode == 200 else {
+                throw NSError(domain: "sloosh.clip", code: -9, userInfo: [NSLocalizedDescriptionKey: "Ошибка загрузки сегмента"])
             }
+            if let kUrl = seg.keyUrl, let kData = keysSnapshot[kUrl] {
+                let decrypted = Self.decryptHlsSegment(
+                    data: sData,
+                    key: kData,
+                    sequence: seg.sequenceNumber,
+                    customIv: seg.ivData
+                ) ?? sData
+                return (index, decrypted)
+            } else {
+                return (index, sData)
+            }
+        }
+
+        let downloadedChunks: [Data] = try await withThrowingTaskGroup(of: (Int, Data).self) { group in
+            var nextIndex = 0
+            while nextIndex < min(maxConcurrentSegments, chosenSegments.count) {
+                let idx = nextIndex
+                let seg = chosenSegments[idx]
+                nextIndex += 1
+                group.addTask { try await fetchSegment(idx, seg) }
+            }
+
             var collected: [(Int, Data)] = []
+            collected.reserveCapacity(chosenSegments.count)
             for try await item in group {
                 collected.append(item)
+                if nextIndex < chosenSegments.count {
+                    let idx = nextIndex
+                    let seg = chosenSegments[idx]
+                    nextIndex += 1
+                    group.addTask { try await fetchSegment(idx, seg) }
+                }
             }
             return collected.sorted(by: { $0.0 < $1.0 }).map { $0.1 }
         }
@@ -360,19 +399,14 @@ public final class ClipDownloader: ObservableObject {
         try await Self.remuxOrExport(inputUrl: stitchedUrl, outputUrl: outputUrl, timeRange: trimRange)
     }
 
-    private func handleDirectVideoStream(data: Data, clip: MovieClip, outputUrl: URL) async throws {
-        let fm = FileManager.default
-        let tempUrl = fm.temporaryDirectory.appendingPathComponent("direct_\(UUID().uuidString).mp4")
-        try data.write(to: tempUrl)
-        defer { try? fm.removeItem(at: tempUrl) }
-
+    private func handleDirectVideoFile(inputUrl: URL, clip: MovieClip, outputUrl: URL) async throws {
         let durationSec = max(1.0, clip.endTime - clip.startTime)
         let trimRange = CMTimeRange(
             start: CMTime(seconds: clip.startTime, preferredTimescale: 600),
             duration: CMTime(seconds: durationSec, preferredTimescale: 600)
         )
 
-        try await Self.remuxOrExport(inputUrl: tempUrl, outputUrl: outputUrl, timeRange: trimRange)
+        try await Self.remuxOrExport(inputUrl: inputUrl, outputUrl: outputUrl, timeRange: trimRange)
     }
 
     nonisolated private static func parseBestVariantUrl(from masterText: String, baseUrl: URL) -> URL? {

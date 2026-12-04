@@ -210,22 +210,15 @@ struct PersonDetailView: View {
                         personContent(details: details, topInset: topInset)
                             .transition(.opacity)
                     } else if let error = viewModel.errorMessage {
-                        VStack(spacing: 16) {
-                            Image(systemName: "exclamationmark.triangle")
-                                .font(.system(size: 44))
-                                .foregroundStyle(.secondary)
-                            Text(error)
-                                .font(.system(size: 16, weight: .medium))
-                                .foregroundStyle(.secondary)
-                            Button("Повторить") {
+                        AppEmptyStateView(
+                            icon: "exclamationmark.triangle",
+                            title: "Не удалось загрузить",
+                            description: error,
+                            action: .init(label: "Повторить", style: .glass) {
                                 Task { await viewModel.loadDetails(force: true) }
                             }
-                            .padding(.horizontal, 20)
-                            .padding(.vertical, 10)
-                            .glassEffect(.regular.interactive(), in: Capsule())
-                        }
-                        .frame(maxWidth: .infinity)
-                        .padding(.top, 120)
+                        )
+                        .padding(.top, 100)
                     }
                 }
             }
@@ -263,13 +256,17 @@ struct PersonDetailView: View {
                 }
             )
             .navigationTransition(.zoom(sourceID: "person_photo_\(selectedPhotoIndex)", in: photoGalleryNamespace))
+            .environment(\.colorScheme, .dark)
+            .preferredColorScheme(.dark)
         }
         .task {
-            if let photo = initialPhoto ?? viewModel.details?.photo {
-                await preloadDominantColor(from: photo)
+            let initialPhotoUrl = initialPhoto ?? viewModel.details?.photo
+            async let detailsTask: Void = viewModel.loadDetails()
+            if let initialPhotoUrl {
+                await preloadDominantColor(from: initialPhotoUrl)
             }
-            await viewModel.loadDetails()
-            if let photo = viewModel.details?.photo {
+            await detailsTask
+            if let photo = viewModel.details?.photo, photo != initialPhotoUrl {
                 await preloadDominantColor(from: photo)
             }
         }
@@ -916,6 +913,7 @@ struct PersonPhotoGalleryView: View {
             .animation(.easeInOut(duration: 0.25), value: isTransitionFinished)
         }
         .environment(\.colorScheme, .dark)
+        .preferredColorScheme(.dark)
         .statusBarHidden(!showControls)
         .persistentSystemOverlays(showControls ? .visible : .hidden)
         .presentationBackground(Color.black.opacity(isTransitionFinished ? 1.0 : 0.0))
@@ -1026,7 +1024,7 @@ private final class PhotoGalleryContainerViewController: UIViewController, UIPag
     var onIndexChanged: ((Int) -> Void)?
     var onSingleTap: (() -> Void)?
 
-    private var pageViewController: UIPageViewController!
+    private var pageViewController: UIPageViewController?
 
     init(photos: [String], initialIndex: Int) {
         self.photos = photos
@@ -1043,38 +1041,43 @@ private final class PhotoGalleryContainerViewController: UIViewController, UIPag
         super.viewDidLoad()
         view.backgroundColor = .clear
 
-        pageViewController = UIPageViewController(
+        let pvc = UIPageViewController(
             transitionStyle: .scroll,
             navigationOrientation: .horizontal,
             options: [.interPageSpacing: 20]
         )
-        pageViewController.dataSource = self
-        pageViewController.delegate = self
+        pvc.dataSource = self
+        pvc.delegate = self
 
-        addChild(pageViewController)
-        pageViewController.view.backgroundColor = .clear
-        pageViewController.view.translatesAutoresizingMaskIntoConstraints = false
-        view.addSubview(pageViewController.view)
+        addChild(pvc)
+        pvc.view.backgroundColor = .clear
+        pvc.view.translatesAutoresizingMaskIntoConstraints = false
+        view.addSubview(pvc.view)
         NSLayoutConstraint.activate([
-            pageViewController.view.topAnchor.constraint(equalTo: view.topAnchor),
-            pageViewController.view.leadingAnchor.constraint(equalTo: view.leadingAnchor),
-            pageViewController.view.trailingAnchor.constraint(equalTo: view.trailingAnchor),
-            pageViewController.view.bottomAnchor.constraint(equalTo: view.bottomAnchor)
+            pvc.view.topAnchor.constraint(equalTo: view.topAnchor),
+            pvc.view.leadingAnchor.constraint(equalTo: view.leadingAnchor),
+            pvc.view.trailingAnchor.constraint(equalTo: view.trailingAnchor),
+            pvc.view.bottomAnchor.constraint(equalTo: view.bottomAnchor)
         ])
-        pageViewController.didMove(toParent: self)
+        pvc.didMove(toParent: self)
+        self.pageViewController = pvc
 
         if photos.indices.contains(currentIndex) {
             let initialVC = makePhotoPageVC(index: currentIndex)
-            pageViewController.setViewControllers([initialVC], direction: .forward, animated: false)
+            pvc.setViewControllers([initialVC], direction: .forward, animated: false)
         }
     }
 
     var currentPhotoVC: PhotoPageViewController? {
-        return pageViewController.viewControllers?.first as? PhotoPageViewController
+        return pageViewController?.viewControllers?.first as? PhotoPageViewController
     }
 
     func goTo(index: Int, animated: Bool) {
         guard photos.indices.contains(index) else { return }
+        guard isViewLoaded, let pvc = pageViewController else {
+            currentIndex = index
+            return
+        }
         if let current = currentPhotoVC, current.pageIndex == index {
             self.currentIndex = index
             return
@@ -1082,7 +1085,7 @@ private final class PhotoGalleryContainerViewController: UIViewController, UIPag
         let direction: UIPageViewController.NavigationDirection = index >= currentIndex ? .forward : .reverse
         currentIndex = index
         let vc = makePhotoPageVC(index: index)
-        pageViewController.setViewControllers([vc], direction: direction, animated: animated)
+        pvc.setViewControllers([vc], direction: direction, animated: animated)
     }
 
     private func makePhotoPageVC(index: Int) -> PhotoPageViewController {
@@ -1542,18 +1545,28 @@ final class PersonDetailViewModel: ObservableObject {
 
     init(personId: Int) {
         self.personId = personId
+        if let cached = MoviesRepository.shared.getCachedPersonDetails(id: personId) {
+            self.details = cached
+            self.isLoading = false
+        }
     }
 
     func loadDetails(force: Bool = false) async {
         if !force && details != nil { return }
-        isLoading = true
+        if details == nil {
+            isLoading = true
+        }
         errorMessage = nil
         do {
-            let result = try await MoviesRepository.shared.getPersonDetails(id: personId)
-            self.details = result
+            let result = try await MoviesRepository.shared.getPersonDetails(id: personId, force: force)
+            if let result {
+                self.details = result
+            }
             self.isLoading = false
         } catch {
-            self.errorMessage = "Не удалось загрузить данные"
+            if self.details == nil {
+                self.errorMessage = "Не удалось загрузить данные"
+            }
             self.isLoading = false
         }
     }

@@ -182,6 +182,8 @@ struct TierItemPickerSheet: View {
             }
         }
         .tint(.primary)
+        .presentationDragIndicator(.visible)
+        .presentationBackground { Color.clear.glassEffect(in: .rect) }
         .task {
             await loadInitialData()
         }

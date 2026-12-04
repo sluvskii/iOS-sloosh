@@ -95,7 +95,8 @@ struct WatchPartyInviteCardView: View {
                         Text("Присоединиться")
                             .font(.system(size: 14, weight: .semibold))
                     }
-                    .foregroundColor(.white)
+                    .foregroundStyle(.primary)
+                    .glassForeground()
                     .frame(maxWidth: .infinity)
                     .padding(.vertical, 9)
                     .contentShape(RoundedRectangle(cornerRadius: 10, style: .continuous))

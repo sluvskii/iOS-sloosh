@@ -591,14 +591,18 @@ class PlayerViewModel: ObservableObject {
     private var masterStreamURL: URL?
     /// Проксированный URL который дали в AVPlayer (может быть 127.0.0.1).
     private var currentPlaybackSourceURL: URL?
-    private lazy var trustedSession: URLSession = {
+    private var _trustedSession: URLSession?
+    private var trustedSession: URLSession {
+        if let existing = _trustedSession { return existing }
         let config = URLSessionConfiguration.ephemeral
         config.timeoutIntervalForRequest = 15
         config.timeoutIntervalForResource = 30
         config.waitsForConnectivity = true
         let delegate = ProxyTrustAllSessionDelegate()
-        return URLSession(configuration: config, delegate: delegate, delegateQueue: nil)
-    }()
+        let created = URLSession(configuration: config, delegate: delegate, delegateQueue: nil)
+        _trustedSession = created
+        return created
+    }
 
     private(set) var currentKpId: Int?
     var mediaKey: String?
@@ -937,7 +941,7 @@ class PlayerViewModel: ObservableObject {
                 return
             }
             isLoading = false
-            self.error = "Не удалось обновить видеопоток: \(error.localizedDescription)"
+            self.error = UserFacingError.message(for: error, fallback: "Не удалось обновить видеопоток. Попробуйте снова.")
         }
     }
 
@@ -1203,7 +1207,7 @@ class PlayerViewModel: ObservableObject {
                     self.currentIframeUrl = iframe
                     self.startParsing(iframeUrl: iframe, voices: availableVoices, subtitles: subtitles)
                 } catch {
-                    self.error = "Не удалось загрузить видео: \(error.localizedDescription)"
+                    self.error = UserFacingError.message(for: error, fallback: "Не удалось загрузить видео. Попробуйте снова.")
                     self.isLoading = false
                 }
             }
@@ -1676,6 +1680,8 @@ class PlayerViewModel: ObservableObject {
         }
 
         // Отложенная очистка: даём UI-анимации закрытия завершиться без малейших микрофризов
+        _trustedSession?.invalidateAndCancel()
+        _trustedSession = nil
         Task { @MainActor [weak self] in
             try? await Task.sleep(nanoseconds: 350_000_000)
             self?.player = nil
@@ -4645,6 +4651,7 @@ class PlayerViewModel: ObservableObject {
                     )
                 }
 
+                guard !Task.isCancelled, !self.isPreparedForDismiss, !self.isCleaningUp else { return }
                 guard let collaps = collapsResult else {
                     if automatic {
                         self.isLoading = false
@@ -4739,6 +4746,7 @@ class PlayerViewModel: ObservableObject {
                     )
                 }
 
+                guard !Task.isCancelled, !self.isPreparedForDismiss, !self.isCleaningUp else { return }
                 guard let alloha = allohaResult else {
                     if automatic {
                         self.isLoading = false

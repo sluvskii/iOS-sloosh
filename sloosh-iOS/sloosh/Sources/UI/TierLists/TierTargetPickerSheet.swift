@@ -8,11 +8,22 @@ struct TierTargetPickerSheet: View {
     var onDismiss: () -> Void
 
     @Environment(\.dismiss) private var dismiss
-    @State private var drafts: [TierList] = []
-    @State private var mine: [TierList] = []
-    @State private var isLoading = true
+    @State private var drafts: [TierList]
+    @State private var mine: [TierList]
+    @State private var isLoading: Bool
     @State private var isAdding = false
     @State private var newDraft: TierList?
+
+    init(item: TierListItem, onDismiss: @escaping () -> Void) {
+        self.item = item
+        self.onDismiss = onDismiss
+        let uid = AuthRepository.shared.currentUser?.id ?? ""
+        let initialDrafts = TierListsRepository.shared.loadDrafts()
+        let initialMine = TierListsRepository.shared.cachedLists(forAuthorId: uid)
+        _drafts = State(initialValue: initialDrafts)
+        _mine = State(initialValue: initialMine)
+        _isLoading = State(initialValue: initialDrafts.isEmpty && initialMine.isEmpty)
+    }
 
     var body: some View {
         NavigationStack {
@@ -44,7 +55,7 @@ struct TierTargetPickerSheet: View {
                 }
 
                 Section("Мои тир-листы") {
-                    if isLoading {
+                    if isLoading && drafts.isEmpty && mine.isEmpty {
                         ProgressView()
                     } else if drafts.isEmpty && mine.isEmpty {
                         Text("Пока нет тир-листов — нажмите «+», чтобы создать")
@@ -92,9 +103,12 @@ struct TierTargetPickerSheet: View {
         .disabled(isAdding)
         .interactiveDismissDisabled(isAdding)
         .tint(.primary)
+        .presentationDragIndicator(.visible)
+        .presentationBackground { Color.clear.glassEffect(in: .rect) }
         .task {
             drafts = TierListsRepository.shared.loadDrafts()
-            mine = await TierListsRepository.shared.fetchLists(forAuthorId: AuthRepository.shared.currentUser?.id ?? "")
+            let uid = AuthRepository.shared.currentUser?.id ?? ""
+            mine = await TierListsRepository.shared.fetchLists(forAuthorId: uid, force: false)
             isLoading = false
         }
     }
@@ -119,7 +133,7 @@ struct TierTargetPickerSheet: View {
                 } catch {
                     ToastManager.shared.show(
                         title: "Не удалось добавить",
-                        subtitle: error.localizedDescription,
+                        subtitle: UserFacingError.message(for: error, fallback: "Проверьте подключение и повторите попытку."),
                         icon: "xmark.octagon.fill",
                         iconColor: .red,
                         duration: 3
