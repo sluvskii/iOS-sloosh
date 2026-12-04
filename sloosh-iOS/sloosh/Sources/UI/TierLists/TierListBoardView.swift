@@ -1,5 +1,6 @@
 import SwiftUI
 import UIKit
+import UIKit.UIGestureRecognizerSubclass
 
 // MARK: - Геометрия строк и сеток доски в глобальных координатах окна
 
@@ -170,9 +171,9 @@ private final class TierBoardDragOverlayModel: ObservableObject {
             self.altitudeVel = 0
             self.squashVel = 0
         } else {
-            self.scale = 0.96
+            self.scale = 0.94
             self.landingSquash = -0.042
-            self.scaleVel = 3.2
+            self.scaleVel = 3.4
             self.liftVel = -140
             self.altitudeVel = 5.2
             self.squashVel = -0.45
@@ -606,14 +607,279 @@ private final class TierBoardDragOverlayModel: ObservableObject {
     }
 }
 
+// MARK: - Изолированное поле физики соседей по строкам (обновляет только активную строку)
+
+@MainActor
+private final class TierRowFieldState: ObservableObject {
+    @Published var aimLocal: CGPoint?
+    @Published var pressedMediaId: String?
+    @Published var recoilOriginIndex: Int?
+    @Published var recoilActive: Bool = false
+
+    private var recoilTask: Task<Void, Never>?
+
+    nonisolated init() {}
+
+    func triggerRecoil(at landedIndex: Int) {
+        recoilTask?.cancel()
+        recoilOriginIndex = landedIndex
+        recoilActive = true
+        recoilTask = Task { @MainActor [weak self] in
+            try? await Task.sleep(nanoseconds: 85_000_000)
+            guard !Task.isCancelled, let self else { return }
+            self.recoilActive = false
+        }
+    }
+
+    func reset() {
+        recoilTask?.cancel()
+        recoilTask = nil
+        if aimLocal != nil { aimLocal = nil }
+        if pressedMediaId != nil { pressedMediaId = nil }
+        if recoilActive { recoilActive = false }
+        if recoilOriginIndex != nil { recoilOriginIndex = nil }
+    }
+}
+
+@MainActor
+private final class TierBoardFieldController {
+    private var rowStates: [String: TierRowFieldState] = [:]
+    private var activeAimRowId: String?
+    private var activePressedRowId: String?
+
+    nonisolated init() {}
+
+    func state(for rowId: String) -> TierRowFieldState {
+        if let existing = rowStates[rowId] {
+            return existing
+        }
+        let created = TierRowFieldState()
+        rowStates[rowId] = created
+        return created
+    }
+
+    func setPressed(rowId: String, mediaId: String) {
+        if let prevRow = activePressedRowId, prevRow != rowId {
+            rowStates[prevRow]?.pressedMediaId = nil
+        }
+        activePressedRowId = rowId
+        let target = state(for: rowId)
+        if target.pressedMediaId != mediaId {
+            target.pressedMediaId = mediaId
+        }
+    }
+
+    func clearPressed() {
+        guard let prevRow = activePressedRowId else { return }
+        activePressedRowId = nil
+        if rowStates[prevRow]?.pressedMediaId != nil {
+            rowStates[prevRow]?.pressedMediaId = nil
+        }
+    }
+
+    func updateDragAim(rowId: String, localPoint: CGPoint) {
+        if let prevRow = activeAimRowId, prevRow != rowId {
+            rowStates[prevRow]?.aimLocal = nil
+        }
+        activeAimRowId = rowId
+        let target = state(for: rowId)
+        if let current = target.aimLocal,
+           hypot(current.x - localPoint.x, current.y - localPoint.y) < 0.75 {
+            return
+        }
+        target.aimLocal = localPoint
+    }
+
+    func clearDragAim() {
+        guard let prevRow = activeAimRowId else { return }
+        activeAimRowId = nil
+        if rowStates[prevRow]?.aimLocal != nil {
+            rowStates[prevRow]?.aimLocal = nil
+        }
+    }
+
+    func triggerLandingRecoil(rowId: String, landedIndex: Int) {
+        state(for: rowId).triggerRecoil(at: landedIndex)
+    }
+
+    func resetAll() {
+        activeAimRowId = nil
+        activePressedRowId = nil
+        for state in rowStates.values {
+            state.reset()
+        }
+    }
+}
+
+private struct TierInteractiveTileView<Content: View>: View {
+    @ObservedObject var field: TierRowFieldState
+    let mediaId: String
+    let visualIndex: Int
+    let placeholderIndex: Int?
+    let baseX: CGFloat
+    let baseY: CGFloat
+    let posterWidth: CGFloat
+    let posterHeight: CGFloat
+    let columnsCount: Int
+    let reduceMotion: Bool
+    let content: Content
+
+    var body: some View {
+        let isPressed = !reduceMotion && field.pressedMediaId == mediaId
+
+        // 1. Деликатное магнитное расступание ближайших соседей при подлёте карточки
+        var repelX: CGFloat = 0
+        var repelY: CGFloat = 0
+        var repelScale: CGFloat = 1.0
+        if !reduceMotion, let aim = field.aimLocal {
+            let cx = baseX + posterWidth * 0.5
+            let cy = baseY + posterHeight * 0.5
+            let dx = cx - aim.x
+            let dy = cy - aim.y
+            let dist = hypot(dx, dy)
+            let radius = max(posterWidth, posterHeight) * 1.45
+            if dist > 1.0 && dist < radius {
+                let linear = 1.0 - dist / radius
+                let falloff = linear * linear
+                repelX = (dx / dist) * 5.0 * falloff
+                repelY = (dy / dist) * 4.0 * falloff
+                repelScale = 1.0 - 0.028 * falloff
+            }
+        }
+
+        // 2. Мягкая физическая отдача ближайших соседей в момент посадки карточки в слот
+        var recoilX: CGFloat = 0
+        var recoilY: CGFloat = 0
+        var recoilScale: CGFloat = 1.0
+        if !reduceMotion && field.recoilActive, let origin = field.recoilOriginIndex {
+            let myCol = visualIndex % columnsCount
+            let myLine = visualIndex / columnsCount
+            let oCol = origin % columnsCount
+            let oLine = origin / columnsCount
+            let dCol = myCol - oCol
+            let dLine = myLine - oLine
+
+            if dLine == 0 && abs(dCol) == 1 {
+                recoilX = CGFloat(dCol) * 3.8
+                recoilScale = 0.976
+            } else if dLine == 0 && abs(dCol) == 2 {
+                recoilX = CGFloat(dCol > 0 ? 1 : -1) * 1.3
+                recoilScale = 0.992
+            } else if dCol == 0 && abs(dLine) == 1 {
+                recoilY = CGFloat(dLine) * 2.8
+                recoilScale = 0.984
+            }
+        }
+
+        let microOffset = CGSize(width: repelX + recoilX, height: repelY + recoilY)
+        let microScale = repelScale * recoilScale
+        let microAnimation: Animation? = reduceMotion
+            ? nil
+            : (field.recoilActive
+                ? .spring(duration: 0.14, bounce: 0.12)
+                : .spring(duration: 0.30, bounce: 0.24))
+
+        // 3. Лёгкая волновая задержка по дистанции от открытого слота (живая цепочка вместо монолита)
+        let waveDelay: Double = {
+            guard !reduceMotion, let pIdx = placeholderIndex else { return 0 }
+            let slotDist = abs(visualIndex - pIdx)
+            return min(Double(max(0, slotDist - 1)) * 0.018, 0.072)
+        }()
+        let slotAnimation: Animation? = reduceMotion
+            ? nil
+            : .spring(duration: 0.34, bounce: 0.18).delay(waveDelay)
+
+        content
+            .scaleEffect(isPressed ? 0.94 : 1.0)
+            .animation(reduceMotion ? nil : .spring(duration: 0.18, bounce: 0.0), value: isPressed)
+            .scaleEffect(microScale)
+            .offset(microOffset)
+            .animation(microAnimation, value: microOffset)
+            .animation(microAnimation, value: microScale)
+            .offset(x: baseX, y: baseY)
+            .animation(slotAnimation, value: visualIndex)
+    }
+}
+
+private struct TierTargetPocketView: View {
+    @ObservedObject var field: TierRowFieldState
+    let slotIndex: Int
+    let baseX: CGFloat
+    let baseY: CGFloat
+    let posterWidth: CGFloat
+    let posterHeight: CGFloat
+    let isDragging: Bool
+    let reduceMotion: Bool
+
+    var body: some View {
+        let cx = baseX + posterWidth * 0.5
+        let cy = baseY + posterHeight * 0.5
+
+        var pullX: CGFloat = 0
+        var pullY: CGFloat = 0
+        var proximity: CGFloat = 0
+
+        if !reduceMotion && isDragging, let aim = field.aimLocal {
+            let dx = aim.x - cx
+            let dy = aim.y - cy
+            let dist = hypot(dx, dy)
+            let radius = max(posterWidth, posterHeight) * 1.15
+            if dist < radius {
+                proximity = max(0, 1.0 - dist / radius)
+                if dist > 0.5 {
+                    let pullWeight = min(1.0, dist / 24.0) * proximity
+                    pullX = (dx / dist) * 2.5 * pullWeight
+                    pullY = (dy / dist) * 2.5 * pullWeight
+                }
+            }
+        }
+
+        let pocketScale: CGFloat = isDragging
+            ? (reduceMotion ? 1.0 : (0.965 + 0.035 * proximity))
+            : 0.94
+        let fillOpacity = Double(0.055 + 0.030 * proximity)
+        let borderOpacity = Double(0.13 + 0.10 * proximity)
+        let pullOffset = CGSize(width: pullX, height: pullY)
+        let slotSpring: Animation? = reduceMotion ? nil : .spring(duration: 0.34, bounce: 0.16)
+        let magnetSpring: Animation? = reduceMotion ? nil : .spring(duration: 0.22, bounce: 0.14)
+
+        RoundedRectangle(cornerRadius: 9, style: .continuous)
+            .fill(Color.primary.opacity(fillOpacity))
+            .overlay(
+                RoundedRectangle(cornerRadius: 9, style: .continuous)
+                    .strokeBorder(Color.primary.opacity(borderOpacity), lineWidth: 0.75)
+            )
+            .frame(width: posterWidth, height: posterHeight)
+            .scaleEffect(pocketScale)
+            .opacity(isDragging ? 1.0 : 0.0)
+            .offset(pullOffset)
+            .animation(magnetSpring, value: pullOffset)
+            .animation(magnetSpring, value: pocketScale)
+            .offset(x: baseX, y: baseY)
+            .animation(slotSpring, value: slotIndex)
+            .animation(.easeOut(duration: 0.20), value: isDragging)
+            .allowsHitTesting(false)
+    }
+}
+
 // MARK: - Единая плитка постера (одинакова в сетке и в полёте — бесшовная стыковка)
 
-private struct TierPosterTileView: View {
+private struct TierPosterTileView: View, Equatable {
     let item: TierListItem
     let width: CGFloat
     let height: CGFloat
     var rimStrength: Double = 0
     var includeRestingShadow: Bool = true
+
+    static func == (lhs: TierPosterTileView, rhs: TierPosterTileView) -> Bool {
+        lhs.item.mediaId == rhs.item.mediaId &&
+        lhs.item.resolvedPosterURL == rhs.item.resolvedPosterURL &&
+        lhs.item.title == rhs.item.title &&
+        lhs.width == rhs.width &&
+        lhs.height == rhs.height &&
+        lhs.rimStrength == rhs.rimStrength &&
+        lhs.includeRestingShadow == rhs.includeRestingShadow
+    }
 
     var body: some View {
         let shape = RoundedRectangle(cornerRadius: 9, style: .continuous)
@@ -829,6 +1095,7 @@ struct TierListBoardView: View {
     // MARK: - Состояние геометрии и взаимодействия
 
     @State private var overlayModel = TierBoardDragOverlayModel()
+    @State private var fieldController = TierBoardFieldController()
     @State private var rowGeometries: [BoardRowGeometry] = []
     @State private var gridGeometries: [BoardGridGeometry] = []
     @State private var boardGlobalFrame: CGRect = .zero
@@ -916,6 +1183,12 @@ struct TierListBoardView: View {
                     BoardDragGestureHost(
                         onHitTestItem: { windowPoint in
                             hitTestItem(at: windowPoint)
+                        },
+                        onTouchDown: { windowPoint in
+                            handleTouchDown(at: windowPoint)
+                        },
+                        onTouchUp: {
+                            handleTouchUp()
                         },
                         onLift: { item, sourceRowId, cardFrame, windowPoint, liveBoardOrigin in
                             startDragging(
@@ -1080,6 +1353,7 @@ struct TierListBoardView: View {
         let stepX = posterWidth + itemSpacing
         let stepY = posterHeight + itemSpacing
         let slotSpring: Animation? = reduceMotion ? nil : .spring(duration: 0.34, bounce: 0.16)
+        let rowField = fieldController.state(for: rowId)
 
         ZStack(alignment: .topLeading) {
             Color.clear
@@ -1090,19 +1364,16 @@ struct TierListBoardView: View {
             if let pIdx = placeholderIndex {
                 let px = CGFloat(pIdx % columnsCount) * stepX
                 let py = CGFloat(pIdx / columnsCount) * stepY
-                RoundedRectangle(cornerRadius: 9, style: .continuous)
-                    .fill(Color.primary.opacity(0.065))
-                    .overlay(
-                        RoundedRectangle(cornerRadius: 9, style: .continuous)
-                            .strokeBorder(Color.primary.opacity(0.14), lineWidth: 0.75)
-                    )
-                    .frame(width: posterWidth, height: posterHeight)
-                    .scaleEffect(isDragging ? 1.0 : 0.94)
-                    .opacity(isDragging ? 1.0 : 0.0)
-                    .offset(x: px, y: py)
-                    .animation(slotSpring, value: pIdx)
-                    .animation(.easeOut(duration: 0.20), value: isDragging)
-                    .allowsHitTesting(false)
+                TierTargetPocketView(
+                    field: rowField,
+                    slotIndex: pIdx,
+                    baseX: px,
+                    baseY: py,
+                    posterWidth: posterWidth,
+                    posterHeight: posterHeight,
+                    isDragging: isDragging,
+                    reduceMotion: reduceMotion
+                )
             }
 
             ForEach(Array(otherItems.enumerated()), id: \.element.mediaId) { index, item in
@@ -1110,10 +1381,20 @@ struct TierListBoardView: View {
                 let x = CGFloat(visualIndex % columnsCount) * stepX
                 let y = CGFloat(visualIndex / columnsCount) * stepY
 
-                itemCell(item: item)
-                    .offset(x: x, y: y)
-                    .animation(slotSpring, value: visualIndex)
-                    .transition(.opacity.combined(with: .scale(scale: 0.92)))
+                TierInteractiveTileView(
+                    field: rowField,
+                    mediaId: item.mediaId,
+                    visualIndex: visualIndex,
+                    placeholderIndex: placeholderIndex,
+                    baseX: x,
+                    baseY: y,
+                    posterWidth: posterWidth,
+                    posterHeight: posterHeight,
+                    columnsCount: columnsCount,
+                    reduceMotion: reduceMotion,
+                    content: itemCell(item: item)
+                )
+                .transition(.opacity.combined(with: .scale(scale: 0.92)))
             }
         }
         .frame(maxWidth: .infinity, minHeight: gridHeight, maxHeight: gridHeight, alignment: .topLeading)
@@ -1139,6 +1420,7 @@ struct TierListBoardView: View {
             rimStrength: 0,
             includeRestingShadow: true
         )
+        .equatable()
         .contentShape(Rectangle())
         .onTapGesture {
             guard !isInteracting else { return }
@@ -1325,8 +1607,8 @@ struct TierListBoardView: View {
 
     // MARK: - Математический hit-test по сетке (без 60 PreferenceKey на карточках)
 
-    private func hitTestItem(at windowPoint: CGPoint) -> (TierListItem, String, CGRect)? {
-        if isLanding {
+    private func hitTestItem(at windowPoint: CGPoint, flushLanding: Bool = true) -> (TierListItem, String, CGRect)? {
+        if flushLanding && isLanding {
             flushPendingLandingIfNeeded()
         }
         guard activeDraggedItem == nil else { return nil }
@@ -1365,6 +1647,17 @@ struct TierListBoardView: View {
 
     // MARK: - Подъём, ведение и живое физическое приземление карточки
 
+    private func handleTouchDown(at windowPoint: CGPoint) {
+        guard !reduceMotion, !isInteracting else { return }
+        if let (item, rowId, _) = hitTestItem(at: windowPoint, flushLanding: false) {
+            fieldController.setPressed(rowId: rowId, mediaId: item.mediaId)
+        }
+    }
+
+    private func handleTouchUp() {
+        fieldController.clearPressed()
+    }
+
     private func startDragging(
         item: TierListItem,
         sourceRowId: String,
@@ -1372,6 +1665,7 @@ struct TierListBoardView: View {
         windowPoint: CGPoint,
         liveBoardOrigin: CGPoint?
     ) {
+        fieldController.clearPressed()
         flushPendingLandingIfNeeded()
 
         UIApplication.shared.sendAction(#selector(UIResponder.resignFirstResponder), to: nil, from: nil, for: nil)
@@ -1442,6 +1736,16 @@ struct TierListBoardView: View {
 
         guard let newTargetRowId = findTargetRow(at: aimPoint) else { return }
         let newTargetIndex = findTargetIndex(in: newTargetRowId, at: aimPoint)
+
+        if !reduceMotion,
+           let gridFrame = gridGeometries.first(where: { $0.rowId == newTargetRowId })?.frame,
+           gridFrame.width > 1 {
+            let aimLocal = CGPoint(
+                x: aimPoint.x - gridFrame.minX,
+                y: aimPoint.y - gridFrame.minY
+            )
+            fieldController.updateDragAim(rowId: newTargetRowId, localPoint: aimLocal)
+        }
 
         if newTargetRowId != targetRowId || newTargetIndex != targetIndex {
             let deltaCol: Double = (newTargetRowId == targetRowId)
@@ -1515,6 +1819,8 @@ struct TierListBoardView: View {
         landingGeneration += 1
         let generation = landingGeneration
         pendingLanding = (mediaId: mediaId, destinationRow: destinationRow, index: index)
+        fieldController.clearPressed()
+        fieldController.clearDragAim()
 
         // Плавно возвращаем фокус всем строкам синхронно с полётом карточки в слот
         withAnimation(reduceMotion ? nil : .spring(duration: 0.30, bounce: 0.12)) {
@@ -1531,6 +1837,9 @@ struct TierListBoardView: View {
                 guard landingGeneration == generation else { return }
                 if triggerTouchdownHaptic {
                     UIImpactFeedbackGenerator(style: .soft).impactOccurred(intensity: 0.88)
+                    if !reduceMotion {
+                        fieldController.triggerLandingRecoil(rowId: destinationRow, landedIndex: index)
+                    }
                 }
             },
             onComplete: {
@@ -1583,6 +1892,7 @@ struct TierListBoardView: View {
         dragSessionId += 1
         landingWatchdogTask?.cancel()
         landingWatchdogTask = nil
+        fieldController.resetAll()
         if let pending = pendingLanding {
             landingGeneration += 1
             pendingLanding = nil
@@ -1839,10 +2149,77 @@ final class TierListAutoScroller {
     }
 }
 
+// MARK: - Неблокирующий наблюдатель касания для упругого «вдавливания» до отрыва
+
+private final class TouchDownTrackerGestureRecognizer: UIGestureRecognizer {
+    var onTouchDown: ((CGPoint) -> Void)?
+    var onTouchUp: (() -> Void)?
+
+    private var initialWindowPoint: CGPoint?
+    private var isPressing = false
+    private let maxMovement: CGFloat = 10
+
+    override init(target: Any?, action: Selector?) {
+        super.init(target: target, action: action)
+        cancelsTouchesInView = false
+        delaysTouchesBegan = false
+        delaysTouchesEnded = false
+    }
+
+    override func touchesBegan(_ touches: Set<UITouch>, with event: UIEvent) {
+        super.touchesBegan(touches, with: event)
+        guard touches.count == 1, let touch = touches.first, let window = view?.window else {
+            endPressIfNeeded()
+            state = .failed
+            return
+        }
+        let point = touch.location(in: window)
+        initialWindowPoint = point
+        isPressing = true
+        onTouchDown?(point)
+    }
+
+    override func touchesMoved(_ touches: Set<UITouch>, with event: UIEvent) {
+        super.touchesMoved(touches, with: event)
+        guard isPressing, let touch = touches.first, let start = initialWindowPoint, let window = view?.window else { return }
+        let point = touch.location(in: window)
+        if hypot(point.x - start.x, point.y - start.y) > maxMovement {
+            endPressIfNeeded()
+            state = .failed
+        }
+    }
+
+    override func touchesEnded(_ touches: Set<UITouch>, with event: UIEvent) {
+        super.touchesEnded(touches, with: event)
+        endPressIfNeeded()
+        state = .failed
+    }
+
+    override func touchesCancelled(_ touches: Set<UITouch>, with event: UIEvent) {
+        super.touchesCancelled(touches, with: event)
+        endPressIfNeeded()
+        state = .failed
+    }
+
+    override func reset() {
+        super.reset()
+        endPressIfNeeded()
+        initialWindowPoint = nil
+    }
+
+    private func endPressIfNeeded() {
+        guard isPressing else { return }
+        isPressing = false
+        onTouchUp?()
+    }
+}
+
 // MARK: - Единый UIKit-распознаватель перетаскивания с синхронным чтением координат доски
 
 private struct BoardDragGestureHost: UIViewRepresentable {
     var onHitTestItem: (CGPoint) -> (TierListItem, String, CGRect)?
+    var onTouchDown: (CGPoint) -> Void
+    var onTouchUp: () -> Void
     var onLift: (TierListItem, String, CGRect, CGPoint, CGPoint?) -> Void
     var onMove: (CGPoint, CGPoint?) -> Void
     var onDrop: () -> Void
@@ -1860,6 +2237,8 @@ private struct BoardDragGestureHost: UIViewRepresentable {
 
     func updateUIView(_ uiView: BoardDragAnchorView, context: Context) {
         context.coordinator.onHitTestItem = onHitTestItem
+        context.coordinator.onTouchDown = onTouchDown
+        context.coordinator.onTouchUp = onTouchUp
         context.coordinator.onLift = onLift
         context.coordinator.onMove = onMove
         context.coordinator.onDrop = onDrop
@@ -1874,6 +2253,8 @@ private struct BoardDragGestureHost: UIViewRepresentable {
     func makeCoordinator() -> Coordinator {
         Coordinator(
             onHitTestItem: onHitTestItem,
+            onTouchDown: onTouchDown,
+            onTouchUp: onTouchUp,
             onLift: onLift,
             onMove: onMove,
             onDrop: onDrop,
@@ -1894,6 +2275,8 @@ private struct BoardDragGestureHost: UIViewRepresentable {
 
     final class Coordinator: NSObject, UIGestureRecognizerDelegate {
         var onHitTestItem: (CGPoint) -> (TierListItem, String, CGRect)?
+        var onTouchDown: (CGPoint) -> Void
+        var onTouchUp: () -> Void
         var onLift: (TierListItem, String, CGRect, CGPoint, CGPoint?) -> Void
         var onMove: (CGPoint, CGPoint?) -> Void
         var onDrop: () -> Void
@@ -1903,6 +2286,7 @@ private struct BoardDragGestureHost: UIViewRepresentable {
         private weak var attachedScrollView: UIScrollView?
         private weak var cachedWindow: UIWindow?
         private var recognizer: UILongPressGestureRecognizer?
+        private var touchDownRecognizer: TouchDownTrackerGestureRecognizer?
         private var pendingHit: (TierListItem, String, CGRect)?
         private(set) var isDraggingActive = false
         private let autoScroller = TierListAutoScroller()
@@ -1911,12 +2295,16 @@ private struct BoardDragGestureHost: UIViewRepresentable {
 
         init(
             onHitTestItem: @escaping (CGPoint) -> (TierListItem, String, CGRect)?,
+            onTouchDown: @escaping (CGPoint) -> Void,
+            onTouchUp: @escaping () -> Void,
             onLift: @escaping (TierListItem, String, CGRect, CGPoint, CGPoint?) -> Void,
             onMove: @escaping (CGPoint, CGPoint?) -> Void,
             onDrop: @escaping () -> Void,
             onCancel: @escaping () -> Void
         ) {
             self.onHitTestItem = onHitTestItem
+            self.onTouchDown = onTouchDown
+            self.onTouchUp = onTouchUp
             self.onLift = onLift
             self.onMove = onMove
             self.onDrop = onDrop
@@ -1936,11 +2324,15 @@ private struct BoardDragGestureHost: UIViewRepresentable {
             autoScroller.stop()
             let scroll = attachedScrollView
             let rec = recognizer
+            let touchRec = touchDownRecognizer
             let wasDragging = isDraggingActive
             let cancelBlock = onCancel
+            let touchUpBlock = onTouchUp
             DispatchQueue.main.async {
                 if let rec { scroll?.removeGestureRecognizer(rec) }
+                if let touchRec { scroll?.removeGestureRecognizer(touchRec) }
                 scroll?.panGestureRecognizer.isEnabled = true
+                touchUpBlock()
                 if wasDragging { cancelBlock() }
             }
         }
@@ -1948,7 +2340,7 @@ private struct BoardDragGestureHost: UIViewRepresentable {
         func attachIfNeeded(from anchor: UIView) {
             self.anchorView = anchor
             guard let scrollView = anchor.findParentScrollView() else { return }
-            if attachedScrollView === scrollView, recognizer != nil { return }
+            if attachedScrollView === scrollView, recognizer != nil, touchDownRecognizer != nil { return }
             detach()
 
             let rec = UILongPressGestureRecognizer(target: self, action: #selector(handleLongPress(_:)))
@@ -1958,9 +2350,20 @@ private struct BoardDragGestureHost: UIViewRepresentable {
             rec.delegate = self
             scrollView.addGestureRecognizer(rec)
 
+            let touchRec = TouchDownTrackerGestureRecognizer(target: nil, action: nil)
+            touchRec.delegate = self
+            touchRec.onTouchDown = { [weak self] point in
+                self?.onTouchDown(point)
+            }
+            touchRec.onTouchUp = { [weak self] in
+                self?.onTouchUp()
+            }
+            scrollView.addGestureRecognizer(touchRec)
+
             self.anchorView = anchor
             self.attachedScrollView = scrollView
             self.recognizer = rec
+            self.touchDownRecognizer = touchRec
         }
 
         func detach() {
@@ -1968,7 +2371,11 @@ private struct BoardDragGestureHost: UIViewRepresentable {
             if let rec = recognizer, let scroll = attachedScrollView {
                 scroll.removeGestureRecognizer(rec)
             }
+            if let touchRec = touchDownRecognizer, let scroll = attachedScrollView {
+                scroll.removeGestureRecognizer(touchRec)
+            }
             recognizer = nil
+            touchDownRecognizer = nil
             attachedScrollView = nil
             anchorView = nil
         }
@@ -1977,6 +2384,7 @@ private struct BoardDragGestureHost: UIViewRepresentable {
             autoScroller.stop()
             attachedScrollView?.panGestureRecognizer.isEnabled = true
             pendingHit = nil
+            onTouchUp()
             guard isDraggingActive else { return }
             isDraggingActive = false
             let cancel = onCancel
@@ -2002,6 +2410,9 @@ private struct BoardDragGestureHost: UIViewRepresentable {
         }
 
         func gestureRecognizerShouldBegin(_ gestureRecognizer: UIGestureRecognizer) -> Bool {
+            if gestureRecognizer === touchDownRecognizer {
+                return true
+            }
             guard let window = attachedScrollView?.window ?? activeKeyWindow() else { return false }
             let windowPoint = gestureRecognizer.location(in: window)
             if let hit = onHitTestItem(windowPoint) {
@@ -2062,6 +2473,9 @@ private struct BoardDragGestureHost: UIViewRepresentable {
             _ gestureRecognizer: UIGestureRecognizer,
             shouldRecognizeSimultaneouslyWith otherGestureRecognizer: UIGestureRecognizer
         ) -> Bool {
+            if gestureRecognizer === touchDownRecognizer || otherGestureRecognizer === touchDownRecognizer {
+                return true
+            }
             if gestureRecognizer.state == .began || gestureRecognizer.state == .changed {
                 return false
             }
