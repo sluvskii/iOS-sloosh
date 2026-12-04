@@ -211,7 +211,8 @@ struct OfflineDownloadsTests {
                 outputUrl: cleanFromSegs
             )
             check(OfflineMediaRemuxer.inspectContainer(at: cleanFromSegs) == .standardMp4, "fMP4 segments remux into clean standard MP4")
-            check(await OfflineMediaRemuxer.isPlayableStandardMp4(at: cleanFromSegs, requireAudio: true), "Clean MP4 from fMP4 segments passes AVURLAsset playability with audio")
+            let segsPlayable = await OfflineMediaRemuxer.isPlayableStandardMp4(at: cleanFromSegs, requireAudio: true)
+            check(segsPlayable, "Clean MP4 from fMP4 segments passes AVURLAsset playability with audio")
 
             // Simulate the OLD BROKEN DownloadManager file: raw concatenation of init + frag0 + frag1 saved as video.mp4
             let legacyBrokenUrl = workDir.appendingPathComponent("legacy_broken_video.mp4")
@@ -225,7 +226,8 @@ struct OfflineDownloadsTests {
             let repairedUrl = workDir.appendingPathComponent("repaired.mp4")
             try await OfflineMediaRemuxer.remuxSingleFmp4File(inputUrl: legacyBrokenUrl, outputUrl: repairedUrl)
             check(OfflineMediaRemuxer.inspectContainer(at: repairedUrl) == .standardMp4, "Legacy broken fMP4 repairs cleanly into standard MP4")
-            check(await OfflineMediaRemuxer.isPlayableStandardMp4(at: repairedUrl, requireAudio: true), "Repaired MP4 passes AVURLAsset playability with audio")
+            let repairedPlayable = await OfflineMediaRemuxer.isPlayableStandardMp4(at: repairedUrl, requireAudio: true)
+            check(repairedPlayable, "Repaired MP4 passes AVURLAsset playability with audio")
         } catch {
             check(false, "fMP4 remux/repair threw error: \(error)")
         }
