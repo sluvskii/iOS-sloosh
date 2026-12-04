@@ -256,7 +256,9 @@ struct TierListViewerView: View {
                         showDeleteConfirmation = true
                     } label: {
                         Label("Удалить тир-лист", systemImage: "trash")
+                            .foregroundStyle(Color.red)
                     }
+                    .tint(.red)
                 }
             } label: {
                 Image(systemName: "ellipsis.circle")

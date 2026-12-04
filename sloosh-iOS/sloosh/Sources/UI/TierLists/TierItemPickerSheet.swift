@@ -135,8 +135,13 @@ struct TierItemPickerSheet: View {
                                     selectedStudio = studio
                                 } label: {
                                     HStack {
-                                        Label(studio.name, systemImage: "folder")
-                                            .foregroundStyle(.primary)
+                                        Label {
+                                            Text(studio.name)
+                                                .foregroundStyle(.primary)
+                                        } icon: {
+                                            Image(systemName: "folder")
+                                                .foregroundStyle(.primary)
+                                        }
                                         Spacer()
                                         Image(systemName: "chevron.right")
                                             .font(.caption)
@@ -255,7 +260,7 @@ struct TierItemPickerSheet: View {
                         .font(.system(size: 21))
                         .foregroundStyle(
                             isExisting ? Color(UIColor.tertiaryLabel)
-                            : (isSelected ? Color.slooshAccent : Color(UIColor.tertiaryLabel))
+                            : (isSelected ? Color.primary : Color(UIColor.tertiaryLabel))
                         )
                         .contentTransition(.symbolEffect(.replace))
                 }

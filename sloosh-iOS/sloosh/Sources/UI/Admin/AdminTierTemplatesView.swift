@@ -18,7 +18,15 @@ struct AdminTierTemplatesView: View {
                 Section {
                     Button {
                         editing = AdminTierTemplateSession(original: nil)
-                    } label: { Label("Новый шаблон", systemImage: "plus") }
+                    } label: {
+                        Label {
+                            Text("Новый шаблон")
+                                .foregroundStyle(.primary)
+                        } icon: {
+                            Image(systemName: "plus")
+                                .foregroundStyle(.primary)
+                        }
+                    }
                     .foregroundStyle(.primary)
                 } footer: {
                     Text("Изменения доступны без обновления приложения. Созданные пользователями списки не изменятся.")
@@ -70,6 +78,7 @@ struct AdminTierTemplatesView: View {
         .scrollContentBackground(.hidden)
         .disabled(isDeleting)
         .scrollEdgeEffectStyle(.soft, for: .all)
+        .tint(.primary)
         .task(id: auth.isAdmin) {
             if auth.isAdmin, ownerId == auth.currentUser?.id, editing == nil {
                 editing = sessionStore.load()
@@ -140,8 +149,16 @@ private struct AdminTierTemplateEditor: View {
                     Stepper("Приоритет: \(session.value.priority ?? 0)", value: Binding(get: { session.value.priority ?? 0 }, set: { session.value.priority = $0 }), in: -1000...1000)
                 } footer: { Text("Чем выше приоритет, тем раньше шаблон в списке.") }
                 Section {
-                    Button { session.showPicker = true } label: { Label("Добавить фильмы", systemImage: "plus") }
-                        .foregroundStyle(.primary)
+                    Button { session.showPicker = true } label: {
+                        Label {
+                            Text("Добавить фильмы")
+                                .foregroundStyle(.primary)
+                        } icon: {
+                            Image(systemName: "plus")
+                                .foregroundStyle(.primary)
+                        }
+                    }
+                    .foregroundStyle(.primary)
                     ForEach(session.value.items) { item in
                         HStack(spacing: 12) {
                             AsyncCachedImage(url: item.resolvedPosterURL.flatMap(URL.init(string:))) {
@@ -165,6 +182,7 @@ private struct AdminTierTemplateEditor: View {
             }
             .environment(\.editMode, .constant(.active))
             .scrollEdgeEffectStyle(.soft, for: .all)
+            .tint(.primary)
             .disabled(isSaving || !auth.isAdmin)
             .navigationTitle(original == nil ? "Новый шаблон" : "Редактирование")
             .navigationBarTitleDisplayMode(.inline)

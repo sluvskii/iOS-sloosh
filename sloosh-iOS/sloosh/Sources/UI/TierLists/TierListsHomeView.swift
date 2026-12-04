@@ -12,6 +12,13 @@ struct TierListsHomeView: View {
     @State private var myDrafts: [TierList] = []
     @State private var isLoadingMine = true
 
+    private let previewPosterWidth: CGFloat = 30
+    private let previewPosterHeight: CGFloat = 45
+    private let previewPosterSpacing: CGFloat = 3
+    private var previewTotalWidth: CGFloat {
+        previewPosterWidth * 3 + previewPosterSpacing * 2
+    }
+
     var body: some View {
         List {
             if let error = repo.lastError {
@@ -34,13 +41,13 @@ struct TierListsHomeView: View {
                     } label: {
                         HStack(spacing: 12) {
                             ZStack {
-                                RoundedRectangle(cornerRadius: 10, style: .continuous)
+                                RoundedRectangle(cornerRadius: 8, style: .continuous)
                                     .fill(Color(UIColor.tertiarySystemFill))
                                 Image(systemName: "plus")
                                     .font(.system(size: 18, weight: .semibold))
                                     .foregroundStyle(.primary)
                             }
-                            .frame(width: 68, height: 48)
+                            .frame(width: previewTotalWidth, height: previewPosterHeight)
 
                             VStack(alignment: .leading, spacing: 2) {
                                 Text("Создать первый тир-лист")
@@ -133,7 +140,7 @@ struct TierListsHomeView: View {
                             row(
                                 title: template.title,
                                 detail: template.subtitle ?? TierTextFormatter.titlesCount(template.items.count),
-                                posters: template.items.prefix(3).compactMap(\.resolvedPosterURL)
+                                posters: template.items.compactMap(\.resolvedPosterURL)
                             )
                         }
                         .buttonStyle(.plain)
@@ -170,6 +177,7 @@ struct TierListsHomeView: View {
         }
         .scrollIndicators(.hidden)
         .scrollEdgeEffectStyle(.soft, for: .all)
+        .tint(.primary)
         .navigationTitle("")
         .navigationBarTitleDisplayMode(.inline)
         .toolbar {
@@ -238,24 +246,29 @@ struct TierListsHomeView: View {
 
     private var skeletonRow: some View {
         HStack(spacing: 12) {
-            RoundedRectangle(cornerRadius: 10, style: .continuous)
-                .fill(Color(UIColor.tertiarySystemFill))
-                .frame(width: 68, height: 48)
-                .shimmer()
+            HStack(spacing: previewPosterSpacing) {
+                ForEach(0..<3, id: \.self) { _ in
+                    RoundedRectangle(cornerRadius: 6, style: .continuous)
+                        .fill(Color(UIColor.tertiarySystemFill))
+                        .frame(width: previewPosterWidth, height: previewPosterHeight)
+                        .shimmer()
+                }
+            }
+            .frame(width: previewTotalWidth, height: previewPosterHeight)
 
             VStack(alignment: .leading, spacing: 6) {
                 RoundedRectangle(cornerRadius: 4, style: .continuous)
                     .fill(Color(UIColor.tertiarySystemFill))
-                    .frame(width: 150, height: 14)
+                    .frame(width: 140, height: 14)
                     .shimmer()
                 RoundedRectangle(cornerRadius: 4, style: .continuous)
                     .fill(Color(UIColor.tertiarySystemFill))
-                    .frame(width: 96, height: 11)
+                    .frame(width: 90, height: 11)
                     .shimmer()
             }
             Spacer(minLength: 0)
         }
-        .padding(.vertical, 2)
+        .padding(.vertical, 3)
     }
 
     @ViewBuilder
@@ -268,12 +281,7 @@ struct TierListsHomeView: View {
     ) -> some View {
         HStack(spacing: 12) {
             posterStrip(posters)
-                .frame(width: 68, height: 48)
-                .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
-                .overlay(
-                    RoundedRectangle(cornerRadius: 10, style: .continuous)
-                        .strokeBorder(Color(UIColor.separator).opacity(0.28), lineWidth: 0.5)
-                )
+                .frame(width: previewTotalWidth, height: previewPosterHeight)
 
             VStack(alignment: .leading, spacing: 3) {
                 Text(title)
@@ -313,7 +321,7 @@ struct TierListsHomeView: View {
                 .font(.caption.weight(.semibold))
                 .foregroundStyle(.quaternary)
         }
-        .padding(.vertical, 2)
+        .padding(.vertical, 3)
         .contentShape(Rectangle())
     }
 
@@ -321,28 +329,49 @@ struct TierListsHomeView: View {
     private func posterStrip(_ posters: [String]) -> some View {
         let preview = Array(posters.prefix(3))
         if preview.isEmpty {
-            Rectangle()
+            RoundedRectangle(cornerRadius: 8, style: .continuous)
                 .fill(Color(UIColor.tertiarySystemFill))
                 .overlay(
                     Image(systemName: "list.star")
                         .font(.system(size: 16, weight: .medium))
                         .foregroundStyle(.tertiary)
                 )
+                .overlay(
+                    RoundedRectangle(cornerRadius: 8, style: .continuous)
+                        .strokeBorder(Color(UIColor.separator).opacity(0.28), lineWidth: 0.5)
+                )
         } else {
-            HStack(spacing: 1.5) {
-                ForEach(Array(preview.enumerated()), id: \.offset) { _, url in
-                    AsyncCachedImage(
-                        url: URL(string: url),
-                        placeholder: { Rectangle().fill(Color(UIColor.tertiarySystemFill)) },
-                        content: { image in
-                            Image(uiImage: image)
-                                .resizable()
-                                .aspectRatio(contentMode: .fill)
-                        },
-                        fallback: { Rectangle().fill(Color(UIColor.tertiarySystemFill)) }
-                    )
-                    .frame(maxWidth: .infinity, maxHeight: .infinity)
-                    .clipped()
+            HStack(spacing: previewPosterSpacing) {
+                ForEach(0..<3, id: \.self) { index in
+                    if index < preview.count {
+                        Color(UIColor.tertiarySystemFill)
+                            .frame(width: previewPosterWidth, height: previewPosterHeight)
+                            .overlay {
+                                AsyncCachedImage(
+                                    url: URL(string: preview[index]),
+                                    placeholder: { Color.clear },
+                                    content: { image in
+                                        Image(uiImage: image)
+                                            .resizable()
+                                            .aspectRatio(contentMode: .fill)
+                                    },
+                                    fallback: { Color.clear }
+                                )
+                            }
+                            .clipShape(RoundedRectangle(cornerRadius: 6, style: .continuous))
+                            .overlay(
+                                RoundedRectangle(cornerRadius: 6, style: .continuous)
+                                    .strokeBorder(Color(UIColor.separator).opacity(0.28), lineWidth: 0.5)
+                            )
+                    } else {
+                        RoundedRectangle(cornerRadius: 6, style: .continuous)
+                            .fill(Color(UIColor.tertiarySystemFill).opacity(0.55))
+                            .frame(width: previewPosterWidth, height: previewPosterHeight)
+                            .overlay(
+                                RoundedRectangle(cornerRadius: 6, style: .continuous)
+                                    .strokeBorder(Color(UIColor.separator).opacity(0.20), lineWidth: 0.5)
+                            )
+                    }
                 }
             }
         }

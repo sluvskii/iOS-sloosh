@@ -109,7 +109,7 @@ struct TierTargetPickerSheet: View {
                         title: badge == "Черновик" ? "Добавлено в черновик" : "Добавлено в тир-лист",
                         subtitle: list.title,
                         icon: "checkmark.circle.fill",
-                        iconColor: Color.slooshAccent,
+                        iconColor: .primary,
                         duration: 2.5
                     )
                     onDismiss()
@@ -125,7 +125,7 @@ struct TierTargetPickerSheet: View {
             }
         } label: {
             HStack(spacing: 12) {
-                if let first = list.allItems.compactMap(\.posterUrl).first {
+                if let first = list.allItems.compactMap(\.resolvedPosterURL).first {
                     AsyncCachedImage(
                         url: URL(string: first),
                         placeholder: { Rectangle().fill(Color(UIColor.tertiarySystemFill)) },

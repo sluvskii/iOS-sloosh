@@ -792,7 +792,7 @@ struct TierListExportSheet: View {
                         VStack(spacing: 12) {
                             ProgressView(value: loadProgress)
                                 .frame(width: 180)
-                                .tint(Color.slooshAccent)
+                                .tint(.primary)
                             Text("Загружаем постеры…")
                                 .font(.footnote.weight(.medium))
                                 .foregroundStyle(.secondary)
@@ -806,7 +806,6 @@ struct TierListExportSheet: View {
                 if !list.unranked.isEmpty {
                     Toggle("Показать нераспределённые (\(list.unranked.count))", isOn: $includeUnranked)
                         .font(.subheadline)
-                        .tint(Color.slooshAccent)
                         .padding(.horizontal, 16)
                 }
 
@@ -847,10 +846,10 @@ struct TierListExportSheet: View {
                             Text("Поделиться")
                                 .font(.subheadline.weight(.semibold))
                         }
-                        .foregroundStyle(.black)
+                        .foregroundStyle(Color(UIColor.systemBackground))
                         .frame(maxWidth: .infinity)
                         .frame(height: 48)
-                        .background(Color.slooshAccent, in: Capsule())
+                        .background(Color.primary, in: Capsule())
                     }
                     .buttonStyle(.plain)
                     .disabled(previewImage == nil || isSaving)
@@ -935,7 +934,7 @@ struct TierListExportSheet: View {
             ToastManager.shared.show(
                 title: "Картинка сохранена в Фото",
                 icon: "checkmark.circle.fill",
-                iconColor: Color.slooshAccent,
+                iconColor: .primary,
                 duration: 2.2
             )
             dismiss()

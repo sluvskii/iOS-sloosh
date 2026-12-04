@@ -101,16 +101,19 @@ struct TierListCardView: View {
 
     @ViewBuilder
     private func poster(_ urlString: String) -> some View {
-        AsyncCachedImage(
-            url: URL(string: urlString),
-            placeholder: { Rectangle().fill(Color(UIColor.tertiarySystemFill)) },
-            content: { image in
-                Image(uiImage: image)
-                    .resizable()
-                    .aspectRatio(contentMode: .fill)
-            },
-            fallback: { Rectangle().fill(Color(UIColor.tertiarySystemFill)) }
-        )
-        .clipped()
+        Color(UIColor.tertiarySystemFill)
+            .overlay {
+                AsyncCachedImage(
+                    url: URL(string: urlString),
+                    placeholder: { Color.clear },
+                    content: { image in
+                        Image(uiImage: image)
+                            .resizable()
+                            .aspectRatio(contentMode: .fill)
+                    },
+                    fallback: { Color.clear }
+                )
+            }
+            .clipped()
     }
 }

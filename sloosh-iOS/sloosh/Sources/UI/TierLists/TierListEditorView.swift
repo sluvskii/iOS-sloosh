@@ -121,6 +121,7 @@ struct TierListEditorView: View {
                             } label: {
                                 Label("Вернуть всё в пул", systemImage: "arrow.counterclockwise")
                             }
+                            .tint(.red)
                         }
                     } label: {
                         Image(systemName: "ellipsis.circle")
@@ -142,7 +143,8 @@ struct TierListEditorView: View {
                         } else {
                             Text(isEditingPublished ? "Сохранить" : "Опубликовать")
                                 .font(.body.weight(.semibold))
-                                .foregroundStyle(Color.slooshAccent)
+                                .foregroundStyle(.primary)
+                                .glassForeground()
                         }
                     }
                     .disabled(isPublishing || isDraggingCard)
@@ -262,7 +264,7 @@ struct TierListEditorView: View {
                     if unranked.isEmpty {
                         Image(systemName: "checkmark.circle.fill")
                             .font(.caption)
-                            .foregroundStyle(Color.slooshAccent)
+                            .foregroundStyle(.primary)
                         Text("Все \(TierTextFormatter.titlesCount(totalItemsCount)) распределены")
                             .font(.caption.weight(.medium))
                             .foregroundStyle(.secondary)
@@ -660,14 +662,18 @@ private struct TierItemQuickActionSheet: View {
                 Button(role: .destructive) {
                     onRemove()
                 } label: {
-                    Label("Убрать", systemImage: "trash")
-                        .font(.subheadline.weight(.semibold))
-                        .foregroundStyle(.red)
-                        .frame(maxWidth: .infinity)
-                        .frame(height: 44)
-                        .background(Color.red.opacity(0.12), in: Capsule())
+                    HStack(spacing: 6) {
+                        Image(systemName: "trash")
+                        Text("Убрать")
+                    }
+                    .font(.subheadline.weight(.semibold))
+                    .foregroundStyle(Color.red)
+                    .frame(maxWidth: .infinity)
+                    .frame(height: 44)
+                    .background(Color.red.opacity(0.14), in: Capsule())
                 }
                 .buttonStyle(.plain)
+                .tint(.red)
             }
             .padding(.horizontal, 20)
             .padding(.bottom, 16)
@@ -763,7 +769,12 @@ struct TierRowEditSheet: View {
                         onSave(previewRow, false, -1)
                         dismiss()
                     } label: {
-                        Label("Поднять выше", systemImage: "arrow.up")
+                        Label {
+                            Text("Поднять выше")
+                        } icon: {
+                            Image(systemName: "arrow.up")
+                                .foregroundStyle(canMoveUp ? Color.primary : Color(UIColor.tertiaryLabel))
+                        }
                     }
                     .foregroundStyle(canMoveUp ? Color.primary : Color(UIColor.tertiaryLabel))
                     .disabled(!canMoveUp)
@@ -772,7 +783,12 @@ struct TierRowEditSheet: View {
                         onSave(previewRow, false, 1)
                         dismiss()
                     } label: {
-                        Label("Опустить ниже", systemImage: "arrow.down")
+                        Label {
+                            Text("Опустить ниже")
+                        } icon: {
+                            Image(systemName: "arrow.down")
+                                .foregroundStyle(canMoveDown ? Color.primary : Color(UIColor.tertiaryLabel))
+                        }
                     }
                     .foregroundStyle(canMoveDown ? Color.primary : Color(UIColor.tertiaryLabel))
                     .disabled(!canMoveDown)
@@ -784,8 +800,16 @@ struct TierRowEditSheet: View {
                             onSave(row, true, 0)
                             dismiss()
                         } label: {
-                            Label("Удалить уровень", systemImage: "trash")
+                            Label {
+                                Text("Удалить уровень")
+                                    .foregroundStyle(Color.red)
+                            } icon: {
+                                Image(systemName: "trash")
+                                    .foregroundStyle(Color.red)
+                            }
                         }
+                        .foregroundStyle(Color.red)
+                        .tint(.red)
                     } footer: {
                         if !row.items.isEmpty {
                             Text("Фильмы из этого уровня перенесутся в «Не распределено».")
@@ -808,7 +832,7 @@ struct TierRowEditSheet: View {
                         dismiss()
                     }
                     .font(.body.weight(.semibold))
-                    .foregroundStyle(Color.slooshAccent)
+                    .foregroundStyle(.primary)
                     .disabled(label.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
                 }
             }
