@@ -81,9 +81,9 @@ struct TierTargetPickerSheet: View {
                         newDraft = seeded
                     } label: {
                         Image(systemName: "plus")
+                            .symbolRenderingMode(.monochrome)
                             .font(.system(size: 16, weight: .semibold))
                             .foregroundStyle(.primary)
-                            .glassForeground()
                     }
                     .tint(.primary)
                 }

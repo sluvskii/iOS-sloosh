@@ -209,9 +209,9 @@ struct TierListViewerView: View {
                 Task { await toggleLike() }
             } label: {
                 Image(systemName: isLiked ? "heart.fill" : "heart")
+                    .symbolRenderingMode(.monochrome)
                     .font(.system(size: 16, weight: .semibold))
                     .foregroundStyle(isLiked ? Color.red : Color.primary)
-                    .glassForeground(isEnabled: !isLiked)
                     .symbolEffect(.bounce, value: isLiked)
             }
             .tint(isLiked ? Color.red : Color.primary)
@@ -225,9 +225,9 @@ struct TierListViewerView: View {
                 showExportSheet = true
             } label: {
                 Image(systemName: "square.and.arrow.up")
+                    .symbolRenderingMode(.monochrome)
                     .font(.system(size: 16, weight: .semibold))
                     .foregroundStyle(.primary)
-                    .glassForeground()
             }
             .tint(.primary)
             .disabled(list == nil)
@@ -265,9 +265,9 @@ struct TierListViewerView: View {
                 }
             } label: {
                 Image(systemName: "ellipsis.circle")
+                    .symbolRenderingMode(.monochrome)
                     .font(.system(size: 16, weight: .semibold))
                     .foregroundStyle(.primary)
-                    .glassForeground()
             }
             .tint(.primary)
             .disabled(list == nil)

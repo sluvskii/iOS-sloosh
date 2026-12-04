@@ -191,9 +191,9 @@ struct TierListsHomeView: View {
                     editorDraft = TierListsRepository.shared.makeDraft()
                 } label: {
                     Image(systemName: "plus")
+                        .symbolRenderingMode(.monochrome)
                         .font(.system(size: 17, weight: .semibold))
                         .foregroundStyle(.primary)
-                        .glassForeground()
                 }
                 .tint(.primary)
                 .accessibilityLabel("Новый тир-лист")

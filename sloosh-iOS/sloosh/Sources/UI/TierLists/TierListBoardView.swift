@@ -35,84 +35,447 @@ private struct PoolHeaderHeightKey: PreferenceKey {
     }
 }
 
-// MARK: - Изолированное 120fps-состояние поднятой карточки (без перерисовки всей доски)
+// MARK: - 120Hz драйвер физики карточки (CADisplayLink с безопасным deinit)
+
+private final class CardPhysicsLinkProxy: NSObject {
+    var onTick: ((CADisplayLink) -> Void)?
+
+    @objc func handleTick(_ link: CADisplayLink) {
+        onTick?(link)
+    }
+}
+
+private final class CardPhysicsLinkDriver {
+    private var displayLink: CADisplayLink?
+    private var proxy: CardPhysicsLinkProxy?
+
+    var isRunning: Bool { displayLink != nil }
+
+    func start(onTick: @escaping (CADisplayLink) -> Void) {
+        guard displayLink == nil else { return }
+        let proxy = CardPhysicsLinkProxy()
+        proxy.onTick = onTick
+        let link = CADisplayLink(target: proxy, selector: #selector(CardPhysicsLinkProxy.handleTick(_:)))
+        link.add(to: .main, forMode: .common)
+        self.proxy = proxy
+        self.displayLink = link
+    }
+
+    func stop() {
+        displayLink?.invalidate()
+        displayLink = nil
+        proxy?.onTick = nil
+        proxy = nil
+    }
+
+    deinit {
+        displayLink?.invalidate()
+    }
+}
+
+// MARK: - Изолированный 120fps 3D физический движок карточки (не перерисовывает доску)
 
 @MainActor
 private final class TierBoardDragOverlayModel: ObservableObject {
+    private enum PhysicsMode {
+        case idle
+        case dragging
+        case landing(
+            target: CGPoint,
+            elapsed: Double,
+            hasTouchedDown: Bool,
+            onTouchdown: () -> Void,
+            onComplete: () -> Void
+        )
+    }
+
     @Published var item: TierListItem?
     @Published var position: CGPoint = .zero
     @Published var liftYOffset: CGFloat = 0
     @Published var scale: CGFloat = 1.0
-    @Published var tiltDegrees: Double = 0
-    @Published var shadowStrength: Double = 0
+    @Published var pitchX: Double = 0       // 3D-наклон вверх/вниз (вокруг X)
+    @Published var rollY: Double = 0        // 3D-крен влево/вправо (вокруг Y)
+    @Published var yawZ: Double = 0         // маятниковый поворот вокруг точки хвата (вокруг Z)
+    @Published var altitude: Double = 0     // высота парения 0...1 (тень, блик, грань)
+    @Published var sheenProgress: Double = 0
     @Published var isVisible: Bool = false
     @Published var isLanding: Bool = false
     @Published var posterWidth: CGFloat = 68
     @Published var posterHeight: CGFloat = 100
 
-    private var lastWindowX: CGFloat?
-    private var smoothedDx: CGFloat = 0
-    private var tiltResetTask: Task<Void, Never>?
+    // Независимая волна касания при посадке карточки в слот
+    @Published var rippleCenter: CGPoint = .zero
+    @Published var rippleProgress: Double = 1.0
+    @Published var rippleWidth: CGFloat = 68
+    @Published var rippleHeight: CGFloat = 100
+
+    private let linkDriver = CardPhysicsLinkDriver()
+    private var mode: PhysicsMode = .idle
+    private var reduceMotion: Bool = false
+
+    private var targetPosition: CGPoint = .zero
+    private var grabLever: CGPoint = .zero
+    private var lastWindowPoint: CGPoint?
+    private var lastWindowTimestamp: CFTimeInterval = 0
+    private var screenVelocity: CGPoint = .zero
+
+    private var posVel: CGPoint = .zero
+    private var pitchVel: Double = 0
+    private var rollVel: Double = 0
+    private var yawVel: Double = 0
+    private var scaleVel: Double = 0
+    private var liftVel: Double = 0
+    private var altitudeVel: Double = 0
 
     nonisolated init() {}
 
-    func beginLift(item: TierListItem, at localCenter: CGPoint, width: CGFloat, height: CGFloat) {
-        tiltResetTask?.cancel()
-        tiltResetTask = nil
-        lastWindowX = nil
-        smoothedDx = 0
+    func beginLift(
+        item: TierListItem,
+        at localCenter: CGPoint,
+        grabOffset: CGPoint,
+        windowPoint: CGPoint,
+        width: CGFloat,
+        height: CGFloat,
+        reduceMotion: Bool
+    ) {
+        self.reduceMotion = reduceMotion
         self.item = item
         self.posterWidth = width
         self.posterHeight = height
         self.position = localCenter
+        self.targetPosition = localCenter
+        self.grabLever = CGPoint(
+            x: clampCG(grabOffset.x / max(1, width * 0.5), min: -1, max: 1),
+            y: clampCG(grabOffset.y / max(1, height * 0.5), min: -1, max: 1)
+        )
+        self.lastWindowPoint = windowPoint
+        self.lastWindowTimestamp = CACurrentMediaTime()
+        self.screenVelocity = .zero
+        self.posVel = .zero
+
         self.liftYOffset = 0
         self.scale = 1.0
-        self.tiltDegrees = 0
-        self.shadowStrength = 0
+        self.pitchX = 0
+        self.rollY = 0
+        self.yawZ = 0
+        self.altitude = 0
+        self.sheenProgress = 0
         self.isLanding = false
         self.isVisible = true
+
+        // Живой импульс отрыва от доски: угол под пальцем чуть приподнимается первым
+        if reduceMotion {
+            self.scaleVel = 0
+            self.liftVel = 0
+            self.altitudeVel = 0
+            self.pitchVel = 0
+            self.rollVel = 0
+            self.yawVel = 0
+        } else {
+            self.scaleVel = 1.15
+            self.liftVel = -105
+            self.altitudeVel = 4.6
+            self.pitchVel = Double(grabLever.y) * 65.0
+            self.rollVel = Double(-grabLever.x) * 65.0
+            self.yawVel = Double(-grabLever.x * grabLever.y) * 18.0
+        }
+
+        self.mode = .dragging
+        ensureDisplayLinkRunning()
     }
 
-    func updatePosition(_ localCenter: CGPoint, windowX: CGFloat, reduceMotion: Bool) {
-        self.position = localCenter
-        guard !reduceMotion else {
-            self.tiltDegrees = 0
+    func updateFingerTarget(_ localCenter: CGPoint, windowPoint: CGPoint) {
+        self.targetPosition = localCenter
+        let now = CACurrentMediaTime()
+        if let prev = lastWindowPoint {
+            let dt = max(1.0 / 180.0, min(0.05, now - lastWindowTimestamp))
+            let instVx = (windowPoint.x - prev.x) / CGFloat(dt)
+            let instVy = (windowPoint.y - prev.y) / CGFloat(dt)
+            let clampedVx = clampCG(instVx, min: -1800, max: 1800)
+            let clampedVy = clampCG(instVy, min: -1800, max: 1800)
+            screenVelocity.x = screenVelocity.x * 0.62 + clampedVx * 0.38
+            screenVelocity.y = screenVelocity.y * 0.62 + clampedVy * 0.38
+        }
+        lastWindowPoint = windowPoint
+        lastWindowTimestamp = now
+    }
+
+    /// Синхронизирует локальную позицию при автоскролле без ложной угловой инерции.
+    func syncAutoScrollPosition(_ localCenter: CGPoint) {
+        let deltaX = localCenter.x - targetPosition.x
+        let deltaY = localCenter.y - targetPosition.y
+        targetPosition = localCenter
+        position.x += deltaX
+        position.y += deltaY
+    }
+
+    /// Лёгкий тактильный микроимпульс при переходе через границу соседней карточки или уровня.
+    func pulseSlotDetent(deltaX: Double, deltaY: Double) {
+        guard !reduceMotion, case .dragging = mode else { return }
+        scaleVel += 0.42
+        rollVel += clampD(deltaX, min: -1, max: 1) * 34.0
+        pitchVel += clampD(deltaY, min: -1, max: 1) * 28.0
+    }
+
+    func beginLanding(
+        to target: CGPoint,
+        reduceMotion: Bool,
+        onTouchdown: @escaping () -> Void,
+        onComplete: @escaping () -> Void
+    ) {
+        self.reduceMotion = reduceMotion
+        self.isLanding = true
+        self.targetPosition = target
+
+        if reduceMotion {
+            self.position = target
+            self.liftYOffset = 0
+            self.scale = 1.0
+            self.pitchX = 0
+            self.rollY = 0
+            self.yawZ = 0
+            self.altitude = 0
+            self.sheenProgress = 0
+            self.mode = .idle
+            self.isVisible = false
+            self.isLanding = false
+            self.item = nil
+            stopDisplayLinkIfIdle()
+            onTouchdown()
+            onComplete()
             return
         }
-        if let prevX = lastWindowX {
-            let rawDx = max(-18, min(18, windowX - prevX))
-            smoothedDx = smoothedDx * 0.62 + rawDx * 0.38
-            self.tiltDegrees = max(-3.5, min(3.5, Double(smoothedDx) * 0.28))
-        }
-        lastWindowX = windowX
 
-        tiltResetTask?.cancel()
-        tiltResetTask = Task { @MainActor [weak self] in
-            try? await Task.sleep(nanoseconds: 85_000_000)
-            guard !Task.isCancelled, let self, self.isVisible, !self.isLanding else { return }
-            self.smoothedDx = 0
-            withAnimation(.spring(duration: 0.24, bounce: 0.10)) {
-                self.tiltDegrees = 0
-            }
-        }
+        // Передаём реальный импульс броска (flick) в траекторию посадки в слот
+        self.posVel = CGPoint(
+            x: clampCG(screenVelocity.x * 0.36, min: -760, max: 760),
+            y: clampCG(screenVelocity.y * 0.36, min: -760, max: 760)
+        )
+        self.mode = .landing(
+            target: target,
+            elapsed: 0,
+            hasTouchedDown: false,
+            onTouchdown: onTouchdown,
+            onComplete: onComplete
+        )
+        ensureDisplayLinkRunning()
     }
 
-    func cancelTiltDecay() {
-        tiltResetTask?.cancel()
-        tiltResetTask = nil
-        lastWindowX = nil
-        smoothedDx = 0
-    }
-
-    func reset() {
-        cancelTiltDecay()
+    func reset(keepRipple: Bool = false) {
+        mode = .idle
         item = nil
         isVisible = false
         isLanding = false
         liftYOffset = 0
         scale = 1.0
-        tiltDegrees = 0
-        shadowStrength = 0
+        pitchX = 0
+        rollY = 0
+        yawZ = 0
+        altitude = 0
+        sheenProgress = 0
+        lastWindowPoint = nil
+        screenVelocity = .zero
+        posVel = .zero
+        pitchVel = 0
+        rollVel = 0
+        yawVel = 0
+        scaleVel = 0
+        liftVel = 0
+        altitudeVel = 0
+        if !keepRipple {
+            rippleProgress = 1.0
+        }
+        stopDisplayLinkIfIdle()
+    }
+
+    private func ensureDisplayLinkRunning() {
+        guard !linkDriver.isRunning else { return }
+        linkDriver.start { [weak self] link in
+            MainActor.assumeIsolated {
+                self?.stepPhysics(link)
+            }
+        }
+    }
+
+    private func stopDisplayLinkIfIdle() {
+        if case .idle = mode, rippleProgress >= 1.0 {
+            linkDriver.stop()
+        }
+    }
+
+    private func stepPhysics(_ link: CADisplayLink) {
+        let rawDt = link.targetTimestamp - link.timestamp
+        let dt = min(max(rawDt, 1.0 / 120.0), 1.0 / 30.0)
+
+        // Обновляем мягкую волну посадки независимо от скрытия оверлея
+        if rippleProgress < 1.0 {
+            rippleProgress = min(1.0, rippleProgress + dt / 0.28)
+        }
+
+        switch mode {
+        case .idle:
+            stopDisplayLinkIfIdle()
+
+        case .dragging:
+            // Мгновенное и шёлковое следование позиции за пальцем
+            let followAlpha = min(1.0, CGFloat(dt) * 42.0)
+            position = CGPoint(
+                x: position.x + (targetPosition.x - position.x) * followAlpha,
+                y: position.y + (targetPosition.y - position.y) * followAlpha
+            )
+
+            // Затухание скорости, когда палец замер на месте (карточка плавно выравнивается)
+            let idleAge = CACurrentMediaTime() - lastWindowTimestamp
+            if idleAge > 0.025 {
+                let decay = CGFloat(pow(0.008, dt))
+                screenVelocity.x *= decay
+                screenVelocity.y *= decay
+                if abs(screenVelocity.x) < 1 { screenVelocity.x = 0 }
+                if abs(screenVelocity.y) < 1 { screenVelocity.y = 0 }
+            }
+
+            let targetScale: Double = reduceMotion ? 1.02 : 1.09
+            let targetLift: Double = reduceMotion ? -4.0 : -14.0
+            let targetAlt: Double = 1.0
+
+            let targetRollY: Double
+            let targetPitchX: Double
+            let targetYawZ: Double
+            if reduceMotion {
+                targetRollY = 0
+                targetPitchX = 0
+                targetYawZ = 0
+            } else {
+                // 3D-крен и тангаж от направления и скорости движения
+                targetRollY = clampD(Double(screenVelocity.x) * 0.024, min: -24, max: 24)
+                targetPitchX = clampD(Double(screenVelocity.y) * 0.022, min: -22, max: 22)
+                // Настоящий маятниковый момент τ = r × v вокруг точки хвата + мягкий естественный поворот кисти
+                let torqueYaw = Double(-grabLever.y * screenVelocity.x + grabLever.x * screenVelocity.y) * 0.016
+                let carryYaw = Double(screenVelocity.x) * 0.0065
+                targetYawZ = clampD(torqueYaw + carryYaw, min: -12, max: 12)
+            }
+
+            var s = Double(scale)
+            stepSpring(&s, &scaleVel, target: targetScale, stiffness: 280, damping: 20, dt: dt)
+            scale = CGFloat(s)
+
+            var lift = Double(liftYOffset)
+            stepSpring(&lift, &liftVel, target: targetLift, stiffness: 260, damping: 19, dt: dt)
+            liftYOffset = CGFloat(lift)
+
+            stepSpring(&altitude, &altitudeVel, target: targetAlt, stiffness: 240, damping: 20, dt: dt)
+            altitude = clampD(altitude, min: 0, max: 1.15)
+
+            // Живые пружины углов (ζ ≈ 0.57 — выразительный живой отклик с мягкой инерцией)
+            stepSpring(&pitchX, &pitchVel, target: targetPitchX, stiffness: 185, damping: 15.5, dt: dt)
+            stepSpring(&rollY, &rollVel, target: targetRollY, stiffness: 185, damping: 15.5, dt: dt)
+            stepSpring(&yawZ, &yawVel, target: targetYawZ, stiffness: 175, damping: 15.0, dt: dt)
+
+            sheenProgress = clampD((rollY - pitchX * 0.65) / 25.0, min: -1.0, max: 1.0)
+
+        case .landing(let target, var elapsed, var hasTouchedDown, let onTouchdown, let onComplete):
+            elapsed += dt
+
+            var px = Double(position.x)
+            var pvx = Double(posVel.x)
+            stepSpring(&px, &pvx, target: Double(target.x), stiffness: 390, damping: 31, dt: dt)
+            position.x = CGFloat(px)
+            posVel.x = CGFloat(pvx)
+
+            var py = Double(position.y)
+            var pvy = Double(posVel.y)
+            stepSpring(&py, &pvy, target: Double(target.y), stiffness: 390, damping: 31, dt: dt)
+            position.y = CGFloat(py)
+            posVel.y = CGFloat(pvy)
+
+            var lift = Double(liftYOffset)
+            stepSpring(&lift, &liftVel, target: 0, stiffness: 330, damping: 25, dt: dt)
+            liftYOffset = CGFloat(lift)
+
+            stepSpring(&altitude, &altitudeVel, target: 0, stiffness: 310, damping: 24, dt: dt)
+            altitude = clampD(altitude, min: 0, max: 1.0)
+
+            stepSpring(&pitchX, &pitchVel, target: 0, stiffness: 270, damping: 21, dt: dt)
+            stepSpring(&rollY, &rollVel, target: 0, stiffness: 270, damping: 21, dt: dt)
+            stepSpring(&yawZ, &yawVel, target: 0, stiffness: 260, damping: 21, dt: dt)
+            sheenProgress = clampD((rollY - pitchX * 0.65) / 25.0, min: -1.0, max: 1.0)
+
+            let dist = hypot(Double(target.x - position.x), Double(target.y - position.y))
+
+            // Фаза касания слота: физическое «припечатывание» (1.0 → 0.958 → 1.0),
+            // мягкий тактильный отклик, волна по контуру и лёгкий кивок чипа уровня
+            if !hasTouchedDown && ((dist < 8.0 && altitude < 0.24) || elapsed > 0.22) {
+                hasTouchedDown = true
+                scaleVel = -1.25
+                rippleCenter = target
+                rippleWidth = posterWidth
+                rippleHeight = posterHeight
+                rippleProgress = 0.0
+                onTouchdown()
+            }
+
+            var s = Double(scale)
+            stepSpring(&s, &scaleVel, target: 1.0, stiffness: 400, damping: 21, dt: dt)
+            scale = CGFloat(s)
+
+            let isSettled = hasTouchedDown
+                && dist < 0.75
+                && abs(s - 1.0) < 0.004
+                && abs(scaleVel) < 0.045
+                && abs(pitchX) < 0.4
+                && abs(rollY) < 0.4
+                && abs(yawZ) < 0.4
+                && altitude < 0.02
+
+            if isSettled || elapsed > 0.56 {
+                if !hasTouchedDown {
+                    onTouchdown()
+                }
+                position = target
+                liftYOffset = 0
+                scale = 1.0
+                pitchX = 0
+                rollY = 0
+                yawZ = 0
+                altitude = 0
+                sheenProgress = 0
+                mode = .idle
+                isVisible = false
+                isLanding = false
+                item = nil
+                stopDisplayLinkIfIdle()
+                onComplete()
+            } else {
+                mode = .landing(
+                    target: target,
+                    elapsed: elapsed,
+                    hasTouchedDown: hasTouchedDown,
+                    onTouchdown: onTouchdown,
+                    onComplete: onComplete
+                )
+            }
+        }
+    }
+
+    private func stepSpring(
+        _ value: inout Double,
+        _ velocity: inout Double,
+        target: Double,
+        stiffness: Double,
+        damping: Double,
+        dt: Double
+    ) {
+        let acceleration = stiffness * (target - value) - damping * velocity
+        velocity += acceleration * dt
+        value += velocity * dt
+    }
+
+    private func clampD(_ v: Double, min lo: Double, max hi: Double) -> Double {
+        Swift.min(hi, Swift.max(lo, v))
+    }
+
+    private func clampCG(_ v: CGFloat, min lo: CGFloat, max hi: CGFloat) -> CGFloat {
+        Swift.min(hi, Swift.max(lo, v))
     }
 }
 
@@ -122,7 +485,8 @@ private struct TierPosterTileView: View {
     let item: TierListItem
     let width: CGFloat
     let height: CGFloat
-    var shadowStrength: Double = 0
+    var rimStrength: Double = 0
+    var includeRestingShadow: Bool = true
 
     var body: some View {
         let shape = RoundedRectangle(cornerRadius: 9, style: .continuous)
@@ -159,7 +523,7 @@ private struct TierPosterTileView: View {
                 shape.strokeBorder(
                     LinearGradient(
                         colors: [
-                            Color.white.opacity(0.32),
+                            Color.white.opacity(0.36),
                             Color.white.opacity(0.06)
                         ],
                         startPoint: .top,
@@ -167,13 +531,13 @@ private struct TierPosterTileView: View {
                     ),
                     lineWidth: 0.75
                 )
-                .opacity(shadowStrength)
+                .opacity(rimStrength)
             )
             .shadow(
-                color: Color.black.opacity(0.12 + 0.30 * shadowStrength),
-                radius: 2 + 18 * shadowStrength,
+                color: Color.black.opacity(includeRestingShadow ? 0.12 : 0),
+                radius: includeRestingShadow ? 2 : 0,
                 x: 0,
-                y: 1 + 12 * shadowStrength
+                y: includeRestingShadow ? 1 : 0
             )
     }
 }
@@ -182,21 +546,88 @@ private struct DraggedCardOverlayView: View {
     @ObservedObject var model: TierBoardDragOverlayModel
 
     var body: some View {
-        if model.isVisible, let item = model.item {
-            TierPosterTileView(
-                item: item,
-                width: model.posterWidth,
-                height: model.posterHeight,
-                shadowStrength: model.shadowStrength
-            )
-            .scaleEffect(model.scale)
-            .rotationEffect(.degrees(model.tiltDegrees))
-            .offset(
-                x: model.position.x - model.posterWidth * 0.5,
-                y: model.position.y - model.posterHeight * 0.5 + model.liftYOffset
-            )
-            .allowsHitTesting(false)
+        ZStack(alignment: .topLeading) {
+            // Деликатная стеклянная волна по контуру в момент касания карточкой своего слота
+            if model.rippleProgress < 1.0 {
+                let t = model.rippleProgress
+                let eased = 1.0 - pow(1.0 - t, 3.0)
+                let ringScale = 0.98 + 0.15 * eased
+                let ringOpacity = 0.36 * (1.0 - eased)
+
+                RoundedRectangle(cornerRadius: 10, style: .continuous)
+                    .strokeBorder(Color.white.opacity(ringOpacity), lineWidth: 1.0)
+                    .frame(width: model.rippleWidth, height: model.rippleHeight)
+                    .scaleEffect(ringScale)
+                    .offset(
+                        x: model.rippleCenter.x - model.rippleWidth * 0.5,
+                        y: model.rippleCenter.y - model.rippleHeight * 0.5
+                    )
+                    .allowsHitTesting(false)
+            }
+
+            if model.isVisible, let item = model.item {
+                let shape = RoundedRectangle(cornerRadius: 9, style: .continuous)
+                let alt = max(0, min(1.0, model.altitude))
+                let shadowX = CGFloat(-model.rollY * 0.45) * CGFloat(alt)
+                let shadowY = 1 + CGFloat(alt * 15) + CGFloat(model.pitchX * 0.32) * CGFloat(alt)
+                let shadowRadius = 2 + CGFloat(alt * 21)
+                let sheenOpacity = min(0.26, (abs(model.rollY) + abs(model.pitchX)) / 92.0) * alt
+
+                TierPosterTileView(
+                    item: item,
+                    width: model.posterWidth,
+                    height: model.posterHeight,
+                    rimStrength: alt,
+                    includeRestingShadow: false
+                )
+                .overlay {
+                    // Физический световой блик на глянцевой поверхности при 3D-наклоне
+                    if sheenOpacity > 0.005 {
+                        LinearGradient(
+                            stops: [
+                                .init(color: .clear, location: 0.0),
+                                .init(color: Color.white.opacity(sheenOpacity), location: 0.46),
+                                .init(color: Color.white.opacity(sheenOpacity * 0.42), location: 0.56),
+                                .init(color: .clear, location: 1.0)
+                            ],
+                            startPoint: .topLeading,
+                            endPoint: .bottomTrailing
+                        )
+                        .scaleEffect(1.85)
+                        .offset(
+                            x: CGFloat(model.sheenProgress) * model.posterWidth * 0.85,
+                            y: CGFloat(-model.pitchX / 24.0) * model.posterHeight * 0.45
+                        )
+                        .clipShape(shape)
+                        .allowsHitTesting(false)
+                    }
+                }
+                .rotation3DEffect(
+                    .degrees(model.pitchX),
+                    axis: (x: 1, y: 0, z: 0),
+                    perspective: 0.46
+                )
+                .rotation3DEffect(
+                    .degrees(model.rollY),
+                    axis: (x: 0, y: 1, z: 0),
+                    perspective: 0.46
+                )
+                .rotationEffect(.degrees(model.yawZ))
+                .shadow(
+                    color: Color.black.opacity(0.12 + 0.34 * alt),
+                    radius: shadowRadius,
+                    x: shadowX,
+                    y: shadowY
+                )
+                .scaleEffect(model.scale)
+                .offset(
+                    x: model.position.x - model.posterWidth * 0.5,
+                    y: model.position.y - model.posterHeight * 0.5 + model.liftYOffset
+                )
+                .allowsHitTesting(false)
+            }
         }
+        .allowsHitTesting(false)
     }
 }
 
@@ -264,11 +695,11 @@ struct TierChipBadge: View {
 /// Минималистичная доска тир-листа в стиле Apple:
 /// - Детерминированная 4-колоночная сетка на явных координатах (.offset): все соседние карточки
 ///   плавно расступаются по X и Y (включая переносы строк) на аппаратных 120fps пружинах.
-/// - Изолированный оверлей поднятой карточки: движение пальца не перерисовывает доску.
-/// - Точная симметричная математика границ влево/вправо/вверх/вниз и точное математическое
-///   приземление прямо в целевой слот без замираний и телепортаций.
-/// - Деликатная глубина резкости (optical rack focus): неактивные уровни мягко отступают на фон
-///   с лёгким размытием, выделяя целевой уровень в кристальном фокусе.
+/// - Изолированный 120Hz 3D физический движок карточки (тангаж, крен, маятниковый момент от точки
+///   хвата, динамический световой блик, направленная 3D-тень и инерционная двухфазная посадка).
+/// - Точная симметричная математика границ влево/вправо/вверх/вниз и аналитическая точка приземления.
+/// - Деликатная глубина резкости (optical rack focus): неактивные уровни мягко размываются,
+///   выделяя целевой уровень в кристальном фокусе.
 struct TierListBoardView: View {
     enum Mode { case edit, view }
     @ObservedObject private var artwork = MediaOverridesRepository.shared
@@ -329,6 +760,8 @@ struct TierListBoardView: View {
     @State private var landingGeneration: Int = 0
     @State private var landingWatchdogTask: Task<Void, Never>?
     @State private var pendingLanding: (mediaId: String, destinationRow: String, index: Int)?
+    @State private var landedRowPulseId: String?
+    @State private var landedRowPulseTask: Task<Void, Never>?
 
     // MARK: - Адаптивные пропорции доски (единые 16pt поля и ровные 4 колонки)
 
@@ -387,7 +820,7 @@ struct TierListBoardView: View {
                                     x: lastDragWindowPoint.x - newFrame.minX - grabOffset.x,
                                     y: lastDragWindowPoint.y - newFrame.minY - grabOffset.y
                                 )
-                                overlayModel.position = localPoint
+                                overlayModel.syncAutoScrollPosition(localPoint)
                             }
                         }
                 }
@@ -449,13 +882,14 @@ struct TierListBoardView: View {
     private func tierRow(_ row: TierRow) -> some View {
         let isTargeted = isDragging && targetRowId == row.id
         let isReceded = isDragging && targetRowId != nil && targetRowId != row.id
+        let isPulsing = landedRowPulseId == row.id
         let otherItems = displayedOtherItems(for: row.id, sourceItems: row.items)
         let placeholderIdx = placeholderIndex(for: row.id, otherCount: otherItems.count)
         let totalSlots = otherItems.count + (placeholderIdx != nil ? 1 : 0)
         let rowGridHeight = gridHeight(forSlotCount: totalSlots)
 
         HStack(alignment: .top, spacing: chipToGridSpacing) {
-            chip(row: row, isTargeted: isTargeted, height: rowGridHeight)
+            chip(row: row, isTargeted: isTargeted, isPulsing: isPulsing, height: rowGridHeight)
             itemsGrid(
                 rowId: row.id,
                 otherItems: otherItems,
@@ -470,14 +904,14 @@ struct TierListBoardView: View {
                 .fill(Color(UIColor.secondarySystemGroupedBackground))
                 .overlay(
                     RoundedRectangle(cornerRadius: 16, style: .continuous)
-                        .fill(isTargeted ? Color.primary.opacity(0.03) : .clear)
+                        .fill((isTargeted || isPulsing) ? Color.primary.opacity(0.03) : .clear)
                 )
         )
         .overlay(
             RoundedRectangle(cornerRadius: 16, style: .continuous)
                 .strokeBorder(
-                    isTargeted ? Color.primary.opacity(0.18) : Color(UIColor.separator).opacity(0.24),
-                    lineWidth: isTargeted ? 0.75 : 0.5
+                    (isTargeted || isPulsing) ? Color.primary.opacity(0.18) : Color(UIColor.separator).opacity(0.24),
+                    lineWidth: (isTargeted || isPulsing) ? 0.75 : 0.5
                 )
         )
         .opacity(isReceded ? 0.54 : 1.0)
@@ -502,15 +936,16 @@ struct TierListBoardView: View {
     // MARK: - Чип уровня (без .disabled в режиме просмотра — одинаковая яркость и контраст)
 
     @ViewBuilder
-    private func chip(row: TierRow, isTargeted: Bool, height: CGFloat) -> some View {
+    private func chip(row: TierRow, isTargeted: Bool, isPulsing: Bool, height: CGFloat) -> some View {
         let badge = TierChipBadge(
             label: row.label,
             colorHex: row.colorHex,
             fontSize: 19,
             cornerRadius: 11,
-            isEmphasized: isTargeted
+            isEmphasized: isTargeted || isPulsing
         )
         .frame(width: chipWidth, height: height)
+        .scaleEffect(isPulsing && !reduceMotion ? 1.06 : 1.0)
         .animation(reduceMotion ? nil : .spring(duration: 0.32, bounce: 0.14), value: height)
 
         if mode == .edit {
@@ -617,7 +1052,8 @@ struct TierListBoardView: View {
             item: item,
             width: posterWidth,
             height: posterHeight,
-            shadowStrength: 0
+            rimStrength: 0,
+            includeRestingShadow: true
         )
         .contentShape(Rectangle())
         .onTapGesture {
@@ -643,6 +1079,7 @@ struct TierListBoardView: View {
     private var poolRow: some View {
         let isTargeted = isDragging && targetRowId == TierBoardPolicy.pool
         let isReceded = isDragging && targetRowId != nil && targetRowId != TierBoardPolicy.pool
+        let isPulsing = landedRowPulseId == TierBoardPolicy.pool
         let otherItems = displayedOtherItems(for: TierBoardPolicy.pool, sourceItems: unranked)
         let placeholderIdx = placeholderIndex(for: TierBoardPolicy.pool, otherCount: otherItems.count)
         let totalSlots = otherItems.count + (placeholderIdx != nil ? 1 : 0)
@@ -753,9 +1190,10 @@ struct TierListBoardView: View {
                         colorHex: "8E8E93",
                         fontSize: 19,
                         cornerRadius: 11,
-                        isEmphasized: isTargeted
+                        isEmphasized: isTargeted || isPulsing
                     )
                     .frame(width: chipWidth, height: poolGridHeight)
+                    .scaleEffect(isPulsing && !reduceMotion ? 1.06 : 1.0)
                     .animation(reduceMotion ? nil : .spring(duration: 0.32, bounce: 0.14), value: poolGridHeight)
 
                     itemsGrid(
@@ -772,14 +1210,14 @@ struct TierListBoardView: View {
                         .fill(Color(UIColor.secondarySystemGroupedBackground).opacity(0.75))
                         .overlay(
                             RoundedRectangle(cornerRadius: 16, style: .continuous)
-                                .fill(isTargeted ? Color.primary.opacity(0.03) : .clear)
+                                .fill((isTargeted || isPulsing) ? Color.primary.opacity(0.03) : .clear)
                         )
                 )
                 .overlay(
                     RoundedRectangle(cornerRadius: 16, style: .continuous)
                         .strokeBorder(
-                            isTargeted ? Color.primary.opacity(0.18) : Color(UIColor.separator).opacity(0.24),
-                            lineWidth: isTargeted ? 0.75 : 0.5
+                            (isTargeted || isPulsing) ? Color.primary.opacity(0.18) : Color(UIColor.separator).opacity(0.24),
+                            lineWidth: (isTargeted || isPulsing) ? 0.75 : 0.5
                         )
                 )
                 .id(TierBoardPolicy.pool)
@@ -843,7 +1281,7 @@ struct TierListBoardView: View {
         return nil
     }
 
-    // MARK: - Подъём, ведение и бесшовное приземление карточки
+    // MARK: - Подъём, ведение и живое физическое приземление карточки
 
     private func startDragging(
         item: TierListItem,
@@ -853,12 +1291,15 @@ struct TierListBoardView: View {
         liveBoardOrigin: CGPoint?
     ) {
         flushPendingLandingIfNeeded()
+        landedRowPulseTask?.cancel()
+        landedRowPulseId = nil
 
         UIApplication.shared.sendAction(#selector(UIResponder.resignFirstResponder), to: nil, from: nil, for: nil)
         UIImpactFeedbackGenerator(style: .medium).impactOccurred()
 
         let boardOrigin = liveBoardOrigin ?? boardGlobalFrame.origin
-        grabOffset = CGPoint(x: windowPoint.x - cardFrame.midX, y: windowPoint.y - cardFrame.midY)
+        let computedGrabOffset = CGPoint(x: windowPoint.x - cardFrame.midX, y: windowPoint.y - cardFrame.midY)
+        grabOffset = computedGrabOffset
 
         let startIndex = currentIndex(for: item.mediaId, in: sourceRowId) ?? 0
         let cardLocalCenter = CGPoint(
@@ -870,8 +1311,7 @@ struct TierListBoardView: View {
         dragSessionId += 1
         let session = dragSessionId
 
-        // Шаг 1 (кадр 0): атомарная подмена без анимации — реальная карточка скрывается,
-        // а оверлей появляется ровно в том же пикселе и масштабе 1.0 (ноль скачка)
+        // Атомарная подмена в пиксель + запуск 120Hz 3D-физики отрыва
         var tx = Transaction()
         tx.disablesAnimations = true
         withTransaction(tx) {
@@ -886,20 +1326,19 @@ struct TierListBoardView: View {
             overlayModel.beginLift(
                 item: item,
                 at: cardLocalCenter,
+                grabOffset: computedGrabOffset,
+                windowPoint: windowPoint,
                 width: posterWidth,
-                height: posterHeight
+                height: posterHeight,
+                reduceMotion: reduceMotion
             )
         }
 
-        // Шаг 2 (следующий тик после коммита кадра 0): настоящий упругий подъём 1.0 → 1.08,
-        // плавное появление кармана и мягкое размытие неактивных уровней
+        // Следующий тик: плавное появление кармана и мягкое размытие неактивных уровней
         DispatchQueue.main.async {
             guard dragSessionId == session, activeDraggedItem?.mediaId == item.mediaId, !isLanding else { return }
-            withAnimation(reduceMotion ? .easeOut(duration: 0.16) : .spring(duration: 0.28, bounce: 0.24)) {
+            withAnimation(reduceMotion ? .easeOut(duration: 0.16) : .spring(duration: 0.28, bounce: 0.16)) {
                 isDragging = true
-                overlayModel.scale = reduceMotion ? 1.02 : 1.08
-                overlayModel.liftYOffset = reduceMotion ? -4 : -12
-                overlayModel.shadowStrength = 1.0
             }
         }
     }
@@ -913,7 +1352,7 @@ struct TierListBoardView: View {
             x: windowPoint.x - boardOrigin.x - grabOffset.x,
             y: windowPoint.y - boardOrigin.y - grabOffset.y
         )
-        overlayModel.updatePosition(localPoint, windowX: windowPoint.x, reduceMotion: reduceMotion)
+        overlayModel.updateFingerTarget(localPoint, windowPoint: windowPoint)
 
         // Точный визуальный центр поднятой карточки в координатах окна
         let aimPoint = CGPoint(
@@ -925,10 +1364,23 @@ struct TierListBoardView: View {
         let newTargetIndex = findTargetIndex(in: newTargetRowId, at: aimPoint)
 
         if newTargetRowId != targetRowId || newTargetIndex != targetIndex {
+            let deltaCol: Double = (newTargetRowId == targetRowId)
+                ? Double((newTargetIndex % columnsCount) - (targetIndex % columnsCount))
+                : 0
+            let deltaRow: Double = {
+                if newTargetRowId != targetRowId {
+                    let oldOrder = rowOrderIndex(for: targetRowId)
+                    let newOrder = rowOrderIndex(for: newTargetRowId)
+                    return Double(newOrder - oldOrder)
+                }
+                return Double((newTargetIndex / columnsCount) - (targetIndex / columnsCount))
+            }()
+
             withAnimation(reduceMotion ? nil : .spring(duration: 0.34, bounce: 0.16)) {
                 targetRowId = newTargetRowId
                 targetIndex = newTargetIndex
             }
+            overlayModel.pulseSlotDetent(deltaX: deltaCol, deltaY: deltaRow)
             UISelectionFeedbackGenerator().selectionChanged()
         }
     }
@@ -943,47 +1395,99 @@ struct TierListBoardView: View {
         let destinationRow = targetRowId ?? draggedFromRowId ?? TierBoardPolicy.pool
         let finalIndex = targetRowId != nil ? targetIndex : draggedFromIndex
 
-        overlayModel.cancelTiltDecay()
+        let targetLocalCenter = slotLocalCenter(rowId: destinationRow, index: finalIndex)
+        startPhysicalLanding(
+            mediaId: dragged.mediaId,
+            destinationRow: destinationRow,
+            index: finalIndex,
+            targetCenter: targetLocalCenter,
+            triggerCelebration: true
+        )
+    }
 
-        if reduceMotion {
-            UIImpactFeedbackGenerator(style: .soft).impactOccurred(intensity: 0.75)
-            finalizeCommit(mediaId: dragged.mediaId, destinationRow: destinationRow, index: finalIndex)
+    private func cancelDrag() {
+        guard !isLanding, let dragged = activeDraggedItem else {
+            cancelDragImmediately()
             return
         }
 
-        let targetLocalCenter = slotLocalCenter(rowId: destinationRow, index: finalIndex)
+        dragSessionId += 1
+        let originRow = draggedFromRowId ?? targetRowId ?? TierBoardPolicy.pool
+        let originIndex = draggedFromIndex
 
+        let originCenter = slotLocalCenter(rowId: originRow, index: originIndex)
+        startPhysicalLanding(
+            mediaId: dragged.mediaId,
+            destinationRow: originRow,
+            index: originIndex,
+            targetCenter: originCenter,
+            triggerCelebration: false
+        )
+    }
+
+    private func startPhysicalLanding(
+        mediaId: String,
+        destinationRow: String,
+        index: Int,
+        targetCenter: CGPoint,
+        triggerCelebration: Bool
+    ) {
         landingGeneration += 1
         let generation = landingGeneration
-        pendingLanding = (mediaId: dragged.mediaId, destinationRow: destinationRow, index: finalIndex)
+        pendingLanding = (mediaId: mediaId, destinationRow: destinationRow, index: index)
 
-        withAnimation(.spring(duration: 0.30, bounce: 0.16), completionCriteria: .logicallyComplete) {
+        // Плавно возвращаем фокус всем строкам синхронно с полётом карточки в слот
+        withAnimation(reduceMotion ? nil : .spring(duration: 0.30, bounce: 0.12)) {
             targetRowId = destinationRow
-            targetIndex = finalIndex
+            targetIndex = index
             isDragging = false
             isLanding = true
-            overlayModel.isLanding = true
-            overlayModel.position = targetLocalCenter
-            overlayModel.liftYOffset = 0
-            overlayModel.scale = 1.0
-            overlayModel.tiltDegrees = 0
-            overlayModel.shadowStrength = 0
-        } completion: {
-            guard landingGeneration == generation else { return }
-            landingWatchdogTask?.cancel()
-            landingWatchdogTask = nil
-            pendingLanding = nil
-            UIImpactFeedbackGenerator(style: .soft).impactOccurred(intensity: 0.72)
-            finalizeCommit(mediaId: dragged.mediaId, destinationRow: destinationRow, index: finalIndex)
         }
 
-        // Защитный таймер на случай прерывания анимации системой
+        overlayModel.beginLanding(
+            to: targetCenter,
+            reduceMotion: reduceMotion,
+            onTouchdown: {
+                guard landingGeneration == generation else { return }
+                if triggerCelebration {
+                    UIImpactFeedbackGenerator(style: .soft).impactOccurred(intensity: 0.88)
+                    triggerRowTouchdownPulse(for: destinationRow)
+                }
+            },
+            onComplete: {
+                guard landingGeneration == generation else { return }
+                landingWatchdogTask?.cancel()
+                landingWatchdogTask = nil
+                pendingLanding = nil
+                finalizeCommit(mediaId: mediaId, destinationRow: destinationRow, index: index, keepRipple: triggerCelebration)
+            }
+        )
+
+        // Защитный таймер на крайний случай системного прерывания
         landingWatchdogTask?.cancel()
-        landingWatchdogTask = Task { @MainActor in
-            try? await Task.sleep(nanoseconds: 650_000_000)
-            guard !Task.isCancelled, landingGeneration == generation, let pending = pendingLanding else { return }
-            pendingLanding = nil
-            finalizeCommit(mediaId: pending.mediaId, destinationRow: pending.destinationRow, index: pending.index)
+        if pendingLanding != nil {
+            landingWatchdogTask = Task { @MainActor in
+                try? await Task.sleep(nanoseconds: 720_000_000)
+                guard !Task.isCancelled, landingGeneration == generation, let pending = pendingLanding else { return }
+                pendingLanding = nil
+                finalizeCommit(mediaId: pending.mediaId, destinationRow: pending.destinationRow, index: pending.index, keepRipple: false)
+            }
+        }
+    }
+
+    private func triggerRowTouchdownPulse(for rowId: String) {
+        landedRowPulseTask?.cancel()
+        withAnimation(reduceMotion ? .easeOut(duration: 0.14) : .spring(duration: 0.22, bounce: 0.36)) {
+            landedRowPulseId = rowId
+        }
+        landedRowPulseTask = Task { @MainActor in
+            try? await Task.sleep(nanoseconds: 190_000_000)
+            guard !Task.isCancelled else { return }
+            withAnimation(reduceMotion ? .easeOut(duration: 0.16) : .spring(duration: 0.28, bounce: 0.14)) {
+                if landedRowPulseId == rowId {
+                    landedRowPulseId = nil
+                }
+            }
         }
     }
 
@@ -993,10 +1497,10 @@ struct TierListBoardView: View {
         guard let pending = pendingLanding else { return }
         landingGeneration += 1
         pendingLanding = nil
-        finalizeCommit(mediaId: pending.mediaId, destinationRow: pending.destinationRow, index: pending.index)
+        finalizeCommit(mediaId: pending.mediaId, destinationRow: pending.destinationRow, index: pending.index, keepRipple: false)
     }
 
-    private func finalizeCommit(mediaId: String, destinationRow: String, index: Int) {
+    private func finalizeCommit(mediaId: String, destinationRow: String, index: Int, keepRipple: Bool) {
         dragSessionId += 1
         var tx = Transaction()
         tx.disablesAnimations = true
@@ -1008,48 +1512,7 @@ struct TierListBoardView: View {
             isDragging = false
             isLanding = false
             isDraggingActive = false
-            overlayModel.reset()
-        }
-    }
-
-    private func cancelDrag() {
-        guard !isLanding, let dragged = activeDraggedItem else {
-            cancelDragImmediately()
-            return
-        }
-        dragSessionId += 1
-        let originRow = draggedFromRowId ?? targetRowId ?? TierBoardPolicy.pool
-        let originIndex = draggedFromIndex
-
-        overlayModel.cancelTiltDecay()
-
-        if reduceMotion {
-            finalizeCommit(mediaId: dragged.mediaId, destinationRow: originRow, index: originIndex)
-            return
-        }
-
-        let originCenter = slotLocalCenter(rowId: originRow, index: originIndex)
-        landingGeneration += 1
-        let generation = landingGeneration
-        pendingLanding = (mediaId: dragged.mediaId, destinationRow: originRow, index: originIndex)
-
-        withAnimation(.spring(duration: 0.28, bounce: 0.14), completionCriteria: .logicallyComplete) {
-            targetRowId = originRow
-            targetIndex = originIndex
-            isDragging = false
-            isLanding = true
-            overlayModel.isLanding = true
-            overlayModel.position = originCenter
-            overlayModel.liftYOffset = 0
-            overlayModel.scale = 1.0
-            overlayModel.tiltDegrees = 0
-            overlayModel.shadowStrength = 0
-        } completion: {
-            guard landingGeneration == generation else { return }
-            landingWatchdogTask?.cancel()
-            landingWatchdogTask = nil
-            pendingLanding = nil
-            finalizeCommit(mediaId: dragged.mediaId, destinationRow: originRow, index: originIndex)
+            overlayModel.reset(keepRipple: keepRipple)
         }
     }
 
@@ -1057,13 +1520,18 @@ struct TierListBoardView: View {
         dragSessionId += 1
         landingWatchdogTask?.cancel()
         landingWatchdogTask = nil
+        landedRowPulseTask?.cancel()
+        landedRowPulseId = nil
         if let pending = pendingLanding {
             landingGeneration += 1
             pendingLanding = nil
-            finalizeCommit(mediaId: pending.mediaId, destinationRow: pending.destinationRow, index: pending.index)
+            finalizeCommit(mediaId: pending.mediaId, destinationRow: pending.destinationRow, index: pending.index, keepRipple: false)
             return
         }
-        guard isDragging || isLanding || activeDraggedItem != nil || overlayModel.isVisible else { return }
+        guard isDragging || isLanding || activeDraggedItem != nil || overlayModel.isVisible else {
+            overlayModel.reset(keepRipple: false)
+            return
+        }
         landingGeneration += 1
         var tx = Transaction()
         tx.disablesAnimations = true
@@ -1074,11 +1542,19 @@ struct TierListBoardView: View {
             isDragging = false
             isLanding = false
             isDraggingActive = false
-            overlayModel.reset()
+            overlayModel.reset(keepRipple: false)
         }
     }
 
     // MARK: - Точный аналитический расчёт центра целевого слота (не зависит от промежуточных кадров)
+
+    private func rowOrderIndex(for rowId: String?) -> Int {
+        guard let rowId else { return 0 }
+        if let idx = rows.firstIndex(where: { $0.id == rowId }) {
+            return idx
+        }
+        return rows.count
+    }
 
     private func restingSlotCount(for rowId: String, targetRow: String, draggedId: String?) -> Int {
         let sourceItems: [TierListItem] = {

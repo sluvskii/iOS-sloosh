@@ -87,9 +87,9 @@ struct TierListEditorView: View {
                         performUndo()
                     } label: {
                         Image(systemName: "arrow.uturn.backward")
+                            .symbolRenderingMode(.monochrome)
                             .font(.system(size: 16, weight: .semibold))
                             .foregroundStyle(.primary)
-                            .glassForeground(isEnabled: !(undoHistory.isEmpty || isDraggingCard || isPublishing))
                     }
                     .tint(.primary)
                     .disabled(undoHistory.isEmpty || isDraggingCard || isPublishing)
@@ -126,9 +126,9 @@ struct TierListEditorView: View {
                         }
                     } label: {
                         Image(systemName: "ellipsis.circle")
-                            .font(.system(size: 17, weight: .semibold))
+                            .symbolRenderingMode(.monochrome)
+                            .font(.system(size: 16, weight: .semibold))
                             .foregroundStyle(.primary)
-                            .glassForeground()
                     }
                     .tint(.primary)
                     .disabled(isDraggingCard || isPublishing)
@@ -147,7 +147,6 @@ struct TierListEditorView: View {
                             Text(isEditingPublished ? "Сохранить" : "Опубликовать")
                                 .font(.body.weight(.semibold))
                                 .foregroundStyle(.primary)
-                                .glassForeground()
                         }
                     }
                     .tint(.primary)
