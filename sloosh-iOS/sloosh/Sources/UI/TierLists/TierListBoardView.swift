@@ -726,12 +726,42 @@ private struct TierInteractiveTileView<Content: View>: View {
 
     var body: some View {
         let isPressed = !reduceMotion && field.pressedMediaId == mediaId
+        let micro = computeMicroTransform()
+        let microAnimation: Animation? = reduceMotion
+            ? nil
+            : (field.recoilActive
+                ? .spring(duration: 0.14, bounce: 0.12)
+                : .spring(duration: 0.30, bounce: 0.24))
+
+        // Лёгкая волновая задержка по дистанции от открытого слота (живая цепочка вместо монолита)
+        let waveDelay: Double = {
+            guard !reduceMotion, let pIdx = placeholderIndex else { return 0 }
+            let slotDist = abs(visualIndex - pIdx)
+            return min(Double(max(0, slotDist - 1)) * 0.018, 0.072)
+        }()
+        let slotAnimation: Animation? = reduceMotion
+            ? nil
+            : .spring(duration: 0.34, bounce: 0.18).delay(waveDelay)
+
+        content
+            .scaleEffect(isPressed ? 0.94 : 1.0)
+            .animation(reduceMotion ? nil : .spring(duration: 0.18, bounce: 0.0), value: isPressed)
+            .scaleEffect(micro.scale)
+            .offset(micro.offset)
+            .animation(microAnimation, value: micro.offset)
+            .animation(microAnimation, value: micro.scale)
+            .offset(x: baseX, y: baseY)
+            .animation(slotAnimation, value: visualIndex)
+    }
+
+    private func computeMicroTransform() -> (offset: CGSize, scale: CGFloat) {
+        guard !reduceMotion else { return (.zero, 1.0) }
 
         // 1. Деликатное магнитное расступание ближайших соседей при подлёте карточки
         var repelX: CGFloat = 0
         var repelY: CGFloat = 0
         var repelScale: CGFloat = 1.0
-        if !reduceMotion, let aim = field.aimLocal {
+        if let aim = field.aimLocal {
             let cx = baseX + posterWidth * 0.5
             let cy = baseY + posterHeight * 0.5
             let dx = cx - aim.x
@@ -751,7 +781,7 @@ private struct TierInteractiveTileView<Content: View>: View {
         var recoilX: CGFloat = 0
         var recoilY: CGFloat = 0
         var recoilScale: CGFloat = 1.0
-        if !reduceMotion && field.recoilActive, let origin = field.recoilOriginIndex {
+        if field.recoilActive, let origin = field.recoilOriginIndex {
             let myCol = visualIndex % columnsCount
             let myLine = visualIndex / columnsCount
             let oCol = origin % columnsCount
@@ -771,33 +801,10 @@ private struct TierInteractiveTileView<Content: View>: View {
             }
         }
 
-        let microOffset = CGSize(width: repelX + recoilX, height: repelY + recoilY)
-        let microScale = repelScale * recoilScale
-        let microAnimation: Animation? = reduceMotion
-            ? nil
-            : (field.recoilActive
-                ? .spring(duration: 0.14, bounce: 0.12)
-                : .spring(duration: 0.30, bounce: 0.24))
-
-        // 3. Лёгкая волновая задержка по дистанции от открытого слота (живая цепочка вместо монолита)
-        let waveDelay: Double = {
-            guard !reduceMotion, let pIdx = placeholderIndex else { return 0 }
-            let slotDist = abs(visualIndex - pIdx)
-            return min(Double(max(0, slotDist - 1)) * 0.018, 0.072)
-        }()
-        let slotAnimation: Animation? = reduceMotion
-            ? nil
-            : .spring(duration: 0.34, bounce: 0.18).delay(waveDelay)
-
-        content
-            .scaleEffect(isPressed ? 0.94 : 1.0)
-            .animation(reduceMotion ? nil : .spring(duration: 0.18, bounce: 0.0), value: isPressed)
-            .scaleEffect(microScale)
-            .offset(microOffset)
-            .animation(microAnimation, value: microOffset)
-            .animation(microAnimation, value: microScale)
-            .offset(x: baseX, y: baseY)
-            .animation(slotAnimation, value: visualIndex)
+        return (
+            offset: CGSize(width: repelX + recoilX, height: repelY + recoilY),
+            scale: repelScale * recoilScale
+        )
     }
 }
 
@@ -812,34 +819,12 @@ private struct TierTargetPocketView: View {
     let reduceMotion: Bool
 
     var body: some View {
-        let cx = baseX + posterWidth * 0.5
-        let cy = baseY + posterHeight * 0.5
-
-        var pullX: CGFloat = 0
-        var pullY: CGFloat = 0
-        var proximity: CGFloat = 0
-
-        if !reduceMotion && isDragging, let aim = field.aimLocal {
-            let dx = aim.x - cx
-            let dy = aim.y - cy
-            let dist = hypot(dx, dy)
-            let radius = max(posterWidth, posterHeight) * 1.15
-            if dist < radius {
-                proximity = max(0, 1.0 - dist / radius)
-                if dist > 0.5 {
-                    let pullWeight = min(1.0, dist / 24.0) * proximity
-                    pullX = (dx / dist) * 2.5 * pullWeight
-                    pullY = (dy / dist) * 2.5 * pullWeight
-                }
-            }
-        }
-
+        let magnet = computeMagnet()
         let pocketScale: CGFloat = isDragging
-            ? (reduceMotion ? 1.0 : (0.965 + 0.035 * proximity))
+            ? (reduceMotion ? 1.0 : (0.965 + 0.035 * magnet.proximity))
             : 0.94
-        let fillOpacity = Double(0.055 + 0.030 * proximity)
-        let borderOpacity = Double(0.13 + 0.10 * proximity)
-        let pullOffset = CGSize(width: pullX, height: pullY)
+        let fillOpacity = Double(0.055 + 0.030 * magnet.proximity)
+        let borderOpacity = Double(0.13 + 0.10 * magnet.proximity)
         let slotSpring: Animation? = reduceMotion ? nil : .spring(duration: 0.34, bounce: 0.16)
         let magnetSpring: Animation? = reduceMotion ? nil : .spring(duration: 0.22, bounce: 0.14)
 
@@ -852,13 +837,35 @@ private struct TierTargetPocketView: View {
             .frame(width: posterWidth, height: posterHeight)
             .scaleEffect(pocketScale)
             .opacity(isDragging ? 1.0 : 0.0)
-            .offset(pullOffset)
-            .animation(magnetSpring, value: pullOffset)
+            .offset(magnet.pull)
+            .animation(magnetSpring, value: magnet.pull)
             .animation(magnetSpring, value: pocketScale)
             .offset(x: baseX, y: baseY)
             .animation(slotSpring, value: slotIndex)
             .animation(.easeOut(duration: 0.20), value: isDragging)
             .allowsHitTesting(false)
+    }
+
+    private func computeMagnet() -> (pull: CGSize, proximity: CGFloat) {
+        guard !reduceMotion && isDragging, let aim = field.aimLocal else {
+            return (.zero, 0)
+        }
+        let cx = baseX + posterWidth * 0.5
+        let cy = baseY + posterHeight * 0.5
+        let dx = aim.x - cx
+        let dy = aim.y - cy
+        let dist = hypot(dx, dy)
+        let radius = max(posterWidth, posterHeight) * 1.15
+        guard dist < radius else { return (.zero, 0) }
+
+        let proximity = max(0, 1.0 - dist / radius)
+        guard dist > 0.5 else { return (.zero, proximity) }
+        let pullWeight = min(1.0, dist / 24.0) * proximity
+        let pull = CGSize(
+            width: (dx / dist) * 2.5 * pullWeight,
+            height: (dy / dist) * 2.5 * pullWeight
+        )
+        return (pull, proximity)
     }
 }
 
