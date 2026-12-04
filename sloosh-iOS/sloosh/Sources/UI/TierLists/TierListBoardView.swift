@@ -73,7 +73,7 @@ private final class CardPhysicsLinkDriver {
     }
 }
 
-// MARK: - Изолированный 120fps 3D физический движок карточки (не перерисовывает доску)
+// MARK: - Изолированный 120fps физический движок карточки (упругая инерция + посадка, без перерисовки доски)
 
 @MainActor
 private final class TierBoardDragOverlayModel: ObservableObject {
@@ -82,6 +82,8 @@ private final class TierBoardDragOverlayModel: ObservableObject {
         case dragging
         case landing(
             target: CGPoint,
+            releaseSpeed: Double,
+            flightDistance: Double,
             elapsed: Double,
             hasTouchedDown: Bool,
             onTouchdown: () -> Void,
@@ -93,39 +95,34 @@ private final class TierBoardDragOverlayModel: ObservableObject {
     @Published var position: CGPoint = .zero
     @Published var liftYOffset: CGFloat = 0
     @Published var scale: CGFloat = 1.0
-    @Published var pitchX: Double = 0       // 3D-наклон вверх/вниз (вокруг X)
-    @Published var rollY: Double = 0        // 3D-крен влево/вправо (вокруг Y)
-    @Published var yawZ: Double = 0         // маятниковый поворот вокруг точки хвата (вокруг Z)
-    @Published var altitude: Double = 0     // высота парения 0...1 (тень, блик, грань)
-    @Published var sheenProgress: Double = 0
+    @Published var altitude: Double = 0
+    @Published var grabAnchor: CGPoint = .zero
+    @Published var lagOffset: CGPoint = .zero
+    @Published var stretchVector: CGPoint = .zero
+    @Published var landingSquash: Double = 0
     @Published var isVisible: Bool = false
     @Published var isLanding: Bool = false
     @Published var posterWidth: CGFloat = 68
     @Published var posterHeight: CGFloat = 100
-
-    // Независимая волна касания при посадке карточки в слот
-    @Published var rippleCenter: CGPoint = .zero
-    @Published var rippleProgress: Double = 1.0
-    @Published var rippleWidth: CGFloat = 68
-    @Published var rippleHeight: CGFloat = 100
+    @Published private(set) var isReduceMotionEnabled: Bool = false
 
     private let linkDriver = CardPhysicsLinkDriver()
     private var mode: PhysicsMode = .idle
-    private var reduceMotion: Bool = false
 
     private var targetPosition: CGPoint = .zero
-    private var grabLever: CGPoint = .zero
     private var lastWindowPoint: CGPoint?
     private var lastWindowTimestamp: CFTimeInterval = 0
     private var screenVelocity: CGPoint = .zero
+    private var prevStepVelocity: CGPoint = .zero
+    private var filteredAccel: CGPoint = .zero
 
     private var posVel: CGPoint = .zero
-    private var pitchVel: Double = 0
-    private var rollVel: Double = 0
-    private var yawVel: Double = 0
+    private var lagVel: CGPoint = .zero
+    private var stretchVel: CGPoint = .zero
     private var scaleVel: Double = 0
     private var liftVel: Double = 0
     private var altitudeVel: Double = 0
+    private var squashVel: Double = 0
 
     nonisolated init() {}
 
@@ -138,46 +135,47 @@ private final class TierBoardDragOverlayModel: ObservableObject {
         height: CGFloat,
         reduceMotion: Bool
     ) {
-        self.reduceMotion = reduceMotion
+        self.isReduceMotionEnabled = reduceMotion
         self.item = item
         self.posterWidth = width
         self.posterHeight = height
         self.position = localCenter
         self.targetPosition = localCenter
-        self.grabLever = CGPoint(
-            x: clampCG(grabOffset.x / max(1, width * 0.5), min: -1, max: 1),
-            y: clampCG(grabOffset.y / max(1, height * 0.5), min: -1, max: 1)
+        self.grabAnchor = CGPoint(
+            x: clampCG(grabOffset.x / max(1, width * 0.5), min: -0.85, max: 0.85),
+            y: clampCG(grabOffset.y / max(1, height * 0.5), min: -0.85, max: 0.85)
         )
         self.lastWindowPoint = windowPoint
         self.lastWindowTimestamp = CACurrentMediaTime()
         self.screenVelocity = .zero
+        self.prevStepVelocity = .zero
+        self.filteredAccel = .zero
         self.posVel = .zero
+        self.lagOffset = .zero
+        self.lagVel = .zero
+        self.stretchVector = .zero
+        self.stretchVel = .zero
 
         self.liftYOffset = 0
-        self.scale = 1.0
-        self.pitchX = 0
-        self.rollY = 0
-        self.yawZ = 0
         self.altitude = 0
-        self.sheenProgress = 0
         self.isLanding = false
         self.isVisible = true
 
-        // Живой импульс отрыва от доски: угол под пальцем чуть приподнимается первым
+        // Тактильный упругий отрыв самой карточки от доски без 3D-наклонов
         if reduceMotion {
+            self.scale = 1.0
+            self.landingSquash = 0
             self.scaleVel = 0
             self.liftVel = 0
             self.altitudeVel = 0
-            self.pitchVel = 0
-            self.rollVel = 0
-            self.yawVel = 0
+            self.squashVel = 0
         } else {
-            self.scaleVel = 1.15
-            self.liftVel = -105
-            self.altitudeVel = 4.6
-            self.pitchVel = Double(grabLever.y) * 65.0
-            self.rollVel = Double(-grabLever.x) * 65.0
-            self.yawVel = Double(-grabLever.x * grabLever.y) * 18.0
+            self.scale = 0.96
+            self.landingSquash = -0.042
+            self.scaleVel = 3.2
+            self.liftVel = -140
+            self.altitudeVel = 5.2
+            self.squashVel = -0.45
         }
 
         self.mode = .dragging
@@ -191,16 +189,16 @@ private final class TierBoardDragOverlayModel: ObservableObject {
             let dt = max(1.0 / 180.0, min(0.05, now - lastWindowTimestamp))
             let instVx = (windowPoint.x - prev.x) / CGFloat(dt)
             let instVy = (windowPoint.y - prev.y) / CGFloat(dt)
-            let clampedVx = clampCG(instVx, min: -1800, max: 1800)
-            let clampedVy = clampCG(instVy, min: -1800, max: 1800)
-            screenVelocity.x = screenVelocity.x * 0.62 + clampedVx * 0.38
-            screenVelocity.y = screenVelocity.y * 0.62 + clampedVy * 0.38
+            let clampedVx = clampCG(instVx, min: -2000, max: 2000)
+            let clampedVy = clampCG(instVy, min: -2000, max: 2000)
+            screenVelocity.x = screenVelocity.x * 0.56 + clampedVx * 0.44
+            screenVelocity.y = screenVelocity.y * 0.56 + clampedVy * 0.44
         }
         lastWindowPoint = windowPoint
         lastWindowTimestamp = now
     }
 
-    /// Синхронизирует локальную позицию при автоскролле без ложной угловой инерции.
+    /// Синхронизирует локальную позицию при автоскролле без ложной инерции.
     func syncAutoScrollPosition(_ localCenter: CGPoint) {
         let deltaX = localCenter.x - targetPosition.x
         let deltaY = localCenter.y - targetPosition.y
@@ -209,12 +207,12 @@ private final class TierBoardDragOverlayModel: ObservableObject {
         position.y += deltaY
     }
 
-    /// Лёгкий тактильный микроимпульс при переходе через границу соседней карточки или уровня.
+    /// Мягкий кинетический микроимпульс самой карточки при проходе границы слота.
     func pulseSlotDetent(deltaX: Double, deltaY: Double) {
-        guard !reduceMotion, case .dragging = mode else { return }
-        scaleVel += 0.42
-        rollVel += clampD(deltaX, min: -1, max: 1) * 34.0
-        pitchVel += clampD(deltaY, min: -1, max: 1) * 28.0
+        guard !isReduceMotionEnabled, case .dragging = mode else { return }
+        scaleVel += 0.52
+        lagVel.x -= CGFloat(clampD(deltaX, min: -1, max: 1) * 26.0)
+        lagVel.y -= CGFloat(clampD(deltaY, min: -1, max: 1) * 22.0)
     }
 
     func beginLanding(
@@ -223,7 +221,7 @@ private final class TierBoardDragOverlayModel: ObservableObject {
         onTouchdown: @escaping () -> Void,
         onComplete: @escaping () -> Void
     ) {
-        self.reduceMotion = reduceMotion
+        self.isReduceMotionEnabled = reduceMotion
         self.isLanding = true
         self.targetPosition = target
 
@@ -231,11 +229,10 @@ private final class TierBoardDragOverlayModel: ObservableObject {
             self.position = target
             self.liftYOffset = 0
             self.scale = 1.0
-            self.pitchX = 0
-            self.rollY = 0
-            self.yawZ = 0
             self.altitude = 0
-            self.sheenProgress = 0
+            self.lagOffset = .zero
+            self.stretchVector = .zero
+            self.landingSquash = 0
             self.mode = .idle
             self.isVisible = false
             self.isLanding = false
@@ -246,13 +243,18 @@ private final class TierBoardDragOverlayModel: ObservableObject {
             return
         }
 
-        // Передаём реальный импульс броска (flick) в траекторию посадки в слот
+        // Плавно сохраняем импульс броска карточки в траекторию посадки в слот
         self.posVel = CGPoint(
-            x: clampCG(screenVelocity.x * 0.36, min: -760, max: 760),
-            y: clampCG(screenVelocity.y * 0.36, min: -760, max: 760)
+            x: clampCG(posVel.x * 0.55 + screenVelocity.x * 0.25, min: -920, max: 920),
+            y: clampCG(posVel.y * 0.55 + screenVelocity.y * 0.25, min: -920, max: 920)
         )
+        let releaseSpeed = hypot(Double(posVel.x), Double(posVel.y))
+        let flightDistance = hypot(Double(target.x - position.x), Double(target.y - position.y))
+
         self.mode = .landing(
             target: target,
+            releaseSpeed: releaseSpeed,
+            flightDistance: flightDistance,
             elapsed: 0,
             hasTouchedDown: false,
             onTouchdown: onTouchdown,
@@ -261,30 +263,29 @@ private final class TierBoardDragOverlayModel: ObservableObject {
         ensureDisplayLinkRunning()
     }
 
-    func reset(keepRipple: Bool = false) {
+    func reset() {
         mode = .idle
         item = nil
         isVisible = false
         isLanding = false
         liftYOffset = 0
         scale = 1.0
-        pitchX = 0
-        rollY = 0
-        yawZ = 0
         altitude = 0
-        sheenProgress = 0
+        grabAnchor = .zero
+        lagOffset = .zero
+        stretchVector = .zero
+        landingSquash = 0
         lastWindowPoint = nil
         screenVelocity = .zero
+        prevStepVelocity = .zero
+        filteredAccel = .zero
         posVel = .zero
-        pitchVel = 0
-        rollVel = 0
-        yawVel = 0
+        lagVel = .zero
+        stretchVel = .zero
         scaleVel = 0
         liftVel = 0
         altitudeVel = 0
-        if !keepRipple {
-            rippleProgress = 1.0
-        }
+        squashVel = 0
         stopDisplayLinkIfIdle()
     }
 
@@ -298,161 +299,279 @@ private final class TierBoardDragOverlayModel: ObservableObject {
     }
 
     private func stopDisplayLinkIfIdle() {
-        if case .idle = mode, rippleProgress >= 1.0 {
+        if case .idle = mode {
             linkDriver.stop()
         }
     }
 
     private func stepPhysics(_ link: CADisplayLink) {
         let rawDt = link.targetTimestamp - link.timestamp
-        let dt = min(max(rawDt, 1.0 / 120.0), 1.0 / 30.0)
+        let frameDt = min(max(rawDt, 1.0 / 120.0), 1.0 / 30.0)
+        let subSteps = max(1, min(4, Int(ceil(frameDt / (1.0 / 120.0)))))
+        let dt = frameDt / Double(subSteps)
 
-        // Обновляем мягкую волну посадки независимо от скрытия оверлея
-        if rippleProgress < 1.0 {
-            rippleProgress = min(1.0, rippleProgress + dt / 0.28)
+        for _ in 0..<subSteps {
+            if !stepSubframe(dt: dt) {
+                break
+            }
         }
+    }
 
+    private func stepSubframe(dt: Double) -> Bool {
         switch mode {
         case .idle:
             stopDisplayLinkIfIdle()
+            return false
 
         case .dragging:
-            // Мгновенное и шёлковое следование позиции за пальцем
-            let followAlpha = min(1.0, CGFloat(dt) * 42.0)
-            position = CGPoint(
-                x: position.x + (targetPosition.x - position.x) * followAlpha,
-                y: position.y + (targetPosition.y - position.y) * followAlpha
-            )
-
-            // Затухание скорости, когда палец замер на месте (карточка плавно выравнивается)
+            // Затухание скорости пальца при паузе — карточка естественно выравнивается и доигрывает инерцию
             let idleAge = CACurrentMediaTime() - lastWindowTimestamp
-            if idleAge > 0.025 {
-                let decay = CGFloat(pow(0.008, dt))
+            if idleAge > 0.022 {
+                let decay = CGFloat(pow(0.004, dt))
                 screenVelocity.x *= decay
                 screenVelocity.y *= decay
                 if abs(screenVelocity.x) < 1 { screenVelocity.x = 0 }
                 if abs(screenVelocity.y) < 1 { screenVelocity.y = 0 }
             }
 
-            let targetScale: Double = reduceMotion ? 1.02 : 1.09
-            let targetLift: Double = reduceMotion ? -4.0 : -14.0
-            let targetAlt: Double = 1.0
+            // Плавная оценка ускорения для живого follow-through при рывках и остановке пальца
+            let rawAx = clampD(Double(screenVelocity.x - prevStepVelocity.x) / dt, min: -5500, max: 5500)
+            let rawAy = clampD(Double(screenVelocity.y - prevStepVelocity.y) / dt, min: -5500, max: 5500)
+            let accAlpha = min(1.0, dt * 26.0)
+            filteredAccel.x += CGFloat((rawAx - Double(filteredAccel.x)) * accAlpha)
+            filteredAccel.y += CGFloat((rawAy - Double(filteredAccel.y)) * accAlpha)
+            prevStepVelocity = screenVelocity
 
-            let targetRollY: Double
-            let targetPitchX: Double
-            let targetYawZ: Double
-            if reduceMotion {
-                targetRollY = 0
-                targetPitchX = 0
-                targetYawZ = 0
+            if isReduceMotionEnabled {
+                let followAlpha = min(1.0, CGFloat(dt) * 42.0)
+                position.x += (targetPosition.x - position.x) * followAlpha
+                position.y += (targetPosition.y - position.y) * followAlpha
+                posVel = .zero
             } else {
-                // 3D-крен и тангаж от направления и скорости движения
-                targetRollY = clampD(Double(screenVelocity.x) * 0.024, min: -24, max: 24)
-                targetPitchX = clampD(Double(screenVelocity.y) * 0.022, min: -22, max: 22)
-                // Настоящий маятниковый момент τ = r × v вокруг точки хвата + мягкий естественный поворот кисти
-                let torqueYaw = Double(-grabLever.y * screenVelocity.x + grabLever.x * screenVelocity.y) * 0.016
-                let carryYaw = Double(screenVelocity.x) * 0.0065
-                targetYawZ = clampD(torqueYaw + carryYaw, min: -12, max: 12)
+                // Упругая пружина позиции с velocity-feedforward: держится близко к пальцу, но несёт живой вес и инерцию
+                let ffVx = Double(screenVelocity.x) * 0.85
+                let ffVy = Double(screenVelocity.y) * 0.85
+
+                var px = Double(position.x)
+                var pvx = Double(posVel.x)
+                let ax = 540.0 * (Double(targetPosition.x) - px) + 34.0 * (ffVx - pvx)
+                pvx += ax * dt
+                px += pvx * dt
+
+                var py = Double(position.y)
+                var pvy = Double(posVel.y)
+                let ay = 540.0 * (Double(targetPosition.y) - py) + 34.0 * (ffVy - pvy)
+                pvy += ay * dt
+                py += pvy * dt
+
+                // Не даём карточке отрываться далеко от пальца даже при очень резком взмахе
+                let dx = px - Double(targetPosition.x)
+                let dy = py - Double(targetPosition.y)
+                let dist = hypot(dx, dy)
+                let maxTether = 22.0
+                if dist > maxTether {
+                    let ratio = maxTether / dist
+                    px = Double(targetPosition.x) + dx * ratio
+                    py = Double(targetPosition.y) + dy * ratio
+                }
+
+                position = CGPoint(x: px, y: py)
+                posVel = CGPoint(x: pvx, y: pvy)
             }
 
+            let targetScale: Double = isReduceMotionEnabled ? 1.02 : 1.085
+            let targetLift: Double = isReduceMotionEnabled ? -4.0 : -10.5
+            let targetAlt: Double = 1.0
+
             var s = Double(scale)
-            stepSpring(&s, &scaleVel, target: targetScale, stiffness: 280, damping: 20, dt: dt)
+            stepSpring(&s, &scaleVel, target: targetScale, stiffness: 300, damping: 20, dt: dt)
             scale = CGFloat(s)
 
             var lift = Double(liftYOffset)
-            stepSpring(&lift, &liftVel, target: targetLift, stiffness: 260, damping: 19, dt: dt)
+            stepSpring(&lift, &liftVel, target: targetLift, stiffness: 270, damping: 19, dt: dt)
             liftYOffset = CGFloat(lift)
 
-            stepSpring(&altitude, &altitudeVel, target: targetAlt, stiffness: 240, damping: 20, dt: dt)
-            altitude = clampD(altitude, min: 0, max: 1.15)
+            stepSpring(&altitude, &altitudeVel, target: targetAlt, stiffness: 250, damping: 20, dt: dt)
+            altitude = clampD(altitude, min: 0, max: 1.12)
 
-            // Живые пружины углов (ζ ≈ 0.57 — выразительный живой отклик с мягкой инерцией)
-            stepSpring(&pitchX, &pitchVel, target: targetPitchX, stiffness: 185, damping: 15.5, dt: dt)
-            stepSpring(&rollY, &rollVel, target: targetRollY, stiffness: 185, damping: 15.5, dt: dt)
-            stepSpring(&yawZ, &yawVel, target: targetYawZ, stiffness: 175, damping: 15.0, dt: dt)
+            if isReduceMotionEnabled {
+                lagOffset = .zero
+                stretchVector = .zero
+                landingSquash = 0
+            } else {
+                // Инерционный шлейф дальних частей карточки вокруг точки хвата
+                let rawLagX = -Double(screenVelocity.x) * 0.0095 - Double(filteredAccel.x) * 0.0014
+                let rawLagY = -Double(screenVelocity.y) * 0.0095 - Double(filteredAccel.y) * 0.0014
+                let targetLag = softKnee(x: rawLagX, y: rawLagY, maxRadius: 10.5)
 
-            sheenProgress = clampD((rollY - pitchX * 0.65) / 25.0, min: -1.0, max: 1.0)
+                var lx = Double(lagOffset.x)
+                var lvx = Double(lagVel.x)
+                stepSpring(&lx, &lvx, target: targetLag.x, stiffness: 245, damping: 14.0, dt: dt)
+                var ly = Double(lagOffset.y)
+                var lvy = Double(lagVel.y)
+                stepSpring(&ly, &lvy, target: targetLag.y, stiffness: 245, damping: 14.0, dt: dt)
+                lagOffset = CGPoint(x: lx, y: ly)
+                lagVel = CGPoint(x: lvx, y: lvy)
 
-        case .landing(let target, var elapsed, var hasTouchedDown, let onTouchdown, let onComplete):
+                // Направленное упругое растяжение вдоль вектора движения с сохранением площади
+                let speed = hypot(Double(posVel.x), Double(posVel.y))
+                let targetStretchX: Double
+                let targetStretchY: Double
+                if speed > 24.0 {
+                    let mag = 0.062 * tanh(speed / 920.0)
+                    targetStretchX = (Double(posVel.x) / speed) * mag
+                    targetStretchY = (Double(posVel.y) / speed) * mag
+                } else {
+                    targetStretchX = 0
+                    targetStretchY = 0
+                }
+                var sx = Double(stretchVector.x)
+                var svx = Double(stretchVel.x)
+                stepSpring(&sx, &svx, target: targetStretchX, stiffness: 280, damping: 17.5, dt: dt)
+                var sy = Double(stretchVector.y)
+                var svy = Double(stretchVel.y)
+                stepSpring(&sy, &svy, target: targetStretchY, stiffness: 280, damping: 17.5, dt: dt)
+                stretchVector = CGPoint(x: sx, y: sy)
+                stretchVel = CGPoint(x: svx, y: svy)
+
+                // Затухание стартового отрывного растяжения к 0
+                stepSpring(&landingSquash, &squashVel, target: 0, stiffness: 300, damping: 16.5, dt: dt)
+            }
+            return true
+
+        case .landing(let target, let releaseSpeed, let flightDistance, var elapsed, var hasTouchedDown, let onTouchdown, let onComplete):
             elapsed += dt
+
+            let posK = hasTouchedDown ? 480.0 : 380.0
+            let posC = hasTouchedDown ? 34.0 : 28.5
 
             var px = Double(position.x)
             var pvx = Double(posVel.x)
-            stepSpring(&px, &pvx, target: Double(target.x), stiffness: 390, damping: 31, dt: dt)
+            stepSpring(&px, &pvx, target: Double(target.x), stiffness: posK, damping: posC, dt: dt)
             position.x = CGFloat(px)
             posVel.x = CGFloat(pvx)
 
             var py = Double(position.y)
             var pvy = Double(posVel.y)
-            stepSpring(&py, &pvy, target: Double(target.y), stiffness: 390, damping: 31, dt: dt)
+            stepSpring(&py, &pvy, target: Double(target.y), stiffness: posK, damping: posC, dt: dt)
             position.y = CGFloat(py)
             posVel.y = CGFloat(pvy)
 
-            var lift = Double(liftYOffset)
-            stepSpring(&lift, &liftVel, target: 0, stiffness: 330, damping: 25, dt: dt)
-            liftYOffset = CGFloat(lift)
-
-            stepSpring(&altitude, &altitudeVel, target: 0, stiffness: 310, damping: 24, dt: dt)
-            altitude = clampD(altitude, min: 0, max: 1.0)
-
-            stepSpring(&pitchX, &pitchVel, target: 0, stiffness: 270, damping: 21, dt: dt)
-            stepSpring(&rollY, &rollVel, target: 0, stiffness: 270, damping: 21, dt: dt)
-            stepSpring(&yawZ, &yawVel, target: 0, stiffness: 260, damping: 21, dt: dt)
-            sheenProgress = clampD((rollY - pitchX * 0.65) / 25.0, min: -1.0, max: 1.0)
-
             let dist = hypot(Double(target.x - position.x), Double(target.y - position.y))
 
-            // Фаза касания слота: физическое «припечатывание» (1.0 → 0.958 → 1.0),
-            // мягкий тактильный отклик, волна по контуру и лёгкий кивок чипа уровня
-            if !hasTouchedDown && ((dist < 8.0 && altitude < 0.24) || elapsed > 0.22) {
+            // Момент посадки: живое физическое «припечатывание» и отскок САМОЙ карточки (без волн и миганий строки)
+            if !hasTouchedDown && ((dist < 7.0 && altitude < 0.34) || elapsed > 0.32) {
                 hasTouchedDown = true
-                scaleVel = -1.25
-                rippleCenter = target
-                rippleWidth = posterWidth
-                rippleHeight = posterHeight
-                rippleProgress = 0.0
+                let impact = clampD(0.85 + releaseSpeed / 1500.0 + flightDistance / 650.0, min: 0.85, max: 1.35)
+                scaleVel = -2.35 * impact
+                squashVel = 1.85 * impact
+                liftVel += 58.0 * impact
+                lagVel.x += CGFloat(clampD(Double(posVel.x) * 0.055, min: -42, max: 42))
+                lagVel.y += CGFloat(clampD(Double(posVel.y) * 0.055, min: -42, max: 42))
                 onTouchdown()
             }
 
+            var lift = Double(liftYOffset)
+            stepSpring(&lift, &liftVel, target: 0, stiffness: hasTouchedDown ? 360 : 310, damping: hasTouchedDown ? 19.0 : 24.0, dt: dt)
+            liftYOffset = CGFloat(lift)
+
+            stepSpring(&altitude, &altitudeVel, target: 0, stiffness: hasTouchedDown ? 360 : 300, damping: hasTouchedDown ? 28 : 24, dt: dt)
+            altitude = clampD(altitude, min: 0, max: 1.0)
+
             var s = Double(scale)
-            stepSpring(&s, &scaleVel, target: 1.0, stiffness: 400, damping: 21, dt: dt)
+            stepSpring(
+                &s,
+                &scaleVel,
+                target: 1.0,
+                stiffness: hasTouchedDown ? 390 : 280,
+                damping: hasTouchedDown ? 16.5 : 22.0,
+                dt: dt
+            )
             scale = CGFloat(s)
 
-            let isSettled = hasTouchedDown
-                && dist < 0.75
-                && abs(s - 1.0) < 0.004
-                && abs(scaleVel) < 0.045
-                && abs(pitchX) < 0.4
-                && abs(rollY) < 0.4
-                && abs(yawZ) < 0.4
-                && altitude < 0.02
+            stepSpring(&landingSquash, &squashVel, target: 0, stiffness: 340, damping: 15.0, dt: dt)
 
-            if isSettled || elapsed > 0.56 {
+            // Во время полёта — лёгкий шлейф по траектории; после касания — плавный возврат в ноль
+            let targetLag: (x: Double, y: Double)
+            let targetStretchX: Double
+            let targetStretchY: Double
+            if hasTouchedDown {
+                targetLag = (0, 0)
+                targetStretchX = 0
+                targetStretchY = 0
+            } else {
+                targetLag = softKnee(x: -Double(posVel.x) * 0.0055, y: -Double(posVel.y) * 0.0055, maxRadius: 6.5)
+                let flightSpeed = hypot(Double(posVel.x), Double(posVel.y))
+                if flightSpeed > 30.0 {
+                    let mag = 0.045 * tanh(flightSpeed / 1000.0)
+                    targetStretchX = (Double(posVel.x) / flightSpeed) * mag
+                    targetStretchY = (Double(posVel.y) / flightSpeed) * mag
+                } else {
+                    targetStretchX = 0
+                    targetStretchY = 0
+                }
+            }
+
+            var lx = Double(lagOffset.x)
+            var lvx = Double(lagVel.x)
+            stepSpring(&lx, &lvx, target: targetLag.x, stiffness: hasTouchedDown ? 280 : 260, damping: hasTouchedDown ? 15.5 : 16.0, dt: dt)
+            var ly = Double(lagOffset.y)
+            var lvy = Double(lagVel.y)
+            stepSpring(&ly, &lvy, target: targetLag.y, stiffness: hasTouchedDown ? 280 : 260, damping: hasTouchedDown ? 15.5 : 16.0, dt: dt)
+            lagOffset = CGPoint(x: lx, y: ly)
+            lagVel = CGPoint(x: lvx, y: lvy)
+
+            var sx = Double(stretchVector.x)
+            var svx = Double(stretchVel.x)
+            stepSpring(&sx, &svx, target: targetStretchX, stiffness: hasTouchedDown ? 320 : 280, damping: hasTouchedDown ? 20 : 18, dt: dt)
+            var sy = Double(stretchVector.y)
+            var svy = Double(stretchVel.y)
+            stepSpring(&sy, &svy, target: targetStretchY, stiffness: hasTouchedDown ? 320 : 280, damping: hasTouchedDown ? 20 : 18, dt: dt)
+            stretchVector = CGPoint(x: sx, y: sy)
+            stretchVel = CGPoint(x: svx, y: svy)
+
+            let lagDist = hypot(lx, ly)
+            let stretchDist = hypot(sx, sy)
+            let isSettled = hasTouchedDown
+                && dist < 0.45
+                && abs(s - 1.0) < 0.003
+                && abs(scaleVel) < 0.04
+                && abs(landingSquash) < 0.003
+                && abs(squashVel) < 0.04
+                && lagDist < 0.15
+                && stretchDist < 0.002
+                && abs(lift) < 0.15
+                && altitude < 0.015
+
+            if isSettled || elapsed > 0.62 {
                 if !hasTouchedDown {
                     onTouchdown()
                 }
                 position = target
                 liftYOffset = 0
                 scale = 1.0
-                pitchX = 0
-                rollY = 0
-                yawZ = 0
                 altitude = 0
-                sheenProgress = 0
+                lagOffset = .zero
+                stretchVector = .zero
+                landingSquash = 0
                 mode = .idle
                 isVisible = false
                 isLanding = false
                 item = nil
                 stopDisplayLinkIfIdle()
                 onComplete()
+                return false
             } else {
                 mode = .landing(
                     target: target,
+                    releaseSpeed: releaseSpeed,
+                    flightDistance: flightDistance,
                     elapsed: elapsed,
                     hasTouchedDown: hasTouchedDown,
                     onTouchdown: onTouchdown,
                     onComplete: onComplete
                 )
+                return true
             }
         }
     }
@@ -468,6 +587,14 @@ private final class TierBoardDragOverlayModel: ObservableObject {
         let acceleration = stiffness * (target - value) - damping * velocity
         velocity += acceleration * dt
         value += velocity * dt
+    }
+
+    private func softKnee(x: Double, y: Double, maxRadius: Double) -> (x: Double, y: Double) {
+        let r = hypot(x, y)
+        guard r > 0.0001 else { return (0, 0) }
+        let compressed = maxRadius * tanh(r / maxRadius)
+        let ratio = compressed / r
+        return (x * ratio, y * ratio)
     }
 
     private func clampD(_ v: Double, min lo: Double, max hi: Double) -> Double {
@@ -545,89 +672,49 @@ private struct TierPosterTileView: View {
 private struct DraggedCardOverlayView: View {
     @ObservedObject var model: TierBoardDragOverlayModel
 
+    private let shaderPad: CGFloat = 24
+
     var body: some View {
-        ZStack(alignment: .topLeading) {
-            // Деликатная стеклянная волна по контуру в момент касания карточкой своего слота
-            if model.rippleProgress < 1.0 {
-                let t = model.rippleProgress
-                let eased = 1.0 - pow(1.0 - t, 3.0)
-                let ringScale = 0.98 + 0.15 * eased
-                let ringOpacity = 0.36 * (1.0 - eased)
+        if model.isVisible, let item = model.item {
+            let alt = max(0, min(1.0, model.altitude))
+            let shadowX = -model.lagOffset.x * 0.42 * CGFloat(alt)
+            let shadowY = 1 + CGFloat(alt * 14) - model.lagOffset.y * 0.32 * CGFloat(alt)
+            let shadowRadius = 2 + CGFloat(alt * 20)
 
-                RoundedRectangle(cornerRadius: 10, style: .continuous)
-                    .strokeBorder(Color.white.opacity(ringOpacity), lineWidth: 1.0)
-                    .frame(width: model.rippleWidth, height: model.rippleHeight)
-                    .scaleEffect(ringScale)
-                    .offset(
-                        x: model.rippleCenter.x - model.rippleWidth * 0.5,
-                        y: model.rippleCenter.y - model.rippleHeight * 0.5
-                    )
-                    .allowsHitTesting(false)
-            }
-
-            if model.isVisible, let item = model.item {
-                let shape = RoundedRectangle(cornerRadius: 9, style: .continuous)
-                let alt = max(0, min(1.0, model.altitude))
-                let shadowX = CGFloat(-model.rollY * 0.45) * CGFloat(alt)
-                let shadowY = 1 + CGFloat(alt * 15) + CGFloat(model.pitchX * 0.32) * CGFloat(alt)
-                let shadowRadius = 2 + CGFloat(alt * 21)
-                let sheenOpacity = min(0.26, (abs(model.rollY) + abs(model.pitchX)) / 92.0) * alt
-
-                TierPosterTileView(
-                    item: item,
-                    width: model.posterWidth,
-                    height: model.posterHeight,
-                    rimStrength: alt,
-                    includeRestingShadow: false
-                )
-                .overlay {
-                    // Физический световой блик на глянцевой поверхности при 3D-наклоне
-                    if sheenOpacity > 0.005 {
-                        LinearGradient(
-                            stops: [
-                                .init(color: .clear, location: 0.0),
-                                .init(color: Color.white.opacity(sheenOpacity), location: 0.46),
-                                .init(color: Color.white.opacity(sheenOpacity * 0.42), location: 0.56),
-                                .init(color: .clear, location: 1.0)
-                            ],
-                            startPoint: .topLeading,
-                            endPoint: .bottomTrailing
-                        )
-                        .scaleEffect(1.85)
-                        .offset(
-                            x: CGFloat(model.sheenProgress) * model.posterWidth * 0.85,
-                            y: CGFloat(-model.pitchX / 24.0) * model.posterHeight * 0.45
-                        )
-                        .clipShape(shape)
-                        .allowsHitTesting(false)
-                    }
-                }
-                .rotation3DEffect(
-                    .degrees(model.pitchX),
-                    axis: (x: 1, y: 0, z: 0),
-                    perspective: 0.46
-                )
-                .rotation3DEffect(
-                    .degrees(model.rollY),
-                    axis: (x: 0, y: 1, z: 0),
-                    perspective: 0.46
-                )
-                .rotationEffect(.degrees(model.yawZ))
-                .shadow(
-                    color: Color.black.opacity(0.12 + 0.34 * alt),
-                    radius: shadowRadius,
-                    x: shadowX,
-                    y: shadowY
-                )
-                .scaleEffect(model.scale)
-                .offset(
-                    x: model.position.x - model.posterWidth * 0.5,
-                    y: model.position.y - model.posterHeight * 0.5 + model.liftYOffset
-                )
-                .allowsHitTesting(false)
-            }
+            TierPosterTileView(
+                item: item,
+                width: model.posterWidth,
+                height: model.posterHeight,
+                rimStrength: alt,
+                includeRestingShadow: false
+            )
+            .padding(shaderPad)
+            .distortionEffect(
+                ShaderLibrary.tierCardFluidPhysics(
+                    .float2(CGSize(width: model.posterWidth, height: model.posterHeight)),
+                    .float(Float(shaderPad)),
+                    .float2(model.grabAnchor),
+                    .float2(model.lagOffset),
+                    .float2(model.stretchVector),
+                    .float(Float(model.landingSquash))
+                ),
+                maxSampleOffset: CGSize(width: shaderPad, height: shaderPad),
+                isEnabled: !model.isReduceMotionEnabled
+            )
+            .padding(-shaderPad)
+            .shadow(
+                color: Color.black.opacity(0.12 + 0.30 * alt),
+                radius: shadowRadius,
+                x: shadowX,
+                y: shadowY
+            )
+            .scaleEffect(model.scale)
+            .offset(
+                x: model.position.x - model.posterWidth * 0.5,
+                y: model.position.y - model.posterHeight * 0.5 + model.liftYOffset
+            )
+            .allowsHitTesting(false)
         }
-        .allowsHitTesting(false)
     }
 }
 
@@ -695,8 +782,9 @@ struct TierChipBadge: View {
 /// Минималистичная доска тир-листа в стиле Apple:
 /// - Детерминированная 4-колоночная сетка на явных координатах (.offset): все соседние карточки
 ///   плавно расступаются по X и Y (включая переносы строк) на аппаратных 120fps пружинах.
-/// - Изолированный 120Hz 3D физический движок карточки (тангаж, крен, маятниковый момент от точки
-///   хвата, динамический световой блик, направленная 3D-тень и инерционная двухфазная посадка).
+/// - Изолированный 120Hz GPU-движок упругой физики карточки: пружинная инерция за пальцем,
+///   мягкий шлейф относительно точки хвата, направленное растяжение с сохранением площади
+///   и упругая посадка самой карточки в слот без 3D-наклонов и посторонних волн.
 /// - Точная симметричная математика границ влево/вправо/вверх/вниз и аналитическая точка приземления.
 /// - Деликатная глубина резкости (optical rack focus): неактивные уровни мягко размываются,
 ///   выделяя целевой уровень в кристальном фокусе.
@@ -760,8 +848,6 @@ struct TierListBoardView: View {
     @State private var landingGeneration: Int = 0
     @State private var landingWatchdogTask: Task<Void, Never>?
     @State private var pendingLanding: (mediaId: String, destinationRow: String, index: Int)?
-    @State private var landedRowPulseId: String?
-    @State private var landedRowPulseTask: Task<Void, Never>?
 
     // MARK: - Адаптивные пропорции доски (единые 16pt поля и ровные 4 колонки)
 
@@ -882,14 +968,13 @@ struct TierListBoardView: View {
     private func tierRow(_ row: TierRow) -> some View {
         let isTargeted = isDragging && targetRowId == row.id
         let isReceded = isDragging && targetRowId != nil && targetRowId != row.id
-        let isPulsing = landedRowPulseId == row.id
         let otherItems = displayedOtherItems(for: row.id, sourceItems: row.items)
         let placeholderIdx = placeholderIndex(for: row.id, otherCount: otherItems.count)
         let totalSlots = otherItems.count + (placeholderIdx != nil ? 1 : 0)
         let rowGridHeight = gridHeight(forSlotCount: totalSlots)
 
         HStack(alignment: .top, spacing: chipToGridSpacing) {
-            chip(row: row, isTargeted: isTargeted, isPulsing: isPulsing, height: rowGridHeight)
+            chip(row: row, isTargeted: isTargeted, height: rowGridHeight)
             itemsGrid(
                 rowId: row.id,
                 otherItems: otherItems,
@@ -904,14 +989,14 @@ struct TierListBoardView: View {
                 .fill(Color(UIColor.secondarySystemGroupedBackground))
                 .overlay(
                     RoundedRectangle(cornerRadius: 16, style: .continuous)
-                        .fill((isTargeted || isPulsing) ? Color.primary.opacity(0.03) : .clear)
+                        .fill(isTargeted ? Color.primary.opacity(0.03) : .clear)
                 )
         )
         .overlay(
             RoundedRectangle(cornerRadius: 16, style: .continuous)
                 .strokeBorder(
-                    (isTargeted || isPulsing) ? Color.primary.opacity(0.18) : Color(UIColor.separator).opacity(0.24),
-                    lineWidth: (isTargeted || isPulsing) ? 0.75 : 0.5
+                    isTargeted ? Color.primary.opacity(0.18) : Color(UIColor.separator).opacity(0.24),
+                    lineWidth: isTargeted ? 0.75 : 0.5
                 )
         )
         .opacity(isReceded ? 0.54 : 1.0)
@@ -936,16 +1021,15 @@ struct TierListBoardView: View {
     // MARK: - Чип уровня (без .disabled в режиме просмотра — одинаковая яркость и контраст)
 
     @ViewBuilder
-    private func chip(row: TierRow, isTargeted: Bool, isPulsing: Bool, height: CGFloat) -> some View {
+    private func chip(row: TierRow, isTargeted: Bool, height: CGFloat) -> some View {
         let badge = TierChipBadge(
             label: row.label,
             colorHex: row.colorHex,
             fontSize: 19,
             cornerRadius: 11,
-            isEmphasized: isTargeted || isPulsing
+            isEmphasized: isTargeted
         )
         .frame(width: chipWidth, height: height)
-        .scaleEffect(isPulsing && !reduceMotion ? 1.06 : 1.0)
         .animation(reduceMotion ? nil : .spring(duration: 0.32, bounce: 0.14), value: height)
 
         if mode == .edit {
@@ -1079,7 +1163,6 @@ struct TierListBoardView: View {
     private var poolRow: some View {
         let isTargeted = isDragging && targetRowId == TierBoardPolicy.pool
         let isReceded = isDragging && targetRowId != nil && targetRowId != TierBoardPolicy.pool
-        let isPulsing = landedRowPulseId == TierBoardPolicy.pool
         let otherItems = displayedOtherItems(for: TierBoardPolicy.pool, sourceItems: unranked)
         let placeholderIdx = placeholderIndex(for: TierBoardPolicy.pool, otherCount: otherItems.count)
         let totalSlots = otherItems.count + (placeholderIdx != nil ? 1 : 0)
@@ -1190,10 +1273,9 @@ struct TierListBoardView: View {
                         colorHex: "8E8E93",
                         fontSize: 19,
                         cornerRadius: 11,
-                        isEmphasized: isTargeted || isPulsing
+                        isEmphasized: isTargeted
                     )
                     .frame(width: chipWidth, height: poolGridHeight)
-                    .scaleEffect(isPulsing && !reduceMotion ? 1.06 : 1.0)
                     .animation(reduceMotion ? nil : .spring(duration: 0.32, bounce: 0.14), value: poolGridHeight)
 
                     itemsGrid(
@@ -1210,14 +1292,14 @@ struct TierListBoardView: View {
                         .fill(Color(UIColor.secondarySystemGroupedBackground).opacity(0.75))
                         .overlay(
                             RoundedRectangle(cornerRadius: 16, style: .continuous)
-                                .fill((isTargeted || isPulsing) ? Color.primary.opacity(0.03) : .clear)
+                                .fill(isTargeted ? Color.primary.opacity(0.03) : .clear)
                         )
                 )
                 .overlay(
                     RoundedRectangle(cornerRadius: 16, style: .continuous)
                         .strokeBorder(
-                            (isTargeted || isPulsing) ? Color.primary.opacity(0.18) : Color(UIColor.separator).opacity(0.24),
-                            lineWidth: (isTargeted || isPulsing) ? 0.75 : 0.5
+                            isTargeted ? Color.primary.opacity(0.18) : Color(UIColor.separator).opacity(0.24),
+                            lineWidth: isTargeted ? 0.75 : 0.5
                         )
                 )
                 .id(TierBoardPolicy.pool)
@@ -1291,8 +1373,6 @@ struct TierListBoardView: View {
         liveBoardOrigin: CGPoint?
     ) {
         flushPendingLandingIfNeeded()
-        landedRowPulseTask?.cancel()
-        landedRowPulseId = nil
 
         UIApplication.shared.sendAction(#selector(UIResponder.resignFirstResponder), to: nil, from: nil, for: nil)
         UIImpactFeedbackGenerator(style: .medium).impactOccurred()
@@ -1311,7 +1391,7 @@ struct TierListBoardView: View {
         dragSessionId += 1
         let session = dragSessionId
 
-        // Атомарная подмена в пиксель + запуск 120Hz 3D-физики отрыва
+        // Атомарная подмена в пиксель + запуск 120Hz упругой физики отрыва карточки
         var tx = Transaction()
         tx.disablesAnimations = true
         withTransaction(tx) {
@@ -1401,7 +1481,7 @@ struct TierListBoardView: View {
             destinationRow: destinationRow,
             index: finalIndex,
             targetCenter: targetLocalCenter,
-            triggerCelebration: true
+            triggerTouchdownHaptic: true
         )
     }
 
@@ -1421,7 +1501,7 @@ struct TierListBoardView: View {
             destinationRow: originRow,
             index: originIndex,
             targetCenter: originCenter,
-            triggerCelebration: false
+            triggerTouchdownHaptic: false
         )
     }
 
@@ -1430,7 +1510,7 @@ struct TierListBoardView: View {
         destinationRow: String,
         index: Int,
         targetCenter: CGPoint,
-        triggerCelebration: Bool
+        triggerTouchdownHaptic: Bool
     ) {
         landingGeneration += 1
         let generation = landingGeneration
@@ -1449,9 +1529,8 @@ struct TierListBoardView: View {
             reduceMotion: reduceMotion,
             onTouchdown: {
                 guard landingGeneration == generation else { return }
-                if triggerCelebration {
+                if triggerTouchdownHaptic {
                     UIImpactFeedbackGenerator(style: .soft).impactOccurred(intensity: 0.88)
-                    triggerRowTouchdownPulse(for: destinationRow)
                 }
             },
             onComplete: {
@@ -1459,7 +1538,7 @@ struct TierListBoardView: View {
                 landingWatchdogTask?.cancel()
                 landingWatchdogTask = nil
                 pendingLanding = nil
-                finalizeCommit(mediaId: mediaId, destinationRow: destinationRow, index: index, keepRipple: triggerCelebration)
+                finalizeCommit(mediaId: mediaId, destinationRow: destinationRow, index: index)
             }
         )
 
@@ -1470,23 +1549,7 @@ struct TierListBoardView: View {
                 try? await Task.sleep(nanoseconds: 720_000_000)
                 guard !Task.isCancelled, landingGeneration == generation, let pending = pendingLanding else { return }
                 pendingLanding = nil
-                finalizeCommit(mediaId: pending.mediaId, destinationRow: pending.destinationRow, index: pending.index, keepRipple: false)
-            }
-        }
-    }
-
-    private func triggerRowTouchdownPulse(for rowId: String) {
-        landedRowPulseTask?.cancel()
-        withAnimation(reduceMotion ? .easeOut(duration: 0.14) : .spring(duration: 0.22, bounce: 0.36)) {
-            landedRowPulseId = rowId
-        }
-        landedRowPulseTask = Task { @MainActor in
-            try? await Task.sleep(nanoseconds: 190_000_000)
-            guard !Task.isCancelled else { return }
-            withAnimation(reduceMotion ? .easeOut(duration: 0.16) : .spring(duration: 0.28, bounce: 0.14)) {
-                if landedRowPulseId == rowId {
-                    landedRowPulseId = nil
-                }
+                finalizeCommit(mediaId: pending.mediaId, destinationRow: pending.destinationRow, index: pending.index)
             }
         }
     }
@@ -1497,10 +1560,10 @@ struct TierListBoardView: View {
         guard let pending = pendingLanding else { return }
         landingGeneration += 1
         pendingLanding = nil
-        finalizeCommit(mediaId: pending.mediaId, destinationRow: pending.destinationRow, index: pending.index, keepRipple: false)
+        finalizeCommit(mediaId: pending.mediaId, destinationRow: pending.destinationRow, index: pending.index)
     }
 
-    private func finalizeCommit(mediaId: String, destinationRow: String, index: Int, keepRipple: Bool) {
+    private func finalizeCommit(mediaId: String, destinationRow: String, index: Int) {
         dragSessionId += 1
         var tx = Transaction()
         tx.disablesAnimations = true
@@ -1512,7 +1575,7 @@ struct TierListBoardView: View {
             isDragging = false
             isLanding = false
             isDraggingActive = false
-            overlayModel.reset(keepRipple: keepRipple)
+            overlayModel.reset()
         }
     }
 
@@ -1520,16 +1583,14 @@ struct TierListBoardView: View {
         dragSessionId += 1
         landingWatchdogTask?.cancel()
         landingWatchdogTask = nil
-        landedRowPulseTask?.cancel()
-        landedRowPulseId = nil
         if let pending = pendingLanding {
             landingGeneration += 1
             pendingLanding = nil
-            finalizeCommit(mediaId: pending.mediaId, destinationRow: pending.destinationRow, index: pending.index, keepRipple: false)
+            finalizeCommit(mediaId: pending.mediaId, destinationRow: pending.destinationRow, index: pending.index)
             return
         }
         guard isDragging || isLanding || activeDraggedItem != nil || overlayModel.isVisible else {
-            overlayModel.reset(keepRipple: false)
+            overlayModel.reset()
             return
         }
         landingGeneration += 1
@@ -1542,7 +1603,7 @@ struct TierListBoardView: View {
             isDragging = false
             isLanding = false
             isDraggingActive = false
-            overlayModel.reset(keepRipple: false)
+            overlayModel.reset()
         }
     }
 
