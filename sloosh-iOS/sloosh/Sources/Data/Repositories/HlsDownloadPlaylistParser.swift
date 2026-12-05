@@ -508,6 +508,154 @@ enum HlsDownloadPlaylistParser {
         """
     }
 
+    // MARK: - Failover Host Extraction & Segment Recovery Planning
+
+    static let collapsDefaultFailoverHosts: [String] = [
+        "x-bc.interkh.com",
+        "hye1eaipby4w.interkh.com",
+        "cdnr.interkh.com",
+        "fzgbzcajzbbb.interkh.com",
+        "ghzbfjzbazc.interkh.com"
+    ]
+
+    struct SegmentRecoveryAttempt: Equatable {
+        let url: URL
+        let host: String
+        let stripRefererOrigin: Bool
+        let delayMs: Int
+    }
+
+    /// Collects deduplicated failover CDN hosts from master playlist failover groups,
+    /// mirror variant URLs, and known Collaps edge mirrors when applicable.
+    static func collectFailoverHosts(
+        masterContent: String,
+        primaryHost: String?,
+        mirrorUrls: [String] = [],
+        isCollaps: Bool
+    ) -> [String] {
+        var hosts: [String] = []
+        let primaryLower = primaryHost?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+
+        func appendHost(_ raw: String?) {
+            guard let h = raw?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased(),
+                  !h.isEmpty,
+                  h != "127.0.0.1",
+                  h != primaryLower else {
+                return
+            }
+            if !hosts.contains(h) {
+                hosts.append(h)
+            }
+        }
+
+        for h in PlaybackHlsRewriter.extractFailoverHosts(from: masterContent, primaryHost: primaryHost) {
+            appendHost(h)
+        }
+        for mirror in mirrorUrls {
+            if let host = URL(string: mirror)?.host {
+                appendHost(host)
+            }
+        }
+        if isCollaps || (primaryLower?.contains("interkh") == true) {
+            for h in collapsDefaultFailoverHosts {
+                appendHost(h)
+            }
+        }
+        return hosts
+    }
+
+    /// Rewrites `url`'s host to `targetHost` while preserving scheme, path, and query tokens.
+    static func replacingHost(in url: URL, with targetHost: String) -> URL? {
+        let cleanHost = targetHost.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        guard !cleanHost.isEmpty,
+              var comps = URLComponents(url: url, resolvingAgainstBaseURL: false) else {
+            return nil
+        }
+        if comps.host?.lowercased() == cleanHost {
+            return url
+        }
+        comps.host = cleanHost
+        return comps.url
+    }
+
+    /// Builds an ordered recovery plan for a failed HLS segment:
+    /// 1) Alternate failover CDN hosts first (bypassing broken/404 edge nodes),
+    /// 2) Header-stripped retry (`Referer`/`Origin` omitted),
+    /// 3) Paced fresh-connection retries on the original host (fresh round-robin DNS).
+    static func buildSegmentRecoveryPlan(
+        originalUrl: URL,
+        failedHost: String?,
+        failoverHosts: [String],
+        isCollaps: Bool
+    ) -> [SegmentRecoveryAttempt] {
+        let originalHost = originalUrl.host?.lowercased() ?? ""
+        let failedLower = failedHost?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() ?? originalHost
+
+        var candidateHosts: [String] = []
+        func addHost(_ h: String?) {
+            guard let clean = h?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased(),
+                  !clean.isEmpty,
+                  clean != "127.0.0.1" else {
+                return
+            }
+            if !candidateHosts.contains(clean) {
+                candidateHosts.append(clean)
+            }
+        }
+
+        for h in failoverHosts { addHost(h) }
+        if isCollaps || originalHost.contains("interkh") {
+            for h in collapsDefaultFailoverHosts { addHost(h) }
+        }
+        addHost(originalHost)
+
+        let alternateHosts = candidateHosts.filter { $0 != failedLower }
+        var plan: [SegmentRecoveryAttempt] = []
+
+        // 1. Try alternate CDN hosts immediately (bypassing the edge node that returned 404/5xx/0B)
+        for (idx, host) in alternateHosts.prefix(5).enumerated() {
+            if let swapped = replacingHost(in: originalUrl, with: host) {
+                plan.append(SegmentRecoveryAttempt(
+                    url: swapped,
+                    host: host,
+                    stripRefererOrigin: false,
+                    delayMs: idx == 0 ? 0 : 180
+                ))
+            }
+        }
+
+        // 2. Try stripping Referer/Origin on the best alternate host (or original host if none)
+        if let stripHost = alternateHosts.first ?? (originalHost.isEmpty ? nil : originalHost),
+           let stripUrl = replacingHost(in: originalUrl, with: stripHost) {
+            plan.append(SegmentRecoveryAttempt(
+                url: stripUrl,
+                host: stripHost,
+                stripRefererOrigin: true,
+                delayMs: 250
+            ))
+        }
+
+        // 3. Paced fresh-connection retry on original host (allows round-robin DNS to pick another edge IP)
+        if !originalHost.isEmpty {
+            plan.append(SegmentRecoveryAttempt(
+                url: originalUrl,
+                host: originalHost,
+                stripRefererOrigin: false,
+                delayMs: alternateHosts.isEmpty ? 500 : 600
+            ))
+            if alternateHosts.isEmpty {
+                plan.append(SegmentRecoveryAttempt(
+                    url: originalUrl,
+                    host: originalHost,
+                    stripRefererOrigin: false,
+                    delayMs: 1200
+                ))
+            }
+        }
+
+        return Array(plan.prefix(8))
+    }
+
     // MARK: - Helpers
 
     static func resolveRelativeURL(_ rawUri: String, baseUrl: URL) -> URL? {

@@ -23,14 +23,16 @@ struct OfflineDownloadsTests {
     }
 
     static func main() async {
-        step("1/4 Testing HLS master and media playlist parsing")
+        step("1/5 Testing HLS master and media playlist parsing")
         testMasterAndMediaParsing()
-        step("2/4 Testing MPEG-TS muxed and split-audio AES-128 remuxing")
+        step("2/5 Testing MPEG-TS muxed and split-audio AES-128 remuxing")
         await testMpegTSMuxedAndSplitRemux()
-        step("3/4 Testing fMP4 split remuxing and legacy broken video.mp4 repair")
+        step("3/5 Testing fMP4 split remuxing and legacy broken video.mp4 repair")
         await testFmp4SplitAndLegacyRepair()
-        step("4/4 Testing DownloadsView UI contracts")
+        step("4/5 Testing DownloadsView UI contracts")
         testDownloadsViewUiContracts()
+        step("5/5 Testing CDN failover, manifest compatibility, and silent-audio recovery remux")
+        await testFailoverCompatibilityAndSilentAudioRecovery()
 
         if failed > 0 {
             fputs("\nOfflineDownloadsTests: \(passed) passed, \(failed) FAILED\n", stderr)
@@ -480,5 +482,159 @@ struct OfflineDownloadsTests {
         let frag0 = makeFragment(seq: 1, vSlice: vSplit0, vTfdt: 0, aSlice: aSplit0, aTfdt: 0)
         let frag1 = makeFragment(seq: 2, vSlice: vSplit1, vTfdt: vTfdt1, aSlice: aSplit1, aTfdt: aTfdt1)
         return SyntheticFmp4Bundle(initData: initData, frag0: frag0, frag1: frag1)
+    }
+
+    // MARK: - 5. CDN Failover, Manifest Compatibility & Silent-Audio Recovery
+
+    static func testFailoverCompatibilityAndSilentAudioRecovery() async {
+        let master = """
+        #EXTM3U
+        #EXT-X-VERSION:4
+        #EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID="audio0",NAME="rus0",DEFAULT=YES,URI="https://edge1.interkh.com/hls/a1.m3u8?rt=abc"
+        #EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID="failover-audio0",NAME="rus0",DEFAULT=YES,URI="https://x-bc.interkh.com/hls/a1.m3u8?rt=abc"
+        #EXT-X-STREAM-INF:BANDWIDTH=3200000,RESOLUTION=1920x1080,AUDIO="audio0"
+        https://edge1.interkh.com/hls/v1.m3u8?rt=abc
+        #EXT-X-STREAM-INF:BANDWIDTH=3200000,RESOLUTION=1920x1080,AUDIO="failover-audio0"
+        https://x-bc.interkh.com/hls/v1.m3u8?rt=abc
+        """
+
+        let collected = HlsDownloadPlaylistParser.collectFailoverHosts(
+            masterContent: master,
+            primaryHost: "edge1.interkh.com",
+            mirrorUrls: ["https://mirror2.example.com/v1.m3u8"],
+            isCollaps: true
+        )
+        check(!collected.contains("edge1.interkh.com"), "Failover host list excludes primary host")
+        check(collected.first == "x-bc.interkh.com", "Master failover host is prioritized first")
+        check(collected.contains("mirror2.example.com"), "Explicit mirror URLs are included in failover hosts")
+        check(collected.contains("hye1eaipby4w.interkh.com"), "Collaps default CDN mirrors are appended")
+
+        let segUrl = URL(string: "https://edge1.interkh.com/hls/seg-2-a1.ts?rt=token123&e=999")!
+        let plan = HlsDownloadPlaylistParser.buildSegmentRecoveryPlan(
+            originalUrl: segUrl,
+            failedHost: "edge1.interkh.com",
+            failoverHosts: collected,
+            isCollaps: true
+        )
+        check(plan.count >= 4, "Recovery plan builds multiple failover attempts (\(plan.count))")
+        check(plan.first?.host == "x-bc.interkh.com", "First recovery attempt immediately switches off failed host")
+        check(plan.first?.delayMs == 0, "First alternate-host failover attempt has zero delay")
+        check(plan.first?.url.query == "rt=token123&e=999", "Host swap preserves signed query tokens")
+        check(plan.contains(where: { $0.stripRefererOrigin }), "Recovery plan includes Referer/Origin-stripped fallback")
+        check(plan.last?.host == "edge1.interkh.com" && (plan.last?.delayMs ?? 0) > 0, "Recovery plan includes delayed fresh-DNS retry on original host")
+
+        // Manifest compatibility & legacy JSON backward compatibility
+        let segA = HlsDownloadPlaylistParser.ParsedSegment(
+            fileName: "v_seg_0.ts", url: segUrl, trackKind: "video", duration: 6.0,
+            mediaSequence: 0, initFileName: nil, keyFileName: nil, keyIvHex: nil,
+            byteRangeStart: nil, byteRangeLength: nil, isDiscontinuity: false
+        )
+        let segAudio = HlsDownloadPlaylistParser.ParsedSegment(
+            fileName: "a_seg_0.ts", url: segUrl, trackKind: "audio", duration: 6.0,
+            mediaSequence: 0, initFileName: nil, keyFileName: nil, keyIvHex: nil,
+            byteRangeStart: nil, byteRangeLength: nil, isDiscontinuity: false
+        )
+        let primaryManifest = DownloadManifest(
+            itemId: "kp_5494049",
+            segmentUrls: [segUrl, segUrl],
+            headers: ["Referer": "https://api.alloha.tv/"],
+            keyUrl: nil,
+            localDirectory: "downloads/movies/5494049",
+            entries: [segA, segAudio],
+            isSplitAudio: true,
+            isFmp4: false,
+            totalDuration: 6.0,
+            sourceOrigin: "primary",
+            failoverHosts: [],
+            isCollaps: false
+        )
+        let refreshedPrimary = DownloadManifest(
+            itemId: "kp_5494049",
+            segmentUrls: [segUrl, segUrl],
+            headers: ["Referer": "https://api.alloha.tv/"],
+            keyUrl: nil,
+            localDirectory: "downloads/movies/5494049",
+            entries: [segA, segAudio],
+            isSplitAudio: true,
+            isFmp4: false,
+            totalDuration: 6.0,
+            sourceOrigin: "primary",
+            failoverHosts: [],
+            isCollaps: false
+        )
+        let switchedBackup = DownloadManifest(
+            itemId: "kp_5494049",
+            segmentUrls: [segUrl, segUrl],
+            headers: ["Referer": "https://kinokrad.my/"],
+            keyUrl: nil,
+            localDirectory: "downloads/movies/5494049",
+            entries: [segA, segAudio],
+            isSplitAudio: true,
+            isFmp4: false,
+            totalDuration: 6.0,
+            sourceOrigin: "backup",
+            failoverHosts: collected,
+            isCollaps: true
+        )
+        check(primaryManifest.isCompatible(with: refreshedPrimary), "Same-source token refresh preserves cached segments")
+        check(!primaryManifest.isCompatible(with: switchedBackup), "Primary -> Backup switch flags segments incompatible for cleanup")
+
+        let legacyJson = """
+        {
+            "itemId": "kp_123",
+            "segmentUrls": ["https://edge1.interkh.com/hls/seg-1.ts"],
+            "headers": {"Referer": "https://kinokrad.my/"},
+            "localDirectory": "downloads/movies/123"
+        }
+        """
+        let decodedLegacy = try? JSONDecoder().decode(DownloadManifest.self, from: Data(legacyJson.utf8))
+        check(decodedLegacy != nil, "Legacy manifest.json decodes cleanly without new fields")
+        check(decodedLegacy?.isCollaps == true, "Legacy manifest infers isCollaps from Referer/interkh host")
+
+        // End-to-end remux test with HlsSegmentShield.buildSilentAudioReplacementTs
+        let tmpDir = FileManager.default.temporaryDirectory.appendingPathComponent("sloosh_silent_recovery_\(UUID().uuidString)")
+        try? FileManager.default.createDirectory(at: tmpDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tmpDir) }
+
+        let blackVideoTs = HlsSegmentShield.buildBlackReplacementTs(width: 1280, height: 720, ptsStart90k: 0, durationSeconds: 2.0)
+        let silentAudio0 = HlsSegmentShield.buildSilentAudioReplacementTs(sampleRateIndex: 3, channelConfig: 2, ptsStart90k: 0, durationSeconds: 1.0)
+        let silentAudio1 = HlsSegmentShield.buildSilentAudioReplacementTs(sampleRateIndex: 3, channelConfig: 2, ptsStart90k: 90_000, durationSeconds: 1.0)
+        check(blackVideoTs != nil && (blackVideoTs?.count ?? 0) > 188, "Synthesized black H.264 TS is non-empty")
+        check(silentAudio0.count > 188 && silentAudio1.count > 188, "Synthesized silent ADTS AAC TS segments are valid")
+
+        if let blackVideoTs {
+            let vUrl = tmpDir.appendingPathComponent("v_seg_0.ts")
+            let a0Url = tmpDir.appendingPathComponent("a_seg_0.ts")
+            let a1Url = tmpDir.appendingPathComponent("a_seg_1.ts")
+            let outMp4 = tmpDir.appendingPathComponent("recovered.mp4")
+            try? blackVideoTs.write(to: vUrl)
+            try? silentAudio0.write(to: a0Url)
+            try? silentAudio1.write(to: a1Url)
+            do {
+                try await OfflineMediaRemuxer.remuxMpegTS(
+                    videoSegments: [OfflineMediaRemuxer.SegmentInput(url: vUrl, mediaSequence: 0, keyData: nil, ivData: nil, isDiscontinuity: false)],
+                    audioSegments: [
+                        OfflineMediaRemuxer.SegmentInput(url: a0Url, mediaSequence: 0, keyData: nil, ivData: nil, isDiscontinuity: false),
+                        OfflineMediaRemuxer.SegmentInput(url: a1Url, mediaSequence: 1, keyData: nil, ivData: nil, isDiscontinuity: false)
+                    ],
+                    outputUrl: outMp4
+                )
+                let playable = await OfflineMediaRemuxer.isPlayableStandardMp4(at: outMp4, requireAudio: true)
+                check(playable, "Split TS with synthesized silent audio replacement remuxes into playable standard MP4")
+            } catch {
+                check(false, "Split TS remux with silent audio replacement threw: \(error.localizedDescription)")
+            }
+        }
+
+        // Static contracts on DownloadManager.swift
+        let dmPath = "sloosh/Sources/Data/Repositories/DownloadManager.swift"
+        if let dmSource = try? String(contentsOfFile: dmPath, encoding: .utf8) {
+            check(dmSource.contains("preparingItemIds"), "DownloadManager coalesces concurrent prepare/re-resolve calls")
+            check(dmSource.contains("willPerformHTTPRedirection"), "DownloadManager preserves auth/referer headers on HTTP redirects")
+            check(dmSource.contains("recoverySession"), "DownloadManager uses ephemeral recoverySession for failover retries")
+            check(dmSource.contains("isCompatible(with:"), "DownloadManager checks manifest compatibility before reusing segments")
+        } else {
+            check(false, "Could not read DownloadManager.swift for static contract checks")
+        }
     }
 }

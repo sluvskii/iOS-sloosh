@@ -176,12 +176,30 @@ final class DownloadManager: NSObject, ObservableObject, URLSessionDownloadDeleg
     private var session: URLSession!
     private var activeManifests: [String: DownloadManifest] = [:]
     private var downloadedSegmentsCache: [String: Set<Int>] = [:]
+    private var preparingItemIds = Set<String>()
+    private var recoveringSegmentsByItem: [String: Set<Int>] = [:]
+    private var preferredHostByItem: [String: String] = [:]
+    private var reResolveAttemptsByItem: [String: Int] = [:]
+    private var synthesizedSegmentsByItem: [String: Int] = [:]
 
     private let concurrencyLimit = 4
+    private let maxReResolveAttempts = 2
 
     private lazy var defaultSession: URLSession = {
         let config = URLSessionConfiguration.default
         config.timeoutIntervalForRequest = 15
+        let delegate = TrustAllSessionDelegate()
+        return URLSession(configuration: config, delegate: delegate, delegateQueue: nil)
+    }()
+
+    /// Fresh ephemeral session used for failover CDN retries so we never reuse
+    /// a pinned/poisoned HTTP/2 edge connection from the background URLSession.
+    private lazy var recoverySession: URLSession = {
+        let config = URLSessionConfiguration.ephemeral
+        config.timeoutIntervalForRequest = 15
+        config.timeoutIntervalForResource = 30
+        config.httpMaximumConnectionsPerHost = 4
+        config.requestCachePolicy = .reloadIgnoringLocalCacheData
         let delegate = TrustAllSessionDelegate()
         return URLSession(configuration: config, delegate: delegate, delegateQueue: nil)
     }()
@@ -393,17 +411,12 @@ final class DownloadManager: NSObject, ObservableObject, URLSessionDownloadDeleg
 
         // Cancel any in-flight tasks for this item before starting fresh
         cancelTasks(for: itemId)
-        activeManifests.removeValue(forKey: itemId)
-        downloadedSegmentsCache.removeValue(forKey: itemId)
+        resetTransientState(for: itemId)
 
         // Clean stale media files from previous download attempts while keeping poster.jpg
         if let docs = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask).first {
             let taskDir = docs.appendingPathComponent(localDir)
-            if let oldFiles = try? FileManager.default.contentsOfDirectory(atPath: taskDir.path) {
-                for f in oldFiles where f != "poster.jpg" {
-                    try? FileManager.default.removeItem(at: taskDir.appendingPathComponent(f))
-                }
-            }
+            clearDownloadedMediaFiles(in: taskDir)
         }
 
         var item: DownloadItem
@@ -462,6 +475,10 @@ final class DownloadManager: NSObject, ObservableObject, URLSessionDownloadDeleg
 
     func resumeDownload(id: String) {
         guard let item = downloads.first(where: { $0.id == id }) else { return }
+        guard !preparingItemIds.contains(id) else { return }
+        reResolveAttemptsByItem[id] = 0
+        recoveringSegmentsByItem.removeValue(forKey: id)
+        synthesizedSegmentsByItem[id] = 0
         updateItem(id: id) { $0.status = .pending; $0.errorMessage = nil }
 
         ToastManager.shared.show(
@@ -500,6 +517,7 @@ final class DownloadManager: NSObject, ObservableObject, URLSessionDownloadDeleg
             )
         }
 
+        recoveringSegmentsByItem.removeValue(forKey: id)
         cancelTasks(for: id)
     }
 
@@ -522,9 +540,27 @@ final class DownloadManager: NSObject, ObservableObject, URLSessionDownloadDeleg
             let taskDir = docs.appendingPathComponent(item.localDirectory)
             try? FileManager.default.removeItem(at: taskDir)
         }
-        activeManifests.removeValue(forKey: id)
-        downloadedSegmentsCache.removeValue(forKey: id)
+        resetTransientState(for: id)
+        preparingItemIds.remove(id)
         assemblingItemIds.remove(id)
+    }
+
+    private func resetTransientState(for itemId: String) {
+        activeManifests.removeValue(forKey: itemId)
+        downloadedSegmentsCache.removeValue(forKey: itemId)
+        recoveringSegmentsByItem.removeValue(forKey: itemId)
+        preferredHostByItem.removeValue(forKey: itemId)
+        reResolveAttemptsByItem.removeValue(forKey: itemId)
+        synthesizedSegmentsByItem.removeValue(forKey: itemId)
+    }
+
+    private func clearDownloadedMediaFiles(in taskDir: URL) {
+        let fm = FileManager.default
+        if let oldFiles = try? fm.contentsOfDirectory(atPath: taskDir.path) {
+            for f in oldFiles where f != "poster.jpg" {
+                try? fm.removeItem(at: taskDir.appendingPathComponent(f))
+            }
+        }
     }
 
     private func cancelTasks(for itemId: String) {
@@ -599,7 +635,22 @@ final class DownloadManager: NSObject, ObservableObject, URLSessionDownloadDeleg
         return (closest.url, closest.mirrors)
     }
 
-    private func prepareAndEnqueue(itemId: String, item: DownloadItem, preferredQuality: VideoQualityPreference) async {
+    private func prepareAndEnqueue(
+        itemId: String,
+        item: DownloadItem,
+        preferredQuality: VideoQualityPreference,
+        forceRefresh: Bool = false
+    ) async {
+        guard !preparingItemIds.contains(itemId) else {
+            AppDiagnostics.shared.log("[DownloadManager] Coalesced duplicate prepareAndEnqueue for \(itemId)")
+            return
+        }
+        preparingItemIds.insert(itemId)
+        defer { preparingItemIds.remove(itemId) }
+
+        cancelTasks(for: itemId)
+        recoveringSegmentsByItem.removeValue(forKey: itemId)
+
         updateItem(id: itemId) {
             $0.status = .downloading
             $0.errorMessage = nil
@@ -608,6 +659,12 @@ final class DownloadManager: NSObject, ObservableObject, URLSessionDownloadDeleg
         let docs = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask).first!
         let taskDir = docs.appendingPathComponent(item.localDirectory)
         try? FileManager.default.createDirectory(at: taskDir, withIntermediateDirectories: true)
+
+        let manifestUrl = taskDir.appendingPathComponent("manifest.json")
+        let previousManifest: DownloadManifest? = activeManifests[itemId] ?? {
+            guard let data = try? Data(contentsOf: manifestUrl) else { return nil }
+            return try? JSONDecoder().decode(DownloadManifest.self, from: data)
+        }()
 
         if let posterStr = item.posterUrl, let posterUrl = URL(string: posterStr) {
             let posterFile = taskDir.appendingPathComponent("poster.jpg")
@@ -622,13 +679,20 @@ final class DownloadManager: NSObject, ObservableObject, URLSessionDownloadDeleg
         var mirrorUrls: [String] = []
         var headers: [String: String] = [:]
         var availableVoices: [String] = item.availableVoices ?? []
+        var resolvedSourceOrigin: String = "primary"
 
-        // 1. Prioritize directStreamUrl if provided (e.g. Backup source)
-        if let direct = item.directStreamUrl, !direct.isEmpty {
+        let preferFreshBackupOnly = forceRefresh && (previousManifest?.sourceOrigin == "backup" || item.iframeUrl.isEmpty)
+
+        // 1. Prioritize directStreamUrl when starting fresh on an explicit direct/backup URL
+        if !forceRefresh, let direct = item.directStreamUrl, !direct.isEmpty {
             streamUrlString = direct
             headers = item.customHeaders ?? CollapsRepository.streamHeaders
-        } else if !item.iframeUrl.isEmpty {
-            // 2. Primary Source via runtime resolver
+            resolvedSourceOrigin = "backup"
+        } else if !preferFreshBackupOnly, !item.iframeUrl.isEmpty {
+            // 2. Primary Source via runtime resolver (invalidate cache on forced refresh)
+            if forceRefresh {
+                AllohaRuntimeResolver.invalidateCache(for: item.iframeUrl)
+            }
             _ = await AllohaRepository.shared.ensureTokensLoaded()
             let resolver = AllohaRuntimeResolver()
             var resolved: [String: Any]? = nil
@@ -659,6 +723,7 @@ final class DownloadManager: NSObject, ObservableObject, URLSessionDownloadDeleg
                 }
 
                 streamUrlString = resolvedStreamUrl
+                resolvedSourceOrigin = "primary"
                 var h = (resolved["headers"] as? [String: String]) ?? [:]
                 if h["Referer"] == nil && h["referer"] == nil {
                     h["Referer"] = "https://api.alloha.tv/"
@@ -673,9 +738,15 @@ final class DownloadManager: NSObject, ObservableObject, URLSessionDownloadDeleg
             }
         }
 
-        // 3. Multi-source fallback: if primary stream was not resolved, try Backup automatically
+        // Bail out if user paused or deleted this download while resolving
+        guard let currentItem = downloads.first(where: { $0.id == itemId }),
+              currentItem.status == .downloading || currentItem.status == .pending else {
+            return
+        }
+
+        // 3. Multi-source fallback (or fresh backup refresh): fetch fresh Backup stream
         if streamUrlString.isEmpty {
-            AppDiagnostics.shared.log("[DownloadManager] Primary stream empty, attempting backup fallback for item \(itemId)...")
+            AppDiagnostics.shared.log("[DownloadManager] Fetching backup stream for item \(itemId) (forceRefresh=\(forceRefresh))...")
             let isTv = item.season != nil
             if let collaps = try? await CollapsRepository.shared.fetchMedia(
                 kpId: item.kpId > 0 ? item.kpId : nil,
@@ -700,6 +771,7 @@ final class DownloadManager: NSObject, ObservableObject, URLSessionDownloadDeleg
                 if let fallbackUrl, !fallbackUrl.isEmpty {
                     streamUrlString = fallbackUrl
                     headers = CollapsRepository.streamHeaders
+                    resolvedSourceOrigin = "backup"
                     if availableVoices.isEmpty {
                         availableVoices = fallbackVoices
                     }
@@ -710,6 +782,11 @@ final class DownloadManager: NSObject, ObservableObject, URLSessionDownloadDeleg
                     }
                 }
             }
+        }
+
+        guard let liveItem = downloads.first(where: { $0.id == itemId }),
+              liveItem.status == .downloading || liveItem.status == .pending else {
+            return
         }
 
         guard !streamUrlString.isEmpty, let initialTargetUrl = URL(string: streamUrlString) else {
@@ -732,7 +809,18 @@ final class DownloadManager: NSObject, ObservableObject, URLSessionDownloadDeleg
         }
 
         // 5. Handle HLS Stream (Master + Media playlists, including split video+audio)
-        let candidatePlaylistUrls = [initialTargetUrl] + mirrorUrls.compactMap { URL(string: $0) }
+        let isInitialCollaps = headers["Referer"]?.lowercased().contains("kinokrad") == true
+            || (initialTargetUrl.host?.lowercased().contains("interkh") == true)
+        var candidatePlaylistUrls = [initialTargetUrl] + mirrorUrls.compactMap { URL(string: $0) }
+        if isInitialCollaps {
+            for host in HlsDownloadPlaylistParser.collapsDefaultFailoverHosts {
+                if let altUrl = HlsDownloadPlaylistParser.replacingHost(in: initialTargetUrl, with: host),
+                   !candidatePlaylistUrls.contains(altUrl) {
+                    candidatePlaylistUrls.append(altUrl)
+                }
+            }
+        }
+
         var fetchedPlaylist: (url: URL, content: String)? = nil
         for candidate in candidatePlaylistUrls {
             if let data = try? await downloadDataDirectly(from: candidate, headers: headers),
@@ -748,8 +836,15 @@ final class DownloadManager: NSObject, ObservableObject, URLSessionDownloadDeleg
             return
         }
 
-        let isCollaps = headers["Referer"]?.lowercased().contains("kinokrad") == true
+        let isCollaps = isInitialCollaps
             || (fetchedPlaylist.url.host?.lowercased().contains("interkh") == true)
+
+        let failoverHosts = HlsDownloadPlaylistParser.collectFailoverHosts(
+            masterContent: fetchedPlaylist.content,
+            primaryHost: fetchedPlaylist.url.host,
+            mirrorUrls: mirrorUrls,
+            isCollaps: isCollaps
+        )
 
         let masterSelection = HlsDownloadPlaylistParser.resolveMasterPlaylist(
             content: fetchedPlaylist.content,
@@ -765,7 +860,12 @@ final class DownloadManager: NSObject, ObservableObject, URLSessionDownloadDeleg
             videoPlaylistContent = fetchedPlaylist.content
         } else {
             do {
-                let data = try await downloadDataDirectly(from: videoPlaylistUrl, headers: headers)
+                let data = try await downloadDataWithFailover(
+                    from: videoPlaylistUrl,
+                    headers: headers,
+                    failoverHosts: failoverHosts,
+                    isCollaps: isCollaps
+                )
                 guard let str = String(data: data, encoding: .utf8), str.contains("#EXT") else {
                     throw URLError(.cannotDecodeContentData)
                 }
@@ -779,7 +879,12 @@ final class DownloadManager: NSObject, ObservableObject, URLSessionDownloadDeleg
         var audioParsed: HlsDownloadPlaylistParser.ParsedMediaPlaylist? = nil
         if let audioUrl = masterSelection.audioPlaylistUrl {
             do {
-                let data = try await downloadDataDirectly(from: audioUrl, headers: headers)
+                let data = try await downloadDataWithFailover(
+                    from: audioUrl,
+                    headers: headers,
+                    failoverHosts: failoverHosts,
+                    isCollaps: isCollaps
+                )
                 if let str = String(data: data, encoding: .utf8), str.contains("#EXT") {
                     let parsed = HlsDownloadPlaylistParser.parseMediaPlaylist(
                         content: str,
@@ -815,11 +920,44 @@ final class DownloadManager: NSObject, ObservableObject, URLSessionDownloadDeleg
 
         let allResourcesKeys = videoParsed.keys + (audioParsed?.keys ?? [])
         let allResourcesInits = videoParsed.initMaps + (audioParsed?.initMaps ?? [])
+        let combinedEntries = videoParsed.segments + (audioParsed?.segments ?? [])
 
-        // Download all required decryption keys (retry once; fail cleanly if missing)
+        let manifest = DownloadManifest(
+            itemId: itemId,
+            segmentUrls: combinedEntries.map(\.url),
+            headers: headers,
+            keyUrl: allResourcesKeys.first?.url,
+            localDirectory: item.localDirectory,
+            entries: combinedEntries,
+            isSplitAudio: isSplitAudio,
+            isFmp4: videoParsed.isFmp4,
+            totalDuration: videoParsed.totalDuration,
+            sourceOrigin: resolvedSourceOrigin,
+            failoverHosts: failoverHosts,
+            isCollaps: isCollaps
+        )
+
+        // Source-switch hygiene: if source switched (e.g. Primary -> Backup) or stream layout changed,
+        // wipe stale incompatible segments BEFORE writing new keys/inits/playlists so streams are NEVER mixed.
+        if let prev = previousManifest, !manifest.isCompatible(with: prev) {
+            AppDiagnostics.shared.log("[DownloadManager] Stream changed for \(itemId) (\(prev.sourceOrigin)/\(prev.entries.count) -> \(manifest.sourceOrigin)/\(manifest.entries.count)); wiping incompatible segments")
+            clearDownloadedMediaFiles(in: taskDir)
+            downloadedSegmentsCache.removeValue(forKey: itemId)
+            preferredHostByItem.removeValue(forKey: itemId)
+            synthesizedSegmentsByItem.removeValue(forKey: itemId)
+        } else if previousManifest == nil {
+            downloadedSegmentsCache.removeValue(forKey: itemId)
+        }
+
+        // Download all required decryption keys (with failover hosts; fail cleanly if missing)
         for keyRes in allResourcesKeys {
             do {
-                let keyData = try await downloadResourceWithRetry(keyRes, headers: headers)
+                let keyData = try await downloadResourceWithRetry(
+                    keyRes,
+                    headers: headers,
+                    failoverHosts: failoverHosts,
+                    isCollaps: isCollaps
+                )
                 guard keyData.count == 16 else {
                     throw NSError(domain: "ru.sloosh.download", code: 422, userInfo: [NSLocalizedDescriptionKey: "Некорректный ключ шифрования (\(keyData.count) Б)"])
                 }
@@ -831,10 +969,15 @@ final class DownloadManager: NSObject, ObservableObject, URLSessionDownloadDeleg
             }
         }
 
-        // Download all required fMP4 init segments (retry once; fail cleanly if missing)
+        // Download all required fMP4 init segments (with failover hosts; fail cleanly if missing)
         for initRes in allResourcesInits {
             do {
-                let initData = try await downloadResourceWithRetry(initRes, headers: headers)
+                let initData = try await downloadResourceWithRetry(
+                    initRes,
+                    headers: headers,
+                    failoverHosts: failoverHosts,
+                    isCollaps: isCollaps
+                )
                 guard !initData.isEmpty else {
                     throw NSError(domain: "ru.sloosh.download", code: 422, userInfo: [NSLocalizedDescriptionKey: "Пустой init-сегмент"])
                 }
@@ -861,31 +1004,20 @@ final class DownloadManager: NSObject, ObservableObject, URLSessionDownloadDeleg
             try? videoParsed.rewrittenPlaylist.write(to: taskDir.appendingPathComponent("local.m3u8"), atomically: true, encoding: .utf8)
         }
 
-        let combinedEntries = videoParsed.segments + (audioParsed?.segments ?? [])
         updateItem(id: itemId) {
             $0.localPlayableFileName = "local.m3u8"
             $0.totalBytes = Int64(combinedEntries.count)
-            $0.downloadedBytes = 0
+            if downloadedSegmentsCache[itemId] == nil {
+                $0.downloadedBytes = 0
+            }
         }
 
-        let manifest = DownloadManifest(
-            itemId: itemId,
-            segmentUrls: combinedEntries.map(\.url),
-            headers: headers,
-            keyUrl: allResourcesKeys.first?.url,
-            localDirectory: item.localDirectory,
-            entries: combinedEntries,
-            isSplitAudio: isSplitAudio,
-            isFmp4: videoParsed.isFmp4,
-            totalDuration: videoParsed.totalDuration
-        )
         activeManifests[itemId] = manifest
-        let manifestUrl = taskDir.appendingPathComponent("manifest.json")
         if let md = try? JSONEncoder().encode(manifest) {
             try? md.write(to: manifestUrl, options: .atomic)
         }
 
-        AppDiagnostics.shared.log("[DownloadManager] Enqueued \(itemId): videoSegs=\(videoParsed.segments.count), audioSegs=\(audioParsed?.segments.count ?? 0), fMP4=\(videoParsed.isFmp4), keys=\(allResourcesKeys.count), inits=\(allResourcesInits.count)")
+        AppDiagnostics.shared.log("[DownloadManager] Enqueued \(itemId): source=\(resolvedSourceOrigin), videoSegs=\(videoParsed.segments.count), audioSegs=\(audioParsed?.segments.count ?? 0), fMP4=\(videoParsed.isFmp4), keys=\(allResourcesKeys.count), inits=\(allResourcesInits.count), failoverHosts=\(failoverHosts.count)")
         await enqueueNextBatch(for: itemId)
     }
 
@@ -897,20 +1029,61 @@ final class DownloadManager: NSObject, ObservableObject, URLSessionDownloadDeleg
         try? mutable.setResourceValues(rv)
     }
 
-    private func downloadResourceWithRetry(_ res: HlsDownloadPlaylistParser.ResourceDownload, headers: [String: String]) async throws -> Data {
+    private func downloadDataWithFailover(
+        from url: URL,
+        headers: [String: String],
+        failoverHosts: [String],
+        isCollaps: Bool
+    ) async throws -> Data {
+        do {
+            return try await downloadDataDirectly(from: url, headers: headers)
+        } catch let primaryError {
+            let plan = HlsDownloadPlaylistParser.buildSegmentRecoveryPlan(
+                originalUrl: url,
+                failedHost: url.host,
+                failoverHosts: failoverHosts,
+                isCollaps: isCollaps
+            )
+            for attempt in plan.prefix(4) {
+                if attempt.delayMs > 0 {
+                    try? await Task.sleep(nanoseconds: UInt64(attempt.delayMs) * 1_000_000)
+                }
+                var reqHeaders = headers
+                if attempt.stripRefererOrigin {
+                    reqHeaders.removeValue(forKey: "Referer")
+                    reqHeaders.removeValue(forKey: "referer")
+                    reqHeaders.removeValue(forKey: "Origin")
+                    reqHeaders.removeValue(forKey: "origin")
+                }
+                if let data = try? await downloadDataDirectly(from: attempt.url, headers: reqHeaders, useRecoverySession: true),
+                   !data.isEmpty {
+                    return data
+                }
+            }
+            throw primaryError
+        }
+    }
+
+    private func downloadResourceWithRetry(
+        _ res: HlsDownloadPlaylistParser.ResourceDownload,
+        headers: [String: String],
+        failoverHosts: [String],
+        isCollaps: Bool
+    ) async throws -> Data {
         var reqHeaders = headers
         if let start = res.byteRangeStart, let len = res.byteRangeLength, len > 0 {
             reqHeaders["Range"] = "bytes=\(start)-\(start + len - 1)"
         }
-        do {
-            return try await downloadDataDirectly(from: res.url, headers: reqHeaders)
-        } catch {
-            try? await Task.sleep(nanoseconds: 400_000_000)
-            return try await downloadDataDirectly(from: res.url, headers: reqHeaders)
-        }
+        return try await downloadDataWithFailover(
+            from: res.url,
+            headers: reqHeaders,
+            failoverHosts: failoverHosts,
+            isCollaps: isCollaps
+        )
     }
 
     private func enqueueNextBatch(for itemId: String) async {
+        guard !preparingItemIds.contains(itemId) else { return }
         guard let item = downloads.first(where: { $0.id == itemId }), item.status == .downloading || item.status == .pending else { return }
         if activeManifests[itemId] == nil {
             if let docs = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask).first {
@@ -960,26 +1133,38 @@ final class DownloadManager: NSObject, ObservableObject, URLSessionDownloadDeleg
         }
 
         if downloadedCount == totalSegments && totalSegments > 0 {
-            activeManifests.removeValue(forKey: itemId)
-            downloadedSegmentsCache.removeValue(forKey: itemId)
+            resetTransientState(for: itemId)
             await finalizeAndAssembleMP4(for: itemId)
             return
         }
 
         let activeBgTasks = await session.tasks.2
-        let runningForThisItem = activeBgTasks.compactMap { task -> Int? in
+        let runningForThisItem = Set(activeBgTasks.compactMap { task -> Int? in
             guard let desc = task.taskDescription, desc.starts(with: "\(itemId)|") else { return nil }
             let comps = desc.split(separator: "|")
             if comps.count >= 2, let idx = Int(comps[1]) { return idx }
             return nil
-        }
+        })
+        let recoveringForThisItem = recoveringSegmentsByItem[itemId] ?? []
+        let inFlightCount = runningForThisItem.union(recoveringForThisItem).count
 
-        let neededSlots = max(0, concurrencyLimit - runningForThisItem.count)
+        let neededSlots = max(0, concurrencyLimit - inFlightCount)
         if neededSlots > 0 {
-            let indicesToStart = missingIndices.filter { !runningForThisItem.contains($0) }.prefix(neededSlots)
+            let preferredHost = preferredHostByItem[itemId]
+            let indicesToStart = missingIndices
+                .filter { !runningForThisItem.contains($0) && !recoveringForThisItem.contains($0) }
+                .prefix(neededSlots)
             for idx in indicesToStart {
                 let entry = entries[idx]
-                var request = URLRequest(url: entry.url)
+                let effectiveUrl: URL = {
+                    if let preferredHost,
+                       !preferredHost.isEmpty,
+                       let rewritten = HlsDownloadPlaylistParser.replacingHost(in: entry.url, with: preferredHost) {
+                        return rewritten
+                    }
+                    return entry.url
+                }()
+                var request = URLRequest(url: effectiveUrl)
                 for (k, v) in manifest.headers { request.setValue(v, forHTTPHeaderField: k) }
                 if let start = entry.byteRangeStart, let len = entry.byteRangeLength, len > 0 {
                     request.setValue("bytes=\(start)-\(start + len - 1)", forHTTPHeaderField: "Range")
@@ -1030,14 +1215,38 @@ final class DownloadManager: NSObject, ObservableObject, URLSessionDownloadDeleg
         )
     }
 
+    nonisolated func urlSession(
+        _ session: URLSession,
+        task: URLSessionTask,
+        willPerformHTTPRedirection response: HTTPURLResponse,
+        newRequest request: URLRequest,
+        completionHandler: @escaping @Sendable (URLRequest?) -> Void
+    ) {
+        var redirectedRequest = request
+        if let originalRequest = task.originalRequest {
+            let headersToPreserve = ["Range", "Referer", "Origin", "Accept", "User-Agent", "Accepts-Controls", "Authorizations", "Authorization"]
+            for header in headersToPreserve {
+                if let value = originalRequest.value(forHTTPHeaderField: header) {
+                    redirectedRequest.setValue(value, forHTTPHeaderField: header)
+                }
+            }
+        }
+        completionHandler(redirectedRequest)
+    }
+
     nonisolated func urlSession(_ session: URLSession, downloadTask: URLSessionDownloadTask, didFinishDownloadingTo location: URL) {
         guard let desc = downloadTask.taskDescription, let comps = extractTaskInfo(desc: desc) else { return }
 
+        let taskUrl = downloadTask.currentRequest?.url ?? downloadTask.originalRequest?.url
+        let failedHost = taskUrl?.host
+        let logHost = failedHost ?? "unknown"
+        let logFile = taskUrl?.lastPathComponent ?? comps.fileName
+
         if let httpResponse = downloadTask.response as? HTTPURLResponse {
             guard (200...299).contains(httpResponse.statusCode) else {
-                AppDiagnostics.shared.log("[DownloadManager] HTTP \(httpResponse.statusCode) on \(comps.isDirect ? "direct" : "seg \(comps.index)") for \(comps.itemId)")
+                AppDiagnostics.shared.log("[DownloadManager] HTTP \(httpResponse.statusCode) on \(comps.isDirect ? "direct" : "seg \(comps.index)") (host=\(logHost), file=\(logFile)) for \(comps.itemId)")
                 Task { @MainActor in
-                    await self.handleSegmentFailure(comps: comps, statusCode: httpResponse.statusCode)
+                    await self.handleSegmentFailure(comps: comps, statusCode: httpResponse.statusCode, failedHost: failedHost)
                 }
                 return
             }
@@ -1045,11 +1254,34 @@ final class DownloadManager: NSObject, ObservableObject, URLSessionDownloadDeleg
 
         let fileSize = (try? FileManager.default.attributesOfItem(atPath: location.path)[.size] as? Int64) ?? 0
         guard fileSize > 0 else {
-            AppDiagnostics.shared.log("[DownloadManager] Zero-byte download on \(comps.itemId)")
+            AppDiagnostics.shared.log("[DownloadManager] Zero-byte download on \(comps.isDirect ? "direct" : "seg \(comps.index)") (host=\(logHost), file=\(logFile)) for \(comps.itemId)")
             Task { @MainActor in
-                await self.handleSegmentFailure(comps: comps, statusCode: 0)
+                await self.handleSegmentFailure(comps: comps, statusCode: 0, failedHost: failedHost)
             }
             return
+        }
+
+        // Fast-path guard against Collaps in-place 268,088-byte 60fps promo banner swaps in TS video segments
+        if !comps.isDirect,
+           fileSize == HlsSegmentShield.knownBannerByteLength,
+           comps.fileName.hasPrefix("v_seg_"),
+           comps.fileName.hasSuffix(".ts"),
+           let data = try? Data(contentsOf: location) {
+            let eTag = (downloadTask.response as? HTTPURLResponse)?.value(forHTTPHeaderField: "ETag")
+            if case .suspectAdSwap(let reason) = HlsSegmentShield.evaluateSegment(
+                prefixData: data,
+                isComplete: true,
+                expectedContentLength: fileSize,
+                eTag: eTag,
+                baselineSps: nil,
+                declaredMaxFps: nil
+            ) {
+                AppDiagnostics.shared.log("[DownloadManager] Rejected swapped banner on seg \(comps.index) (\(reason), host=\(logHost)) for \(comps.itemId); routing to failover")
+                Task { @MainActor in
+                    await self.handleSegmentFailure(comps: comps, statusCode: 409, failedHost: failedHost)
+                }
+                return
+            }
         }
 
         let docs = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask).first!
@@ -1091,6 +1323,11 @@ final class DownloadManager: NSObject, ObservableObject, URLSessionDownloadDeleg
                     UIApplication.shared.endBackgroundTask(bgTaskId)
                     bgTaskId = .invalid
                 }
+            }
+            guard !self.preparingItemIds.contains(comps.itemId),
+                  let item = self.downloads.first(where: { $0.id == comps.itemId }),
+                  item.status == .downloading || item.status == .pending else {
+                return
             }
             if self.downloadedSegmentsCache[comps.itemId] != nil {
                 self.downloadedSegmentsCache[comps.itemId]?.insert(comps.index)
@@ -1184,55 +1421,307 @@ final class DownloadManager: NSObject, ObservableObject, URLSessionDownloadDeleg
 
         guard let error else { return }
 
+        let failedHost = (task.currentRequest?.url ?? task.originalRequest?.url)?.host
+        let statusCode = (task.response as? HTTPURLResponse)?.statusCode ?? (error as NSError).code
+
         Task { @MainActor in
-            let statusCode = (task.response as? HTTPURLResponse)?.statusCode ?? (error as NSError).code
-            await self.handleSegmentFailure(comps: comps, statusCode: statusCode)
+            await self.handleSegmentFailure(comps: comps, statusCode: statusCode, failedHost: failedHost)
         }
     }
 
-    private func handleSegmentFailure(comps: TaskInfo, statusCode: Int) async {
-        if (statusCode == 401 || statusCode == 403) && comps.retries < 2 {
-            AppDiagnostics.shared.log("[DownloadManager] Token expired for \(comps.itemId). Re-resolving stream...")
-            if let item = downloads.first(where: { $0.id == comps.itemId }) {
-                await prepareAndEnqueue(itemId: comps.itemId, item: item, preferredQuality: item.preferredQuality)
+    private func triggerCoalescedReResolve(itemId: String, reason: String) async -> Bool {
+        if preparingItemIds.contains(itemId) {
+            return true
+        }
+        let usedAttempts = reResolveAttemptsByItem[itemId, default: 0]
+        guard usedAttempts < maxReResolveAttempts,
+              let item = downloads.first(where: { $0.id == itemId }),
+              item.status == .downloading || item.status == .pending else {
+            return false
+        }
+        reResolveAttemptsByItem[itemId] = usedAttempts + 1
+        AppDiagnostics.shared.log("[DownloadManager] Coalesced stream re-resolve #\(usedAttempts + 1) for \(itemId) (\(reason))...")
+        await prepareAndEnqueue(itemId: itemId, item: item, preferredQuality: item.preferredQuality, forceRefresh: true)
+        return true
+    }
+
+    private func handleSegmentFailure(comps: TaskInfo, statusCode: Int, failedHost: String?) async {
+        guard let item = downloads.first(where: { $0.id == comps.itemId }),
+              item.status == .downloading || item.status == .pending else {
+            return
+        }
+        if preparingItemIds.contains(comps.itemId) {
+            return
+        }
+
+        if comps.isDirect {
+            if await triggerCoalescedReResolve(itemId: comps.itemId, reason: "direct HTTP \(statusCode)") {
+                return
+            }
+            await finishWithError(id: comps.itemId, message: "Ошибка сети при загрузке (код \(statusCode))")
+            return
+        }
+
+        if downloadedSegmentsCache[comps.itemId]?.contains(comps.index) == true {
+            return
+        }
+
+        if self.activeManifests[comps.itemId] == nil {
+            let docs = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask).first!
+            let manifestUrl = docs.appendingPathComponent(comps.localDirectory).appendingPathComponent("manifest.json")
+            if let data = try? Data(contentsOf: manifestUrl),
+               let manifest = try? JSONDecoder().decode(DownloadManifest.self, from: data) {
+                self.activeManifests[comps.itemId] = manifest
+            }
+        }
+
+        guard let manifest = self.activeManifests[comps.itemId],
+              manifest.entries.indices.contains(comps.index) else {
+            await finishWithError(id: comps.itemId, message: "Не удалось восстановить список фрагментов загрузки")
+            return
+        }
+
+        // Primary CDN token expiration (401/403): immediately coalesce into one clean stream re-resolve
+        if (statusCode == 401 || statusCode == 403) && !manifest.isCollaps {
+            if await triggerCoalescedReResolve(itemId: comps.itemId, reason: "HTTP \(statusCode) on seg \(comps.index)") {
                 return
             }
         }
 
-        if comps.retries < 3 {
-            if comps.isDirect {
-                if let item = downloads.first(where: { $0.id == comps.itemId }) {
-                    await prepareAndEnqueue(itemId: comps.itemId, item: item, preferredQuality: item.preferredQuality)
-                }
+        if recoveringSegmentsByItem[comps.itemId]?.contains(comps.index) == true {
+            return
+        }
+        recoveringSegmentsByItem[comps.itemId, default: []].insert(comps.index)
+        defer {
+            recoveringSegmentsByItem[comps.itemId]?.remove(comps.index)
+        }
+
+        await recoverFailedSegment(
+            itemId: comps.itemId,
+            index: comps.index,
+            entry: manifest.entries[comps.index],
+            manifest: manifest,
+            failedHost: failedHost,
+            initialStatusCode: statusCode
+        )
+    }
+
+    private func recoverFailedSegment(
+        itemId: String,
+        index: Int,
+        entry: HlsDownloadPlaylistParser.ParsedSegment,
+        manifest: DownloadManifest,
+        failedHost: String?,
+        initialStatusCode: Int
+    ) async {
+        let docs = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask).first!
+        let taskDir = docs.appendingPathComponent(manifest.localDirectory)
+        let finalUrl = taskDir.appendingPathComponent(entry.fileName)
+
+        let plan = HlsDownloadPlaylistParser.buildSegmentRecoveryPlan(
+            originalUrl: entry.url,
+            failedHost: failedHost ?? preferredHostByItem[itemId] ?? entry.url.host,
+            failoverHosts: manifest.failoverHosts,
+            isCollaps: manifest.isCollaps
+        )
+
+        var lastStatusCode = initialStatusCode
+        let failedLower = (failedHost ?? entry.url.host ?? "").lowercased()
+
+        for attempt in plan {
+            guard !preparingItemIds.contains(itemId),
+                  let liveItem = downloads.first(where: { $0.id == itemId }),
+                  liveItem.status == .downloading || liveItem.status == .pending else {
                 return
             }
 
-            if self.activeManifests[comps.itemId] == nil {
-                let docs = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask).first!
-                let manifestUrl = docs.appendingPathComponent(comps.localDirectory).appendingPathComponent("manifest.json")
-                if let data = try? Data(contentsOf: manifestUrl),
-                   let manifest = try? JSONDecoder().decode(DownloadManifest.self, from: data) {
-                    self.activeManifests[comps.itemId] = manifest
+            if attempt.delayMs > 0 {
+                try? await Task.sleep(nanoseconds: UInt64(attempt.delayMs) * 1_000_000)
+                guard !preparingItemIds.contains(itemId),
+                      let postSleepItem = downloads.first(where: { $0.id == itemId }),
+                      postSleepItem.status == .downloading || postSleepItem.status == .pending else {
+                    return
                 }
             }
 
-            guard let manifest = self.activeManifests[comps.itemId],
-                  manifest.entries.indices.contains(comps.index) else {
-                await finishWithError(id: comps.itemId, message: "Не удалось восстановить список фрагментов загрузки")
-                return
+            var request = URLRequest(url: attempt.url)
+            request.cachePolicy = .reloadIgnoringLocalCacheData
+            request.setValue("no-cache", forHTTPHeaderField: "Cache-Control")
+            for (k, v) in manifest.headers {
+                let lower = k.lowercased()
+                if attempt.stripRefererOrigin && (lower == "referer" || lower == "origin") {
+                    continue
+                }
+                request.setValue(v, forHTTPHeaderField: k)
             }
-            let entry = manifest.entries[comps.index]
-            var request = URLRequest(url: entry.url)
-            for (k, v) in manifest.headers { request.setValue(v, forHTTPHeaderField: k) }
             if let start = entry.byteRangeStart, let len = entry.byteRangeLength, len > 0 {
                 request.setValue("bytes=\(start)-\(start + len - 1)", forHTTPHeaderField: "Range")
             }
-            let newTask = self.session.downloadTask(with: request)
-            newTask.taskDescription = "\(comps.itemId)|\(comps.index)|\(comps.retries + 1)|\(comps.localDirectory)|\(entry.fileName)"
-            newTask.resume()
-        } else {
-            await finishWithError(id: comps.itemId, message: "Ошибка сети при загрузке (код \(statusCode))")
+            if request.value(forHTTPHeaderField: "User-Agent") == nil {
+                request.setValue("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36", forHTTPHeaderField: "User-Agent")
+            }
+
+            do {
+                let (data, response) = try await recoverySession.data(for: request)
+                let code = (response as? HTTPURLResponse)?.statusCode ?? 0
+                if !(200...299).contains(code) {
+                    lastStatusCode = code
+                    continue
+                }
+                guard !data.isEmpty else {
+                    lastStatusCode = 0
+                    continue
+                }
+
+                // Guard against swapped Collaps promo banners during failover too
+                if manifest.isCollaps,
+                   entry.trackKind != "audio",
+                   data.count == Int(HlsSegmentShield.knownBannerByteLength) {
+                    let eTag = (response as? HTTPURLResponse)?.value(forHTTPHeaderField: "ETag")
+                    if case .suspectAdSwap = HlsSegmentShield.evaluateSegment(
+                        prefixData: data,
+                        isComplete: true,
+                        expectedContentLength: Int64(data.count),
+                        eTag: eTag,
+                        baselineSps: nil,
+                        declaredMaxFps: nil
+                    ) {
+                        lastStatusCode = 409
+                        continue
+                    }
+                }
+
+                try writeExcludedFile(data: data, to: finalUrl)
+
+                let attemptHostLower = attempt.host.lowercased()
+                if !attemptHostLower.isEmpty && attemptHostLower != failedLower {
+                    if preferredHostByItem[itemId] != attemptHostLower {
+                        preferredHostByItem[itemId] = attemptHostLower
+                        AppDiagnostics.shared.log("[DownloadManager] Recovered seg \(index) for \(itemId) via failover host \(attemptHostLower) (promoted)")
+                    }
+                } else {
+                    AppDiagnostics.shared.log("[DownloadManager] Recovered seg \(index) for \(itemId) via fresh connection (\(attemptHostLower))")
+                }
+
+                if downloadedSegmentsCache[itemId] != nil {
+                    downloadedSegmentsCache[itemId]?.insert(index)
+                }
+                await enqueueNextBatch(for: itemId)
+                return
+            } catch {
+                let nsErr = error as NSError
+                if nsErr.domain == NSURLErrorDomain && nsErr.code == NSURLErrorCancelled {
+                    return
+                }
+                lastStatusCode = nsErr.code
+            }
         }
+
+        // All failover attempts exhausted for this segment.
+        guard !preparingItemIds.contains(itemId),
+              let liveItem = downloads.first(where: { $0.id == itemId }),
+              liveItem.status == .downloading || liveItem.status == .pending else {
+            return
+        }
+
+        // 1. If 401/403 across all hosts, refresh stream tokens once (coalesced)
+        if lastStatusCode == 401 || lastStatusCode == 403 {
+            if await triggerCoalescedReResolve(itemId: itemId, reason: "seg \(index) HTTP \(lastStatusCode) after failover") {
+                return
+            }
+        }
+
+        // 2. If a Collaps/MPEG-TS audio segment is genuinely missing (404 across every mirror),
+        //    synthesize a matching silent ADTS AAC TS chunk (up to 3% / 25 segments max)
+        //    so a 1.5 GB movie finishes and remuxes cleanly instead of aborting.
+        if entry.trackKind == "audio",
+           !manifest.isFmp4,
+           (lastStatusCode == 404 || initialStatusCode == 404) {
+            let maxAllowed = min(25, max(5, Int(Double(manifest.entries.count) * 0.03)))
+            let currentSynthesized = synthesizedSegmentsByItem[itemId, default: 0]
+            if currentSynthesized < maxAllowed {
+                let silentTs = synthesizeSilentAudioSegment(for: entry, at: index, in: manifest, taskDir: taskDir)
+                if (try? writeExcludedFile(data: silentTs, to: finalUrl)) != nil {
+                    synthesizedSegmentsByItem[itemId] = currentSynthesized + 1
+                    AppDiagnostics.shared.log("[DownloadManager] Missing CDN audio seg \(index) (\(entry.fileName), 404 on all mirrors) for \(itemId); substituted silent AAC TS (\(silentTs.count)B, count=\(currentSynthesized + 1)/\(maxAllowed))")
+                    if downloadedSegmentsCache[itemId] != nil {
+                        downloadedSegmentsCache[itemId]?.insert(index)
+                    }
+                    await enqueueNextBatch(for: itemId)
+                    return
+                }
+            }
+        }
+
+        // 3. Final safety net: try one coalesced stream re-resolve before failing (handles rotated CDN paths)
+        if reResolveAttemptsByItem[itemId, default: 0] == 0 {
+            if await triggerCoalescedReResolve(itemId: itemId, reason: "seg \(index) HTTP \(lastStatusCode) exhausted") {
+                return
+            }
+        }
+
+        await finishWithError(id: itemId, message: "Ошибка сети при загрузке (код \(lastStatusCode))")
+    }
+
+    private func synthesizeSilentAudioSegment(
+        for entry: HlsDownloadPlaylistParser.ParsedSegment,
+        at index: Int,
+        in manifest: DownloadManifest,
+        taskDir: URL
+    ) -> Data {
+        var sampleRateIndex = 4 // 44.1 kHz default
+        var channelConfig = 2   // Stereo default
+        var ptsStart90k: UInt64 = 0
+
+        // Compute cumulative audio elapsed duration before `index`
+        var elapsedAudioSec: Double = 0
+        var lastExistingAudio: (index: Int, entry: HlsDownloadPlaylistParser.ParsedSegment, elapsedAfter: Double)? = nil
+        for i in 0..<manifest.entries.count {
+            let candidate = manifest.entries[i]
+            guard candidate.trackKind == "audio" else { continue }
+            if i == index { break }
+            let dur = candidate.duration > 0 ? candidate.duration : 6.0
+            elapsedAudioSec += dur
+            let path = taskDir.appendingPathComponent(candidate.fileName).path
+            if FileManager.default.fileExists(atPath: path) {
+                lastExistingAudio = (i, candidate, elapsedAudioSec)
+            }
+        }
+        ptsStart90k = UInt64((elapsedAudioSec * 90_000.0).rounded())
+
+        // Probe the closest already-downloaded audio segment (preferring preceding, falling back to following)
+        // to match exact ADTS sample rate, channels & PTS epoch.
+        if let prev = lastExistingAudio,
+           let prevData = try? Data(contentsOf: taskDir.appendingPathComponent(prev.entry.fileName)),
+           case .audioAdts(let info) = HlsSegmentShield.inspectAudioPrefix(prevData, isComplete: true) {
+            sampleRateIndex = info.sampleRateIndex
+            channelConfig = info.channelConfig
+            if let prevPts = info.firstPts90k {
+                let prevDur = prev.entry.duration > 0 ? prev.entry.duration : info.decodedDuration
+                let gapSec = max(0, elapsedAudioSec - prev.elapsedAfter) + prevDur
+                ptsStart90k = prevPts &+ UInt64((gapSec * 90_000.0).rounded())
+            }
+        } else {
+            for i in (index + 1)..<manifest.entries.count {
+                let candidate = manifest.entries[i]
+                guard candidate.trackKind == "audio" else { continue }
+                let path = taskDir.appendingPathComponent(candidate.fileName)
+                if let nextData = try? Data(contentsOf: path),
+                   case .audioAdts(let info) = HlsSegmentShield.inspectAudioPrefix(nextData, isComplete: true) {
+                    sampleRateIndex = info.sampleRateIndex
+                    channelConfig = info.channelConfig
+                    break
+                }
+            }
+        }
+
+        let targetDuration = entry.duration > 0 ? entry.duration : 6.0
+        return HlsSegmentShield.buildSilentAudioReplacementTs(
+            sampleRateIndex: sampleRateIndex,
+            channelConfig: channelConfig,
+            ptsStart90k: ptsStart90k,
+            durationSeconds: targetDuration
+        )
     }
 
     nonisolated func urlSessionDidFinishEvents(forBackgroundURLSession session: URLSession) {
@@ -1248,6 +1737,7 @@ final class DownloadManager: NSObject, ObservableObject, URLSessionDownloadDeleg
             $0.errorMessage = message
         }
 
+        recoveringSegmentsByItem.removeValue(forKey: id)
         cancelTasks(for: id)
 
         if let item = downloads.first(where: { $0.id == id }) {
@@ -1259,10 +1749,19 @@ final class DownloadManager: NSObject, ObservableObject, URLSessionDownloadDeleg
         }
     }
 
-    private func downloadDataDirectly(from url: URL, headers: [String: String]) async throws -> Data {
+    private func downloadDataDirectly(
+        from url: URL,
+        headers: [String: String],
+        useRecoverySession: Bool = false
+    ) async throws -> Data {
         var request = URLRequest(url: url)
+        if useRecoverySession {
+            request.cachePolicy = .reloadIgnoringLocalCacheData
+            request.setValue("no-cache", forHTTPHeaderField: "Cache-Control")
+        }
         for (k, v) in headers { request.setValue(v, forHTTPHeaderField: k) }
-        let (data, response) = try await defaultSession.data(for: request)
+        let targetSession = useRecoverySession ? recoverySession : defaultSession
+        let (data, response) = try await targetSession.data(for: request)
         guard let httpResponse = response as? HTTPURLResponse, (200...299).contains(httpResponse.statusCode) else {
             throw URLError(.badServerResponse)
         }
