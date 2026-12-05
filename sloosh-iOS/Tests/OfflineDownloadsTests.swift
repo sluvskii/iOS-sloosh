@@ -69,6 +69,7 @@ struct OfflineDownloadsTests {
             availableVoices: ["Дубляж", "LostFilm", "Original"]
         )
         check(sel1080.videoPlaylistUrl.absoluteString == "https://cdn.example.com/v/1080.m3u8", "Master selects 1080p ignoring 4K AV1 & failover")
+        check(sel1080.selectedBandwidth == 3200000, "Master extracts BANDWIDTH immediately after colon")
         check(sel1080.audioPlaylistUrl?.absoluteString == "https://cdn.example.com/v/a0.m3u8", "Master falls back to DEFAULT=YES audio track")
 
         // Complex fMP4 media playlist with #EXT-X-MAP + BYTERANGE + rotating #EXT-X-KEY + MEDIA-SEQUENCE + ad discontinuity
@@ -99,12 +100,12 @@ struct OfflineDownloadsTests {
             isCollaps: false
         )
         check(parsedMedia.isFmp4 == true, "Detects fMP4 playlist via EXT-X-MAP / .m4s")
-        check(parsedMedia.initMaps.count == 1 && parsedMedia.initMaps[0].fileName == "v_init_0.mp4", "Extracts fMP4 init map download")
-        check(parsedMedia.initMaps[0].byteRangeStart == 0 && parsedMedia.initMaps[0].byteRangeLength == 720, "Preserves init BYTERANGE")
-        check(parsedMedia.keys.count == 1 && parsedMedia.keys[0].fileName == "v_key_0.bin", "Extracts unique AES-128 key URL")
+        check(parsedMedia.initMaps.count == 1 && parsedMedia.initMaps.first?.fileName == "v_init_0.mp4", "Extracts fMP4 init map download")
+        check(parsedMedia.initMaps.first?.byteRangeStart == 0 && parsedMedia.initMaps.first?.byteRangeLength == 720, "Preserves init BYTERANGE")
+        check(parsedMedia.keys.count == 1 && parsedMedia.keys.first?.fileName == "v_key_0.bin", "Extracts unique AES-128 key URL")
         check(parsedMedia.segments.count == 2, "Filters ad discontinuity segment keeping 2 media segments")
-        check(parsedMedia.segments[0].byteRangeStart == 720 && parsedMedia.segments[0].byteRangeLength == 1024, "Preserves segment BYTERANGE")
-        check(parsedMedia.segments[0].keyFileName == "v_key_0.bin" && parsedMedia.segments[1].keyFileName == nil, "Respects METHOD=NONE on second segment")
+        check(parsedMedia.segments.first?.byteRangeStart == 720 && parsedMedia.segments.first?.byteRangeLength == 1024, "Preserves segment BYTERANGE")
+        check(parsedMedia.segments.first?.keyFileName == "v_key_0.bin" && parsedMedia.segments.dropFirst().first?.keyFileName == nil, "Respects METHOD=NONE on second segment")
         check(!parsedMedia.rewrittenPlaylist.contains("#EXT-X-BYTERANGE"), "Rewritten local playlist omits remote BYTERANGE tags")
         check(parsedMedia.rewrittenPlaylist.contains("#EXT-X-MAP:URI=\"v_init_0.mp4\""), "Rewritten local playlist references local init file")
     }

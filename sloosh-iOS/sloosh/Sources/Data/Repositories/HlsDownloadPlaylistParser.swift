@@ -523,7 +523,7 @@ enum HlsDownloadPlaylistParser {
     }
 
     static func extractQuotedAttribute(_ line: String, key: String) -> String? {
-        let pattern = "(?:^|,|\\s)\(NSRegularExpression.escapedPattern(for: key))=\"([^\"]*)\""
+        let pattern = "(?:^|:|,|\\s)\(NSRegularExpression.escapedPattern(for: key))=\"([^\"]*)\""
         guard let regex = try? NSRegularExpression(pattern: pattern, options: [.caseInsensitive]),
               let match = regex.firstMatch(in: line, range: NSRange(line.startIndex..., in: line)),
               match.numberOfRanges >= 2,
@@ -537,7 +537,7 @@ enum HlsDownloadPlaylistParser {
         if let quoted = extractQuotedAttribute(line, key: key) {
             return quoted
         }
-        let pattern = "(?:^|,|\\s)\(NSRegularExpression.escapedPattern(for: key))=([^,\\s]+)"
+        let pattern = "(?:^|:|,|\\s)\(NSRegularExpression.escapedPattern(for: key))=([^,\\s]+)"
         guard let regex = try? NSRegularExpression(pattern: pattern, options: [.caseInsensitive]),
               let match = regex.firstMatch(in: line, range: NSRange(line.startIndex..., in: line)),
               match.numberOfRanges >= 2,
