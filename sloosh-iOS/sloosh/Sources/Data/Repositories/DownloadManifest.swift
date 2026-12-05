@@ -58,10 +58,12 @@ struct DownloadManifest: Codable {
 
     init(from decoder: Decoder) throws {
         let container = try decoder.container(keyedBy: CodingKeys.self)
+        let decodedSegmentUrls = try container.decodeIfPresent([URL].self, forKey: .segmentUrls) ?? []
+        let decodedKeyUrl = try container.decodeIfPresent(URL.self, forKey: .keyUrl)
         itemId = try container.decode(String.self, forKey: .itemId)
-        segmentUrls = try container.decodeIfPresent([URL].self, forKey: .segmentUrls) ?? []
+        segmentUrls = decodedSegmentUrls
         headers = try container.decodeIfPresent([String: String].self, forKey: .headers) ?? [:]
-        keyUrl = try container.decodeIfPresent(URL.self, forKey: .keyUrl)
+        keyUrl = decodedKeyUrl
         localDirectory = try container.decode(String.self, forKey: .localDirectory)
         isSplitAudio = try container.decodeIfPresent(Bool.self, forKey: .isSplitAudio) ?? false
         isFmp4 = try container.decodeIfPresent(Bool.self, forKey: .isFmp4) ?? false
@@ -71,7 +73,7 @@ struct DownloadManifest: Codable {
            !decodedEntries.isEmpty {
             entries = decodedEntries
         } else {
-            entries = segmentUrls.enumerated().map { idx, url in
+            entries = decodedSegmentUrls.enumerated().map { idx, url in
                 HlsDownloadPlaylistParser.ParsedSegment(
                     fileName: "segment_\(idx).ts",
                     url: url,
@@ -79,7 +81,7 @@ struct DownloadManifest: Codable {
                     duration: 0,
                     mediaSequence: idx,
                     initFileName: nil,
-                    keyFileName: keyUrl != nil ? "key.bin" : nil,
+                    keyFileName: decodedKeyUrl != nil ? "key.bin" : nil,
                     keyIvHex: nil,
                     byteRangeStart: nil,
                     byteRangeLength: nil,
