@@ -302,25 +302,24 @@ struct OfflineDownloadsTests {
         let vTrack = try await asset.loadTracks(withMediaType: .video).first!
         let aTrack = try await asset.loadTracks(withMediaType: .audio).first!
 
-        let reader = try AVAssetReader(asset: asset)
-        let vOut = AVAssetReaderTrackOutput(track: vTrack, outputSettings: nil)
-        let aOut = AVAssetReaderTrackOutput(track: aTrack, outputSettings: nil)
-        reader.add(vOut)
-        reader.add(aOut)
-        guard reader.startReading() else {
-            throw NSError(domain: "OfflineDownloadsTests", code: 1, userInfo: [NSLocalizedDescriptionKey: "AVAssetReader failed to start: \(reader.error?.localizedDescription ?? "unknown")"])
-        }
-
         struct CodedSample {
             let bytes: Data
             let duration: UInt32
             let isSync: Bool
         }
-        func collect(_ output: AVAssetReaderTrackOutput, timescale: Int32) -> [CodedSample] {
+        func collectTrack(_ track: AVAssetTrack, timescale: Int32) throws -> [CodedSample] {
+            let reader = try AVAssetReader(asset: asset)
+            let output = AVAssetReaderTrackOutput(track: track, outputSettings: nil)
+            output.alwaysCopiesSampleData = true
+            reader.add(output)
+            guard reader.startReading() else {
+                throw NSError(domain: "OfflineDownloadsTests", code: 1, userInfo: [NSLocalizedDescriptionKey: "AVAssetReader failed to start: \(reader.error?.localizedDescription ?? "unknown")"])
+            }
             var list: [CodedSample] = []
-            while let sb = output.copyNextSampleBuffer(),
-                  let bb = CMSampleBufferGetDataBuffer(sb) {
+            while let sb = output.copyNextSampleBuffer() {
+                guard let bb = CMSampleBufferGetDataBuffer(sb) else { continue }
                 let len = CMBlockBufferGetDataLength(bb)
+                guard len > 0 else { continue }
                 var data = Data(count: len)
                 data.withUnsafeMutableBytes { ptr in
                     _ = CMBlockBufferCopyDataBytes(bb, atOffset: 0, dataLength: len, destination: ptr.baseAddress!)
@@ -342,10 +341,10 @@ struct OfflineDownloadsTests {
 
         let vTimescale: UInt32 = 90_000
         let aTimescale: UInt32 = 48_000
-        let vSamples = collect(vOut, timescale: Int32(vTimescale))
-        let aSamples = collect(aOut, timescale: Int32(aTimescale))
+        let vSamples = try collectTrack(vTrack, timescale: Int32(vTimescale))
+        let aSamples = try collectTrack(aTrack, timescale: Int32(aTimescale))
         guard vSamples.count >= 2, aSamples.count >= 2 else {
-            throw NSError(domain: "OfflineDownloadsTests", code: 2, userInfo: [NSLocalizedDescriptionKey: "Too few samples read from source.mp4: v=\(vSamples.count) a=\(aSamples.count) status=\(reader.status.rawValue) err=\(reader.error?.localizedDescription ?? "none")"])
+            throw NSError(domain: "OfflineDownloadsTests", code: 2, userInfo: [NSLocalizedDescriptionKey: "Too few samples read from source.mp4: v=\(vSamples.count) a=\(aSamples.count)"])
         }
 
         let vFmt = try await vTrack.load(.formatDescriptions).first!
