@@ -1004,10 +1004,11 @@ final class DownloadManager: NSObject, ObservableObject, URLSessionDownloadDeleg
             try? videoParsed.rewrittenPlaylist.write(to: taskDir.appendingPathComponent("local.m3u8"), atomically: true, encoding: .utf8)
         }
 
+        let hasCachedSegments = downloadedSegmentsCache[itemId] != nil
         updateItem(id: itemId) {
             $0.localPlayableFileName = "local.m3u8"
             $0.totalBytes = Int64(combinedEntries.count)
-            if downloadedSegmentsCache[itemId] == nil {
+            if !hasCachedSegments {
                 $0.downloadedBytes = 0
             }
         }
