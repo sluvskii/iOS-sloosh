@@ -17,10 +17,19 @@ struct OfflineDownloadsTests {
         }
     }
 
+    static func step(_ message: String) {
+        print("-> \(message)")
+        fflush(stdout)
+    }
+
     static func main() async {
+        step("1/4 Testing HLS master and media playlist parsing")
         testMasterAndMediaParsing()
+        step("2/4 Testing MPEG-TS muxed and split-audio AES-128 remuxing")
         await testMpegTSMuxedAndSplitRemux()
+        step("3/4 Testing fMP4 split remuxing and legacy broken video.mp4 repair")
         await testFmp4SplitAndLegacyRepair()
+        step("4/4 Testing DownloadsView UI contracts")
         testDownloadsViewUiContracts()
 
         if failed > 0 {
@@ -173,11 +182,11 @@ struct OfflineDownloadsTests {
         defer { try? fm.removeItem(at: workDir) }
 
         // First create a clean H.264 + AAC source MP4 so we have real coded frames to pack into synthetic fMP4 boxes
-        guard let vTs = HlsSegmentShield.buildBlackReplacementTs(width: 640, height: 360, ptsStart90k: 0, durationSeconds: 2.0) else {
+        guard let vTs = HlsSegmentShield.buildBlackReplacementTs(width: 640, height: 360, ptsStart90k: 90_000, durationSeconds: 4.0) else {
             check(false, "Failed to build black TS for fMP4 source")
             return
         }
-        let aTs = HlsSegmentShield.buildSilentAudioReplacementTs(sampleRateIndex: 3, channelConfig: 2, ptsStart90k: 0, durationSeconds: 2.0)
+        let aTs = HlsSegmentShield.buildSilentAudioReplacementTs(sampleRateIndex: 3, channelConfig: 2, ptsStart90k: 90_000, durationSeconds: 4.0)
         let vUrl = workDir.appendingPathComponent("src_v.ts")
         let aUrl = workDir.appendingPathComponent("src_a.ts")
         let sourceMp4 = workDir.appendingPathComponent("source.mp4")
@@ -298,7 +307,9 @@ struct OfflineDownloadsTests {
         let aOut = AVAssetReaderTrackOutput(track: aTrack, outputSettings: nil)
         reader.add(vOut)
         reader.add(aOut)
-        reader.startReading()
+        guard reader.startReading() else {
+            throw NSError(domain: "OfflineDownloadsTests", code: 1, userInfo: [NSLocalizedDescriptionKey: "AVAssetReader failed to start: \(reader.error?.localizedDescription ?? "unknown")"])
+        }
 
         struct CodedSample {
             let bytes: Data
@@ -333,6 +344,9 @@ struct OfflineDownloadsTests {
         let aTimescale: UInt32 = 48_000
         let vSamples = collect(vOut, timescale: Int32(vTimescale))
         let aSamples = collect(aOut, timescale: Int32(aTimescale))
+        guard vSamples.count >= 2, aSamples.count >= 2 else {
+            throw NSError(domain: "OfflineDownloadsTests", code: 2, userInfo: [NSLocalizedDescriptionKey: "Too few samples read from source.mp4: v=\(vSamples.count) a=\(aSamples.count) status=\(reader.status.rawValue) err=\(reader.error?.localizedDescription ?? "none")"])
+        }
 
         let vFmt = try await vTrack.load(.formatDescriptions).first!
         let vExts = CMFormatDescriptionGetExtensions(vFmt) as? [String: Any]
