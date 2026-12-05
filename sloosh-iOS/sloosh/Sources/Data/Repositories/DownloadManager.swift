@@ -239,8 +239,8 @@ final class DownloadManager: NSObject, ObservableObject, URLSessionDownloadDeleg
                             AppDiagnostics.shared.log("[DownloadManager] Legacy broken video.mp4 detected (\(container)) for \(item.id); attempting auto-repair...")
                             await DownloadManager.shared.finalizeAndAssembleMP4(for: item.id, silent: true)
                         }
-                    case .fragmentedMp4(hasMoov: false), .unknown(let hex):
-                        AppDiagnostics.shared.log("[DownloadManager] Unplayable video.mp4 detected for \(item.id): \(container) (prefix=\(hex))")
+                    case .fragmentedMp4(hasMoov: false), .unknown:
+                        AppDiagnostics.shared.log("[DownloadManager] Unplayable video.mp4 detected for \(item.id): \(container)")
                         if fm.fileExists(atPath: taskDir.appendingPathComponent("local.m3u8").path) {
                             try? fm.removeItem(at: finalMp4)
                             let files = (try? fm.contentsOfDirectory(atPath: taskDir.path)) ?? []
@@ -1137,9 +1137,9 @@ final class DownloadManager: NSObject, ObservableObject, URLSessionDownloadDeleg
                     try? fm.removeItem(at: finalMp4)
                     try fm.moveItem(at: tempOut, to: finalMp4)
                     try? fm.removeItem(at: incomingUrl)
-                case .fragmentedMp4(hasMoov: false), .unknown(let hex):
+                case .fragmentedMp4(hasMoov: false), .unknown:
                     try? fm.removeItem(at: incomingUrl)
-                    throw OfflineMediaRemuxer.RemuxError.invalidInput("unsupported direct file (\(hex))")
+                    throw OfflineMediaRemuxer.RemuxError.invalidInput("unsupported direct file (\(container))")
                 }
 
                 let exactSize = ((try? fm.attributesOfItem(atPath: finalMp4.path))?[.size] as? Int64) ?? 0
@@ -1302,8 +1302,8 @@ final class DownloadManager: NSObject, ObservableObject, URLSessionDownloadDeleg
                     return try makeLocalProxyUrl(for: item.localDirectory, fileName: "local.m3u8")
                 }
                 throw NSError(domain: "ru.sloosh.download", code: 422, userInfo: [NSLocalizedDescriptionKey: "Файл загрузки повреждён. Удалите и скачайте заново."])
-            case .fragmentedMp4(hasMoov: false), .unknown(let hex):
-                AppDiagnostics.shared.log("[DownloadManager] Corrupted video.mp4 for \(item.id): \(container) (prefix=\(hex))")
+            case .fragmentedMp4(hasMoov: false), .unknown:
+                AppDiagnostics.shared.log("[DownloadManager] Corrupted video.mp4 for \(item.id): \(container)")
                 if fm.fileExists(atPath: m3u8Url.path) {
                     try? fm.removeItem(at: finalMp4Url)
                     return try makeLocalProxyUrl(for: item.localDirectory, fileName: "local.m3u8")
