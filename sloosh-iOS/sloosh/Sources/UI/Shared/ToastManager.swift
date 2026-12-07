@@ -181,7 +181,13 @@ public final class ToastManager: ObservableObject {
         action: (() -> Void)? = nil
     ) {
         let message = UserFacingError.message(for: error, fallback: fallback)
-        let isOffline = !NetworkMonitor.shared.isConnected || UserFacingError.isNetworkError(error)
+        let isOfflineUrlError: Bool = {
+            guard let urlError = error as? URLError else { return false }
+            return urlError.code == .notConnectedToInternet
+                || urlError.code == .networkConnectionLost
+                || urlError.code == .dataNotAllowed
+        }()
+        let isOffline = !NetworkMonitor.shared.isConnected || isOfflineUrlError
         show(
             title: isOffline ? "Нет подключения к сети" : "Ошибка",
             subtitle: message,
