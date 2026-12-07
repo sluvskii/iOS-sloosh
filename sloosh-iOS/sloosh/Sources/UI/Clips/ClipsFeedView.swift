@@ -856,7 +856,7 @@ public struct ClipsFeedView: View {
             if let current = activeClips.first(where: { $0.id == (settledClipId ?? currentClipId) }) ?? activeClips.first {
                 currentClipId = current.id
                 settledClipId = current.id
-                if playback.hasError || playback.player == nil {
+                if playback.hasError || playback.activePlayer == nil {
                     playback.setupPlayer(for: current, allClips: activeClips, isRetry: false)
                 }
             }
