@@ -90,14 +90,6 @@ public struct Toast: Identifiable, Equatable {
         self.action = action
     }
 
-    public var isCompactPill: Bool {
-        avatar == nil
-            && (subtitle == nil || subtitle?.isEmpty == true)
-            && action == nil
-            && actionLabel == nil
-            && title.count <= 34
-    }
-
     public static func == (lhs: Toast, rhs: Toast) -> Bool {
         lhs.id == rhs.id
             && lhs.title == rhs.title
@@ -126,7 +118,7 @@ public final class ToastManager: ObservableObject {
 
     private init() {}
 
-    /// Универсальная точка показа уведомлений (полностью обратно совместима со всеми вызовами в приложении).
+    /// Универсальная точка показа уведомлений (обратно совместима со всеми вызовами в приложении).
     public func show(
         title: String,
         subtitle: String? = nil,
@@ -152,16 +144,16 @@ public final class ToastManager: ObservableObject {
         enqueue(toast)
     }
 
-    /// Уведомление из мессенджера (входящее сообщение или новый пост канала) с аватаром и переходом по тапу.
+    /// Уведомление из мессенджера (входящее сообщение, пост канала или приглашение) с аватаром и переходом по тапу.
     public func showMessengerNotification(
         dedupeKey: String,
         senderName: String,
         preview: String,
-        badgeText: String? = "сейчас",
+        badgeText: String? = nil,
         avatar: ToastAvatar,
-        priority: ToastPriority = .high,
-        duration: TimeInterval = 5.2,
         actionLabel: String? = nil,
+        priority: ToastPriority = .high,
+        duration: TimeInterval = 4.8,
         action: @escaping () -> Void
     ) {
         let toast = Toast(
@@ -169,7 +161,7 @@ public final class ToastManager: ObservableObject {
             title: senderName,
             subtitle: preview,
             badgeText: badgeText,
-            icon: avatar.isChannel ? "megaphone.fill" : "bubble.left.fill",
+            icon: avatar.isChannel ? "megaphone.fill" : "message.fill",
             iconColor: nil,
             avatar: avatar,
             style: .messenger,
@@ -181,21 +173,22 @@ public final class ToastManager: ObservableObject {
         enqueue(toast)
     }
 
-    /// Единый показ ошибки с автоматической русской локализацией через `UserFacingError`.
+    /// Единый показ локализованной ошибки из любого экрана/репозитория.
     public func showError(
         _ error: Error,
-        fallback: String = "Не удалось выполнить операцию",
+        fallback: String = "Не удалось выполнить действие.",
         actionLabel: String? = nil,
         action: (() -> Void)? = nil
     ) {
         let message = UserFacingError.message(for: error, fallback: fallback)
+        let isOffline = !NetworkMonitor.shared.isConnected || UserFacingError.isNetworkError(error)
         show(
-            title: message,
-            icon: "exclamationmark.triangle.fill",
-            iconColor: .red,
-            style: .error,
+            title: isOffline ? "Нет подключения к сети" : "Ошибка",
+            subtitle: message,
+            icon: isOffline ? "wifi.slash" : "exclamationmark.triangle.fill",
+            style: isOffline ? .warning : .error,
             priority: .high,
-            duration: 3.8,
+            duration: 4.2,
             actionLabel: actionLabel,
             action: action
         )
@@ -214,11 +207,11 @@ public final class ToastManager: ObservableObject {
         payloadStore[toast.id] = toast
 
         switch planner.enqueue(token) {
-        case .presentNow(let presented):
-            present(toast, token: presented, playHaptic: true)
+        case .presentNow(let activeToken):
+            present(toast, token: activeToken, playHaptic: true)
 
         case .refreshActive(let refreshed):
-            // Обновляем контент на месте без резкого пересоздания баннера
+            payloadStore.removeValue(forKey: toast.id)
             let updated = Toast(
                 id: refreshed.id,
                 dedupeKey: toast.dedupeKey,
@@ -265,7 +258,7 @@ public final class ToastManager: ObservableObject {
             }
         }
 
-        withAnimation(.spring(response: 0.36, dampingFraction: 0.80)) {
+        withAnimation(.spring(response: 0.42, dampingFraction: 0.78)) {
             self.currentToast = toast
         }
 
@@ -280,7 +273,7 @@ public final class ToastManager: ObservableObject {
             try? await Task.sleep(nanoseconds: UInt64(safeDelay * 1_000_000_000))
             guard !Task.isCancelled, let self else { return }
             guard !self.isInteractionFrozen, self.currentToast?.id == toastId else { return }
-            self.dismissCurrent()
+            self.dismissCurrent(animated: true)
         }
     }
 
@@ -308,10 +301,14 @@ public final class ToastManager: ObservableObject {
     }
 
     public func dismiss() {
-        dismissCurrent()
+        dismissCurrent(animated: true)
     }
 
-    private func dismissCurrent() {
+    fileprivate func dismissAfterSwipeOut() {
+        dismissCurrent(animated: false)
+    }
+
+    private func dismissCurrent(animated: Bool) {
         dismissTask?.cancel()
         dismissTask = nil
         activeDeadline = nil
@@ -323,13 +320,21 @@ public final class ToastManager: ObservableObject {
 
         let nextToken = planner.dismissActive()
 
-        withAnimation(.spring(response: 0.30, dampingFraction: 0.86)) {
-            self.currentToast = nil
+        if animated {
+            withAnimation(.spring(response: 0.34, dampingFraction: 0.86)) {
+                self.currentToast = nil
+            }
+        } else {
+            var tx = Transaction()
+            tx.disablesAnimations = true
+            withTransaction(tx) {
+                self.currentToast = nil
+            }
         }
 
         if let nextToken, let nextToast = payloadStore[nextToken.id] {
             Task { @MainActor [weak self] in
-                try? await Task.sleep(nanoseconds: 220_000_000)
+                try? await Task.sleep(nanoseconds: animated ? 260_000_000 : 120_000_000)
                 guard let self, self.currentToast == nil, self.planner.active?.id == nextToken.id else { return }
                 self.present(nextToast, token: nextToken, playHaptic: true)
             }
@@ -344,7 +349,7 @@ private final class PassthroughToastWindow: UIWindow {
 
     override func hitTest(_ point: CGPoint, with event: UIEvent?) -> UIView? {
         guard let bannerFrame = interactiveBannerFrame,
-              bannerFrame.insetBy(dx: -10, dy: -10).contains(point) else {
+              bannerFrame.insetBy(dx: -12, dy: -12).contains(point) else {
             return nil
         }
         return super.hitTest(point, with: event)
@@ -409,32 +414,38 @@ private struct ToastWindowRootView: View {
     var body: some View {
         GeometryReader { proxy in
             let isLandscape = proxy.size.width > proxy.size.height
-            let topPadding: CGFloat = isLandscape ? 10 : 6
+            let safeTop = proxy.safeAreaInsets.top
+            // Чистая посадка строго ниже Dynamic Island / статус-бара без прилипания и двойных отступов
+            let topOffset: CGFloat = isLandscape
+                ? max(safeTop + 8, 12)
+                : (safeTop > 0 ? safeTop + 8 : 16)
+            // Расстояние до полного ухода за верхнюю грань экрана (без выцветания посреди экрана)
+            let offscreenTravel: CGFloat = topOffset + 120
 
             ZStack(alignment: .top) {
                 Color.clear
                     .allowsHitTesting(false)
 
                 if let toast = manager.currentToast {
-                    ToastBannerView(toast: toast, isFrozen: manager.isInteractionFrozen)
-                        .id(toast.id)
-                        .background(
-                            GeometryReader { bannerGeo in
-                                Color.clear.preference(
-                                    key: ToastBannerFrameKey.self,
-                                    value: bannerGeo.frame(in: .global)
-                                )
-                            }
-                        )
-                        .frame(maxWidth: 420)
-                        .padding(.horizontal, 16)
-                        .padding(.top, topPadding)
-                        .transition(
-                            .asymmetric(
-                                insertion: .move(edge: .top).combined(with: .opacity).combined(with: .scale(scale: 0.92, anchor: .top)),
-                                removal: .move(edge: .top).combined(with: .opacity).combined(with: .scale(scale: 0.94, anchor: .top))
+                    ToastBannerView(
+                        toast: toast,
+                        offscreenTravel: offscreenTravel
+                    )
+                    .id(toast.id)
+                    .background(
+                        GeometryReader { bannerGeo in
+                            Color.clear.preference(
+                                key: ToastBannerFrameKey.self,
+                                value: bannerGeo.frame(in: .global)
                             )
-                        )
+                        }
+                    )
+                    .frame(maxWidth: max(200, min(proxy.size.width - 32, 380)))
+                    .padding(.top, topOffset)
+                    .transition(
+                        .offset(y: -offscreenTravel)
+                            .combined(with: .scale(scale: 0.90, anchor: .top))
+                    )
                 }
             }
             .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
@@ -451,19 +462,20 @@ private struct ToastWindowRootView: View {
                 }
             }
         }
+        .ignoresSafeArea()
         .preferredColorScheme(appTheme.colorScheme)
     }
 }
 
-// MARK: - Единый адаптивный баннер уведомления (Apple iOS 26 Liquid Glass + заморозка удержанием)
+// MARK: - Единая нативная Liquid Glass капсула для всех сценариев уведомлений
 
 private struct ToastBannerView: View {
     let toast: Toast
-    let isFrozen: Bool
+    let offscreenTravel: CGFloat
 
     @State private var dragOffset: CGSize = .zero
     @State private var isHolding: Bool = false
-    @State private var isDismissingBySwipe: Bool = false
+    @State private var isSwipedOut: Bool = false
 
     private var accentColor: Color {
         if let explicit = toast.iconColor {
@@ -472,192 +484,149 @@ private struct ToastBannerView: View {
         switch toast.style {
         case .error: return .red
         case .warning: return .orange
-        case .success: return .primary
-        case .neutral, .messenger: return .primary
+        case .success, .neutral, .messenger: return .primary
         }
     }
 
-    private var swipeOpacity: Double {
-        if isDismissingBySwipe { return 0 }
-        guard dragOffset.height < 0 else { return 1.0 }
-        let progress = min(1.0, Double(-dragOffset.height) / 110.0)
-        return max(0.38, 1.0 - progress * 0.62)
+    private var hasSubtitle: Bool {
+        if let subtitle = toast.subtitle, !subtitle.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            return true
+        }
+        return false
+    }
+
+    private var hasActionPill: Bool {
+        if let label = toast.actionLabel, !label.isEmpty, toast.action != nil {
+            return true
+        }
+        return false
     }
 
     private var interactiveScale: CGFloat {
-        if isDismissingBySwipe { return 0.90 }
+        if isSwipedOut { return 0.92 }
         if dragOffset.height < -6 {
-            let taper = min(0.05, -dragOffset.height / 1600.0)
-            return 1.0 - taper
+            let compress = min(0.04, -dragOffset.height / 1800.0)
+            return 1.0 - compress
         }
-        return isHolding ? 1.016 : 1.0
+        return isHolding ? 1.015 : 1.0
     }
 
     var body: some View {
-        Group {
-            if toast.isCompactPill {
-                compactPillContent
-            } else {
-                richCardContent
-            }
-        }
-        .scaleEffect(interactiveScale)
-        .opacity(swipeOpacity)
-        .offset(x: dragOffset.width, y: dragOffset.height)
-        .animation(.spring(response: 0.28, dampingFraction: 0.78), value: isHolding)
-        .gesture(
-            DragGesture(minimumDistance: 0, coordinateSpace: .global)
-                .onChanged { value in
-                    guard !isDismissingBySwipe else { return }
-                    if !isHolding {
-                        isHolding = true
-                        ToastManager.shared.setInteractionFrozen(true)
+        unifiedCapsuleContent
+            .scaleEffect(interactiveScale)
+            .offset(x: dragOffset.width, y: dragOffset.height)
+            .animation(.spring(response: 0.28, dampingFraction: 0.78), value: isHolding)
+            .gesture(
+                DragGesture(minimumDistance: 0, coordinateSpace: .global)
+                    .onChanged { value in
+                        guard !isSwipedOut else { return }
+                        if !isHolding {
+                            isHolding = true
+                            ToastManager.shared.setInteractionFrozen(true)
+                        }
+                        dragOffset = ToastDismissGesturePolicy.rubberBandOffset(translation: value.translation)
                     }
-                    dragOffset = ToastDismissGesturePolicy.rubberBandOffset(translation: value.translation)
-                }
-                .onEnded { value in
-                    guard !isDismissingBySwipe else { return }
-                    let translation = value.translation
-                    let predictedY = value.predictedEndTranslation.height
+                    .onEnded { value in
+                        guard !isSwipedOut else { return }
+                        let translation = value.translation
+                        let predictedY = value.predictedEndTranslation.height
 
-                    if ToastDismissGesturePolicy.isTap(translation: translation) {
-                        isHolding = false
-                        if let action = toast.action {
+                        if ToastDismissGesturePolicy.isTap(translation: translation), let action = toast.action {
+                            isHolding = false
                             ToastManager.shared.dismiss()
                             action()
+                            return
+                        }
+
+                        if ToastDismissGesturePolicy.shouldDismiss(translationY: translation.height, predictedEndY: predictedY) {
+                            isHolding = false
+                            isSwipedOut = true
+                            withAnimation(.spring(response: 0.28, dampingFraction: 0.86)) {
+                                dragOffset = CGSize(width: 0, height: -offscreenTravel)
+                            }
+                            Task { @MainActor in
+                                try? await Task.sleep(nanoseconds: 240_000_000)
+                                ToastManager.shared.dismissAfterSwipeOut()
+                            }
                         } else {
-                            withAnimation(.spring(response: 0.30, dampingFraction: 0.78)) {
+                            isHolding = false
+                            withAnimation(.spring(response: 0.36, dampingFraction: 0.74)) {
                                 dragOffset = .zero
                             }
                             ToastManager.shared.setInteractionFrozen(false)
                         }
-                        return
                     }
-
-                    if ToastDismissGesturePolicy.shouldDismiss(translationY: translation.height, predictedEndY: predictedY) {
-                        isHolding = false
-                        isDismissingBySwipe = true
-                        withAnimation(.spring(response: 0.24, dampingFraction: 0.88)) {
-                            dragOffset = CGSize(width: dragOffset.width * 0.5, height: -140)
-                        }
-                        Task { @MainActor in
-                            try? await Task.sleep(nanoseconds: 140_000_000)
-                            ToastManager.shared.dismiss()
-                        }
-                    } else {
-                        isHolding = false
-                        withAnimation(.spring(response: 0.34, dampingFraction: 0.76)) {
-                            dragOffset = .zero
-                        }
-                        ToastManager.shared.setInteractionFrozen(false)
-                    }
-                }
-        )
-        .accessibilityElement(children: .combine)
-        .accessibilityAddTraits(toast.action != nil ? .isButton : .isStaticText)
-        .accessibilityHint("Смахните вверх, чтобы скрыть")
+            )
+            .accessibilityElement(children: .combine)
+            .accessibilityAddTraits(toast.action != nil ? .isButton : .isStaticText)
+            .accessibilityHint("Смахните вверх, чтобы скрыть")
     }
 
-    // Компактная капсула для коротких статусов («Скопировано», «Качество: 1080p»)
-    private var compactPillContent: some View {
-        HStack(spacing: 10) {
-            Image(systemName: toast.icon)
-                .font(.system(size: 16, weight: .semibold))
-                .foregroundStyle(accentColor)
-                .contentTransition(.symbolEffect(.replace))
+    // Единая чистая Liquid Glass капсула: одинаковая форма, стекло и точный концентрический ритм отступов.
+    private var unifiedCapsuleContent: some View {
+        let hasAvatar = toast.avatar != nil
+        let leadingPadding: CGFloat = hasAvatar ? 10 : (hasSubtitle ? 18 : 16)
+        let trailingPadding: CGFloat = hasActionPill ? 10 : (hasSubtitle ? 22 : 18)
+        let verticalPadding: CGFloat = hasAvatar ? 10 : (hasSubtitle ? 12 : 11)
 
-            Text(toast.title)
-                .font(.system(size: 14.5, weight: .semibold))
-                .foregroundStyle(.primary)
-                .lineLimit(1)
-        }
-        .padding(.horizontal, 18)
-        .padding(.vertical, 11)
-        .contentShape(Capsule())
-        .glassEffect(.regular.interactive(), in: Capsule())
-        .overlay(
-            Capsule()
-                .strokeBorder(Color.primary.opacity(0.11), lineWidth: 0.5)
-        )
-        .shadow(color: Color.black.opacity(0.22), radius: 16, x: 0, y: 8)
-    }
+        return HStack(alignment: .center, spacing: 11) {
+            leadingVisual
 
-    // Богатая карточка для мессенджера, описаний, ошибок и интерактивных уведомлений
-    private var richCardContent: some View {
-        let shape = RoundedRectangle(cornerRadius: 22, style: .continuous)
-
-        return VStack(spacing: 0) {
-            HStack(spacing: 12) {
-                leadingVisual
-
-                VStack(alignment: .leading, spacing: 2.5) {
-                    HStack(alignment: .firstTextBaseline, spacing: 6) {
-                        Text(toast.title)
-                            .font(.system(size: 14.5, weight: .semibold))
-                            .foregroundStyle(.primary)
-                            .lineLimit(1)
-
-                        Spacer(minLength: 4)
-
-                        if let badge = toast.badgeText, !badge.isEmpty {
-                            Text(badge)
-                                .font(.system(size: 11.5, weight: .medium))
-                                .foregroundStyle(.tertiary)
-                                .lineLimit(1)
-                        }
-                    }
-
-                    if let subtitle = toast.subtitle, !subtitle.isEmpty {
-                        Text(subtitle)
-                            .font(.system(size: 13.5, weight: .regular))
-                            .foregroundStyle(.secondary)
-                            .lineLimit(2)
-                            .multilineTextAlignment(.leading)
-                    }
-                }
-
-                if let actionLabel = toast.actionLabel, toast.action != nil {
-                    Text(actionLabel)
-                        .font(.system(size: 12.5, weight: .semibold))
+            VStack(alignment: .leading, spacing: 2) {
+                HStack(alignment: .firstTextBaseline, spacing: 6) {
+                    Text(toast.title)
+                        .font(.system(size: 14.5, weight: .semibold))
                         .foregroundStyle(.primary)
-                        .padding(.horizontal, 11)
-                        .padding(.vertical, 6)
-                        .background(Color.primary.opacity(0.10), in: Capsule())
-                } else if toast.action != nil {
-                    Image(systemName: "chevron.right")
-                        .font(.system(size: 12, weight: .semibold))
-                        .foregroundStyle(.tertiary)
+                        .lineLimit(hasSubtitle ? 1 : 2)
+
+                    if let badge = toast.badgeText, !badge.isEmpty {
+                        Text(badge)
+                            .font(.system(size: 11.5, weight: .medium))
+                            .foregroundStyle(.tertiary)
+                            .lineLimit(1)
+                    }
+                }
+
+                if let subtitle = toast.subtitle, !subtitle.isEmpty {
+                    Text(subtitle)
+                        .font(.system(size: 13, weight: .regular))
+                        .foregroundStyle(.secondary)
+                        .lineLimit(hasAvatar ? 1 : 2)
+                        .multilineTextAlignment(.leading)
                 }
             }
-            .padding(.horizontal, 14)
-            .padding(.top, 12)
-            .padding(.bottom, 8)
+            .fixedSize(horizontal: false, vertical: true)
 
-            // Едва заметный индикатор смахивания/удержания
-            Capsule()
-                .fill(Color.primary.opacity(isFrozen ? 0.34 : 0.18))
-                .frame(width: isFrozen ? 34 : 26, height: 3.5)
-                .padding(.bottom, 6)
-                .animation(.easeOut(duration: 0.18), value: isFrozen)
+            if let actionLabel = toast.actionLabel, !actionLabel.isEmpty, toast.action != nil {
+                Text(actionLabel)
+                    .font(.system(size: 13, weight: .semibold))
+                    .foregroundStyle(.primary)
+                    .padding(.horizontal, 14)
+                    .frame(height: 36)
+                    .background(Color.primary.opacity(0.10), in: Capsule())
+            } else if toast.action != nil {
+                Image(systemName: "chevron.right")
+                    .font(.system(size: 12, weight: .semibold))
+                    .foregroundStyle(.tertiary)
+                    .padding(.leading, 2)
+            }
         }
-        .frame(maxWidth: .infinity)
-        .contentShape(shape)
-        .glassEffect(.regular.interactive(), in: shape)
-        .overlay(
-            shape
-                .strokeBorder(Color.primary.opacity(0.11), lineWidth: 0.5)
-        )
-        .shadow(color: Color.black.opacity(0.24), radius: 18, x: 0, y: 10)
+        .padding(.leading, leadingPadding)
+        .padding(.trailing, trailingPadding)
+        .padding(.vertical, verticalPadding)
+        .contentShape(Capsule())
+        .glassEffect(.regular.interactive(), in: Capsule())
     }
 
     @ViewBuilder
     private var leadingVisual: some View {
         if let avatar = toast.avatar {
             ZStack(alignment: .bottomTrailing) {
+                // Диаметр 36 + отступ 10 = высота 56 (радиус капсулы 28 = 18 + 10, точная концентричность)
                 SlooshAvatarView(
                     avatarSource: avatar.source,
                     fallbackText: avatar.fallbackText,
-                    size: 40,
+                    size: 36,
                     isChannel: avatar.isChannel,
                     showOnline: !avatar.isChannel && avatar.isOnline,
                     isOnline: avatar.isOnline
@@ -665,25 +634,19 @@ private struct ToastBannerView: View {
 
                 if avatar.isChannel {
                     Image(systemName: "megaphone.fill")
-                        .font(.system(size: 8.5, weight: .bold))
+                        .font(.system(size: 8, weight: .bold))
                         .foregroundStyle(.primary)
-                        .frame(width: 16, height: 16)
+                        .frame(width: 15, height: 15)
                         .background(Color(UIColor.secondarySystemGroupedBackground), in: Circle())
-                        .overlay(Circle().strokeBorder(Color.white.opacity(0.18), lineWidth: 0.5))
                         .offset(x: 2, y: 2)
                 }
             }
         } else {
-            ZStack {
-                Circle()
-                    .fill(accentColor.opacity(toast.style == .neutral || toast.style == .success ? 0.12 : 0.18))
-                    .frame(width: 36, height: 36)
-
-                Image(systemName: toast.icon)
-                    .font(.system(size: 16.5, weight: .semibold))
-                    .foregroundStyle(accentColor)
-                    .contentTransition(.symbolEffect(.replace))
-            }
+            Image(systemName: toast.icon)
+                .font(.system(size: 19, weight: .semibold))
+                .foregroundStyle(accentColor)
+                .frame(width: 24, height: 24, alignment: .center)
+                .contentTransition(.symbolEffect(.replace))
         }
     }
 }

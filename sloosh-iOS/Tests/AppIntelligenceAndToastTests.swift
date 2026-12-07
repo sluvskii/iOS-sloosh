@@ -165,6 +165,8 @@ struct AppIntelligenceAndToastTests {
         check(toastSource.contains("ToastDismissGesturePolicy"), "Toast gesture uses tested swipe/rubber-band policy")
         check(toastSource.contains("showMessengerNotification"), "Messenger banner API is exposed on ToastManager")
         check(!toastSource.contains(".sensoryFeedback(.success"), "ToastManager never plays success haptic on error banners")
+        check(!toastSource.contains("strokeBorder"), "ToastManager relies on pure native Liquid Glass without custom borders")
+        check(!toastSource.contains("swipeOpacity"), "Swiping toast upward stays opaque and slides physically off-screen")
 
         let emptyStateSource = try String(contentsOfFile: "sloosh/Sources/UI/Shared/AppEmptyStateView.swift", encoding: .utf8)
         check(emptyStateSource.contains("static func networkError("), "Unified offline/error factory exists on AppEmptyStateView")
