@@ -151,9 +151,9 @@ public final class ToastManager: ObservableObject {
         preview: String,
         badgeText: String? = nil,
         avatar: ToastAvatar,
-        actionLabel: String? = nil,
         priority: ToastPriority = .high,
         duration: TimeInterval = 4.8,
+        actionLabel: String? = nil,
         action: @escaping () -> Void
     ) {
         let toast = Toast(
