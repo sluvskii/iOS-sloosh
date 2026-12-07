@@ -417,16 +417,40 @@ private struct ToastWindowRootView: View {
     @AppStorage("appTheme") private var appTheme: AppTheme = .system
     let onBannerFrameChange: (CGRect?) -> Void
 
+    /// Надёжно берёт реальный верхний safe-area инсет активного окна сцены (Dynamic Island / чёлка / статус-бар),
+    /// чтобы во вторичном passthrough-окне баннер НИКОГДА не налезал на Dynamic Island и часы.
+    @MainActor
+    private static func resolveHardwareSafeTop(isLandscape: Bool) -> CGFloat {
+        let scenes = UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }
+        guard let scene = scenes.first(where: { $0.activationState == .foregroundActive }) ?? scenes.first else {
+            return isLandscape ? 0 : 59
+        }
+        let appWindowTop = scene.windows
+            .filter { !($0 is PassthroughToastWindow) && !$0.isHidden }
+            .map { $0.safeAreaInsets.top }
+            .max() ?? 0
+        let statusBarTop = scene.statusBarManager?.statusBarFrame.height ?? 0
+        let resolved = max(appWindowTop, statusBarTop)
+        if resolved > 0 {
+            return resolved
+        }
+        return isLandscape ? 0 : 59
+    }
+
     var body: some View {
         GeometryReader { proxy in
             let isLandscape = proxy.size.width > proxy.size.height
-            let safeTop = proxy.safeAreaInsets.top
-            // Чистая посадка строго ниже Dynamic Island / статус-бара без прилипания и двойных отступов
+            let safeTop = max(proxy.safeAreaInsets.top, Self.resolveHardwareSafeTop(isLandscape: isLandscape))
+            // Точная посадка системного баннера iOS: сразу под Dynamic Island / статус-баром
             let topOffset: CGFloat = isLandscape
                 ? max(safeTop + 8, 12)
-                : (safeTop > 0 ? safeTop + 8 : 16)
-            // Расстояние до полного ухода за верхнюю грань экрана (без выцветания посреди экрана)
-            let offscreenTravel: CGFloat = topOffset + 120
+                : (safeTop + 4)
+            // Полный уход за верхнюю физическую грань экрана (без прозрачности при смахивании)
+            let offscreenTravel: CGFloat = topOffset + 140
+            // Ширина как у нативных iOS-уведомлений: во всю ширину экрана с полями 10pt по бокам
+            let bannerWidth: CGFloat = isLandscape
+                ? min(proxy.size.width - 32, 460)
+                : min(proxy.size.width - 20, 520)
 
             ZStack(alignment: .top) {
                 Color.clear
@@ -437,6 +461,7 @@ private struct ToastWindowRootView: View {
                         toast: toast,
                         offscreenTravel: offscreenTravel
                     )
+                    .frame(width: max(260, bannerWidth))
                     .id(toast.id)
                     .background(
                         GeometryReader { bannerGeo in
@@ -446,11 +471,10 @@ private struct ToastWindowRootView: View {
                             )
                         }
                     )
-                    .frame(maxWidth: max(200, min(proxy.size.width - 32, 380)))
                     .padding(.top, topOffset)
                     .transition(
                         .offset(y: -offscreenTravel)
-                            .combined(with: .scale(scale: 0.90, anchor: .top))
+                            .combined(with: .scale(scale: 0.94, anchor: .top))
                     )
                 }
             }
@@ -473,7 +497,7 @@ private struct ToastWindowRootView: View {
     }
 }
 
-// MARK: - Единая нативная Liquid Glass капсула для всех сценариев уведомлений
+// MARK: - Единый баннер в стиле системных уведомлений iOS (Liquid Glass)
 
 private struct ToastBannerView: View {
     let toast: Toast
@@ -482,6 +506,10 @@ private struct ToastBannerView: View {
     @State private var dragOffset: CGSize = .zero
     @State private var isHolding: Bool = false
     @State private var isSwipedOut: Bool = false
+
+    /// Непрерывный squircle-радиус системного баннера уведомлений iOS.
+    private static let cornerRadius: CGFloat = 23
+    private static let leadingSize: CGFloat = 38
 
     private var accentColor: Color {
         if let explicit = toast.iconColor {
@@ -494,34 +522,25 @@ private struct ToastBannerView: View {
         }
     }
 
-    private var hasSubtitle: Bool {
-        if let subtitle = toast.subtitle, !subtitle.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-            return true
-        }
-        return false
-    }
-
-    private var hasActionPill: Bool {
-        if let label = toast.actionLabel, !label.isEmpty, toast.action != nil {
-            return true
-        }
-        return false
+    private var subtitleText: String? {
+        guard let subtitle = toast.subtitle?.trimmingCharacters(in: .whitespacesAndNewlines),
+              !subtitle.isEmpty else { return nil }
+        return subtitle
     }
 
     private var interactiveScale: CGFloat {
-        if isSwipedOut { return 0.92 }
+        if isSwipedOut { return 0.96 }
         if dragOffset.height < -6 {
-            let compress = min(0.04, -dragOffset.height / 1800.0)
-            return 1.0 - compress
+            return 1.0 - min(0.03, -dragOffset.height / 2400.0)
         }
-        return isHolding ? 1.015 : 1.0
+        return isHolding ? 0.985 : 1.0
     }
 
     var body: some View {
-        unifiedCapsuleContent
-            .scaleEffect(interactiveScale)
+        bannerContent
+            .scaleEffect(interactiveScale, anchor: .top)
             .offset(x: dragOffset.width, y: dragOffset.height)
-            .animation(.spring(response: 0.28, dampingFraction: 0.78), value: isHolding)
+            .animation(.spring(response: 0.3, dampingFraction: 0.82), value: isHolding)
             .gesture(
                 DragGesture(minimumDistance: 0, coordinateSpace: .global)
                     .onChanged { value in
@@ -547,16 +566,16 @@ private struct ToastBannerView: View {
                         if ToastDismissGesturePolicy.shouldDismiss(translationY: translation.height, predictedEndY: predictedY) {
                             isHolding = false
                             isSwipedOut = true
-                            withAnimation(.spring(response: 0.28, dampingFraction: 0.86)) {
+                            withAnimation(.spring(response: 0.3, dampingFraction: 0.9)) {
                                 dragOffset = CGSize(width: 0, height: -offscreenTravel)
                             }
                             Task { @MainActor in
-                                try? await Task.sleep(nanoseconds: 240_000_000)
+                                try? await Task.sleep(nanoseconds: 260_000_000)
                                 ToastManager.shared.dismissAfterSwipeOut()
                             }
                         } else {
                             isHolding = false
-                            withAnimation(.spring(response: 0.36, dampingFraction: 0.74)) {
+                            withAnimation(.spring(response: 0.38, dampingFraction: 0.76)) {
                                 dragOffset = .zero
                             }
                             ToastManager.shared.setInteractionFrozen(false)
@@ -568,71 +587,70 @@ private struct ToastBannerView: View {
             .accessibilityHint("Смахните вверх, чтобы скрыть")
     }
 
-    // Единая чистая Liquid Glass капсула: одинаковая форма, стекло и точный концентрический ритм отступов.
-    private var unifiedCapsuleContent: some View {
-        let hasAvatar = toast.avatar != nil
-        let leadingPadding: CGFloat = hasAvatar ? 10 : (hasSubtitle ? 18 : 16)
-        let trailingPadding: CGFloat = hasActionPill ? 10 : (hasSubtitle ? 22 : 18)
-        let verticalPadding: CGFloat = hasAvatar ? 10 : (hasSubtitle ? 12 : 11)
+    // Макет системного баннера iOS: 38x38 иконка/аватар слева, заголовок + подзаголовок, время/действие справа.
+    private var bannerContent: some View {
+        let shape = RoundedRectangle(cornerRadius: Self.cornerRadius, style: .continuous)
 
-        return HStack(alignment: .center, spacing: 11) {
+        return HStack(alignment: .center, spacing: 12) {
             leadingVisual
+                .frame(width: Self.leadingSize, height: Self.leadingSize)
 
             VStack(alignment: .leading, spacing: 2) {
-                HStack(alignment: .firstTextBaseline, spacing: 6) {
+                HStack(alignment: .firstTextBaseline, spacing: 8) {
                     Text(toast.title)
-                        .font(.system(size: 14.5, weight: .semibold))
+                        .font(.system(size: subtitleText == nil ? 15.5 : 15, weight: .semibold))
                         .foregroundStyle(.primary)
-                        .lineLimit(hasSubtitle ? 1 : 2)
+                        .lineLimit(subtitleText == nil ? 2 : 1)
+
+                    Spacer(minLength: 4)
 
                     if let badge = toast.badgeText, !badge.isEmpty {
                         Text(badge)
-                            .font(.system(size: 11.5, weight: .medium))
-                            .foregroundStyle(.tertiary)
+                            .font(.system(size: 13, weight: .regular))
+                            .foregroundStyle(.secondary)
                             .lineLimit(1)
                     }
                 }
 
-                if let subtitle = toast.subtitle, !subtitle.isEmpty {
+                if let subtitle = subtitleText {
                     Text(subtitle)
-                        .font(.system(size: 13, weight: .regular))
+                        .font(.system(size: 14.5, weight: .regular))
                         .foregroundStyle(.secondary)
-                        .lineLimit(hasAvatar ? 1 : 2)
+                        .lineLimit(2)
                         .multilineTextAlignment(.leading)
+                        .fixedSize(horizontal: false, vertical: true)
                 }
             }
-            .fixedSize(horizontal: false, vertical: true)
+            .frame(maxWidth: .infinity, alignment: .leading)
 
             if let actionLabel = toast.actionLabel, !actionLabel.isEmpty, toast.action != nil {
                 Text(actionLabel)
-                    .font(.system(size: 13, weight: .semibold))
+                    .font(.system(size: 14, weight: .semibold))
                     .foregroundStyle(.primary)
                     .padding(.horizontal, 14)
-                    .frame(height: 36)
-                    .background(Color.primary.opacity(0.10), in: Capsule())
-            } else if toast.action != nil {
+                    .frame(height: 34)
+                    .background(Color.primary.opacity(0.12), in: Capsule())
+            } else if toast.action != nil && toast.avatar == nil {
                 Image(systemName: "chevron.right")
-                    .font(.system(size: 12, weight: .semibold))
+                    .font(.system(size: 13, weight: .semibold))
                     .foregroundStyle(.tertiary)
-                    .padding(.leading, 2)
             }
         }
-        .padding(.leading, leadingPadding)
-        .padding(.trailing, trailingPadding)
-        .padding(.vertical, verticalPadding)
-        .contentShape(Capsule())
-        .glassEffect(.regular.interactive(), in: Capsule())
+        .padding(.horizontal, 14)
+        .padding(.vertical, 13)
+        .frame(minHeight: 64)
+        .contentShape(shape)
+        .glassEffect(.regular.interactive(), in: shape)
     }
 
     @ViewBuilder
     private var leadingVisual: some View {
         if let avatar = toast.avatar {
             ZStack(alignment: .bottomTrailing) {
-                // Диаметр 36 + отступ 10 = высота 56 (радиус капсулы 28 = 18 + 10, точная концентричность)
                 SlooshAvatarView(
                     avatarSource: avatar.source,
                     fallbackText: avatar.fallbackText,
-                    size: 36,
+                    size: Self.leadingSize,
                     isChannel: avatar.isChannel,
                     showOnline: !avatar.isChannel && avatar.isOnline,
                     isOnline: avatar.isOnline
@@ -642,17 +660,22 @@ private struct ToastBannerView: View {
                     Image(systemName: "megaphone.fill")
                         .font(.system(size: 8, weight: .bold))
                         .foregroundStyle(.primary)
-                        .frame(width: 15, height: 15)
+                        .frame(width: 16, height: 16)
                         .background(Color(UIColor.secondarySystemGroupedBackground), in: Circle())
-                        .offset(x: 2, y: 2)
+                        .offset(x: 3, y: 3)
                 }
             }
         } else {
-            Image(systemName: toast.icon)
-                .font(.system(size: 19, weight: .semibold))
-                .foregroundStyle(accentColor)
-                .frame(width: 24, height: 24, alignment: .center)
-                .contentTransition(.symbolEffect(.replace))
+            let iconTile = RoundedRectangle(cornerRadius: 10, style: .continuous)
+            ZStack {
+                iconTile
+                    .fill(accentColor.opacity(toast.style == .error || toast.style == .warning ? 0.18 : 0.10))
+
+                Image(systemName: toast.icon)
+                    .font(.system(size: 19, weight: .semibold))
+                    .foregroundStyle(accentColor)
+                    .contentTransition(.symbolEffect(.replace))
+            }
         }
     }
 }

@@ -2165,7 +2165,7 @@ public final class MessengerRepository: ObservableObject {
                 dedupeKey: "dm_\(item.chatId)_\(item.updatedAtMs)",
                 senderName: peer.displayTitle,
                 preview: preview,
-                badgeText: nil,
+                badgeText: "сейчас",
                 avatar: ToastAvatar(
                     source: peer.avatarUrl,
                     fallbackText: peer.displayTitle,
