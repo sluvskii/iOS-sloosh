@@ -1388,13 +1388,14 @@ class PlayerViewModel: ObservableObject {
             }
         }
 
-        // Auto / fallback to default stream
+        // Auto / fallback to default stream — адаптируем стартовый битрейт под сеть (Wi-Fi / сотовая / Экономия данных)
+        let adaptiveBitrate = NetworkMonitor.shared.adaptivePolicy.recommendedAutoPeakBitRate
         if let autoOpt = self.availableQualities.first(where: { $0.isAuto }) {
             self.currentQualityKey = autoOpt.key
-            return (autoOpt.url, 0)
+            return (autoOpt.url, adaptiveBitrate)
         }
         self.currentQualityKey = "Авто"
-        return (fallbackUrl, 0)
+        return (fallbackUrl, adaptiveBitrate)
     }
 
     private func restoreOrApplyQuality() {
@@ -1405,9 +1406,16 @@ class PlayerViewModel: ObservableObject {
             if targetRes != .zero {
                 player?.currentItem?.preferredMaximumResolution = targetRes
             }
+        } else if let maxHeight = NetworkMonitor.shared.adaptivePolicy.recommendedAutoVideoMaxHeight {
+            let maxWidth = CGFloat(maxHeight) * 16.0 / 9.0
+            player?.currentItem?.preferredMaximumResolution = CGSize(width: maxWidth, height: CGFloat(maxHeight))
+        } else {
+            player?.currentItem?.preferredMaximumResolution = .zero
         }
         if let targetBitrate, targetBitrate > 0 {
             player?.currentItem?.preferredPeakBitRate = targetBitrate
+        } else {
+            player?.currentItem?.preferredPeakBitRate = 0
         }
     }
 

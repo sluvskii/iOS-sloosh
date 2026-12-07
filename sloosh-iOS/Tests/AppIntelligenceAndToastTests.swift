@@ -1,0 +1,180 @@
+import Foundation
+import CoreGraphics
+
+@main
+struct AppIntelligenceAndToastTests {
+    static func main() throws {
+        var passed = 0
+        func check(_ condition: Bool, _ message: String) {
+            precondition(condition, "FAIL: \(message)")
+            passed += 1
+        }
+
+        // MARK: - 1. NetworkProfile & AdaptiveResourcePolicy
+
+        check(
+            NetworkProfile.resolve(isConnected: false, isCellular: true, isExpensive: true, isConstrained: true) == .offline,
+            "Disconnected state always resolves to .offline"
+        )
+        check(
+            NetworkProfile.resolve(isConnected: true, isCellular: false, isExpensive: false, isConstrained: true) == .constrained,
+            "Low Data Mode resolves to .constrained even on Wi-Fi"
+        )
+        check(
+            NetworkProfile.resolve(isConnected: true, isCellular: true, isExpensive: false, isConstrained: false) == .cellular,
+            "Cellular network resolves to .cellular"
+        )
+        check(
+            NetworkProfile.resolve(isConnected: true, isCellular: false, isExpensive: true, isConstrained: false) == .cellular,
+            "Personal Hotspot (expensive) resolves to .cellular"
+        )
+        check(
+            NetworkProfile.resolve(isConnected: true, isCellular: false, isExpensive: false, isConstrained: false) == .wifi,
+            "Unconstrained non-expensive connection resolves to .wifi"
+        )
+
+        let wifiPolicy = AdaptiveResourcePolicy.evaluate(profile: .wifi, isLowPowerMode: false, userPosterQualityRaw: "high")
+        check(!wifiPolicy.effectiveLowQualityPosters, "Wi-Fi keeps high-res posters when user prefers high")
+        check(wifiPolicy.allowsBackgroundPrefetch && wifiPolicy.maxPrefetchItems == 10, "Wi-Fi allows full background prefetch")
+        check(wifiPolicy.recommendedAutoVideoMaxHeight == nil && wifiPolicy.recommendedAutoPeakBitRate == 0, "Wi-Fi leaves Auto video uncapped")
+        check(wifiPolicy.messengerPollIntervalSeconds == 3.5 && wifiPolicy.channelPollEveryNTicks == 3, "Wi-Fi uses responsive messenger polling")
+
+        let cellularPolicy = AdaptiveResourcePolicy.evaluate(profile: .cellular, isLowPowerMode: false, userPosterQualityRaw: "high")
+        check(!cellularPolicy.effectiveLowQualityPosters, "Cellular respects user high poster setting unless constrained")
+        check(cellularPolicy.allowsBackgroundPrefetch && cellularPolicy.maxPrefetchItems == 4, "Cellular trims background prefetch budget")
+        check(cellularPolicy.recommendedAutoVideoMaxHeight == 720 && cellularPolicy.recommendedAutoPeakBitRate == 3_600_000, "Cellular caps Auto playback at 720p / 3.6Mbps")
+        check(cellularPolicy.messengerPollIntervalSeconds > wifiPolicy.messengerPollIntervalSeconds, "Cellular polls messenger less aggressively than Wi-Fi")
+
+        let constrainedPolicy = AdaptiveResourcePolicy.evaluate(profile: .constrained, isLowPowerMode: false, userPosterQualityRaw: "high")
+        check(constrainedPolicy.effectiveLowQualityPosters, "Low Data Mode automatically switches posters to low resolution")
+        check(!constrainedPolicy.allowsBackgroundPrefetch && constrainedPolicy.maxPrefetchItems == 0, "Low Data Mode disables background prefetch")
+        check(constrainedPolicy.recommendedAutoVideoMaxHeight == 480 && constrainedPolicy.recommendedAutoPeakBitRate == 1_500_000, "Low Data Mode caps Auto playback at 480p / 1.5Mbps")
+
+        let cellularLowPower = AdaptiveResourcePolicy.evaluate(profile: .cellular, isLowPowerMode: true, userPosterQualityRaw: "high")
+        check(!cellularLowPower.allowsBackgroundPrefetch && cellularLowPower.maxPrefetchItems == 0, "Cellular + Low Power disables background prefetch")
+        check(cellularLowPower.recommendedAutoVideoMaxHeight == 480, "Cellular + Low Power lowers Auto playback target to 480p")
+
+        let userLowWifi = AdaptiveResourcePolicy.evaluate(profile: .wifi, isLowPowerMode: false, userPosterQualityRaw: "low")
+        check(userLowWifi.effectiveLowQualityPosters, "Explicit user low poster preference is always honored")
+
+        // MARK: - 2. UserContextMemory
+
+        let suiteName = "sloosh.intelligence.tests.\(UUID().uuidString)"
+        let defaults = UserDefaults(suiteName: suiteName)!
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+
+        UserContextMemory.save("Сериалы", forKey: UserContextMemory.homeCategoryKey, defaults: defaults)
+        check(UserContextMemory.load(forKey: UserContextMemory.homeCategoryKey, defaults: defaults) == "Сериалы", "UserContextMemory persists and restores raw values")
+        check(
+            UserContextMemory.resolveNonEmptyCategory(saved: "Мульты", fallback: "Все", countInSaved: 0, totalCount: 8) == "Все",
+            "Saved empty category safely falls back to .all when other items exist"
+        )
+        check(
+            UserContextMemory.resolveNonEmptyCategory(saved: "Мульты", fallback: "Все", countInSaved: 2, totalCount: 8) == "Мульты",
+            "Saved non-empty category is preserved"
+        )
+        check(
+            UserContextMemory.resolveNonEmptyCategory(saved: "Мульты", fallback: "Все", countInSaved: 0, totalCount: 0) == "Мульты",
+            "Empty collection does not prematurely override before data exists"
+        )
+
+        // MARK: - 3. ToastStyle Inference & Swipe Gesture Math
+
+        check(ToastStyle.infer(icon: "xmark.circle", title: "Ошибка сети") == .error, "xmark/Ошибка infers .error")
+        check(ToastStyle.infer(icon: "exclamationmark.triangle.fill", title: "Не удалось загрузить") == .error, "Не удалось prefix infers .error")
+        check(ToastStyle.infer(icon: "wifi.slash", title: "Нет подключения к сети") == .warning, "wifi.slash infers .warning")
+        check(ToastStyle.infer(icon: "checkmark.circle.fill", title: "Сохранено в Фото") == .success, "checkmark infers .success")
+        check(ToastStyle.infer(icon: "doc.on.doc", title: "Скопировано") == .neutral, "neutral icons remain .neutral")
+
+        let upOffset = ToastDismissGesturePolicy.rubberBandOffset(translation: CGSize(width: 0, height: -42))
+        check(upOffset.height == -42 && upOffset.width == 0, "Upward swipe tracks finger 1:1")
+        let downOffset = ToastDismissGesturePolicy.rubberBandOffset(translation: CGSize(width: 40, height: 100))
+        check(downOffset.height > 0 && downOffset.height < 20, "Downward pull applies strong rubber-band resistance")
+        check(downOffset.width > 0 && downOffset.width < 6, "Horizontal drift applies gentle centering resistance")
+
+        check(ToastDismissGesturePolicy.shouldDismiss(translationY: -30, predictedEndY: -30), "Dragging above -28pt dismisses toast")
+        check(ToastDismissGesturePolicy.shouldDismiss(translationY: -10, predictedEndY: -70), "Fast upward flick dismisses toast")
+        check(!ToastDismissGesturePolicy.shouldDismiss(translationY: -12, predictedEndY: -20), "Small upward nudge springs back")
+        check(ToastDismissGesturePolicy.isTap(translation: CGSize(width: 3, height: 4)), "Small touch counts as tap")
+        check(!ToastDismissGesturePolicy.isTap(translation: CGSize(width: 12, height: 0)), "Real drag does not trigger tap action")
+        check(ToastDismissGesturePolicy.resumedDuration(remaining: 0.1) == 2.2, "Resumed frozen toast grants minimum reading grace")
+        check(ToastDismissGesturePolicy.resumedDuration(remaining: 3.5) == 3.5, "Resumed frozen toast preserves longer remaining time")
+
+        // MARK: - 4. ToastQueuePlanner (Freeze, Dedupe, Messenger Queuing, Priority)
+
+        var planner = ToastQueuePlanner(maxPending: 3)
+        let status1 = ToastQueueToken(dedupeKey: "copied", style: .neutral, priority: .normal, duration: 2.0)
+        check(planner.enqueue(status1) == .presentNow(status1), "First toast presents immediately")
+
+        let status1Dup = ToastQueueToken(dedupeKey: "copied", style: .neutral, priority: .normal, duration: 3.0)
+        if case .refreshActive(let refreshed) = planner.enqueue(status1Dup) {
+            check(refreshed.id == status1.id && refreshed.duration == 3.0, "Duplicate dedupeKey refreshes active toast in place")
+        } else {
+            check(false, "Duplicate dedupeKey should refresh active toast")
+        }
+
+        // Freeze protection: holding a toast must NEVER yank it away even for urgent incoming banners
+        planner.isFrozen = true
+        let urgentMsg = ToastQueueToken(dedupeKey: "dm:1", style: .messenger, priority: .urgent, duration: 4.5)
+        check(planner.enqueue(urgentMsg) == .queued, "Frozen active toast is never replaced while held")
+        check(planner.active?.id == status1.id && planner.pending.count == 1, "Queued urgent toast waits behind held toast")
+
+        let nextAfterDismiss = planner.dismissActive()
+        check(nextAfterDismiss?.dedupeKey == "dm:1" && !planner.isFrozen, "Dismissing held toast advances queue and clears freeze")
+
+        // Sequential Messenger notifications must queue up to 3 instead of overwriting each other
+        let dm2 = ToastQueueToken(dedupeKey: "dm:2", style: .messenger, priority: .high, duration: 4.5)
+        let dm3 = ToastQueueToken(dedupeKey: "dm:3", style: .messenger, priority: .high, duration: 4.5)
+        let dm4 = ToastQueueToken(dedupeKey: "dm:4", style: .messenger, priority: .high, duration: 4.5)
+        let dm5 = ToastQueueToken(dedupeKey: "dm:5", style: .messenger, priority: .high, duration: 4.5)
+        check(planner.enqueue(dm2) == .queued, "Second messenger toast queues behind active messenger toast")
+        check(planner.enqueue(dm3) == .queued, "Third messenger toast queues")
+        check(planner.enqueue(dm4) == .queued, "Fourth messenger toast queues")
+        check(planner.enqueue(dm5) == .queued, "Fifth messenger toast trims oldest pending to keep maxPending == 3")
+        check(planner.pending.map(\.dedupeKey) == ["dm:3", "dm:4", "dm:5"], "Pending queue stays bounded to latest 3 distinct banners")
+
+        // MARK: - 5. Source-Contract Checks (Haptics Centralization & Unified UI Rules)
+
+        let fm = FileManager.default
+        let sourcesRoot = URL(fileURLWithPath: "sloosh/Sources")
+        let enumerator = fm.enumerator(at: sourcesRoot, includingPropertiesForKeys: nil)!
+        var rawHapticViolations: [String] = []
+        var forbiddenApiViolations: [String] = []
+        while let url = enumerator.nextObject() as? URL {
+            guard url.pathExtension == "swift" else { continue }
+            let src = try String(contentsOf: url, encoding: .utf8)
+            let name = url.lastPathComponent
+            if name != "SlooshHaptics.swift" {
+                if src.contains("UIImpactFeedbackGenerator")
+                    || src.contains("UINotificationFeedbackGenerator")
+                    || src.contains("UISelectionFeedbackGenerator")
+                    || src.contains(".sensoryFeedback(") {
+                    rawHapticViolations.append(name)
+                }
+            }
+            if src.contains(".ultraThinMaterial") || src.contains("design: .rounded") {
+                forbiddenApiViolations.append(name)
+            }
+        }
+        check(rawHapticViolations.isEmpty, "All haptics must route through SlooshHaptics (violations: \(rawHapticViolations))")
+        check(forbiddenApiViolations.isEmpty, "Forbidden APIs (.ultraThinMaterial / design: .rounded) must never appear (violations: \(forbiddenApiViolations))")
+
+        let toastSource = try String(contentsOfFile: "sloosh/Sources/UI/Shared/ToastManager.swift", encoding: .utf8)
+        check(toastSource.contains("PassthroughToastWindow"), "Toasts render in dedicated passthrough window over sheets and fullscreen player")
+        check(toastSource.contains("setInteractionFrozen(true)"), "Touching a toast freezes its auto-dismiss timer immediately")
+        check(toastSource.contains("ToastDismissGesturePolicy"), "Toast gesture uses tested swipe/rubber-band policy")
+        check(toastSource.contains("showMessengerNotification"), "Messenger banner API is exposed on ToastManager")
+        check(!toastSource.contains(".sensoryFeedback(.success"), "ToastManager never plays success haptic on error banners")
+
+        let emptyStateSource = try String(contentsOfFile: "sloosh/Sources/UI/Shared/AppEmptyStateView.swift", encoding: .utf8)
+        check(emptyStateSource.contains("static func networkError("), "Unified offline/error factory exists on AppEmptyStateView")
+
+        let recoverySource = try String(contentsOfFile: "sloosh/Sources/UI/Shared/NetworkRecoveryModifier.swift", encoding: .utf8)
+        check(recoverySource.contains("func autoRetryOnReconnect(") && recoverySource.contains("reconnectGeneration"), "Shared reconnect auto-recovery modifier is present")
+
+        let settingsSource = try String(contentsOfFile: "sloosh/Sources/UI/Settings/SettingsView.swift", encoding: .utf8)
+        check(settingsSource.contains("SlooshHaptics.settingsKey"), "Settings exposes user toggle for tactile feedback")
+
+        print("PASS: \(passed) app intelligence, toast queue, and haptics centralization checks")
+    }
+}

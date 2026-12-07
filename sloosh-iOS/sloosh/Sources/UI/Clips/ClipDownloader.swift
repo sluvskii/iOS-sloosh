@@ -30,10 +30,8 @@ public final class ClipDownloader: ObservableObject {
             title: "Скачивание момента...",
             subtitle: clip.title,
             icon: "arrow.down.circle",
-            iconColor: .white,
             duration: 6.0
         )
-        UIImpactFeedbackGenerator(style: .medium).impactOccurred()
 
         Task {
             do {
@@ -81,9 +79,9 @@ public final class ClipDownloader: ObservableObject {
                         title: "Момент сохранён в «Фото»",
                         subtitle: clip.title,
                         icon: "checkmark.circle.fill",
-                        iconColor: .green
+                        style: .success
                     )
-                    UINotificationFeedbackGenerator().notificationOccurred(.success)
+                    SlooshHaptics.success()
                 } else {
                     // Фолбэк в системный Share Sheet
                     presentShareSheet(for: outputUrl)
@@ -96,13 +94,7 @@ public final class ClipDownloader: ObservableObject {
                 }
             } catch {
                 AppDiagnostics.shared.log("[ClipDownloader] Error: \(error.localizedDescription)")
-                ToastManager.shared.show(
-                    title: "Не удалось скачать момент",
-                    subtitle: error.localizedDescription,
-                    icon: "exclamationmark.triangle.fill",
-                    iconColor: .orange
-                )
-                UINotificationFeedbackGenerator().notificationOccurred(.error)
+                ToastManager.shared.showError(error, fallback: "Не удалось скачать момент")
             }
 
             self.isDownloading = false

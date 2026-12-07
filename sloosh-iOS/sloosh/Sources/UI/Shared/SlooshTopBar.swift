@@ -283,7 +283,6 @@ struct SlooshGlassTextButton: View {
 
     var body: some View {
         Button {
-            UIImpactFeedbackGenerator(style: .light).impactOccurred()
             action()
         } label: {
             Text(title)

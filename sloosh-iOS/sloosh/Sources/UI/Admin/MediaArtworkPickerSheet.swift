@@ -730,7 +730,6 @@ struct MediaArtworkPickerSheet: View {
             .contentShape(Rectangle())
             .onTapGesture {
                 // Tapping any backdrop immediately shows it in the live preview above!
-                UIImpactFeedbackGenerator(style: .light).impactOccurred()
                 withAnimation(.spring(response: 0.25, dampingFraction: 0.8)) {
                     previewBackdropUrl = url
                 }
@@ -792,7 +791,6 @@ struct MediaArtworkPickerSheet: View {
     private func moveCarouselItem(from index: Int, up: Bool) {
         let target = up ? (index - 1) : (index + 1)
         guard target >= 0, target < selectedCarouselUrls.count else { return }
-        UIImpactFeedbackGenerator(style: .light).impactOccurred()
         withAnimation(.spring(response: 0.25, dampingFraction: 0.75)) {
             selectedCarouselUrls.swapAt(index, target)
             if index == 0 || target == 0 {
@@ -803,7 +801,6 @@ struct MediaArtworkPickerSheet: View {
 
     private func removeFromCarousel(at index: Int) {
         guard index >= 0, index < selectedCarouselUrls.count else { return }
-        UIImpactFeedbackGenerator(style: .light).impactOccurred()
         withAnimation(.spring(response: 0.25, dampingFraction: 0.75)) {
             let removed = selectedCarouselUrls.remove(at: index)
             if selectedBackdropUrl == removed {
@@ -816,7 +813,7 @@ struct MediaArtworkPickerSheet: View {
     }
 
     private func makeBackdropPrimary(url: String) {
-        UIImpactFeedbackGenerator(style: .medium).impactOccurred()
+        SlooshHaptics.action()
         withAnimation(.spring(response: 0.28, dampingFraction: 0.75)) {
             selectedBackdropUrl = url
             previewBackdropUrl = url
@@ -828,7 +825,6 @@ struct MediaArtworkPickerSheet: View {
     }
 
     private func toggleBackdropInCarousel(url: String) {
-        UIImpactFeedbackGenerator(style: .light).impactOccurred()
         withAnimation(.spring(response: 0.25, dampingFraction: 0.75)) {
             if let idx = selectedCarouselUrls.firstIndex(of: url) {
                 selectedCarouselUrls.remove(at: idx)
@@ -936,7 +932,6 @@ struct MediaArtworkPickerSheet: View {
         let isSelected = (selectedLogoUrl == fullUrl)
 
         return Button {
-            UIImpactFeedbackGenerator(style: .light).impactOccurred()
             withAnimation(.spring(response: 0.25, dampingFraction: 0.75)) {
                 selectedLogoUrl = fullUrl
             }
@@ -1055,7 +1050,6 @@ struct MediaArtworkPickerSheet: View {
         let isSelected = (posterMode == .textless ? (selectedTextlessPosterUrl == fullUrl) : (selectedPosterUrl == fullUrl))
 
         return Button {
-            UIImpactFeedbackGenerator(style: .light).impactOccurred()
             withAnimation(.spring(response: 0.25, dampingFraction: 0.75)) {
                 if posterMode == .textless {
                     selectedTextlessPosterUrl = fullUrl
@@ -1238,7 +1232,6 @@ struct MediaArtworkPickerSheet: View {
             .contentShape(Rectangle())
             .onTapGesture {
                 // Tapping backdrop thumbnail shows it live in the preview stage above!
-                UIImpactFeedbackGenerator(style: .light).impactOccurred()
                 withAnimation(.spring(response: 0.25, dampingFraction: 0.8)) {
                     previewBackdropUrl = fullUrl
                 }
@@ -1445,7 +1438,7 @@ struct MediaArtworkPickerSheet: View {
                 backdropUrls: selectedCarouselUrls.isEmpty ? nil : selectedCarouselUrls
             )
 
-            UIImpactFeedbackGenerator(style: .medium).impactOccurred()
+            SlooshHaptics.success()
             ToastManager.shared.show(
                 title: "Оформление обновлено",
                 subtitle: "Изменения сохранены",
@@ -1453,7 +1446,7 @@ struct MediaArtworkPickerSheet: View {
             )
             dismiss()
         } catch {
-            UINotificationFeedbackGenerator().notificationOccurred(.error)
+            SlooshHaptics.error()
             ToastManager.shared.show(
                 title: "Ошибка сохранения",
                 subtitle: error.localizedDescription,
@@ -1474,7 +1467,7 @@ struct MediaArtworkPickerSheet: View {
                 tmdbId: tmdbId
             )
 
-            UIImpactFeedbackGenerator(style: .medium).impactOccurred()
+            SlooshHaptics.success()
             ToastManager.shared.show(
                 title: "Оригинал восстановлен",
                 subtitle: "Сброшено к стандартным изображениям",
@@ -1482,7 +1475,7 @@ struct MediaArtworkPickerSheet: View {
             )
             dismiss()
         } catch {
-            UINotificationFeedbackGenerator().notificationOccurred(.error)
+            SlooshHaptics.error()
             ToastManager.shared.show(
                 title: "Ошибка сброса",
                 subtitle: error.localizedDescription,

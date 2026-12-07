@@ -67,7 +67,6 @@ public struct ChannelPostRowView: View {
                 ZStack(alignment: .bottomLeading) {
                     bubbleBody
                         .onTapGesture(count: 2) {
-                            UIImpactFeedbackGenerator(style: .medium).impactOccurred()
                             onToggleReaction?("❤️")
                         }
 
@@ -177,7 +176,6 @@ public struct ChannelPostRowView: View {
             ForEach(grouped.map { ($0.key, $0.value.count) }, id: \.0) { emoji, count in
                 let isMyReaction = (reactionsDict[currentUserId] == emoji)
                 Button {
-                    UIImpactFeedbackGenerator(style: .light).impactOccurred()
                     onToggleReaction?(emoji)
                 } label: {
                     HStack(spacing: 3) {
@@ -220,7 +218,7 @@ public struct ChannelPostRowView: View {
             if let text = post.text, !text.isEmpty {
                 Button {
                     UIPasteboard.general.string = text
-                    UIImpactFeedbackGenerator(style: .light).impactOccurred()
+                    SlooshHaptics.copy()
                 } label: {
                     Label("Скопировать текст", systemImage: "doc.on.doc")
                 }
@@ -279,7 +277,6 @@ private struct ChannelReactionPickerView: View {
         HStack(spacing: 10) {
             ForEach(emojis, id: \.self) { emoji in
                 Button {
-                    UIImpactFeedbackGenerator(style: .medium).impactOccurred()
                     onSelect(emoji)
                 } label: {
                     Text(emoji)

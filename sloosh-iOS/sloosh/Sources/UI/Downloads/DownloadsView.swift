@@ -194,7 +194,6 @@ struct DownloadsView: View {
             }
             .sharedBackgroundVisibility(.hidden)
         }
-        .sensoryFeedback(.selection, trigger: selectedCategory)
         .background(Color(UIColor.systemBackground))
         .onChange(of: downloadManager.downloads.isEmpty) { _, isEmpty in
             if isEmpty && selectedCategory != .all {
@@ -263,9 +262,6 @@ struct DownloadsView: View {
     
     private func shareDownloadedItem(_ item: DownloadItem) {
         guard item.status == .completed else { return }
-        let generator = UIImpactFeedbackGenerator(style: .medium)
-        generator.prepare()
-        generator.impactOccurred()
         
         isExporting = true
         exportingTitle = item.title
@@ -292,9 +288,6 @@ struct DownloadsView: View {
     
     private func saveToPhotosAction(_ item: DownloadItem) {
         guard item.status == .completed else { return }
-        let generator = UIImpactFeedbackGenerator(style: .medium)
-        generator.prepare()
-        generator.impactOccurred()
         
         isExporting = true
         exportingTitle = "Сохранение в Фото..."
@@ -304,6 +297,7 @@ struct DownloadsView: View {
                 try await DownloadManager.shared.saveToPhotos(item: item)
                 await MainActor.run {
                     self.isExporting = false
+                    SlooshHaptics.success()
                     ToastManager.shared.show(title: "Видео сохранено в Фото", icon: "checkmark.circle.fill")
                 }
             } catch {
@@ -454,9 +448,7 @@ private struct DownloadRowView: View {
             }
             
             Button(role: .destructive) {
-                let generator = UIImpactFeedbackGenerator(style: .medium)
-                generator.prepare()
-                generator.impactOccurred()
+                SlooshHaptics.destructive()
                 withAnimation {
                     DownloadManager.shared.deleteDownload(id: item.id)
                 }
@@ -476,9 +468,7 @@ private struct DownloadRowView: View {
         }
         .swipeActions(edge: .trailing) {
             Button(role: .destructive) {
-                let generator = UIImpactFeedbackGenerator(style: .medium)
-                generator.prepare()
-                generator.impactOccurred()
+                SlooshHaptics.destructive()
                 withAnimation {
                     DownloadManager.shared.deleteDownload(id: item.id)
                 }
@@ -518,9 +508,11 @@ private struct DownloadRowView: View {
     @ViewBuilder
     private var statusBadge: some View {
         RadialDownloadIndicator(state: radialState) {
-            let generator = UIImpactFeedbackGenerator(style: .medium)
-            generator.prepare()
-            generator.impactOccurred()
+            if item.status == .completed {
+                SlooshHaptics.destructive()
+            } else {
+                SlooshHaptics.action()
+            }
             
             withAnimation(.spring(response: 0.3, dampingFraction: 0.7)) {
                 if item.status == .downloading || item.status == .pending {

@@ -154,7 +154,6 @@ public struct CinematicAuthView: View {
 
     private var googleSignInButton: some View {
         Button {
-            UIImpactFeedbackGenerator(style: .medium).impactOccurred()
             authRepo.clearError()
             Task {
                 _ = await authRepo.signInWithGoogle()

@@ -16,7 +16,6 @@ struct CenterControlsView: View {
                 if !vm.isMovie {
                     // Previous Episode
                     Button {
-                        UIImpactFeedbackGenerator(style: .light).impactOccurred()
                         vm.playPreviousEpisode()
                         flash($seekBackwardFlash)
                     } label: {
@@ -39,7 +38,6 @@ struct CenterControlsView: View {
 
                 // Play / Pause
                 Button {
-                    UIImpactFeedbackGenerator(style: .light).impactOccurred()
                     vm.togglePlayPause()
                 } label: {
                     Group {
@@ -69,7 +67,6 @@ struct CenterControlsView: View {
                 if !vm.isMovie {
                     // Next Episode
                     Button {
-                        UIImpactFeedbackGenerator(style: .light).impactOccurred()
                         vm.playNextEpisode()
                         flash($seekForwardFlash)
                     } label: {

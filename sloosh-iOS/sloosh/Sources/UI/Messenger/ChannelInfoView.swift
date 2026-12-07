@@ -410,7 +410,6 @@ public struct EditChannelSheet: View {
 
             if avatarDataString != nil {
                 Button {
-                    UIImpactFeedbackGenerator(style: .light).impactOccurred()
                     self.avatarDataString = nil
                     self.selectedPhotoItem = nil
                 } label: {
@@ -592,13 +591,11 @@ public struct EditChannelSheet: View {
             await MainActor.run {
                 self.isSaving = false
                 if success {
-                    let generator = UINotificationFeedbackGenerator()
-                    generator.notificationOccurred(.success)
+                    SlooshHaptics.success()
                     dismiss()
                     onSaved(updated)
                 } else {
-                    let generator = UINotificationFeedbackGenerator()
-                    generator.notificationOccurred(.error)
+                    SlooshHaptics.error()
                     self.errorMessage = "Не удалось сохранить изменения."
                 }
             }

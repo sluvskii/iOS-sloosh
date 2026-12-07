@@ -98,7 +98,6 @@ public struct ClipCommentsSheetView: View {
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) {
                     Button {
-                        UIImpactFeedbackGenerator(style: .light).impactOccurred()
                         dismiss()
                     } label: {
                         Image(systemName: "xmark")
@@ -278,7 +277,6 @@ public struct ClipCommentsSheetView: View {
     // MARK: - Comment Row
 
     private func openAuthorProfile(for comment: ClipComment) {
-        UIImpactFeedbackGenerator(style: .light).impactOccurred()
         let user = SlooshUser(
             id: comment.authorId,
             displayName: comment.authorName,
@@ -365,7 +363,6 @@ public struct ClipCommentsSheetView: View {
         guard !cleanText.isEmpty && !isSending else { return }
 
         isSending = true
-        UIImpactFeedbackGenerator(style: .light).impactOccurred()
 
         Task {
             do {
@@ -375,10 +372,10 @@ public struct ClipCommentsSheetView: View {
                 }
                 self.commentText = ""
                 self.isSending = false
-                UINotificationFeedbackGenerator().notificationOccurred(.success)
+                SlooshHaptics.success()
             } catch {
                 self.isSending = false
-                UINotificationFeedbackGenerator().notificationOccurred(.error)
+                SlooshHaptics.error()
                 ToastManager.shared.show(title: "Не удалось отправить комментарий", icon: "exclamationmark.triangle.fill", iconColor: .red)
             }
         }

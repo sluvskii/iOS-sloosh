@@ -94,9 +94,7 @@ struct SearchFilterSheet: View {
             .toolbar {
                 ToolbarItem(placement: .topBarLeading) {
                     Button {
-                        let generator = UIImpactFeedbackGenerator(style: .medium)
-                        generator.prepare()
-                        generator.impactOccurred()
+                        SlooshHaptics.destructive()
                         withAnimation(.spring(response: 0.35, dampingFraction: 0.78)) {
                             draft = SearchFilters()
                         }
@@ -116,7 +114,6 @@ struct SearchFilterSheet: View {
 
                 ToolbarItem(placement: .topBarTrailing) {
                     Button {
-                        UIImpactFeedbackGenerator(style: .light).impactOccurred()
                         filters = draft.normalized
                         dismiss()
                     } label: {
@@ -133,7 +130,9 @@ struct SearchFilterSheet: View {
         .presentationDetents([.medium, .large])
         .presentationBackground { Color.clear.glassEffect(in: .rect) }
         .presentationDragIndicator(.visible)
-        .sensoryFeedback(.selection, trigger: draft.type)
+        .onChange(of: draft.type) { _, _ in
+            SlooshHaptics.selection()
+        }
     }
 
     // MARK: - Content Type Sliding Pill Bar (Zero Truncation)
@@ -190,7 +189,6 @@ struct SearchFilterSheet: View {
 
     private func sortOptionButton(title: String, value: String?) -> some View {
         Button {
-            UIImpactFeedbackGenerator(style: .light).impactOccurred()
             draft.order = value
         } label: {
             HStack {
@@ -215,7 +213,6 @@ struct SearchFilterSheet: View {
 
             Menu {
                 Button {
-                    UIImpactFeedbackGenerator(style: .light).impactOccurred()
                     draft.studio = nil
                 } label: {
                     HStack {
@@ -244,7 +241,6 @@ struct SearchFilterSheet: View {
     private func studioOption(_ brand: StudioBrand) -> some View {
         let isSelected = draft.studio == brand.id
         return Button {
-            UIImpactFeedbackGenerator(style: .light).impactOccurred()
             draft.studio = isSelected ? nil : brand.id
         } label: {
             HStack {
@@ -269,7 +265,6 @@ struct SearchFilterSheet: View {
 
             Menu {
                 Button {
-                    UIImpactFeedbackGenerator(style: .light).impactOccurred()
                     draft.selectedGenres = []
                 } label: {
                     HStack {
@@ -283,7 +278,6 @@ struct SearchFilterSheet: View {
                 ForEach(genresList, id: \.self) { genre in
                     let isSelected = draft.selectedGenres.contains(genre.lowercased())
                     Button {
-                        UIImpactFeedbackGenerator(style: .light).impactOccurred()
                         var current = draft.selectedGenres
                         if isSelected {
                             current.remove(genre.lowercased())
@@ -320,7 +314,6 @@ struct SearchFilterSheet: View {
 
             Menu {
                 Button {
-                    UIImpactFeedbackGenerator(style: .light).impactOccurred()
                     draft.selectedCountries = []
                 } label: {
                     HStack {
@@ -334,7 +327,6 @@ struct SearchFilterSheet: View {
                 ForEach(countriesList, id: \.self) { country in
                     let isSelected = draft.selectedCountries.contains(country)
                     Button {
-                        UIImpactFeedbackGenerator(style: .light).impactOccurred()
                         var current = draft.selectedCountries
                         if isSelected {
                             current.remove(country)
@@ -373,7 +365,6 @@ struct SearchFilterSheet: View {
 
             Menu {
                 Button {
-                    UIImpactFeedbackGenerator(style: .light).impactOccurred()
                     draft.ratingFrom = nil
                     draft.ratingTo = nil
                 } label: {
@@ -388,7 +379,6 @@ struct SearchFilterSheet: View {
                 ForEach(ratingPresets, id: \.self) { minRating in
                     let isSelected = draft.ratingFrom == minRating && draft.ratingTo == nil
                     Button {
-                        UIImpactFeedbackGenerator(style: .light).impactOccurred()
                         draft.ratingFrom = minRating
                         draft.ratingTo = nil
                     } label: {
@@ -404,7 +394,6 @@ struct SearchFilterSheet: View {
                 Menu("Точный минимум") {
                     ForEach(Array(ratingOptions.reversed()), id: \.self) { value in
                         Button {
-                            UIImpactFeedbackGenerator(style: .light).impactOccurred()
                             draft.ratingFrom = value
                             if let to = draft.ratingTo, value > to { draft.ratingTo = nil }
                         } label: {
@@ -436,7 +425,6 @@ struct SearchFilterSheet: View {
 
             Menu {
                 Button {
-                    UIImpactFeedbackGenerator(style: .light).impactOccurred()
                     draft.yearFrom = nil
                     draft.yearTo = nil
                 } label: {
@@ -465,7 +453,6 @@ struct SearchFilterSheet: View {
                 Menu("Выбрать год…") {
                     ForEach(yearOptions, id: \.self) { year in
                         Button {
-                            UIImpactFeedbackGenerator(style: .light).impactOccurred()
                             draft.yearFrom = year
                             draft.yearTo = year
                         } label: {
@@ -487,7 +474,6 @@ struct SearchFilterSheet: View {
     private func yearRangeButton(title: String, from: Int?, to: Int?) -> some View {
         let isSelected = draft.yearFrom == from && draft.yearTo == to
         return Button {
-            UIImpactFeedbackGenerator(style: .light).impactOccurred()
             draft.yearFrom = from
             draft.yearTo = to
         } label: {

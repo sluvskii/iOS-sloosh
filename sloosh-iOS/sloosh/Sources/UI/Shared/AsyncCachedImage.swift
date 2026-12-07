@@ -97,7 +97,7 @@ public final class ImageCache {
         guard let original = targetUrl else { return nil }
         var str = original.absoluteString
         let base = MoviesApi.activeImagesBaseURL
-        let isLowQuality = UserDefaults.standard.string(forKey: "posterQuality") == "low"
+        let isLowQuality = NetworkMonitor.currentAdaptivePolicySnapshot.effectiveLowQualityPosters
         
         // Rewrite legacy/hardcoded vercel URLs to active base URL dynamically
         if str.contains("api-sloosh.vercel.app") {
@@ -126,7 +126,9 @@ public final class ImageCache {
     }
 
     public static func prefetch(urls: [URL]) {
-        for rawUrl in urls {
+        let policy = NetworkMonitor.currentAdaptivePolicySnapshot
+        guard policy.allowsBackgroundPrefetch, policy.maxPrefetchItems > 0 else { return }
+        for rawUrl in urls.prefix(policy.maxPrefetchItems) {
             guard let url = resolveEffectiveUrl(rawUrl) else { continue }
             if shared.image(forKey: url.absoluteString) != nil {
                 continue

@@ -199,7 +199,7 @@ final class ClipTrimSession: ObservableObject {
         cancelCapture()
         vm.pauseForTrim()
         vm.pauseClipPreview()
-        UIImpactFeedbackGenerator(style: .light).impactOccurred()
+        SlooshHaptics.selection()
     }
 
     func dragChanged(toX x: CGFloat, width: CGFloat) {
@@ -306,7 +306,7 @@ final class ClipTrimSession: ObservableObject {
             break
         }
 
-        UISelectionFeedbackGenerator().selectionChanged()
+        SlooshHaptics.selection()
         scheduleFilmstripReload()
     }
 
@@ -359,7 +359,7 @@ final class ClipTrimSession: ObservableObject {
         guard isPinching else { return }
         isPinching = false
         settleToHardBounds()
-        UISelectionFeedbackGenerator().selectionChanged()
+        SlooshHaptics.selection()
         scheduleFilmstripReload()
     }
 
@@ -393,7 +393,7 @@ final class ClipTrimSession: ObservableObject {
     private func tickLimit(_ id: String, when condition: Bool) {
         guard condition, !tickedLimits.contains(id) else { return }
         tickedLimits.insert(id)
-        UIImpactFeedbackGenerator(style: .rigid).impactOccurred()
+        SlooshHaptics.boundary()
     }
 
     /// Автопанорама: держим двигающийся край выделения в зоне видимости (как в iMovie).
@@ -570,7 +570,6 @@ struct PlayerClipTrimmerView: View {
         Color.clear
             .contentShape(Rectangle())
             .onTapGesture {
-                UIImpactFeedbackGenerator(style: .light).impactOccurred()
                 // Детерминированно: тап всегда играет выделение с его начала (как в Photos),
                 // повторный тап — пауза. Никакой неоднозначности togglePlayPause после seek'ов.
                 if vm.isPlaying {
@@ -598,7 +597,6 @@ struct PlayerClipTrimmerView: View {
     private var topBar: some View {
         HStack {
             Button {
-                UIImpactFeedbackGenerator(style: .medium).impactOccurred()
                 withAnimation(.spring(response: 0.3, dampingFraction: 0.85)) {
                     vm.exitClipMode()
                 }
@@ -626,7 +624,6 @@ struct PlayerClipTrimmerView: View {
             Spacer()
 
             Button {
-                UIImpactFeedbackGenerator(style: .medium).impactOccurred()
                 isShowingPublishSheet = true
             } label: {
                 Text("Готово")
@@ -1245,12 +1242,11 @@ private struct PublishMomentSheet: View {
 
     private func publish() {
         guard !vm.isClipPublishing else { return }
-        UIImpactFeedbackGenerator(style: .medium).impactOccurred()
 
         Task {
             do {
                 try await vm.publishClip()
-                UINotificationFeedbackGenerator().notificationOccurred(.success)
+                SlooshHaptics.success()
                 dismiss()
                 ToastManager.shared.show(
                     title: "Момент опубликован! ✨",
@@ -1258,7 +1254,7 @@ private struct PublishMomentSheet: View {
                     iconColor: Color.slooshAccent
                 )
             } catch {
-                UINotificationFeedbackGenerator().notificationOccurred(.error)
+                SlooshHaptics.error()
                 vm.clipPublishErrorMessage = "Не удалось опубликовать момент. Проверьте интернет."
             }
         }

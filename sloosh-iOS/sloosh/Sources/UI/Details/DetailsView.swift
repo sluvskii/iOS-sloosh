@@ -914,7 +914,6 @@ struct DetailsView: View {
                 ToolbarItem(placement: .topBarTrailing) {
                     Button {
                         guard viewModel.details != nil else { return }
-                        UIImpactFeedbackGenerator(style: .medium).impactOccurred()
                         showShareToFriendSheet = true
                     } label: {
                         Image(systemName: "square.and.arrow.up")
@@ -1187,6 +1186,9 @@ struct DetailsView: View {
                     .preferredColorScheme(.dark)
             }
         }
+        .autoRetryOnReconnect(when: viewModel.details == nil && !viewModel.isLoading) {
+            await viewModel.loadDetails(id: movieId, type: mediaType, force: true, studio: initialStudio)
+        }
         .sheet(item: $selectedTrailer) { trailer in
             TrailerPlayerSheetView(trailer: trailer)
                 .environment(\.colorScheme, .dark)
@@ -1240,9 +1242,7 @@ struct DetailsView: View {
 
 
     private func handlePlayAction(details: MediaDetailsDto) {
-        let generator = UIImpactFeedbackGenerator(style: .medium)
-        generator.prepare()
-        generator.impactOccurred()
+        SlooshHaptics.action()
 
         let kpId = details.ids?.kp ?? details.externalIds?.kp ?? 0
         let tmdbId = details.externalIds?.tmdb ?? details.ids?.tmdb ?? Int(details.id ?? "")
@@ -1391,7 +1391,6 @@ struct DetailsView: View {
 
     private var favoriteToolbarButton: some View {
         Button {
-            UIImpactFeedbackGenerator(style: .light).impactOccurred()
             withAnimation(.spring(response: 0.3, dampingFraction: 0.7)) {
                 viewModel.toggleFavorite()
             }
@@ -1409,9 +1408,7 @@ struct DetailsView: View {
     }
 
     private func handleDownloadAction(details: MediaDetailsDto, item: DownloadItem?) {
-        let generator = UIImpactFeedbackGenerator(style: .medium)
-        generator.prepare()
-        generator.impactOccurred()
+        SlooshHaptics.action()
         
         sourceSheetSourceID = "downloadBtn"
         
@@ -1681,16 +1678,11 @@ struct DetailsView: View {
                     .transition(.opacity)
                 } else {
                     GeometryReader { proxy in
-                        AppEmptyStateView(
-                            icon: "exclamationmark.triangle",
-                            title: "Не удалось загрузить",
-                            description: "Проверьте соединение и попробуйте снова",
-                            action: .init(label: "Повторить") {
-                                Task {
-                                    await viewModel.loadDetails(id: movieId, type: mediaType, force: true, studio: initialStudio)
-                                }
+                        AppEmptyStateView.networkError {
+                            Task {
+                                await viewModel.loadDetails(id: movieId, type: mediaType, force: true, studio: initialStudio)
                             }
-                        )
+                        }
                         .frame(width: proxy.size.width, height: proxy.size.height)
                     }
                     .frame(height: UIScreen.main.bounds.height * 0.75)
@@ -1876,16 +1868,11 @@ struct DetailsView: View {
                         .padding(.bottom, 28)
                     } else {
                         GeometryReader { proxy in
-                            AppEmptyStateView(
-                                icon: "exclamationmark.triangle",
-                                title: "Не удалось загрузить",
-                                description: "Проверьте соединение и попробуйте снова",
-                                action: .init(label: "Повторить") {
-                                    Task {
-                                        await viewModel.loadDetails(id: movieId, type: mediaType, force: true, studio: initialStudio)
-                                    }
+                            AppEmptyStateView.networkError {
+                                Task {
+                                    await viewModel.loadDetails(id: movieId, type: mediaType, force: true, studio: initialStudio)
                                 }
-                            )
+                            }
                             .frame(width: proxy.size.width, height: proxy.size.height)
                         }
                         .frame(height: UIScreen.main.bounds.height * 0.75)
@@ -2361,9 +2348,6 @@ private struct DetailsInfoSection: View {
 
                     if canExpand {
                         Button(action: {
-                            let generator = UIImpactFeedbackGenerator(style: .light)
-                            generator.prepare()
-                            generator.impactOccurred()
                             withAnimation(.spring(response: 0.4, dampingFraction: 0.8)) {
                                 isDescriptionExpanded.toggle()
                             }
@@ -2704,9 +2688,7 @@ struct EpisodeDetailsSheet: View {
                 if item.isAvailable {
                     ToolbarItem(placement: .topBarTrailing) {
                         Button {
-                            let generator = UIImpactFeedbackGenerator(style: .light)
-                            generator.prepare()
-                            generator.impactOccurred()
+                            SlooshHaptics.selection()
                             isWatched.toggle()
                             onWatchedToggle(isWatched)
                         } label: {
@@ -2743,9 +2725,7 @@ struct EpisodeDetailsSheet: View {
     }
     
     private func handleEpisodeDownload(kpId: Int, details: MediaDetailsDto, item: DownloadItem?) {
-        let generator = UIImpactFeedbackGenerator(style: .medium)
-        generator.prepare()
-        generator.impactOccurred()
+        SlooshHaptics.action()
         
         if let item = item {
             switch item.status {
@@ -3206,9 +3186,6 @@ struct EpisodeCellView: View {
                 .frame(maxWidth: .infinity, alignment: .leading)
                 
                 Button {
-                    let generator = UIImpactFeedbackGenerator(style: .light)
-                    generator.prepare()
-                    generator.impactOccurred()
                     onInfoTap(meta, seasonEpisode)
                 } label: {
                     Image(systemName: "info.circle")
@@ -3417,9 +3394,6 @@ struct InlineEpisodesSection: View {
             LazyHStack(spacing: 8) {
                 ForEach(allSeasons, id: \.self) { season in
                     Button(action: {
-                        let generator = UIImpactFeedbackGenerator(style: .light)
-                        generator.prepare()
-                        generator.impactOccurred()
                         withAnimation(.spring(response: 0.3, dampingFraction: 0.7)) {
                             selectedSeason = season
                         }
@@ -3486,10 +3460,8 @@ struct InlineEpisodesSection: View {
                             return nil
                         }()
                         Button(action: {
-                            let generator = UIImpactFeedbackGenerator(style: isAvailable ? .medium : .light)
-                            generator.prepare()
-                            generator.impactOccurred()
                             if isAvailable {
+                                SlooshHaptics.action()
                                 onEpisodeTap(selectedSeason, episode)
                             } else {
                                 selectedEpisodeForSheet = EpisodeDetailsSheetItem(
@@ -3854,15 +3826,12 @@ class DetailsViewModel: ObservableObject {
         guard let details = details else { return }
         guard let (mediaId, mediaType) = favoriteKey(for: details) else { return }
 
-        let generator = UINotificationFeedbackGenerator()
-        generator.prepare()
-
         if isFavorite {
             FavoritesRepository.shared.removeFromFavorites(mediaId: mediaId, mediaType: mediaType)
             if let kpId = details.ids?.kp?.description {
                 FavoritesRepository.shared.removeFromFavorites(mediaId: kpId, mediaType: mediaType)
             }
-            generator.notificationOccurred(.warning)
+            SlooshHaptics.selection()
             ToastManager.shared.show(title: "Удалено из избранного", icon: "heart.slash.fill", iconColor: .primary, duration: 2.0)
         } else {
             FavoritesRepository.shared.addToFavorites(
@@ -3875,7 +3844,7 @@ class DetailsViewModel: ObservableObject {
                 genres: details.genres?.compactMap { GenreDto(id: $0.lowercased(), name: $0) },
                 releaseDate: details.releaseDate
             )
-            generator.notificationOccurred(.success)
+            SlooshHaptics.like()
             ToastManager.shared.show(title: "Добавлено в избранное", icon: "heart.fill", iconColor: .primary, duration: 2.0)
         }
         isFavorite.toggle()

@@ -229,7 +229,7 @@ struct TierItemPickerSheet: View {
                 } else {
                     selected.append(item)
                 }
-                UIImpactFeedbackGenerator(style: .light).impactOccurred()
+                SlooshHaptics.selection()
             } label: {
                 HStack(spacing: 12) {
                     AsyncCachedImage(

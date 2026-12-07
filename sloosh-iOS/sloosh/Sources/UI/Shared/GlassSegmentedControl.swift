@@ -45,7 +45,6 @@ struct GlassSegmentedControl<Option: Hashable>: View {
     var onSelect: ((Option) -> Void)? = nil
 
     @Namespace private var pillNamespace
-    private static var selectionFeedback: UISelectionFeedbackGenerator { UISelectionFeedbackGenerator() }
 
     var body: some View {
         HStack(spacing: 4) {
@@ -53,7 +52,7 @@ struct GlassSegmentedControl<Option: Hashable>: View {
                 let isSelected = selection == option
                 Button {
                     guard selection != option else { return }
-                    Self.selectionFeedback.selectionChanged()
+                    SlooshHaptics.selection()
                     withAnimation(.spring(response: 0.28, dampingFraction: 0.78)) {
                         selection = option
                         onSelect?(option)
@@ -90,6 +89,5 @@ struct GlassSegmentedControl<Option: Hashable>: View {
         }
         .padding(size.outerPadding)
         .glassEffect(.regular, in: Capsule())
-        .sensoryFeedback(.selection, trigger: selection)
     }
 }

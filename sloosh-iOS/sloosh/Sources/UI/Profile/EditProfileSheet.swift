@@ -135,7 +135,6 @@ public struct EditProfileSheet: View {
 
             if avatarDataString != nil {
                 Button {
-                    UIImpactFeedbackGenerator(style: .light).impactOccurred()
                     self.avatarDataString = nil
                     self.selectedPhotoItem = nil
                 } label: {
@@ -304,13 +303,11 @@ public struct EditProfileSheet: View {
             await MainActor.run {
                 self.isSaving = false
                 if res.success {
-                    let generator = UINotificationFeedbackGenerator()
-                    generator.notificationOccurred(.success)
+                    SlooshHaptics.success()
                     ToastManager.shared.show(title: "Профиль обновлен", icon: "checkmark.circle.fill")
                     dismiss()
                 } else {
-                    let generator = UINotificationFeedbackGenerator()
-                    generator.notificationOccurred(.error)
+                    SlooshHaptics.error()
                     self.errorMessage = res.message
                 }
             }

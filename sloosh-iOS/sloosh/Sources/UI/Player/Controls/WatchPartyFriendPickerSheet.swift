@@ -69,7 +69,7 @@ struct WatchPartyFriendPickerSheet: View {
 
     private func conversationRow(_ conv: ChatConversation) -> some View {
         Button {
-            UIImpactFeedbackGenerator(style: .medium).impactOccurred()
+            SlooshHaptics.send()
             dismiss()
             onSelectFriend(conv.peerUser)
         } label: {

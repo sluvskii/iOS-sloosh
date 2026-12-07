@@ -239,9 +239,11 @@ public struct ChannelDetailView: View {
             startPolling()
         }
         .onAppear {
+            repo.setActiveChannel(currentChannel.id)
             startPolling()
         }
         .onDisappear {
+            repo.clearActiveChannel(currentChannel.id)
             pollTask?.cancel()
             pollTask = nil
         }
@@ -517,7 +519,7 @@ public struct ChannelDetailView: View {
         let text = inputText.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !text.isEmpty || attachedMedia != nil else { return }
 
-        UIImpactFeedbackGenerator(style: .medium).impactOccurred()
+        SlooshHaptics.send()
 
         if let editing = editingPost {
             var updated = editing
@@ -593,7 +595,7 @@ public struct ChannelDetailView: View {
     }
 
     private func deletePostAction(_ post: ChannelPost) {
-        UIImpactFeedbackGenerator(style: .medium).impactOccurred()
+        SlooshHaptics.destructive()
         self.posts.removeAll(where: { $0.id == post.id })
 
         Task {
@@ -603,7 +605,7 @@ public struct ChannelDetailView: View {
 
     private func toggleReaction(emoji: String, on post: ChannelPost) {
         guard let myId = AuthRepository.shared.currentUser?.id else { return }
-        UIImpactFeedbackGenerator(style: .light).impactOccurred()
+        SlooshHaptics.like()
 
         var newReactions = post.reactions ?? [:]
         if newReactions[myId] == emoji {

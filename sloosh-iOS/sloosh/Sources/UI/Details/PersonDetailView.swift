@@ -210,14 +210,9 @@ struct PersonDetailView: View {
                         personContent(details: details, topInset: topInset)
                             .transition(.opacity)
                     } else if let error = viewModel.errorMessage {
-                        AppEmptyStateView(
-                            icon: "exclamationmark.triangle",
-                            title: "Не удалось загрузить",
-                            description: error,
-                            action: .init(label: "Повторить", style: .glass) {
-                                Task { await viewModel.loadDetails(force: true) }
-                            }
-                        )
+                        AppEmptyStateView.networkError(message: error) {
+                            Task { await viewModel.loadDetails(force: true) }
+                        }
                         .padding(.top, 100)
                     }
                 }
@@ -231,6 +226,9 @@ struct PersonDetailView: View {
             }
         }
         .geometryGroup()
+        .autoRetryOnReconnect(when: viewModel.details == nil && viewModel.errorMessage != nil) {
+            await viewModel.loadDetails(force: true)
+        }
         .optionalZoomNavigationTransition(sourceID: navigationTransitionID, in: navigationTransitionNamespace)
         .navigationTitle("")
         .navigationBarTitleDisplayMode(.inline)
@@ -617,9 +615,6 @@ private struct PersonBiographySection: View {
 
             if canExpand {
                 Button {
-                    let generator = UIImpactFeedbackGenerator(style: .light)
-                    generator.prepare()
-                    generator.impactOccurred()
                     withAnimation(.spring(response: 0.4, dampingFraction: 0.8)) {
                         isExpanded.toggle()
                     }
@@ -1395,9 +1390,6 @@ private struct PersonFilmographySection: View {
 
                         if count > 0 || tab == .all {
                             Button {
-                                let generator = UIImpactFeedbackGenerator(style: .light)
-                                generator.prepare()
-                                generator.impactOccurred()
                                 withAnimation(.spring(response: 0.35, dampingFraction: 0.8)) {
                                     viewModel.selectedFilmographyTab = tab
                                 }

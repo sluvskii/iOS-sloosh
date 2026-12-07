@@ -89,7 +89,6 @@ struct SearchView: View {
             .autocorrectionDisabled()
             .textInputAutocapitalization(.never)
             .onSubmit(of: .search) {
-                UIImpactFeedbackGenerator(style: .light).impactOccurred()
                 isSearchPresented = false
                 Task { await viewModel.submit() }
             }
@@ -98,15 +97,13 @@ struct SearchView: View {
             }
             .safeAreaBar(edge: .top, spacing: 0) { searchContext }
             .task {
-                guard viewModel.discoveryMovies.isEmpty else { return }
-                viewModel.setDiscoveryLoading(true)
-                if let trending = try? await MoviesRepository.shared.getTrending(page: 1), !trending.isEmpty {
-                    viewModel.setDiscoveryMovies(trending)
-                } else if let popular = try? await MoviesRepository.shared.getPopularMovies(page: 1) {
-                    viewModel.setDiscoveryMovies(popular)
-                } else {
-                    viewModel.setDiscoveryLoading(false)
+                await loadDiscoveryIfNeeded()
+            }
+            .autoRetryOnReconnect(when: viewModel.error != nil || viewModel.discoveryMovies.isEmpty) {
+                if viewModel.error != nil {
+                    await viewModel.retry()
                 }
+                await loadDiscoveryIfNeeded()
             }
             .toolbar {
                 ToolbarItem(placement: .principal) {
@@ -122,7 +119,6 @@ struct SearchView: View {
                         }
 
                         Button {
-                            UIImpactFeedbackGenerator(style: .light).impactOccurred()
                             showFilters = true
                         } label: {
                             let hasFilters = !viewModel.searchFilters.isEmpty
@@ -242,15 +238,32 @@ struct SearchView: View {
         }
     }
 
+    @ViewBuilder
     private var errorView: some View {
-        AppEmptyStateView(
-            icon: "wifi.exclamationmark",
-            title: "Не удалось загрузить",
-            description: viewModel.error ?? "Проверьте соединение и попробуйте снова",
-            action: viewModel.isInvalidRequest
-                ? .init(label: "Изменить фильтры") { showFilters = true }
-                : .init(label: "Повторить") { Task { await viewModel.retry() } }
-        )
+        if viewModel.isInvalidRequest {
+            AppEmptyStateView(
+                icon: "line.3.horizontal.decrease.circle",
+                title: "Некорректные фильтры",
+                description: viewModel.error ?? "Проверьте параметры фильтра и попробуйте снова.",
+                action: .init(label: "Изменить фильтры", style: .glass) { showFilters = true }
+            )
+        } else {
+            AppEmptyStateView.networkError(message: viewModel.error) {
+                Task { await viewModel.retry() }
+            }
+        }
+    }
+
+    private func loadDiscoveryIfNeeded() async {
+        guard viewModel.discoveryMovies.isEmpty else { return }
+        viewModel.setDiscoveryLoading(true)
+        if let trending = try? await MoviesRepository.shared.getTrending(page: 1), !trending.isEmpty {
+            viewModel.setDiscoveryMovies(trending)
+        } else if let popular = try? await MoviesRepository.shared.getPopularMovies(page: 1) {
+            viewModel.setDiscoveryMovies(popular)
+        } else {
+            viewModel.setDiscoveryLoading(false)
+        }
     }
 
     private var emptyView: some View {
@@ -303,11 +316,18 @@ struct SearchView: View {
                     .font(.footnote)
                     .foregroundStyle(.secondary)
                     .multilineTextAlignment(.center)
-                Button("Повторить загрузку") {
+                Button {
                     Task { await viewModel.retry() }
+                } label: {
+                    Text("Повторить загрузку")
+                        .font(.system(size: 14, weight: .semibold))
+                        .foregroundStyle(.primary)
+                        .glassForeground()
+                        .padding(.horizontal, 18)
+                        .padding(.vertical, 9)
+                        .glassEffect(.regular.interactive(), in: Capsule())
                 }
-                .buttonStyle(.bordered)
-                .tint(Color.slooshAccent)
+                .buttonStyle(.glassPress)
             }
             .padding(.top, 8)
         } else if viewModel.hasMore && !viewModel.isAppending {
@@ -375,7 +395,7 @@ struct SearchDiscoveryView: View {
                                 .foregroundStyle(.primary)
                             Spacer()
                             Button("Очистить") {
-                                UIImpactFeedbackGenerator(style: .light).impactOccurred()
+                                SlooshHaptics.destructive()
                                 withAnimation(.spring(response: 0.3, dampingFraction: 0.82)) {
                                     viewModel.clearHistory()
                                 }
@@ -390,7 +410,6 @@ struct SearchDiscoveryView: View {
                                 ForEach(viewModel.history, id: \.self) { query in
                                     HStack(spacing: 7) {
                                         Button {
-                                            UIImpactFeedbackGenerator(style: .light).impactOccurred()
                                             viewModel.selectHistory(query)
                                         } label: {
                                             HStack(spacing: 6) {
@@ -406,7 +425,6 @@ struct SearchDiscoveryView: View {
                                         .buttonStyle(.glassPress)
 
                                         Button {
-                                            UIImpactFeedbackGenerator(style: .light).impactOccurred()
                                             withAnimation(.spring(response: 0.28, dampingFraction: 0.8)) {
                                                 viewModel.removeHistory(query)
                                             }

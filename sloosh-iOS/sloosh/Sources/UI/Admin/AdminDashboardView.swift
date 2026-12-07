@@ -80,7 +80,6 @@ public struct AdminDashboardView: View {
                 .toolbar {
                     ToolbarItem(placement: .topBarLeading) {
                         Button {
-                            UIImpactFeedbackGenerator(style: .light).impactOccurred()
                             Task {
                                 if selectedTab == .tierTemplates {
                                     _ = await TierListsRepository.shared.fetchTemplates(force: true)
@@ -119,7 +118,6 @@ public struct AdminDashboardView: View {
 
                     ToolbarItem(placement: .topBarTrailing) {
                         Button {
-                            UIImpactFeedbackGenerator(style: .light).impactOccurred()
                             dismiss()
                         } label: {
                             Image(systemName: "xmark")
@@ -696,7 +694,6 @@ public struct AdminDashboardView: View {
                         ForEach(filteredUsers) { user in
                             userRow(user)
                                 .onTapGesture {
-                                    UIImpactFeedbackGenerator(style: .light).impactOccurred()
                                     selectedUserForDetails = user
                                 }
                         }
@@ -768,7 +765,7 @@ public struct AdminDashboardView: View {
             Menu {
                 Button {
                     UIPasteboard.general.string = user.id
-                    UIImpactFeedbackGenerator(style: .light).impactOccurred()
+                    SlooshHaptics.copy()
                     ToastManager.shared.show(title: "ID скопирован", icon: "doc.on.doc")
                 } label: {
                     Label("Скопировать ID", systemImage: "doc.on.doc")
@@ -777,7 +774,7 @@ public struct AdminDashboardView: View {
                 if let tag = user.tag, !tag.isEmpty {
                     Button {
                         UIPasteboard.general.string = "@\(tag)"
-                        UIImpactFeedbackGenerator(style: .light).impactOccurred()
+                        SlooshHaptics.copy()
                         ToastManager.shared.show(title: "Тег скопирован", icon: "at")
                     } label: {
                         Label("Скопировать @тег", systemImage: "at")
@@ -1982,7 +1979,7 @@ private struct AdminUserDetailSheet: View {
             if canCopy {
                 Button {
                     UIPasteboard.general.string = value
-                    UIImpactFeedbackGenerator(style: .light).impactOccurred()
+                    SlooshHaptics.copy()
                     ToastManager.shared.show(title: "Скопировано", icon: "doc.on.doc")
                 } label: {
                     Image(systemName: "doc.on.doc")

@@ -849,6 +849,18 @@ public struct ClipsFeedView: View {
         }
         .preferredColorScheme(.dark)
         .environment(\.colorScheme, .dark)
+        .autoRetryOnReconnect(when: activeClips.isEmpty || playback.hasError) {
+            if customClips == nil && activeClips.isEmpty {
+                await clipsRepo.fetchFeed(forceRefresh: true)
+            }
+            if let current = activeClips.first(where: { $0.id == (settledClipId ?? currentClipId) }) ?? activeClips.first {
+                currentClipId = current.id
+                settledClipId = current.id
+                if playback.hasError || playback.player == nil {
+                    playback.setupPlayer(for: current, allClips: activeClips, isRetry: false)
+                }
+            }
+        }
         .task {
             ensurePlaybackStarted()
             if customClips == nil {
@@ -934,9 +946,6 @@ public struct ClipsFeedView: View {
             HStack(spacing: 0) {
                 if isModal {
                     Button {
-                        let generator = UIImpactFeedbackGenerator(style: .medium)
-                        generator.prepare()
-                        generator.impactOccurred()
                         dismiss()
                     } label: {
                         Image(systemName: "chevron.left")
@@ -952,9 +961,6 @@ public struct ClipsFeedView: View {
                     .padding(.leading, 16)
                 } else {
                     Button {
-                        let generator = UIImpactFeedbackGenerator(style: .medium)
-                        generator.prepare()
-                        generator.impactOccurred()
                         showsMessenger = true
                     } label: {
                         ZStack(alignment: .topTrailing) {
@@ -1252,43 +1258,35 @@ public struct ClipsFeedView: View {
     // MARK: - Empty State
 
     private var emptyStateView: some View {
-        VStack(spacing: 16) {
-            Image(systemName: "sparkles.tv")
-                .font(.system(size: 54))
-                .foregroundStyle(Color.slooshAccent)
-
-            Text("Здесь будут моменты из фильмов")
-                .font(.system(size: 18, weight: .semibold))
-                .foregroundStyle(.white)
-
-            Text("Смотрите фильмы и сериалы в sloosh, нажимайте ✂️ в плеере и делитесь любимыми сценами!")
-                .font(.system(size: 14))
-                .foregroundStyle(.white.opacity(0.6))
-                .multilineTextAlignment(.center)
-                .padding(.horizontal, 40)
-
-            Button {
-                Task {
-                    await clipsRepo.fetchFeed(forceRefresh: true)
-                    if let first = activeClips.first {
-                        currentClipId = first.id
-                        settledClipId = first.id
-                        playback.setupPlayer(for: first, allClips: activeClips)
+        Group {
+            if !NetworkMonitor.shared.isConnected {
+                AppEmptyStateView.networkError {
+                    Task {
+                        await clipsRepo.fetchFeed(forceRefresh: true)
+                        if let first = activeClips.first {
+                            currentClipId = first.id
+                            settledClipId = first.id
+                            playback.setupPlayer(for: first, allClips: activeClips)
+                        }
                     }
                 }
-            } label: {
-                HStack(spacing: 6) {
-                    Image(systemName: "arrow.clockwise")
-                    Text("Обновить")
-                }
-                .font(.system(size: 14, weight: .semibold))
-                .foregroundStyle(.black)
-                .padding(.horizontal, 20)
-                .padding(.vertical, 10)
-                .background(Color.slooshAccent)
-                .clipShape(Capsule())
+            } else {
+                AppEmptyStateView(
+                    icon: "sparkles.tv",
+                    title: "Здесь будут моменты из фильмов",
+                    description: "Смотрите фильмы и сериалы в sloosh, вырезайте сцены в плеере и делитесь ими с друзьями.",
+                    action: .init(label: "Обновить", style: .glass) {
+                        Task {
+                            await clipsRepo.fetchFeed(forceRefresh: true)
+                            if let first = activeClips.first {
+                                currentClipId = first.id
+                                settledClipId = first.id
+                                playback.setupPlayer(for: first, allClips: activeClips)
+                            }
+                        }
+                    }
+                )
             }
-            .padding(.top, 8)
         }
     }
 
@@ -1600,7 +1598,6 @@ public struct ClipsFeedView: View {
             // 9. Playback Error & Retry Indicator
             if isCurrent && playback.hasError && !isOverlayHidden {
                 Button {
-                    UIImpactFeedbackGenerator(style: .medium).impactOccurred()
                     playback.setupPlayer(for: clip, allClips: activeClips, isRetry: false)
                 } label: {
                     VStack(spacing: 8) {
@@ -1660,13 +1657,12 @@ public struct ClipsFeedView: View {
                 withAnimation(.spring(response: 0.28, dampingFraction: 0.8)) {
                     playback.startFastForward()
                 }
-                UIImpactFeedbackGenerator(style: .medium).impactOccurred()
+                SlooshHaptics.lift()
             },
             onStopFastForward: {
                 withAnimation(.spring(response: 0.28, dampingFraction: 0.8)) {
                     playback.stopFastForward()
                 }
-                UIImpactFeedbackGenerator(style: .light).impactOccurred()
             }
         )
     }
@@ -1698,7 +1694,6 @@ public struct ClipsFeedView: View {
             withAnimation(.spring(response: 0.28, dampingFraction: 0.72)) {
                 playback.togglePlayPause()
             }
-            UIImpactFeedbackGenerator(style: .light).impactOccurred()
         }
     }
 
@@ -1710,7 +1705,6 @@ public struct ClipsFeedView: View {
             logoOrTitleView(clip: clip)
                 .contentShape(Rectangle())
                 .onTapGesture {
-                    UIImpactFeedbackGenerator(style: .light).impactOccurred()
                     selectedDetailsMedia = (movieId: String(clip.mediaId), mediaType: clip.mediaType)
                 }
 
@@ -1722,7 +1716,7 @@ public struct ClipsFeedView: View {
 
             // Pure Liquid Glass "Смотреть" Button (Bold, styled like Main Screen, pure Liquid Glass)
             Button {
-                UIImpactFeedbackGenerator(style: .medium).impactOccurred()
+                SlooshHaptics.action()
                 openFullMovie(clip: clip)
             } label: {
                 HStack(spacing: 7) {
@@ -1787,7 +1781,6 @@ public struct ClipsFeedView: View {
 
         if hasSeries || hasTranslation {
             Button {
-                UIImpactFeedbackGenerator(style: .light).impactOccurred()
                 selectedDetailsMedia = (movieId: String(clip.mediaId), mediaType: clip.mediaType)
             } label: {
                 HStack(spacing: 5) {
@@ -1826,7 +1819,6 @@ public struct ClipsFeedView: View {
         let caption = clip.caption.trimmingCharacters(in: .whitespacesAndNewlines)
         if !caption.isEmpty {
             Button {
-                UIImpactFeedbackGenerator(style: .light).impactOccurred()
                 withAnimation(.spring(response: 0.28, dampingFraction: 0.8)) {
                     isTextExpanded.toggle()
                 }
@@ -1883,7 +1875,6 @@ public struct ClipsFeedView: View {
 
     private func moviePosterButtonView(clip: MovieClip) -> some View {
         Button {
-            UIImpactFeedbackGenerator(style: .medium).impactOccurred()
             selectedDetailsMedia = (movieId: String(clip.mediaId), mediaType: clip.mediaType)
         } label: {
             Group {
@@ -1921,7 +1912,6 @@ public struct ClipsFeedView: View {
 
     private func authorAvatarView(_ clip: MovieClip) -> some View {
         Button {
-            UIImpactFeedbackGenerator(style: .light).impactOccurred()
             selectedAuthorUser = SlooshUser(
                 id: clip.authorId,
                 displayName: clip.authorName,
@@ -1949,7 +1939,7 @@ public struct ClipsFeedView: View {
 
         return VStack(spacing: 4) {
             Button {
-                UIImpactFeedbackGenerator(style: .medium).impactOccurred()
+                SlooshHaptics.like()
                 Task {
                     _ = await clipsRepo.toggleLike(for: clip.id)
                 }
@@ -1970,7 +1960,7 @@ public struct ClipsFeedView: View {
                 .animation(.spring(response: 0.28, dampingFraction: 0.7), value: clip.likesCount)
                 .contentShape(Rectangle())
                 .onTapGesture {
-                    UIImpactFeedbackGenerator(style: .medium).impactOccurred()
+                    SlooshHaptics.like()
                     Task {
                         _ = await clipsRepo.toggleLike(for: clip.id)
                     }
@@ -1982,7 +1972,6 @@ public struct ClipsFeedView: View {
     private func commentButtonView(_ clip: MovieClip) -> some View {
         VStack(spacing: 4) {
             Button {
-                UIImpactFeedbackGenerator(style: .light).impactOccurred()
                 showCommentsForClip = clip
             } label: {
                 SpeechBubbleShape()
@@ -1999,7 +1988,6 @@ public struct ClipsFeedView: View {
                 .backdropForeground()
                 .contentShape(Rectangle())
                 .onTapGesture {
-                    UIImpactFeedbackGenerator(style: .light).impactOccurred()
                     showCommentsForClip = clip
                 }
         }
@@ -2009,7 +1997,6 @@ public struct ClipsFeedView: View {
     private func shareButtonView(_ clip: MovieClip) -> some View {
         VStack(spacing: 4) {
             Button {
-                UIImpactFeedbackGenerator(style: .light).impactOccurred()
                 shareClip(clip)
             } label: {
                 ShareArrowShape()
@@ -2029,7 +2016,6 @@ public struct ClipsFeedView: View {
                 .fixedSize(horizontal: true, vertical: false)
                 .contentShape(Rectangle())
                 .onTapGesture {
-                    UIImpactFeedbackGenerator(style: .light).impactOccurred()
                     shareClip(clip)
                 }
         }
@@ -2067,7 +2053,7 @@ public struct ClipsFeedView: View {
     }
 
     private func toggleScaleMode() {
-        UIImpactFeedbackGenerator(style: .medium).impactOccurred()
+        SlooshHaptics.selection()
         withAnimation(.spring(response: 0.35, dampingFraction: 0.75)) {
             if currentScaleMode == .fit {
                 clipScaleModeRaw = ClipScalingMode.fill.rawValue
@@ -2184,7 +2170,7 @@ private struct ClipProgressBarView: View {
                                 isScrubbing = true
                             }
                             playback.beginScrubbing()
-                            UIImpactFeedbackGenerator(style: .medium).impactOccurred()
+                            SlooshHaptics.selection()
                         }
                         scrubProgress = pct
                         playback.scrubToProgress(pct, for: clip)
@@ -2197,7 +2183,6 @@ private struct ClipProgressBarView: View {
                         withAnimation(.spring(response: 0.3, dampingFraction: 0.82)) {
                             isScrubbing = false
                         }
-                        UIImpactFeedbackGenerator(style: .light).impactOccurred()
                     }
             )
             .animation(.spring(response: 0.25, dampingFraction: 0.8), value: barHeight)
@@ -2390,7 +2375,7 @@ extension ClipsFeedView {
         withAnimation {
             showBigHeart = true
         }
-        UIImpactFeedbackGenerator(style: .heavy).impactOccurred()
+        SlooshHaptics.like()
 
         Task {
             if !clipsRepo.isLiked(clipId: clip.id) {
@@ -2413,7 +2398,6 @@ extension ClipsFeedView {
 
     private func openFullMovie(clip: MovieClip) {
         playback.pause()
-        UIImpactFeedbackGenerator(style: .medium).impactOccurred()
 
         let config = PlayerConfig(
             iframeUrl: nil,

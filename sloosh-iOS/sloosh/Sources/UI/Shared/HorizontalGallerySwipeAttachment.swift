@@ -251,7 +251,7 @@ final class HorizontalGallerySwipeController<Category: Hashable>: ObservableObje
                 )
             }
             active = neighbor
-            UIImpactFeedbackGenerator(style: .light).impactOccurred()
+            SlooshHaptics.selection()
         }
 
         if suppressPreviewUntilCenterCross {
@@ -437,7 +437,7 @@ final class HorizontalGallerySwipeController<Category: Hashable>: ObservableObje
         isStillCurrent: @escaping (Category) -> Bool,
         onCommitState: @escaping () -> Void
     ) {
-        UIImpactFeedbackGenerator(style: .light).impactOccurred()
+        SlooshHaptics.selection()
         onPrepareHeader?()
 
         let wasOverride = overridePreviewCategory != nil

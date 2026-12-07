@@ -232,7 +232,7 @@ public struct UserProfileDetailView: View {
                 if !user.displayTag.isEmpty {
                     Button {
                         UIPasteboard.general.string = user.displayTag
-                        UIImpactFeedbackGenerator(style: .medium).impactOccurred()
+                        SlooshHaptics.copy()
                         withAnimation(.spring(response: 0.28, dampingFraction: 0.72)) {
                             tagCopiedToast = true
                         }
@@ -287,7 +287,6 @@ public struct UserProfileDetailView: View {
             HStack(spacing: 12) {
                 // Primary Action Button: "Написать" (matching DetailsView playButton style)
                 Button {
-                    UIImpactFeedbackGenerator(style: .medium).impactOccurred()
                     if chatContext {
                         dismiss()
                     } else {
@@ -405,7 +404,6 @@ public struct UserProfileDetailView: View {
                     LazyVGrid(columns: [GridItem(.adaptive(minimum: 150), spacing: 14)], spacing: 16) {
                         ForEach(authorTierLists) { list in
                             Button {
-                                UIImpactFeedbackGenerator(style: .medium).impactOccurred()
                                 openedTierList = list
                             } label: {
                                 TierListCardView(
@@ -481,7 +479,6 @@ public struct UserProfileDetailView: View {
                 LazyVGrid(columns: columns, spacing: gridSpacing) {
                     ForEach(authorClips) { clip in
                         AuthorMomentPosterCard(clip: clip, cardStyle: cardStyle) {
-                            UIImpactFeedbackGenerator(style: .medium).impactOccurred()
                             self.activeMomentClip = clip
                         }
                         .contextMenu {

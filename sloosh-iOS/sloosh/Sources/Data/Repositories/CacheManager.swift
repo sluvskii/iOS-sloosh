@@ -114,8 +114,6 @@ public final class CacheManager: ObservableObject {
 
     public func clearCache() async {
         isClearing = true
-        let generator = UINotificationFeedbackGenerator()
-        generator.prepare()
 
         // 1. Clear in-memory and managed disk caches
         ImageCache.shared.clear()
@@ -170,11 +168,11 @@ public final class CacheManager: ObservableObject {
         try? await Task.sleep(for: .milliseconds(300))
         isClearing = false
 
-        generator.notificationOccurred(.success)
+        SlooshHaptics.success()
         ToastManager.shared.show(
             title: "Кэш очищен",
             icon: "checkmark.circle.fill",
-            iconColor: Color.slooshAccent,
+            style: .success,
             duration: 2.0
         )
 

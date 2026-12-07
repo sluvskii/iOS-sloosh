@@ -121,7 +121,6 @@ struct MediaCommentsSheetView: View {
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) {
                     Button {
-                        UIImpactFeedbackGenerator(style: .light).impactOccurred()
                         dismiss()
                     } label: {
                         Image(systemName: "xmark")
@@ -145,7 +144,6 @@ struct MediaCommentsSheetView: View {
                         Menu {
                             ForEach(MediaCommentSort.allCases) { option in
                                 Button {
-                                    UIImpactFeedbackGenerator(style: .light).impactOccurred()
                                     withAnimation(.easeInOut(duration: 0.2)) {
                                         sort = option
                                     }
@@ -317,7 +315,7 @@ struct MediaCommentsSheetView: View {
         let liked = comment.isLiked(by: authRepo.currentUser?.id)
 
         return Button {
-            UIImpactFeedbackGenerator(style: .light).impactOccurred()
+            SlooshHaptics.like()
             Task { await repo.toggleLike(comment, mediaKey: mediaKey) }
         } label: {
             HStack(spacing: 4) {
@@ -455,7 +453,6 @@ struct MediaCommentsSheetView: View {
                         .frame(minHeight: isExpandedInput ? 24 : 38)
                 } else {
                     Button {
-                        UIImpactFeedbackGenerator(style: .medium).impactOccurred()
                         showAuthSheet = true
                     } label: {
                         Text("Войдите, чтобы комментировать")
@@ -529,7 +526,7 @@ struct MediaCommentsSheetView: View {
 
     private var spoilerComposerToggle: some View {
         Button {
-            UIImpactFeedbackGenerator(style: .medium).impactOccurred()
+            SlooshHaptics.selection()
             isSpoiler.toggle()
             ToastManager.shared.show(
                 title: isSpoiler ? "Комментарий будет скрыт как спойлер" : "Пометка спойлера снята",
@@ -590,7 +587,6 @@ struct MediaCommentsSheetView: View {
             .frame(width: 38, height: isExpandedInput ? 38 : 42, alignment: .center)
         } else {
             Button {
-                UIImpactFeedbackGenerator(style: .medium).impactOccurred()
                 showAuthSheet = true
             } label: {
                 Image(systemName: "person.crop.circle.fill")
@@ -611,7 +607,6 @@ struct MediaCommentsSheetView: View {
     /// Открыть профиль автора — всегда тем же экраном, что и везде в приложении.
     /// Родитель закрывает шторку и пушит `UserProfileDetailView`.
     private func selectAuthor(for comment: MediaComment) {
-        UIImpactFeedbackGenerator(style: .light).impactOccurred()
         let user = SlooshUser(
             id: comment.authorId,
             displayName: comment.authorName,
@@ -630,13 +625,13 @@ struct MediaCommentsSheetView: View {
             defer { isSending = false }
             do {
                 _ = try await repo.addComment(mediaKey: mediaKey, text: body, isSpoiler: isSpoiler)
-                UINotificationFeedbackGenerator().notificationOccurred(.success)
+                SlooshHaptics.success()
                 commentText = ""
                 isSpoiler = false
                 cooldownRemaining = repo.cooldownRemaining(mediaKey: mediaKey)
                 startCooldownTickerIfNeeded()
             } catch {
-                UINotificationFeedbackGenerator().notificationOccurred(.error)
+                SlooshHaptics.error()
                 ToastManager.shared.show(
                     title: (error as? LocalizedError)?.errorDescription ?? "Не удалось отправить",
                     icon: "exclamationmark.triangle.fill",

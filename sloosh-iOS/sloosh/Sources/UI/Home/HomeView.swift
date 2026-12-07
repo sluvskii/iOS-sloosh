@@ -72,7 +72,6 @@ struct HomeView: View {
                         ForEach(HomeFilter.allCases) { filter in
                             Button {
                                 guard viewModel.selectedFilter != filter else { return }
-                                UIImpactFeedbackGenerator(style: .light).impactOccurred()
                                 withAnimation(.spring(response: 0.28, dampingFraction: 0.84)) {
                                     viewModel.selectedFilter = filter
                                 }
@@ -111,7 +110,6 @@ struct HomeView: View {
                 ToolbarItem(placement: .topBarTrailing) {
                     let hasFilters = !viewModel.searchFilters.isEmpty
                     Button {
-                        UIImpactFeedbackGenerator(style: .light).impactOccurred()
                         viewModel.showFilters = true
                     } label: {
                         Image(systemName: hasFilters ? "line.3.horizontal.decrease.circle.fill" : "line.3.horizontal.decrease")
@@ -126,12 +124,17 @@ struct HomeView: View {
             .task {
                 await viewModel.applyCurrentSelection()
             }
-            .onChange(of: viewModel.selectedCategory) { _, _ in
+            .onChange(of: viewModel.selectedCategory) { _, newCategory in
                 headerCategory = nil
+                UserContextMemory.save(newCategory.rawValue, forKey: UserContextMemory.homeCategoryKey)
                 Task { await viewModel.applyCurrentSelection() }
             }
-            .onChange(of: viewModel.selectedFilter) { _, _ in
+            .onChange(of: viewModel.selectedFilter) { _, newFilter in
+                UserContextMemory.save(newFilter.rawValue, forKey: UserContextMemory.homeFilterKey)
                 Task { await viewModel.applyCurrentSelection() }
+            }
+            .autoRetryOnReconnect(when: viewModel.hasEmptyCurrentShelf) {
+                await viewModel.applyCurrentSelection(force: true)
             }
             .onChange(of: viewModel.searchFilters) { _, _ in
                 Task { await viewModel.applyCurrentSelection(force: true) }
@@ -188,6 +191,7 @@ private struct HomeCategoryGridView: View, Equatable {
     let items: [MediaDto]?
     let isLoading: Bool
     let isLoadingMore: Bool
+    let hasActiveFilters: Bool
     let cardDensity: CardDensity
     let spacing: CGFloat
     let padding: CGFloat
@@ -195,6 +199,8 @@ private struct HomeCategoryGridView: View, Equatable {
     let navigationTransition: Namespace.ID
     let onDirectPlay: (MediaDto) -> Void
     let onLoadMore: (HomeCategory) -> Void
+    let onRetry: () -> Void
+    let onResetFilters: () -> Void
 
     private let itemIds: [String]
 
@@ -204,19 +210,23 @@ private struct HomeCategoryGridView: View, Equatable {
         items: [MediaDto]?,
         isLoading: Bool,
         isLoadingMore: Bool,
+        hasActiveFilters: Bool,
         cardDensity: CardDensity,
         spacing: CGFloat,
         padding: CGFloat,
         emptyStateHeight: CGFloat,
         navigationTransition: Namespace.ID,
         onDirectPlay: @escaping (MediaDto) -> Void,
-        onLoadMore: @escaping (HomeCategory) -> Void
+        onLoadMore: @escaping (HomeCategory) -> Void,
+        onRetry: @escaping () -> Void,
+        onResetFilters: @escaping () -> Void
     ) {
         self.category = category
         self.filter = filter
         self.items = items
         self.isLoading = isLoading
         self.isLoadingMore = isLoadingMore
+        self.hasActiveFilters = hasActiveFilters
         self.cardDensity = cardDensity
         self.spacing = spacing
         self.padding = padding
@@ -224,6 +234,8 @@ private struct HomeCategoryGridView: View, Equatable {
         self.navigationTransition = navigationTransition
         self.onDirectPlay = onDirectPlay
         self.onLoadMore = onLoadMore
+        self.onRetry = onRetry
+        self.onResetFilters = onResetFilters
         self.itemIds = items?.map(\.artworkIdentifier) ?? []
     }
 
@@ -232,6 +244,7 @@ private struct HomeCategoryGridView: View, Equatable {
         lhs.filter == rhs.filter &&
         lhs.isLoading == rhs.isLoading &&
         lhs.isLoadingMore == rhs.isLoadingMore &&
+        lhs.hasActiveFilters == rhs.hasActiveFilters &&
         lhs.cardDensity == rhs.cardDensity &&
         lhs.spacing == rhs.spacing &&
         lhs.padding == rhs.padding &&
@@ -288,7 +301,10 @@ private struct HomeCategoryGridView: View, Equatable {
             } else {
                 HomeEmptyState(
                     category: category,
-                    filter: filter
+                    filter: filter,
+                    hasActiveFilters: hasActiveFilters,
+                    onRetry: onRetry,
+                    onResetFilters: onResetFilters
                 )
                 .frame(height: emptyStateHeight)
             }
@@ -345,6 +361,7 @@ private struct HomeGalleryStageView: View {
                         items: items,
                         isLoading: viewModel.isLoading[key] ?? false,
                         isLoadingMore: isActive && (viewModel.isLoadingMore[key] ?? false),
+                        hasActiveFilters: !viewModel.searchFilters.isEmpty,
                         cardDensity: cardDensity,
                         spacing: spacing,
                         padding: padding,
@@ -355,6 +372,14 @@ private struct HomeGalleryStageView: View {
                         },
                         onLoadMore: { targetCat in
                             Task { await viewModel.loadData(for: targetCat) }
+                        },
+                        onRetry: {
+                            Task { await viewModel.refresh(category: cat) }
+                        },
+                        onResetFilters: {
+                            withAnimation(.spring(response: 0.3, dampingFraction: 0.84)) {
+                                viewModel.searchFilters = SearchFilters()
+                            }
                         }
                     )
                 )
@@ -626,13 +651,28 @@ struct MovieDetailsNavigationLink<Label: View>: View {
 private struct HomeEmptyState: View {
     let category: HomeCategory
     let filter: HomeFilter
+    let hasActiveFilters: Bool
+    let onRetry: () -> Void
+    let onResetFilters: () -> Void
 
     var body: some View {
-        AppEmptyStateView(
-            icon: category.icon,
-            title: "В разделе «\(category.title)» пусто",
-            description: "Попробуйте выбрать другую категорию или изменить параметры фильтра."
-        )
+        if !NetworkMonitor.shared.isConnected {
+            AppEmptyStateView.networkError(onRetry: onRetry)
+        } else if hasActiveFilters {
+            AppEmptyStateView(
+                icon: "line.3.horizontal.decrease.circle",
+                title: "Ничего не найдено",
+                description: "По выбранным фильтрам в разделе «\(category.title)» нет подходящих тайтлов.",
+                action: .init(label: "Сбросить фильтры", style: .glass, handler: onResetFilters)
+            )
+        } else {
+            AppEmptyStateView(
+                icon: category.icon,
+                title: "В разделе «\(category.title)» пусто",
+                description: "Попробуйте выбрать другую категорию или обновить каталог.",
+                action: .init(label: "Обновить", style: .glass, handler: onRetry)
+            )
+        }
     }
 }
 
@@ -1027,6 +1067,22 @@ class HomeViewModel: ObservableObject {
     private var hasPerformedInitialLoad = false
     private var prefetchTask: Task<Void, Never>? = nil
 
+    init() {
+        if let savedCategory = UserContextMemory.load(forKey: UserContextMemory.homeCategoryKey),
+           let category = HomeCategory(rawValue: savedCategory) {
+            self.selectedCategory = category
+        }
+        if let savedFilter = UserContextMemory.load(forKey: UserContextMemory.homeFilterKey),
+           let filter = HomeFilter(rawValue: savedFilter) {
+            self.selectedFilter = filter
+        }
+    }
+
+    var hasEmptyCurrentShelf: Bool {
+        let key = HomeCacheKey(category: selectedCategory, filter: selectedFilter, searchFilters: searchFilters)
+        return cachedItems[key]?.isEmpty ?? true
+    }
+
     func applyCurrentSelection(force: Bool = false) async {
         let key = HomeCacheKey(category: selectedCategory, filter: selectedFilter, searchFilters: searchFilters)
 
@@ -1226,6 +1282,9 @@ class HomeViewModel: ObservableObject {
     }
 
     private func prefetchAdjacentCategories(currentCategory: HomeCategory) async {
+        let policy = NetworkMonitor.shared.adaptivePolicy
+        guard policy.allowsBackgroundPrefetch else { return }
+
         let all = HomeCategory.allCases
         guard let currentIndex = all.firstIndex(of: currentCategory) else { return }
 
@@ -1234,7 +1293,8 @@ class HomeViewModel: ObservableObject {
             if currentIndex + delta < all.count { ordered.append(all[currentIndex + delta]) }
             if currentIndex - delta >= 0 { ordered.append(all[currentIndex - delta]) }
         }
-        let targets = searchFilters.isEmpty ? ordered : Array(ordered.prefix(2))
+        let maxCats = policy.profile == .cellular ? 1 : (searchFilters.isEmpty ? ordered.count : 2)
+        let targets = Array(ordered.prefix(maxCats))
 
         for cat in targets {
             if Task.isCancelled { break }
@@ -1244,7 +1304,7 @@ class HomeViewModel: ObservableObject {
             }
             if Task.isCancelled { break }
             if let items = cachedItems[key], !items.isEmpty {
-                let urls = items.prefix(15).compactMap { $0.displayPosterUrl(forLogoMode: false).flatMap(URL.init(string:)) }
+                let urls = items.prefix(policy.maxPrefetchItems).compactMap { $0.displayPosterUrl(forLogoMode: false).flatMap(URL.init(string:)) }
                 ImageCache.prefetch(urls: urls)
             }
         }

@@ -75,7 +75,6 @@ struct TopBarView: View {
 
     private var closeButton: some View {
         Button {
-            UIImpactFeedbackGenerator(style: .light).impactOccurred()
             onDismiss()
         } label: {
             Image(systemName: "xmark")
@@ -98,13 +97,12 @@ struct TopBarView: View {
     private func minimizeButton(_ onMinimize: @escaping () -> Void) -> some View {
         Menu {
             Button {
-                UIImpactFeedbackGenerator(style: .light).impactOccurred()
                 onMinimize()
             } label: {
                 Label("Свернуть", systemImage: "chevron.down")
             }
             Button(role: .destructive) {
-                UIImpactFeedbackGenerator(style: .medium).impactOccurred()
+                SlooshHaptics.destructive()
                 onDismiss()
             } label: {
                 Label("Закрыть просмотр", systemImage: "xmark")
@@ -118,7 +116,6 @@ struct TopBarView: View {
                 .frame(width: 44, height: 44)
                 .contentShape(Circle())
         } primaryAction: {
-            UIImpactFeedbackGenerator(style: .light).impactOccurred()
             onMinimize()
         }
         .buttonStyle(.glassPress)
@@ -134,7 +131,6 @@ struct TopBarView: View {
         HStack(spacing: 0) {
             if AVPictureInPictureController.isPictureInPictureSupported() {
                 Button {
-                    UIImpactFeedbackGenerator(style: .light).impactOccurred()
                     vm.togglePiP()
                     onInteraction?()
                 } label: {
@@ -164,7 +160,7 @@ struct TopBarView: View {
 
     private var lockButton: some View {
         Button {
-            UIImpactFeedbackGenerator(style: .medium).impactOccurred()
+            SlooshHaptics.lift()
             withAnimation(.easeInOut(duration: 0.22)) {
                 vm.isInterfaceLocked = true
             }
@@ -365,7 +361,7 @@ private struct TopBarRightDualActionsGroup: View {
                     }
                 }
                 Button(role: .destructive) {
-                    UIImpactFeedbackGenerator(style: .medium).impactOccurred()
+                    SlooshHaptics.destructive()
                     watchPartyRepo.leaveSession()
                 } label: {
                     Label("Завершить просмотр", systemImage: "xmark.circle")
@@ -391,7 +387,6 @@ private struct TopBarRightDualActionsGroup: View {
             .accessibilityLabel("Управление совместным просмотром: \(peer.displayTitle)")
         } else {
             Button {
-                UIImpactFeedbackGenerator(style: .medium).impactOccurred()
                 showFriendPicker = true
             } label: {
                 Image(systemName: "shareplay")
@@ -408,7 +403,6 @@ private struct TopBarRightDualActionsGroup: View {
 
     private var clipControl: some View {
         Button {
-            UIImpactFeedbackGenerator(style: .medium).impactOccurred()
             withAnimation(.spring(response: 0.35, dampingFraction: 0.85)) {
                 vm.enterClipMode()
             }

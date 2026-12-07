@@ -27,7 +27,6 @@ public struct PinnedPostBar: View {
 
     public var body: some View {
         Button {
-            UIImpactFeedbackGenerator(style: .light).impactOccurred()
             onTap(post.id)
         } label: {
             HStack(spacing: 10) {
@@ -55,7 +54,7 @@ public struct PinnedPostBar: View {
 
                 if let onUnpin = onUnpin {
                     Button {
-                        UIImpactFeedbackGenerator(style: .medium).impactOccurred()
+                        SlooshHaptics.destructive()
                         onUnpin()
                     } label: {
                         Image(systemName: "xmark")

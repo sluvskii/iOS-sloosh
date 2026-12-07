@@ -40,7 +40,6 @@ struct ToolbarSectionMenu<Option: ToolbarMenuOption>: View {
                 let count = counts?[option] ?? 0
                 let itemTitle = count > 0 ? "\(option.menuTitle) · \(count)" : option.menuTitle
                 Button {
-                    UIImpactFeedbackGenerator(style: .light).impactOccurred()
                     onSelect(option)
                 } label: {
                     if selection == option {

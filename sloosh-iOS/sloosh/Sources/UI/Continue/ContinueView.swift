@@ -6,9 +6,13 @@ struct ContinueView: View {
     @StateObject private var viewModel = ContinueViewModel()
     @ObservedObject private var mediaOverrides = MediaOverridesRepository.shared
     @AppStorage("posterQuality") private var posterQuality: PosterQuality = .high
-    @State private var selectedCategory: MediaCollectionCategory = .all
+    @State private var selectedCategory: MediaCollectionCategory = {
+        UserContextMemory.load(forKey: UserContextMemory.continueCategoryKey)
+            .flatMap(MediaCollectionCategory.init(rawValue:)) ?? .all
+    }()
     @State private var requestedCategory: MediaCollectionCategory? = nil
     @State private var headerCategory: MediaCollectionCategory? = nil
+    @State private var hasValidatedSavedCategory = false
 
     private var categoryCounts: [MediaCollectionCategory: Int] {
         MediaCollectionCategory.counts(
@@ -54,7 +58,9 @@ struct ContinueView: View {
                 }
                 .sharedBackgroundVisibility(.hidden)
             }
-            .sensoryFeedback(.selection, trigger: selectedCategory)
+            .onChange(of: selectedCategory) { _, newValue in
+                UserContextMemory.save(newValue.rawValue, forKey: UserContextMemory.continueCategoryKey)
+            }
             .overlay {
                 if viewModel.isLoading && viewModel.items.isEmpty {
                     ProgressView()
@@ -67,11 +73,31 @@ struct ContinueView: View {
                     selectedCategory = .all
                 }
             }
+            .onChange(of: viewModel.items.count) { _, total in
+                guard !hasValidatedSavedCategory, !viewModel.isLoading, total > 0 else { return }
+                hasValidatedSavedCategory = true
+                let resolved = UserContextMemory.resolveNonEmptyCategory(
+                    saved: selectedCategory,
+                    fallback: .all,
+                    countInSaved: categoryCounts[selectedCategory] ?? 0,
+                    totalCount: total
+                )
+                if resolved != selectedCategory {
+                    headerCategory = nil
+                    selectedCategory = resolved
+                }
+            }
+            .autoRetryOnReconnect(when: viewModel.items.isEmpty) {
+                await CloudSyncService.shared.syncAllDataAsync()
+                await viewModel.reload()
+            }
             .onAppear {
                 Task {
                     await viewModel.reload()
+                    validateSavedCategoryIfNeeded()
                     await CloudSyncService.shared.syncAllDataAsync()
                     await viewModel.reload()
+                    validateSavedCategoryIfNeeded()
                 }
             }
             .fullScreenCover(item: $viewModel.activePresentation, onDismiss: {
@@ -123,6 +149,21 @@ struct ContinueView: View {
             } message: {
                 Text(viewModel.launchErrorMessage ?? "")
             }
+        }
+    }
+
+    private func validateSavedCategoryIfNeeded() {
+        guard !hasValidatedSavedCategory, !viewModel.isLoading, !viewModel.items.isEmpty else { return }
+        hasValidatedSavedCategory = true
+        let resolved = UserContextMemory.resolveNonEmptyCategory(
+            saved: selectedCategory,
+            fallback: .all,
+            countInSaved: categoryCounts[selectedCategory] ?? 0,
+            totalCount: viewModel.items.count
+        )
+        if resolved != selectedCategory {
+            headerCategory = nil
+            selectedCategory = resolved
         }
     }
 

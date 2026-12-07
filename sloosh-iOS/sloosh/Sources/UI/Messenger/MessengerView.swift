@@ -102,6 +102,10 @@ public struct MessengerView: View {
             await repo.syncCurrentUserProfile()
             await repo.fetchConversations()
         }
+        .autoRetryOnReconnect(when: authRepo.isAuthenticated) {
+            await repo.fetchConversations()
+            await repo.fetchSubscribedChannels()
+        }
         .task(id: query.text) { await searchPeople() }
         .onChange(of: authRepo.currentUser?.id) { _, _ in
             searchQuery = ""

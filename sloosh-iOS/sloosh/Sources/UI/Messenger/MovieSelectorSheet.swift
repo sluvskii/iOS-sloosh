@@ -193,7 +193,7 @@ public struct MovieSelectorSheet: View {
     }
 
     private func selectMovie(_ movie: MediaDto) {
-        UIImpactFeedbackGenerator(style: .medium).impactOccurred()
+        SlooshHaptics.selection()
         let ratingValue = movie.rating ?? movie.ratings?.kp
         let payload = MediaCardPayload(
             mediaId: movie.id,

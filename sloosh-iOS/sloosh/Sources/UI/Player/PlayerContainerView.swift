@@ -279,11 +279,11 @@ struct PlayerContainerView: View {
                     let scale = val.magnification
                     if !isZoomedToFill && scale > 1.2 {
                         withAnimation(showAnimation) { isZoomedToFill = true }
-                        UIImpactFeedbackGenerator(style: .medium).impactOccurred()
+                        SlooshHaptics.boundary()
                         presentZoomFeedback(filled: true)
                     } else if isZoomedToFill && scale < 0.85 {
                         withAnimation(showAnimation) { isZoomedToFill = false }
-                        UIImpactFeedbackGenerator(style: .medium).impactOccurred()
+                        SlooshHaptics.boundary()
                         presentZoomFeedback(filled: false)
                     }
                 }
@@ -393,7 +393,7 @@ struct PlayerContainerView: View {
         tapTask = nil
         consecutiveTaps = 0
         activeTapSide = nil
-        UIImpactFeedbackGenerator(style: .light).impactOccurred()
+        SlooshHaptics.lift()
         vm.setTemporaryHoldSpeed(true)
         withAnimation(.spring(response: 0.26, dampingFraction: 0.8)) {
             isHoldSpeedActive = true
@@ -404,7 +404,6 @@ struct PlayerContainerView: View {
         guard isHoldSpeedActive else { return }
         holdSpeedEndedAt = Date()
         vm.setTemporaryHoldSpeed(false)
-        UIImpactFeedbackGenerator(style: .soft).impactOccurred()
         withAnimation(.easeOut(duration: 0.18)) {
             isHoldSpeedActive = false
         }
@@ -513,7 +512,7 @@ struct PlayerContainerView: View {
             vm.screenScrubTime = clampedTarget
 
             hideTask?.cancel()
-            UIImpactFeedbackGenerator(style: .light).impactOccurred()
+            SlooshHaptics.selection()
 
             seekDebounceTask = Task { @MainActor in
                 try? await Task.sleep(for: .milliseconds(180))
@@ -741,7 +740,7 @@ struct PlayerContainerView: View {
     }
 
     private func unlockInterface() {
-        UIImpactFeedbackGenerator(style: .medium).impactOccurred()
+        SlooshHaptics.lift()
         lockHideTask?.cancel()
         withAnimation(showAnimation) {
             vm.isInterfaceLocked = false

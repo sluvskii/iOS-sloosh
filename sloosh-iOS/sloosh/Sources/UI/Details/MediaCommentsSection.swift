@@ -276,7 +276,6 @@ struct MediaCommentsSection: View {
     // MARK: - Actions
 
     private func openSheet(focus: Bool) {
-        UIImpactFeedbackGenerator(style: .light).impactOccurred()
         focusComposer = focus && authRepo.isAuthenticated
         showSheet = true
     }

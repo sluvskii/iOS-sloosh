@@ -68,8 +68,7 @@ public final class AppIconManager: ObservableObject {
         guard currentIcon != option else { return }
 
         let targetName = option.iconName
-        let generator = UIImpactFeedbackGenerator(style: .medium)
-        generator.impactOccurred()
+        SlooshHaptics.selection()
 
         UIApplication.shared.setAlternateIconName(targetName) { [weak self] error in
             if let error = error {

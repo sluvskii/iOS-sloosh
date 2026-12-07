@@ -16,9 +16,13 @@ extension MediaCollectionCategory {
 struct ProfileView: View {
     @StateObject private var favoritesRepo = FavoritesRepository.shared
     @StateObject private var authRepo = AuthRepository.shared
-    @State private var selectedCategory: FavoriteCategory = .all
+    @State private var selectedCategory: FavoriteCategory = {
+        UserContextMemory.load(forKey: UserContextMemory.profileCategoryKey)
+            .flatMap(FavoriteCategory.init(rawValue:)) ?? .all
+    }()
     @State private var requestedCategory: FavoriteCategory? = nil
     @State private var headerCategory: FavoriteCategory? = nil
+    @State private var hasValidatedSavedCategory = false
     @State private var showsSettings = false
     @State private var showsDownloads = false
     @State private var showsTierLists = false
@@ -90,7 +94,6 @@ struct ProfileView: View {
 
                 ToolbarItem(placement: .topBarLeading) {
                     Button {
-                        UIImpactFeedbackGenerator(style: .light).impactOccurred()
                         showsTierLists = true
                     } label: {
                         Image(systemName: "list.star")
@@ -119,9 +122,6 @@ struct ProfileView: View {
 
                 ToolbarItem(placement: .topBarTrailing) {
                     Button {
-                        let generator = UIImpactFeedbackGenerator(style: .medium)
-                        generator.prepare()
-                        generator.impactOccurred()
                         showsDownloads = true
                     } label: {
                         Image(systemName: "arrow.down.circle.fill")
@@ -135,9 +135,6 @@ struct ProfileView: View {
 
                 ToolbarItem(placement: .topBarTrailing) {
                     Button {
-                        let generator = UIImpactFeedbackGenerator(style: .medium)
-                        generator.prepare()
-                        generator.impactOccurred()
                         showsSettings = true
                     } label: {
                         Image(systemName: "gearshape.fill")
@@ -222,7 +219,40 @@ struct ProfileView: View {
                     .preferredColorScheme(.dark)
                     .environment(\.colorScheme, .dark)
             }
+            .onChange(of: selectedCategory) { _, newValue in
+                UserContextMemory.save(newValue.rawValue, forKey: UserContextMemory.profileCategoryKey)
+            }
+            .onChange(of: favoritesRepo.favorites.count) { _, total in
+                guard !hasValidatedSavedCategory, total > 0 else { return }
+                hasValidatedSavedCategory = true
+                let resolved = UserContextMemory.resolveNonEmptyCategory(
+                    saved: selectedCategory,
+                    fallback: .all,
+                    countInSaved: categoryCounts[selectedCategory] ?? 0,
+                    totalCount: total
+                )
+                if resolved != selectedCategory {
+                    headerCategory = nil
+                    selectedCategory = resolved
+                }
+            }
+            .autoRetryOnReconnect(when: favoritesRepo.favorites.isEmpty) {
+                await CloudSyncService.shared.syncAllDataAsync()
+            }
             .onAppear {
+                if !hasValidatedSavedCategory, !favoritesRepo.favorites.isEmpty {
+                    hasValidatedSavedCategory = true
+                    let resolved = UserContextMemory.resolveNonEmptyCategory(
+                        saved: selectedCategory,
+                        fallback: .all,
+                        countInSaved: categoryCounts[selectedCategory] ?? 0,
+                        totalCount: favoritesRepo.favorites.count
+                    )
+                    if resolved != selectedCategory {
+                        headerCategory = nil
+                        selectedCategory = resolved
+                    }
+                }
                 Task {
                     await CloudSyncService.shared.syncAllDataAsync()
                 }
@@ -676,7 +706,6 @@ private struct ProfileFavoritePageView: View, Equatable {
                 .padding(.horizontal, padding)
             }
         }
-        .sensoryFeedback(.selection, trigger: category)
     }
 }
 

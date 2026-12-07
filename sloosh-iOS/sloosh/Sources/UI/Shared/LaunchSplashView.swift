@@ -137,12 +137,6 @@ struct LaunchSplashView: View {
             versionOpacity = 1.0
         }
         
-        let generator = UIImpactFeedbackGenerator(style: .soft)
-        generator.prepare()
-        DispatchQueue.main.asyncAfter(deadline: .now() + 0.12) {
-            generator.impactOccurred()
-        }
-        
         // Фаза 2: Скольжение светового луча по логотипу
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.25) {
             withAnimation(.easeInOut(duration: 0.85)) {

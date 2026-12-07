@@ -191,7 +191,6 @@ struct SourceSelectionView: View {
             .toolbar {
                 ToolbarItem(placement: .topBarLeading) {
                     Button {
-                        UIImpactFeedbackGenerator(style: .light).impactOccurred()
                         if isSelectingQuality {
                             withAnimation(.spring(response: 0.35, dampingFraction: 0.82)) {
                                 isSelectingQuality = false
@@ -573,7 +572,7 @@ struct SourceSelectionView: View {
     }
 
     private func confirmQualityAndCommit() {
-        UIImpactFeedbackGenerator(style: .medium).impactOccurred()
+        SlooshHaptics.action()
         if rememberQualityChoice {
             preferredQuality = selectedQuality
             UserDefaults.standard.set(selectedQuality.rawValue, forKey: "preferredVideoQuality")

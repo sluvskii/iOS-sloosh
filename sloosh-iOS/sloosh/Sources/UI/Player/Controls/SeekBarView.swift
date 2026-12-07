@@ -97,7 +97,6 @@ struct SeekBarView: View {
                 .animation(.easeInOut(duration: 0.18), value: showEndClockTime)
                 .contentShape(Rectangle())
                 .onTapGesture {
-                    UIImpactFeedbackGenerator(style: .light).impactOccurred()
                     showEndClockTime.toggle()
                     onInteraction?()
                 }
@@ -258,7 +257,7 @@ struct SystemUISliderView: UIViewRepresentable {
             onSeek(target)
         }
 
-        @objc func handleTap(_ recognizer: UITapGestureRecognizer) {
+        @MainActor @objc func handleTap(_ recognizer: UITapGestureRecognizer) {
             guard !isEditing, let slider = recognizer.view as? UISlider else { return }
             let track = slider.trackRect(forBounds: slider.bounds)
             guard track.width > 0 else { return }
@@ -266,7 +265,7 @@ struct SystemUISliderView: UIViewRepresentable {
             let ratio = Double((point.x - track.minX) / track.width).clamped(to: 0...1)
             slider.setValue(Float(ratio), animated: false)
             value.wrappedValue = ratio
-            UIImpactFeedbackGenerator(style: .light).impactOccurred()
+            SlooshHaptics.selection()
             onSeek(ratio)
         }
     }

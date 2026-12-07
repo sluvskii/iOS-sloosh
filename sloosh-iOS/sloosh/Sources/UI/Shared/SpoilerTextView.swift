@@ -28,7 +28,7 @@ struct SpoilerTextView: View {
             .contentShape(Rectangle())
             .onTapGesture {
                 guard !revealed else { return }
-                UIImpactFeedbackGenerator(style: .light).impactOccurred()
+                SlooshHaptics.selection()
                 withAnimation(.easeOut(duration: 0.22)) {
                     revealed = true
                 }

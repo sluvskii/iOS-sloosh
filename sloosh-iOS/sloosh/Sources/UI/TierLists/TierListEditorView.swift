@@ -355,7 +355,7 @@ struct TierListEditorView: View {
                 withAnimation(.spring(response: 0.32, dampingFraction: 0.82)) {
                     unranked.append(contentsOf: fresh)
                 }
-                UIImpactFeedbackGenerator(style: .medium).impactOccurred()
+                SlooshHaptics.action()
             },
             onDismiss: { showAddSheet = false }
         )
@@ -407,7 +407,7 @@ struct TierListEditorView: View {
                 didPublish = true
                 autosaveTask?.cancel()
                 deleteDraftLocally()
-                UINotificationFeedbackGenerator().notificationOccurred(.success)
+                SlooshHaptics.success()
                 onPublished(published)
                 dismiss()
             } else {
@@ -423,7 +423,7 @@ struct TierListEditorView: View {
 
     private func performUndo() {
         guard let previous = undoHistory.popLast() else { return }
-        UIImpactFeedbackGenerator(style: .light).impactOccurred()
+        SlooshHaptics.selection()
         withAnimation(.spring(response: 0.3, dampingFraction: 0.84)) {
             restoringSnapshot = previous
             title = previous.title
@@ -445,14 +445,14 @@ struct TierListEditorView: View {
             let destinationCount = rows.first(where: { $0.id == toRowId })?.items.count ?? 0
             TierBoardPolicy.move(item.mediaId, to: toRowId, at: destinationCount, rows: &rows, unranked: &unranked)
         }
-        UIImpactFeedbackGenerator(style: .soft).impactOccurred(intensity: 0.85)
+        SlooshHaptics.land()
     }
 
     private func moveItemToPool(_ item: TierListItem) {
         withAnimation(.spring(response: 0.38, dampingFraction: 0.76)) {
             TierBoardPolicy.move(item.mediaId, to: TierBoardPolicy.pool, at: unranked.count, rows: &rows, unranked: &unranked)
         }
-        UIImpactFeedbackGenerator(style: .soft).impactOccurred(intensity: 0.85)
+        SlooshHaptics.land()
     }
 
     private func removeItem(_ item: TierListItem) {
@@ -460,7 +460,7 @@ struct TierListEditorView: View {
             for index in rows.indices { rows[index].items.removeAll { $0.mediaId == item.mediaId } }
             unranked.removeAll { $0.mediaId == item.mediaId }
         }
-        UIImpactFeedbackGenerator(style: .light).impactOccurred()
+        SlooshHaptics.destructive()
     }
 
     private func resetAllToPool() {
@@ -470,7 +470,7 @@ struct TierListEditorView: View {
             for i in rows.indices { rows[i].items.removeAll() }
             unranked.insert(contentsOf: ranked, at: 0)
         }
-        UIImpactFeedbackGenerator(style: .medium).impactOccurred()
+        SlooshHaptics.destructive()
     }
 
     private func addNewRow() {
@@ -484,7 +484,7 @@ struct TierListEditorView: View {
                 items: []
             ))
         }
-        UIImpactFeedbackGenerator(style: .medium).impactOccurred()
+        SlooshHaptics.action()
     }
 
     private func suggestNextRowLabel() -> String {
@@ -746,7 +746,7 @@ struct TierRowEditSheet: View {
                             let isSelected = TierRowPalette.displayHex(for: colorHex) == palette.hex.uppercased()
                             Button {
                                 colorHex = palette.hex
-                                UIImpactFeedbackGenerator(style: .light).impactOccurred()
+                                SlooshHaptics.selection()
                             } label: {
                                 TierChipBadge(
                                     label: isSelected ? "✓" : "",

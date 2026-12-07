@@ -269,6 +269,56 @@ struct ContentView: View {
                     selectedTab = .profile
                 }
             }
+            .onChange(of: deepLinkManager.targetChatPeer) { _, newPeer in
+                guard newPeer != nil else { return }
+                if miniPlayer.isExpandedPresented {
+                    miniPlayer.collapseFromExpanded()
+                }
+            }
+            .onChange(of: deepLinkManager.targetChannel) { _, newChannel in
+                guard newChannel != nil else { return }
+                if miniPlayer.isExpandedPresented {
+                    miniPlayer.collapseFromExpanded()
+                }
+            }
+            .sheet(item: $deepLinkManager.targetChatPeer) { peer in
+                NavigationStack {
+                    ChatDetailView(peerUser: peer)
+                        .toolbar {
+                            ToolbarItem(placement: .topBarLeading) {
+                                Button {
+                                    deepLinkManager.clearChatTarget()
+                                } label: {
+                                    Image(systemName: "xmark")
+                                        .font(.system(size: 15, weight: .semibold))
+                                        .foregroundStyle(.primary)
+                                }
+                                .tint(.primary)
+                                .accessibilityLabel("Закрыть чат")
+                            }
+                        }
+                }
+                .presentationDragIndicator(.visible)
+            }
+            .sheet(item: $deepLinkManager.targetChannel) { channel in
+                NavigationStack {
+                    ChannelDetailView(channel: channel)
+                        .toolbar {
+                            ToolbarItem(placement: .topBarLeading) {
+                                Button {
+                                    deepLinkManager.clearChannelTarget()
+                                } label: {
+                                    Image(systemName: "xmark")
+                                        .font(.system(size: 15, weight: .semibold))
+                                        .foregroundStyle(.primary)
+                                }
+                                .tint(.primary)
+                                .accessibilityLabel("Закрыть канал")
+                            }
+                        }
+                }
+                .presentationDragIndicator(.visible)
+            }
         }
         .overlay {
             GeometryReader { fullProxy in

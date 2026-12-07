@@ -459,8 +459,7 @@ struct ShareToFriendSheet: View {
     // MARK: - Actions
 
     private func toggleUserSelection(_ friend: SlooshUser) {
-        let generator = UIImpactFeedbackGenerator(style: .light)
-        generator.impactOccurred()
+        SlooshHaptics.selection()
 
         withAnimation(.spring(response: 0.28, dampingFraction: 0.7)) {
             if let index = selectedUsers.firstIndex(where: { $0.id == friend.id }) {
@@ -480,8 +479,7 @@ struct ShareToFriendSheet: View {
     private func sendToSelectedFriends() {
         guard !selectedUsers.isEmpty else { return }
 
-        let generator = UIImpactFeedbackGenerator(style: .medium)
-        generator.impactOccurred()
+        SlooshHaptics.send()
 
         isSending = true
 

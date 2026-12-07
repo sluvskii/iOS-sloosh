@@ -17,6 +17,7 @@ struct SettingsView: View {
     @AppStorage("appTheme") private var appTheme: AppTheme = .system
     @AppStorage("showOriginalTitle") private var showOriginalTitle = true
     @AppStorage("autoAdvanceBackdrops") private var autoAdvanceBackdrops = false
+    @AppStorage(SlooshHaptics.settingsKey) private var hapticsEnabled = true
     @ObservedObject private var iconManager = AppIconManager.shared
     @ObservedObject private var cacheManager = CacheManager.shared
     @ObservedObject private var subtitleSettings = SubtitleSettings.shared
@@ -215,6 +216,19 @@ struct SettingsView: View {
                             .frame(width: 24)
                         
                         Text("Автоперелистывание постеров")
+                            .font(.body)
+                    }
+                }
+
+                // Тактильный отклик
+                Toggle(isOn: $hapticsEnabled) {
+                    HStack(spacing: 12) {
+                        Image(systemName: "waveform.path")
+                            .foregroundStyle(Color.slooshAccent)
+                            .font(.system(size: 18))
+                            .frame(width: 24)
+                        
+                        Text("Тактильный отклик")
                             .font(.body)
                     }
                 }

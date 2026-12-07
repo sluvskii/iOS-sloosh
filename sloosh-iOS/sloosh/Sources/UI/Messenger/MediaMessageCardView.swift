@@ -56,8 +56,7 @@ public struct MediaMessageCardView: View {
 
     private var playButton: some View {
         Button {
-            let generator = UIImpactFeedbackGenerator(style: .medium)
-            generator.impactOccurred()
+            SlooshHaptics.action()
             if media.isTierList, let tierId = media.tierList?.tierListId {
                 onOpenTierList?(tierId)
             } else if let onPlayDirectly = onPlayDirectly {
@@ -88,8 +87,6 @@ public struct MediaMessageCardView: View {
         VStack(alignment: .leading, spacing: 8) {
             // Постер и метаданные — клик открывает плеер момента, детали фильма или тир-лист
             Button {
-                let generator = UIImpactFeedbackGenerator(style: .light)
-                generator.impactOccurred()
                 if media.isTierList, let tierId = media.tierList?.tierListId {
                     onOpenTierList?(tierId)
                 } else if media.isClip {

@@ -124,6 +124,9 @@ struct TierListViewerView: View {
         .refreshable {
             await load(force: true)
         }
+        .autoRetryOnReconnect(when: list == nil && !isLoading) {
+            await load(force: true)
+        }
     }
 
     @ViewBuilder
@@ -234,7 +237,6 @@ struct TierListViewerView: View {
 
         ToolbarItem(placement: .topBarTrailing) {
             Button {
-                UIImpactFeedbackGenerator(style: .light).impactOccurred()
                 showExportSheet = true
             } label: {
                 Image(systemName: "square.and.arrow.up")
@@ -357,7 +359,7 @@ struct TierListViewerView: View {
         let optimisticCount = max(0, previousCount + (optimisticLiked ? 1 : -1))
         isLiked = optimisticLiked
         list?.likesCount = optimisticCount
-        UIImpactFeedbackGenerator(style: .light).impactOccurred()
+        SlooshHaptics.like()
 
         do {
             let (liked, count) = try await repo.toggleLike(current)

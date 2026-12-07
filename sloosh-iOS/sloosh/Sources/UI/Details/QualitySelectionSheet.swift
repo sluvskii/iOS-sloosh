@@ -49,7 +49,6 @@ struct QualitySelectionSheet: View {
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) {
                     Button {
-                        UIImpactFeedbackGenerator(style: .light).impactOccurred()
                         dismiss()
                     } label: {
                         Image(systemName: "xmark")
@@ -136,7 +135,7 @@ struct QualitySelectionSheet: View {
     
     private var bottomActionButton: some View {
         Button(action: {
-            UIImpactFeedbackGenerator(style: .medium).impactOccurred()
+            SlooshHaptics.action()
             if rememberChoice {
                 preferredQuality = selectedQuality
                 UserDefaults.standard.set(selectedQuality.rawValue, forKey: "preferredVideoQuality")

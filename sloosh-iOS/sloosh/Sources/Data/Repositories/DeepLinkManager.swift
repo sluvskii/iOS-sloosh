@@ -12,6 +12,30 @@ final class DeepLinkManager: ObservableObject {
     @Published var targetMovieId: String? = nil
     @Published var targetClipId: String? = nil
     @Published var targetTierId: String? = nil
+    @Published var targetChatPeer: SlooshUser? = nil
+    @Published var targetChannel: ChannelModel? = nil
+
+    func openChat(_ peer: SlooshUser) {
+        withAnimation(.spring(response: 0.35, dampingFraction: 0.85)) {
+            self.targetChannel = nil
+            self.targetChatPeer = peer
+        }
+    }
+
+    func openChannel(_ channel: ChannelModel) {
+        withAnimation(.spring(response: 0.35, dampingFraction: 0.85)) {
+            self.targetChatPeer = nil
+            self.targetChannel = channel
+        }
+    }
+
+    func clearChatTarget() {
+        targetChatPeer = nil
+    }
+
+    func clearChannelTarget() {
+        targetChannel = nil
+    }
     
     private init() {}
     

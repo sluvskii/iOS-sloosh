@@ -1,7 +1,8 @@
 import SwiftUI
 
-/// Единый компонент пустого состояния и состояния ошибки для экранов и шитов приложения.
-/// Стилистика соответствует iOS 26 — крупный символ, жирный заголовок, описание в secondary.
+/// Единый компонент пустого состояния, оффлайна и состояния ошибки для всех экранов и шитов приложения.
+/// Стилистика соответствует iOS 26 — крупный символ, жирный заголовок, описание в secondary и
+/// единая стеклянная кнопка действия (.glass).
 struct AppEmptyStateView: View {
     enum LayoutStyle {
         case standard
@@ -21,8 +22,41 @@ struct AppEmptyStateView: View {
 
     struct ActionConfig {
         let label: String
-        var style: ActionStyle = .bordered
+        var style: ActionStyle = .glass
         let handler: () -> Void
+    }
+
+    /// Умное состояние ошибки сети: автоматически отличает отсутствие интернета от временного сбоя
+    /// и подсказывает пользователю, что экран обновится сам после возвращения связи.
+    @MainActor
+    static func networkError(
+        message: String? = nil,
+        style: LayoutStyle = .standard,
+        actionLabel: String = "Повторить",
+        onRetry: @escaping () -> Void
+    ) -> AppEmptyStateView {
+        if !NetworkMonitor.shared.isConnected {
+            return AppEmptyStateView(
+                icon: "wifi.slash",
+                title: "Нет подключения к сети",
+                description: "Как только интернет вернётся, экран обновится автоматически.",
+                style: style,
+                action: .init(label: actionLabel, style: .glass, handler: onRetry)
+            )
+        }
+        let cleanDescription: String
+        if let message, !message.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            cleanDescription = message
+        } else {
+            cleanDescription = "Проверьте соединение и попробуйте снова."
+        }
+        return AppEmptyStateView(
+            icon: "wifi.exclamationmark",
+            title: "Не удалось загрузить",
+            description: cleanDescription,
+            style: style,
+            action: .init(label: actionLabel, style: .glass, handler: onRetry)
+        )
     }
 
     var body: some View {
@@ -57,7 +91,6 @@ struct AppEmptyStateView: View {
 
                 case .glass:
                     Button {
-                        UIImpactFeedbackGenerator(style: .light).impactOccurred()
                         action.handler()
                     } label: {
                         Text(action.label)

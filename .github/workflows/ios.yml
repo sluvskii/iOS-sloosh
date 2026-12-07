@@ -114,6 +114,9 @@ jobs:
       - name: Test SWR disk cache and error localization
         run: bash sloosh-iOS/Tests/run-cache-and-error-tests.sh
 
+      - name: Test app intelligence, toast queue, and haptics policy
+        run: bash sloosh-iOS/Tests/run-app-intelligence-tests.sh
+
       - name: Test media collection categories
         run: bash sloosh-iOS/Tests/run-collection-category-tests.sh
 

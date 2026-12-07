@@ -152,26 +152,35 @@ public struct ChatDetailView: View {
             }
         }
         .onChange(of: scenePhase) { _, phase in
+            let chatId = repo.getOrCreateChatId(peerUserId: peerUser.id)
             if phase == .active && activePlayerConfig == nil {
+                repo.setActiveChat(chatId)
                 startPolling()
             } else {
+                repo.clearActiveChat(chatId)
                 pollTask?.cancel()
             }
         }
         .onChange(of: activePlayerConfig != nil) { _, isPlaying in
+            let chatId = repo.getOrCreateChatId(peerUserId: peerUser.id)
             if isPlaying {
+                repo.clearActiveChat(chatId)
                 pollTask?.cancel()
             } else if scenePhase == .active {
+                repo.setActiveChat(chatId)
                 startPolling()
             }
         }
         .onAppear {
+            let chatId = repo.getOrCreateChatId(peerUserId: peerUser.id)
             if activePlayerConfig == nil && scenePhase == .active {
+                repo.setActiveChat(chatId)
                 startPolling()
             }
         }
         .onDisappear {
             let chatId = repo.getOrCreateChatId(peerUserId: peerUser.id)
+            repo.clearActiveChat(chatId)
             UserPresenceService.shared.clearTyping(chatId: chatId)
             pollTask?.cancel()
             pollTask = nil
@@ -570,8 +579,7 @@ public struct ChatDetailView: View {
         let chatId = repo.getOrCreateChatId(peerUserId: peerUser.id)
         UserPresenceService.shared.clearTyping(chatId: chatId)
 
-        let generator = UIImpactFeedbackGenerator(style: .medium)
-        generator.impactOccurred()
+        SlooshHaptics.send()
 
         // Handle editing an existing message
         if let editing = editingMessage {
@@ -654,7 +662,7 @@ public struct ChatDetailView: View {
 
     private func addReaction(_ emoji: String, to msg: ChatMessage) {
         guard let myId = AuthRepository.shared.currentUser?.id else { return }
-        UIImpactFeedbackGenerator(style: .light).impactOccurred()
+        SlooshHaptics.like()
 
         var newReactions = msg.reactions ?? [:]
         if newReactions[myId] == emoji {
@@ -692,7 +700,7 @@ public struct ChatDetailView: View {
     }
 
     private func deleteMessage(_ msg: ChatMessage) {
-        UIImpactFeedbackGenerator(style: .medium).impactOccurred()
+        SlooshHaptics.destructive()
         repo.markMessageAsDeletedLocally(msg.id)
         withAnimation(.easeInOut(duration: 0.22)) {
             self.messages.removeAll(where: { $0.id == msg.id })
@@ -713,7 +721,6 @@ private struct iMessageReactionPickerView: View {
         HStack(spacing: 10) {
             ForEach(emojis, id: \.self) { emoji in
                 Button {
-                    UIImpactFeedbackGenerator(style: .medium).impactOccurred()
                     onSelect(emoji)
                 } label: {
                     Text(emoji)
@@ -968,7 +975,7 @@ private struct PeakMessageBubbleView: View {
                     if let text = message.text, !text.isEmpty {
                         Button {
                             UIPasteboard.general.string = text
-                            UIImpactFeedbackGenerator(style: .light).impactOccurred()
+                            SlooshHaptics.copy()
                         } label: {
                             Label("Скопировать", systemImage: "doc.on.doc")
                         }

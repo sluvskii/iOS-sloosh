@@ -142,7 +142,6 @@ public struct CreateChannelSheet: View {
 
             if avatarDataString != nil {
                 Button {
-                    UIImpactFeedbackGenerator(style: .light).impactOccurred()
                     self.avatarDataString = nil
                     self.selectedPhotoItem = nil
                 } label: {
@@ -322,16 +321,14 @@ public struct CreateChannelSheet: View {
             ) {
                 await MainActor.run {
                     self.isCreating = false
-                    let generator = UINotificationFeedbackGenerator()
-                    generator.notificationOccurred(.success)
+                    SlooshHaptics.success()
                     dismiss()
                     onCreated(newChannel)
                 }
             } else {
                 await MainActor.run {
                     self.isCreating = false
-                    let generator = UINotificationFeedbackGenerator()
-                    generator.notificationOccurred(.error)
+                    SlooshHaptics.error()
                     self.errorMessage = "Не удалось создать канал. Проверьте соединение с сетью."
                 }
             }

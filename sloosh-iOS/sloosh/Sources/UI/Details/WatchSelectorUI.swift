@@ -10,7 +10,6 @@ struct WatchSelectorChip: View, Equatable {
     let action: () -> Void
 
     @Environment(\.colorScheme) private var colorScheme
-    private static let feedback = UISelectionFeedbackGenerator()
 
     static func == (lhs: WatchSelectorChip, rhs: WatchSelectorChip) -> Bool {
         lhs.title == rhs.title &&
@@ -40,7 +39,7 @@ struct WatchSelectorChip: View, Equatable {
 
     var body: some View {
         Button {
-            Self.feedback.selectionChanged()
+            SlooshHaptics.selection()
             action()
         } label: {
             HStack(spacing: 5.5) {

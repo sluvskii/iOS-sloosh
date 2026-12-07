@@ -31,6 +31,33 @@ public final class MessengerRepository: ObservableObject {
     private var lastProfileSyncAt: Date = .distantPast
     private var lastProfileSyncUserId: String?
     private var inFlightConversations: Task<Void, Never>?
+    public private(set) var activeChatId: String? = nil
+    public private(set) var activeChannelId: String? = nil
+    private var hasSeededChatNotificationBaseline: Bool = false
+    private var hasSeededChannelNotificationBaseline: Bool = false
+    private var knownNotifiedChatTimestamps: [String: Int64] = [:]
+    private var knownNotifiedChannelTimestamps: [String: Int64] = [:]
+    private var pollingTickCount: Int = 0
+
+    public func setActiveChat(_ chatId: String) {
+        activeChatId = chatId
+    }
+
+    public func clearActiveChat(_ chatId: String) {
+        if activeChatId == chatId {
+            activeChatId = nil
+        }
+    }
+
+    public func setActiveChannel(_ channelId: String) {
+        activeChannelId = channelId
+    }
+
+    public func clearActiveChannel(_ channelId: String) {
+        if activeChannelId == channelId {
+            activeChannelId = nil
+        }
+    }
     private var lastMonotonicTimestampMs: Int64 = {
         let stored = UserDefaults.standard.object(forKey: "sloosh_last_monotonic_ts") as? NSNumber
         return stored?.int64Value ?? 0
@@ -175,6 +202,13 @@ public final class MessengerRepository: ObservableObject {
         hasUnreadIncomingByChat.removeAll()
         lastProfileSyncAt = .distantPast
         lastProfileSyncUserId = nil
+        activeChatId = nil
+        activeChannelId = nil
+        hasSeededChatNotificationBaseline = false
+        hasSeededChannelNotificationBaseline = false
+        knownNotifiedChatTimestamps.removeAll()
+        knownNotifiedChannelTimestamps.removeAll()
+        pollingTickCount = 0
 
         // Clear in-memory user-specific state & reload scoped data
         loadDeletedMessageIds()
@@ -201,6 +235,13 @@ public final class MessengerRepository: ObservableObject {
         knownUserFetchedAt.removeAll()
         lastProfileSyncAt = .distantPast
         lastProfileSyncUserId = nil
+        activeChatId = nil
+        activeChannelId = nil
+        hasSeededChatNotificationBaseline = false
+        hasSeededChannelNotificationBaseline = false
+        knownNotifiedChatTimestamps.removeAll()
+        knownNotifiedChannelTimestamps.removeAll()
+        pollingTickCount = 0
         conversations = []
         subscribedChannels = []
         searchResults = []
@@ -989,9 +1030,17 @@ public final class MessengerRepository: ObservableObject {
         guard conversationsPollingTask == nil else { return }
         conversationsPollingTask = Task { [weak self] in
             while !Task.isCancelled {
-                try? await Task.sleep(nanoseconds: 3_500_000_000)
+                let policy = NetworkMonitor.shared.adaptivePolicy
+                let sleepNs = UInt64(max(2.5, policy.messengerPollIntervalSeconds) * 1_000_000_000)
+                try? await Task.sleep(nanoseconds: sleepNs)
                 if Task.isCancelled { break }
-                await self?.fetchConversations()
+                guard NetworkMonitor.shared.isConnected else { continue }
+                guard let self else { break }
+                await self.fetchConversations()
+                self.pollingTickCount += 1
+                if !self.hasSeededChannelNotificationBaseline || self.pollingTickCount % max(1, policy.channelPollEveryNTicks) == 0 {
+                    _ = await self.fetchSubscribedChannels()
+                }
             }
         }
     }
@@ -1083,6 +1132,7 @@ public final class MessengerRepository: ObservableObject {
                 }
 
                 // Check for new incoming Watch Party invite
+                var watchPartyHandledChatIds: Set<String> = []
                 for item in list {
                     if item.unreadCount > 0 && (item.lastMessageText.contains("Смотреть вместе") || item.lastMessageText.contains("Приглашение")) {
                         let nowMs = Int64(Date().timeIntervalSince1970 * 1000) + self.serverClockOffsetMs
@@ -1110,14 +1160,23 @@ public final class MessengerRepository: ObservableObject {
                         if item.updatedAtMs > ((notified[item.chatId] as? NSNumber)?.int64Value ?? 0) {
                             notified[item.chatId] = NSNumber(value: item.updatedAtMs)
                             UserDefaults.standard.set(notified, forKey: notificationKey)
-                            let senderName = item.peerUser.displayName
+                            watchPartyHandledChatIds.insert(item.chatId)
+                            let senderName = item.peerUser.displayTitle
                             let targetChatId = item.chatId
-                            ToastManager.shared.show(
-                                title: "Смотреть вместе",
-                                subtitle: "\(senderName) приглашает вас к просмотру",
-                                icon: "shareplay",
-                                iconColor: .green,
+                            ToastManager.shared.showMessengerNotification(
+                                dedupeKey: "watch_party_\(targetChatId)_\(item.updatedAtMs)",
+                                senderName: senderName,
+                                preview: "Приглашает к совместному просмотру",
+                                badgeText: "Вместе",
+                                avatar: ToastAvatar(
+                                    source: item.peerUser.avatarUrl,
+                                    fallbackText: senderName,
+                                    isChannel: false,
+                                    isOnline: item.peerUser.isCurrentlyOnline
+                                ),
+                                priority: .urgent,
                                 duration: 8.0,
+                                actionLabel: "Войти",
                                 action: { [weak self] in
                                     guard AuthRepository.shared.currentUser?.id == targetUserId else { return }
                                     if let self, let idx = self.conversations.firstIndex(where: { $0.chatId == targetChatId }) {
@@ -1136,6 +1195,12 @@ public final class MessengerRepository: ObservableObject {
                         }
                     }
                 }
+
+                // Умные внутриприложенческие уведомления о новых входящих сообщениях (без спама на старте)
+                self.evaluateIncomingChatNotifications(
+                    conversations: list,
+                    skipChatIds: watchPartyHandledChatIds
+                )
 
                 for item in list {
                     UserPresenceService.shared.updateCache(
@@ -2061,7 +2126,114 @@ public final class MessengerRepository: ObservableObject {
         let sorted = Array(combinedMap.values).sorted { ($0.lastPostTimestampMs ?? $0.updatedAtMs) > ($1.lastPostTimestampMs ?? $1.updatedAtMs) }
         self.subscribedChannels = sorted
         saveSubscribedChannelsToDisk(sorted, userId: currentUser.id)
+        self.evaluateIncomingChannelNotifications(channels: sorted, currentUserId: currentUser.id)
         return sorted
+    }
+
+    // MARK: - Внутриприложенческие уведомления мессенджера (личные чаты и каналы)
+
+    private func evaluateIncomingChatNotifications(
+        conversations: [ChatConversation],
+        skipChatIds: Set<String>
+    ) {
+        if !hasSeededChatNotificationBaseline {
+            for item in conversations {
+                knownNotifiedChatTimestamps[item.chatId] = max(knownNotifiedChatTimestamps[item.chatId] ?? 0, item.updatedAtMs)
+            }
+            hasSeededChatNotificationBaseline = true
+            return
+        }
+
+        let nowMs = Int64(Date().timeIntervalSince1970 * 1000) + serverClockOffsetMs
+        let maxAgeMs: Int64 = 15 * 60 * 1000
+
+        for item in conversations {
+            let prevTs = knownNotifiedChatTimestamps[item.chatId] ?? 0
+            knownNotifiedChatTimestamps[item.chatId] = max(prevTs, item.updatedAtMs)
+
+            guard item.unreadCount > 0,
+                  item.updatedAtMs > prevTs,
+                  !skipChatIds.contains(item.chatId),
+                  item.chatId != activeChatId,
+                  nowMs - item.updatedAtMs < maxAgeMs else {
+                continue
+            }
+
+            let peer = item.peerUser
+            let preview = Self.formatNotificationPreview(item.lastMessageText, fallback: "Новое сообщение")
+            ToastManager.shared.showMessengerNotification(
+                dedupeKey: "dm_\(item.chatId)_\(item.updatedAtMs)",
+                senderName: peer.displayTitle,
+                preview: preview,
+                badgeText: "сейчас",
+                avatar: ToastAvatar(
+                    source: peer.avatarUrl,
+                    fallbackText: peer.displayTitle,
+                    isChannel: false,
+                    isOnline: peer.isCurrentlyOnline
+                ),
+                priority: .high,
+                duration: 5.0,
+                action: {
+                    DeepLinkManager.shared.openChat(peer)
+                }
+            )
+        }
+    }
+
+    private func evaluateIncomingChannelNotifications(channels: [ChannelModel], currentUserId: String) {
+        if !hasSeededChannelNotificationBaseline {
+            for ch in channels {
+                let ts = ch.lastPostTimestampMs ?? ch.updatedAtMs
+                knownNotifiedChannelTimestamps[ch.id] = max(knownNotifiedChannelTimestamps[ch.id] ?? 0, ts)
+            }
+            hasSeededChannelNotificationBaseline = true
+            return
+        }
+
+        let nowMs = Int64(Date().timeIntervalSince1970 * 1000) + serverClockOffsetMs
+        let maxAgeMs: Int64 = 15 * 60 * 1000
+
+        for ch in channels {
+            let latestTs = ch.lastPostTimestampMs ?? 0
+            let prevTs = knownNotifiedChannelTimestamps[ch.id] ?? 0
+            knownNotifiedChannelTimestamps[ch.id] = max(prevTs, latestTs)
+
+            guard latestTs > prevTs,
+                  latestTs > 0,
+                  ch.ownerId != currentUserId,
+                  !isChannelMuted(channelId: ch.id),
+                  ch.id != activeChannelId,
+                  nowMs - latestTs < maxAgeMs else {
+                continue
+            }
+
+            let preview = Self.formatNotificationPreview(ch.lastPostText ?? "", fallback: "Новая публикация в канале")
+            ToastManager.shared.showMessengerNotification(
+                dedupeKey: "ch_\(ch.id)_\(latestTs)",
+                senderName: ch.name,
+                preview: preview,
+                badgeText: "Канал",
+                avatar: ToastAvatar(
+                    source: ch.avatarUrl,
+                    fallbackText: ch.avatarEmoji ?? ch.name,
+                    isChannel: true,
+                    isOnline: false
+                ),
+                priority: .high,
+                duration: 5.2,
+                action: {
+                    DeepLinkManager.shared.openChannel(ch)
+                }
+            )
+        }
+    }
+
+    private static func formatNotificationPreview(_ raw: String, fallback: String) -> String {
+        let trimmed = raw
+            .replacingOccurrences(of: "\n", with: " ")
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        return trimmed.isEmpty ? fallback : trimmed
     }
 
     public func fetchPublicChannels(query: String? = nil) async -> [ChannelModel] {

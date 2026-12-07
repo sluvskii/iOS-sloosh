@@ -108,7 +108,6 @@ private struct PlatterItemButton: View {
 
     var body: some View {
         Button {
-            UIImpactFeedbackGenerator(style: .light).impactOccurred()
             item.action()
         } label: {
             ZStack(alignment: .topTrailing) {
@@ -146,7 +145,7 @@ private struct PlatterItemButton: View {
         .simultaneousGesture(
             LongPressGesture(minimumDuration: 0.5).onEnded { _ in
                 if let onLongPress = item.onLongPress {
-                    UIImpactFeedbackGenerator(style: .medium).impactOccurred()
+                    SlooshHaptics.lift()
                     onLongPress()
                 }
             }

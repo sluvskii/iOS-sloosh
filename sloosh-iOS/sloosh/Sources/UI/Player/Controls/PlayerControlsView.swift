@@ -166,7 +166,7 @@ struct PlayerControlsView: View {
 
     private var skipIntroButton: some View {
         Button {
-            UIImpactFeedbackGenerator(style: .medium).impactOccurred()
+            SlooshHaptics.selection()
             if let range = vm.introRange {
                 vm.seek(to: range.upperBound + 0.5)
                 vm.showSkipIntro = false
@@ -191,7 +191,7 @@ struct PlayerControlsView: View {
 
     private var skipOutroButton: some View {
         Button {
-            UIImpactFeedbackGenerator(style: .medium).impactOccurred()
+            SlooshHaptics.selection()
             if let range = vm.outroRange {
                 vm.seek(to: range.upperBound + 0.5)
                 vm.showSkipOutro = false

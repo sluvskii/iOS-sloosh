@@ -847,7 +847,6 @@ private struct FloatingMiniPlayerOverlay: View {
                     }
 
                     Button {
-                        UIImpactFeedbackGenerator(style: .medium).impactOccurred()
                         vm.togglePlayPause()
                         scheduleAutoHideControls()
                     } label: {
@@ -901,7 +900,6 @@ private struct FloatingMiniPlayerOverlay: View {
         action: @escaping () -> Void
     ) -> some View {
         Button {
-            UIImpactFeedbackGenerator(style: .light).impactOccurred()
             action()
         } label: {
             Image(systemName: icon)
@@ -951,7 +949,6 @@ private struct FloatingMiniPlayerOverlay: View {
         guard !isClosing, !manager.isPortalMorphHidingCard else { return }
         hideControlsTask?.cancel()
         genieDirector.stopImmediately(detachVideoOutput: !vm.isClipMode)
-        UIImpactFeedbackGenerator(style: .light).impactOccurred()
         showControls = false
 
         let center = fingerClampedCenter
@@ -968,7 +965,6 @@ private struct FloatingMiniPlayerOverlay: View {
     private func closeFromButton() {
         guard !isClosing else { return }
         hideControlsTask?.cancel()
-        UIImpactFeedbackGenerator(style: .light).impactOccurred()
         genieDirector.stopImmediately(detachVideoOutput: !vm.isClipMode)
 
         isClosing = true
@@ -993,7 +989,7 @@ private struct FloatingMiniPlayerOverlay: View {
     private func closeIntoBottomOrb(velocity: CGSize) {
         guard !isClosing else { return }
         hideControlsTask?.cancel()
-        UIImpactFeedbackGenerator(style: .medium).impactOccurred()
+        SlooshHaptics.destructive()
 
         isClosing = true
         closingIntoOrb = true
@@ -1042,7 +1038,7 @@ private struct FloatingMiniPlayerOverlay: View {
     }
 
     private func unstash(toLeading: Bool) {
-        UIImpactFeedbackGenerator(style: .soft).impactOccurred()
+        SlooshHaptics.land()
         withAnimation(.spring(duration: 0.46, bounce: 0.14)) {
             storedCorner = MiniPlayerCorner.make(top: corner.isTop, leading: toLeading).rawValue
             stashedSide = nil
@@ -1117,7 +1113,7 @@ private struct FloatingMiniPlayerOverlay: View {
                 let over = !stashingHorizontally && dragTravel > 26 && distance < threshold
                 if over != isOverCloseTarget {
                     if over {
-                        UIImpactFeedbackGenerator(style: .rigid).impactOccurred()
+                        SlooshHaptics.boundary()
                         let dx = current.x - closeTargetCenter.x
                         let dy = current.y - closeTargetCenter.y
                         let len = max(1, hypot(dx, dy))
@@ -1125,7 +1121,7 @@ private struct FloatingMiniPlayerOverlay: View {
                             orbPullOffset = CGSize(width: (dx / len) * 6.0, height: (dy / len) * 6.0)
                         }
                     } else {
-                        UISelectionFeedbackGenerator().selectionChanged()
+                        SlooshHaptics.selection()
                         withAnimation(.spring(response: 0.28, dampingFraction: 0.74)) {
                             orbPullOffset = .zero
                         }
@@ -1250,7 +1246,7 @@ private struct FloatingMiniPlayerOverlay: View {
         let changedStash = newStash != stashedSide
 
         if changedStash || newCorner != corner {
-            UIImpactFeedbackGenerator(style: .soft).impactOccurred()
+            SlooshHaptics.land()
         }
 
         // Если окно было деформировано у сферы и возвращается в угол (без боковой полки) —
@@ -1324,7 +1320,7 @@ private struct FloatingMiniPlayerOverlay: View {
                 let rawWidth = clampedStoredWidth * value.magnification
                 let atBoundary = rawWidth <= minCardWidth || rawWidth >= maxCardWidth
                 if atBoundary && !hitPinchBoundary {
-                    UIImpactFeedbackGenerator(style: .light).impactOccurred()
+                    SlooshHaptics.boundary()
                 }
                 hitPinchBoundary = atBoundary
             }

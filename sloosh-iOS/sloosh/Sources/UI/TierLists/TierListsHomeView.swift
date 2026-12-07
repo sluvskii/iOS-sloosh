@@ -74,6 +74,9 @@ struct TierListsHomeView: View {
             .refreshable {
                 await reload(force: true)
             }
+            .autoRetryOnReconnect(when: repo.lastError != nil || (repo.publicLists.isEmpty && repo.templates.isEmpty)) {
+                await reload(force: true)
+            }
     }
 
     private func loadInitialForCurrentUser() async {
@@ -190,7 +193,6 @@ struct TierListsHomeView: View {
     @ViewBuilder
     private var emptyCreateRow: some View {
         Button {
-            UIImpactFeedbackGenerator(style: .light).impactOccurred()
             editorDraft = TierListsRepository.shared.makeDraft()
         } label: {
             HStack(spacing: 12) {
@@ -234,7 +236,6 @@ struct TierListsHomeView: View {
             } else {
                 ForEach(repo.templates) { template in
                     Button {
-                        UIImpactFeedbackGenerator(style: .light).impactOccurred()
                         editorDraft = TierListsRepository.shared.makeDraft(from: template)
                     } label: {
                         row(
@@ -286,7 +287,6 @@ struct TierListsHomeView: View {
         }
         ToolbarItem(placement: .primaryAction) {
             Button {
-                UIImpactFeedbackGenerator(style: .light).impactOccurred()
                 editorDraft = TierListsRepository.shared.makeDraft()
             } label: {
                 Image(systemName: "plus")

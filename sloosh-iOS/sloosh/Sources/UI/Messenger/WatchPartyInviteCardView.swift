@@ -86,7 +86,7 @@ struct WatchPartyInviteCardView: View {
             // Action button
             if isPartyActive {
                 Button {
-                    UIImpactFeedbackGenerator(style: .medium).impactOccurred()
+                    SlooshHaptics.action()
                     onJoin(payload)
                 } label: {
                     HStack(spacing: 6) {
@@ -113,7 +113,7 @@ struct WatchPartyInviteCardView: View {
         .contentShape(RoundedRectangle(cornerRadius: 16, style: .continuous))
         .onTapGesture {
             if isPartyActive {
-                UIImpactFeedbackGenerator(style: .medium).impactOccurred()
+                SlooshHaptics.action()
                 onJoin(payload)
             }
         }

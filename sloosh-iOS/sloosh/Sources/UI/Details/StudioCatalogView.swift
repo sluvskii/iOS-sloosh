@@ -102,12 +102,19 @@ struct StudioCatalogView: View {
                     }
                     .padding(padding)
                 } else if viewModel.items.isEmpty {
-                    AppEmptyStateView(
-                        icon: "film.stack",
-                        title: "Ничего не найдено",
-                        description: "В каталоге студии «\(studioName)» пока нет доступных релизов"
-                    )
-                    .padding(.top, 60)
+                    if !NetworkMonitor.shared.isConnected {
+                        AppEmptyStateView.networkError {
+                            Task { await viewModel.loadInitial(force: true) }
+                        }
+                        .padding(.top, 60)
+                    } else {
+                        AppEmptyStateView(
+                            icon: "film.stack",
+                            title: "Ничего не найдено",
+                            description: "В каталоге студии «\(studioName)» пока нет доступных релизов"
+                        )
+                        .padding(.top, 60)
+                    }
                 } else {
                     let spacing: CGFloat = cardDensity == .compact ? 8 : 16
                     let padding: CGFloat = cardDensity == .compact ? 12 : 16
@@ -149,6 +156,9 @@ struct StudioCatalogView: View {
         }
         .scrollEdgeEffectStyle(.soft, for: .all)
         .refreshable {
+            await viewModel.loadInitial(force: true)
+        }
+        .autoRetryOnReconnect(when: viewModel.items.isEmpty && !viewModel.isLoading) {
             await viewModel.loadInitial(force: true)
         }
         .navigationTitle("")

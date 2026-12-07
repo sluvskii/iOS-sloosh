@@ -1008,7 +1008,6 @@ struct TierListBoardView: View {
 
         if mode == .edit {
             Button {
-                UIImpactFeedbackGenerator(style: .light).impactOccurred()
                 onTapRow?(row)
             } label: {
                 badge
@@ -1112,7 +1111,6 @@ struct TierListBoardView: View {
         .onTapGesture {
             guard !isInteracting else { return }
             if mode == .edit {
-                UIImpactFeedbackGenerator(style: .light).impactOccurred()
                 onTapItem?(item)
             } else {
                 onOpenDetails?(item)
@@ -1158,7 +1156,6 @@ struct TierListBoardView: View {
 
                 if mode == .edit && !unranked.isEmpty {
                     Button {
-                        UIImpactFeedbackGenerator(style: .light).impactOccurred()
                         onAddMovies?()
                     } label: {
                         HStack(spacing: 4) {
@@ -1187,7 +1184,6 @@ struct TierListBoardView: View {
 
             if totalSlots == 0 && mode == .edit {
                 Button {
-                    UIImpactFeedbackGenerator(style: .light).impactOccurred()
                     onAddMovies?()
                 } label: {
                     HStack(spacing: 12) {
@@ -1334,7 +1330,7 @@ struct TierListBoardView: View {
         flushPendingLandingIfNeeded()
 
         UIApplication.shared.sendAction(#selector(UIResponder.resignFirstResponder), to: nil, from: nil, for: nil)
-        UIImpactFeedbackGenerator(style: .medium).impactOccurred()
+        SlooshHaptics.lift()
 
         let boardOrigin = liveBoardOrigin ?? boardGlobalFrame.origin
         let computedGrabOffset = CGPoint(x: windowPoint.x - cardFrame.midX, y: windowPoint.y - cardFrame.midY)
@@ -1420,7 +1416,7 @@ struct TierListBoardView: View {
                 targetIndex = newTargetIndex
             }
             overlayModel.pulseSlotDetent(deltaX: deltaCol, deltaY: deltaRow)
-            UISelectionFeedbackGenerator().selectionChanged()
+            SlooshHaptics.selection()
         }
     }
 
@@ -1489,7 +1485,7 @@ struct TierListBoardView: View {
             onTouchdown: {
                 guard landingGeneration == generation else { return }
                 if triggerTouchdownHaptic {
-                    UIImpactFeedbackGenerator(style: .soft).impactOccurred(intensity: 0.88)
+                    SlooshHaptics.land()
                 }
             },
             onComplete: {

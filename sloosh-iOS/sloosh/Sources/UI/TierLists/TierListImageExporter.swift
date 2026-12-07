@@ -826,7 +826,6 @@ struct TierListExportSheet: View {
 
                     Button {
                         if let img = previewImage {
-                            UIImpactFeedbackGenerator(style: .light).impactOccurred()
                             shareImage = img
                         }
                     } label: {
@@ -923,7 +922,7 @@ struct TierListExportSheet: View {
             try await PHPhotoLibrary.shared().performChanges {
                 PHAssetChangeRequest.creationRequestForAsset(from: image)
             }
-            UINotificationFeedbackGenerator().notificationOccurred(.success)
+            SlooshHaptics.success()
             ToastManager.shared.show(
                 title: "Картинка сохранена в Фото",
                 icon: "checkmark.circle.fill",
