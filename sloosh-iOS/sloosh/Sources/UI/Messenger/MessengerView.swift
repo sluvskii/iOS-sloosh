@@ -499,45 +499,6 @@ private struct NewChatSheet: View {
     }
 
     @MainActor
-    private func consumeMessengerDeepLinkIfNeeded() {
-        guard authRepo.isAuthenticated else { return }
-
-        if let peer = deepLinkManager.targetChatPeer {
-            deepLinkManager.clearChatTarget()
-            showNewChatSheet = false
-            selectedChannel = nil
-            if selectedPeerUser?.id == peer.id {
-                return
-            }
-            if selectedPeerUser != nil {
-                selectedPeerUser = nil
-                Task { @MainActor in
-                    try? await Task.sleep(nanoseconds: 120_000_000)
-                    selectedPeerUser = peer
-                }
-            } else {
-                selectedPeerUser = peer
-            }
-        } else if let channel = deepLinkManager.targetChannel {
-            deepLinkManager.clearChannelTarget()
-            showNewChatSheet = false
-            selectedPeerUser = nil
-            if selectedChannel?.id == channel.id {
-                return
-            }
-            if selectedChannel != nil {
-                selectedChannel = nil
-                Task { @MainActor in
-                    try? await Task.sleep(nanoseconds: 120_000_000)
-                    selectedChannel = channel
-                }
-            } else {
-                selectedChannel = channel
-            }
-        }
-    }
-
-    @MainActor
     private func searchPeople() async {
         let requestedQuery = query
         let userId = AuthRepository.shared.currentUser?.id
