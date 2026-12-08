@@ -68,6 +68,26 @@ public enum ToastDismissGesturePolicy {
     public static func resumedDuration(remaining: TimeInterval, minimumGrace: TimeInterval = 2.2) -> TimeInterval {
         max(remaining, minimumGrace)
     }
+
+    /// Нормализованная начальная скорость для `interpolatingSpring` (в единицах пути/сек),
+    /// чтобы при быстром смахивании вверх баннер без торможения сохранял реальную инерцию пальца.
+    public static func normalizedSwipeOutVelocity(velocityY: CGFloat, remainingDistance: CGFloat) -> Double {
+        let upwardSpeed = max(CGFloat(0), -velocityY)
+        let safeDistance = max(CGFloat(60), remainingDistance)
+        let raw = Double(upwardSpeed / safeDistance)
+        return min(14.0, max(0.0, raw))
+    }
+
+    /// Нормализованная начальная скорость возврата пружины при отпускании без смахивания.
+    public static func normalizedSnapBackVelocity(velocityY: CGFloat, currentOffsetY: CGFloat) -> Double {
+        let distance = abs(currentOffsetY)
+        guard distance > 2 else { return 0 }
+        // Скорость направлена к нулю, если знаки противоположны
+        let towardsZero = (currentOffsetY > 0 && velocityY < 0) || (currentOffsetY < 0 && velocityY > 0)
+        let signedSpeed = towardsZero ? abs(velocityY) : -abs(velocityY)
+        let raw = Double(signedSpeed / max(CGFloat(24), distance))
+        return min(8.0, max(-6.0, raw))
+    }
 }
 
 /// Чистая параметрическая модель анимации появления, удержания и смахивания уведомления.

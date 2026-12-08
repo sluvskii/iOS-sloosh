@@ -98,6 +98,18 @@ struct AppIntelligenceAndToastTests {
         check(!ToastDismissGesturePolicy.isTap(translation: CGSize(width: 12, height: 0)), "Real drag does not trigger tap action")
         check(ToastDismissGesturePolicy.resumedDuration(remaining: 0.1) == 2.2, "Resumed frozen toast grants minimum reading grace")
         check(ToastDismissGesturePolicy.resumedDuration(remaining: 3.5) == 3.5, "Resumed frozen toast preserves longer remaining time")
+        check(
+            ToastDismissGesturePolicy.normalizedSwipeOutVelocity(velocityY: -1200, remainingDistance: 200) == 6.0,
+            "Fast upward flick preserves finger inertia into exit spring"
+        )
+        check(
+            ToastDismissGesturePolicy.normalizedSwipeOutVelocity(velocityY: 400, remainingDistance: 200) == 0.0,
+            "Downward velocity never reverses exit spring"
+        )
+        check(
+            ToastDismissGesturePolicy.normalizedSnapBackVelocity(velocityY: -240, currentOffsetY: 30) == 8.0,
+            "Snap-back preserves bounded spring return velocity"
+        )
 
         // MARK: - 3b. ToastMotionState (Live Glass Safe Scale, Parallax & Content Blur)
 
@@ -202,6 +214,7 @@ struct AppIntelligenceAndToastTests {
         check(toastSource.contains(".glassEffect(in: Capsule())"), "Toast notifications use the unified full-width Capsule Liquid Glass pill")
         check(!toastSource.contains("iconTile"), "Leading toast icons must stay clean without square backing tiles")
         check(toastSource.contains("ToastMotionState.evaluate("), "Toast uses tested motion/parallax policy")
+        check(toastSource.contains("interpolatingSpring("), "Swipe-out and snap-back springs preserve real finger velocity inertia")
         check(!toastSource.contains("rotation3DEffect("), "Never wrap .glassEffect in rotation3DEffect which breaks live iOS 26 backdrop sampling")
 
         let emptyStateSource = try String(contentsOfFile: "sloosh/Sources/UI/Shared/AppEmptyStateView.swift", encoding: .utf8)
