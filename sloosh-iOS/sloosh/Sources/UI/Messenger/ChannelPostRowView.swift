@@ -78,16 +78,12 @@ public struct ChannelPostRowView: View {
     public let post: ChannelPost
     public let isAuthor: Bool
     public let currentUserId: String
-    public let overlayCoordinateSpace: String
-    public let isHiddenForMenu: Bool
+    public let contextActions: [MessageContextAction]
 
     public var onOpenDetails: ((String) -> Void)? = nil
     public var onPlayDirectly: ((MediaCardPayload) -> Void)? = nil
     public var onToggleReaction: ((String) -> Void)? = nil
-    public var onLongPress: ((ChannelPost, CGRect) -> Void)? = nil
 
-    @State private var bubbleFrame: CGRect = .zero
-    @State private var isPressingForMenu: Bool = false
     @Environment(\.colorScheme) private var colorScheme
 
     private var activeReactionBgColor: Color {
@@ -106,22 +102,18 @@ public struct ChannelPostRowView: View {
         post: ChannelPost,
         isAuthor: Bool,
         currentUserId: String,
-        overlayCoordinateSpace: String = "channelDetailOverlaySpace",
-        isHiddenForMenu: Bool = false,
+        contextActions: [MessageContextAction] = [],
         onOpenDetails: ((String) -> Void)? = nil,
         onPlayDirectly: ((MediaCardPayload) -> Void)? = nil,
-        onToggleReaction: ((String) -> Void)? = nil,
-        onLongPress: ((ChannelPost, CGRect) -> Void)? = nil
+        onToggleReaction: ((String) -> Void)? = nil
     ) {
         self.post = post
         self.isAuthor = isAuthor
         self.currentUserId = currentUserId
-        self.overlayCoordinateSpace = overlayCoordinateSpace
-        self.isHiddenForMenu = isHiddenForMenu
+        self.contextActions = contextActions
         self.onOpenDetails = onOpenDetails
         self.onPlayDirectly = onPlayDirectly
         self.onToggleReaction = onToggleReaction
-        self.onLongPress = onLongPress
     }
 
     public var body: some View {
@@ -129,13 +121,6 @@ public struct ChannelPostRowView: View {
             VStack(alignment: .leading, spacing: 5) {
                 ZStack(alignment: .bottomLeading) {
                     interactiveBubble
-                        .onGeometryChange(for: CGRect.self) { proxy in
-                            proxy.frame(in: .named(overlayCoordinateSpace))
-                        } action: { newFrame in
-                            bubbleFrame = newFrame
-                        }
-                        .scaleEffect(isPressingForMenu ? 0.965 : 1.0)
-                        .animation(.spring(duration: 0.22, bounce: 0.2), value: isPressingForMenu)
 
                     if let postReactions = post.reactions, !postReactions.isEmpty {
                         reactionsOverlay(postReactions)
@@ -151,7 +136,6 @@ public struct ChannelPostRowView: View {
         }
         .padding(.horizontal, 14)
         .padding(.vertical, 3)
-        .opacity(isHiddenForMenu ? 0 : 1)
         .onAppear {
             MessengerRepository.shared.recordChannelPostView(channelId: post.channelId, postId: post.id)
         }
@@ -171,21 +155,22 @@ public struct ChannelPostRowView: View {
                 .onTapGesture(count: 2) {
                     onToggleReaction?("❤️")
                 }
-                .onLongPressGesture(minimumDuration: 0.28, maximumDistance: 24) {
-                    isPressingForMenu = false
-                    onLongPress?(post, bubbleFrame)
-                } onPressingChanged: { pressing in
-                    isPressingForMenu = pressing
+                .nativeMessageContextMenu(
+                    myCurrentReaction: post.reactions?[currentUserId],
+                    actions: contextActions,
+                    previewCornerRadius: 20
+                ) { emoji in
+                    onToggleReaction?(emoji)
                 }
         } else {
             content
-                .simultaneousGesture(
-                    LongPressGesture(minimumDuration: 0.32, maximumDistance: 24)
-                        .onEnded { _ in
-                            isPressingForMenu = false
-                            onLongPress?(post, bubbleFrame)
-                        }
-                )
+                .nativeMessageContextMenu(
+                    myCurrentReaction: post.reactions?[currentUserId],
+                    actions: contextActions,
+                    previewCornerRadius: 18
+                ) { emoji in
+                    onToggleReaction?(emoji)
+                }
         }
     }
 

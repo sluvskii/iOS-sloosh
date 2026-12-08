@@ -8,6 +8,7 @@ public struct MovieSelectorSheet: View {
     @State private var searchResults: [MediaDto] = []
     @State private var popularMovies: [MediaDto] = []
     @State private var isLoading: Bool = false
+    @State private var isLoadingPopular: Bool = false
     @State private var searchTask: Task<Void, Never>? = nil
 
     public let onSelect: (MediaCardPayload) -> Void
@@ -52,15 +53,22 @@ public struct MovieSelectorSheet: View {
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) {
-                    Button("Отмена") {
+                    Button {
                         dismiss()
+                    } label: {
+                        Image(systemName: "xmark")
+                            .foregroundStyle(.primary)
+                            .glassForeground()
                     }
-                    .foregroundColor(.primary)
+                    .tint(.primary)
+                    .accessibilityLabel("Закрыть")
                 }
             }
             .task {
                 if popularMovies.isEmpty {
+                    isLoadingPopular = true
                     popularMovies = (try? await repo.getPopularMovies(page: 1)) ?? []
+                    isLoadingPopular = false
                 }
             }
         }
@@ -108,7 +116,17 @@ public struct MovieSelectorSheet: View {
                 .foregroundColor(.secondary)
                 .padding(.horizontal, 4)
 
-            resultsGrid(popularMovies)
+            if isLoadingPopular && popularMovies.isEmpty {
+                VStack(spacing: 12) {
+                    Spacer()
+                    ProgressView("Загрузка…")
+                        .tint(Color.primary)
+                    Spacer()
+                }
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+            } else {
+                resultsGrid(popularMovies)
+            }
         }
     }
 

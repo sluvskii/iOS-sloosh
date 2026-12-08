@@ -1,4 +1,5 @@
 import SwiftUI
+import UIKit
 
 // MARK: - Context Menu Action Descriptor
 
@@ -24,220 +25,244 @@ public struct MessageContextAction: Identifiable {
     }
 }
 
-// MARK: - Flagship Long-Press Context Menu with Quick Reactions (iOS 26 Liquid Glass)
+// MARK: - Retina Full-Color Emoji Cache for Native iOS 26 Context Menu Palette
 
-public struct MessageContextMenuOverlay<BubblePreview: View>: View {
-    public let sourceFrame: CGRect
-    public let alignTrailing: Bool
-    public let myCurrentReaction: String?
-    public let actions: [MessageContextAction]
-    public let onSelectReaction: (String) -> Void
-    public let onDismiss: () -> Void
-    @ViewBuilder public let bubblePreview: () -> BubblePreview
+@MainActor
+public enum EmojiPaletteImageCache {
+    private static let cache = NSCache<NSString, UIImage>()
 
-    @State private var isPresented: Bool = false
-    @State private var isDismissing: Bool = false
-    @Environment(\.colorScheme) private var colorScheme
-    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    public static func image(for emoji: String, isSelected: Bool, isDark: Bool) -> UIImage {
+        let key = "\(emoji)_\(isSelected ? 1 : 0)_\(isDark ? 1 : 0)" as NSString
+        if let cached = cache.object(forKey: key) {
+            return cached
+        }
 
-    private let reactionEmojis = MessengerReactionPolicy.quickEmojis
+        let canvasSide: CGFloat = 30
+        let size = CGSize(width: canvasSide, height: canvasSide)
+        let format = UIGraphicsImageRendererFormat()
+        format.scale = 3.0
+        format.opaque = false
 
-    public init(
-        sourceFrame: CGRect,
-        alignTrailing: Bool,
-        myCurrentReaction: String?,
-        actions: [MessageContextAction],
-        onSelectReaction: @escaping (String) -> Void,
-        onDismiss: @escaping () -> Void,
-        @ViewBuilder bubblePreview: @escaping () -> BubblePreview
-    ) {
-        self.sourceFrame = sourceFrame
-        self.alignTrailing = alignTrailing
-        self.myCurrentReaction = myCurrentReaction
-        self.actions = actions
-        self.onSelectReaction = onSelectReaction
-        self.onDismiss = onDismiss
-        self.bubblePreview = bubblePreview
-    }
+        let renderer = UIGraphicsImageRenderer(size: size, format: format)
+        let rendered = renderer.image { ctx in
+            if isSelected {
+                let circleRect = CGRect(x: 1, y: 1, width: canvasSide - 2, height: canvasSide - 2)
+                let fillColor = isDark
+                    ? UIColor(white: 1.0, alpha: 0.22)
+                    : UIColor(white: 0.0, alpha: 0.12)
+                fillColor.setFill()
+                ctx.cgContext.fillEllipse(in: circleRect)
+            }
 
-    private var horizontalAlignment: HorizontalAlignment {
-        alignTrailing ? .trailing : .leading
-    }
-
-    private var frameAlignment: Alignment {
-        alignTrailing ? .trailing : .leading
-    }
-
-    private var scaleAnchor: UnitPoint {
-        alignTrailing ? .trailing : .leading
-    }
-
-    public var body: some View {
-        GeometryReader { proxy in
-            let containerSize = proxy.size
-            let placement = MessageContextMenuLayout.resolve(
-                sourceFrame: sourceFrame,
-                containerHeight: containerSize.height,
-                safeTop: proxy.safeAreaInsets.top,
-                safeBottom: proxy.safeAreaInsets.bottom,
-                actionCount: actions.count
+            let attributes: [NSAttributedString.Key: Any] = [
+                .font: UIFont.systemFont(ofSize: 21)
+            ]
+            let attributed = NSAttributedString(string: emoji, attributes: attributes)
+            let textSize = attributed.size()
+            let drawOrigin = CGPoint(
+                x: (canvasSide - textSize.width) * 0.5,
+                y: (canvasSide - textSize.height) * 0.5
             )
-
-            ZStack(alignment: .topLeading) {
-                // Dimmed scrim backdrop — tapping anywhere dismisses smoothly
-                Rectangle()
-                    .fill(Color.black.opacity(colorScheme == .dark ? 0.58 : 0.34))
-                    .ignoresSafeArea()
-                    .opacity(isPresented ? 1 : 0)
-                    .onTapGesture {
-                        dismissAnimated()
-                    }
-
-                // 1. Floating Liquid Glass Quick-Reaction Bar directly above focused bubble
-                quickReactionBar
-                    .frame(maxWidth: containerSize.width - 24, alignment: frameAlignment)
-                    .padding(.horizontal, 12)
-                    .scaleEffect(isPresented ? 1.0 : (reduceMotion ? 1.0 : 0.78), anchor: alignTrailing ? .bottomTrailing : .bottomLeading)
-                    .opacity(isPresented ? 1 : 0)
-                    .offset(y: placement.reactionBarOriginY + (isPresented ? 0 : (reduceMotion ? 0 : 12)))
-
-                // 2. Elevated Focused Message Bubble
-                Group {
-                    if placement.isBubbleClippedToMaxHeight {
-                        ScrollView(.vertical, showsIndicators: false) {
-                            bubblePreview()
-                                .allowsHitTesting(false)
-                        }
-                        .frame(height: placement.bubbleHeight)
-                    } else {
-                        bubblePreview()
-                            .allowsHitTesting(false)
-                    }
-                }
-                .frame(maxWidth: containerSize.width - 24, alignment: frameAlignment)
-                .padding(.horizontal, 12)
-                .scaleEffect(isPresented ? 1.015 : 1.0, anchor: scaleAnchor)
-                .shadow(color: Color.black.opacity(0.32), radius: 22, x: 0, y: 10)
-                .offset(y: placement.bubbleOriginY)
-
-                // 3. Floating Liquid Glass Action Menu directly below focused bubble
-                actionMenuCard
-                    .frame(maxWidth: containerSize.width - 24, alignment: frameAlignment)
-                    .padding(.horizontal, 12)
-                    .scaleEffect(isPresented ? 1.0 : (reduceMotion ? 1.0 : 0.84), anchor: alignTrailing ? .topTrailing : .topLeading)
-                    .opacity(isPresented ? 1 : 0)
-                    .offset(y: placement.actionMenuOriginY + (isPresented ? 0 : (reduceMotion ? 0 : -10)))
-            }
-            .frame(width: containerSize.width, height: containerSize.height, alignment: .topLeading)
+            attributed.draw(at: drawOrigin)
         }
-        .ignoresSafeArea()
-        .onAppear {
-            if reduceMotion {
-                withAnimation(.easeOut(duration: 0.16)) {
-                    isPresented = true
-                }
-            } else {
-                withAnimation(.spring(duration: 0.34, bounce: 0.24)) {
-                    isPresented = true
-                }
-            }
-        }
-    }
+        .withRenderingMode(.alwaysOriginal)
 
-    private var quickReactionBar: some View {
-        HStack(spacing: 4) {
-            ForEach(Array(reactionEmojis.enumerated()), id: \.element) { index, emoji in
-                let isSelected = myCurrentReaction == emoji
-                Button {
-                    dismissAnimated {
-                        onSelectReaction(emoji)
-                    }
-                } label: {
-                    Text(emoji)
-                        .font(.system(size: 25))
-                        .frame(width: 40, height: 40)
-                        .background(
-                            Circle()
-                                .fill(isSelected ? Color.primary.opacity(colorScheme == .dark ? 0.22 : 0.14) : Color.clear)
-                        )
-                        .scaleEffect(isPresented ? (isSelected ? 1.08 : 1.0) : (reduceMotion ? 1.0 : 0.45))
-                        .animation(
-                            reduceMotion
-                                ? .easeOut(duration: 0.14)
-                                : .spring(duration: 0.36, bounce: 0.34).delay(Double(index) * 0.018),
-                            value: isPresented
-                        )
-                }
-                .buttonStyle(.plain)
-                .accessibilityLabel("Реакция \(emoji)")
-            }
-        }
-        .padding(.horizontal, 10)
-        .padding(.vertical, 6)
-        .glassEffect(.regular.interactive(), in: Capsule())
-    }
-
-    private var actionMenuCard: some View {
-        VStack(spacing: 0) {
-            ForEach(Array(actions.enumerated()), id: \.element.id) { index, action in
-                Button {
-                    dismissAnimated {
-                        action.handler()
-                    }
-                } label: {
-                    HStack(spacing: 12) {
-                        Text(action.title)
-                            .font(.system(size: 16, weight: .regular))
-                            .foregroundStyle(action.isDestructive ? Color.red : Color.primary)
-                            .glassForeground(isEnabled: !action.isDestructive)
-
-                        Spacer(minLength: 12)
-
-                        Image(systemName: action.systemImage)
-                            .font(.system(size: 16, weight: .medium))
-                            .foregroundStyle(action.isDestructive ? Color.red : Color.primary)
-                            .glassForeground(isEnabled: !action.isDestructive)
-                            .frame(width: 22)
-                    }
-                    .padding(.horizontal, 16)
-                    .frame(height: MessageContextMenuLayout.actionRowHeight)
-                    .contentShape(Rectangle())
-                }
-                .buttonStyle(.plain)
-
-                if index < actions.count - 1 {
-                    Rectangle()
-                        .fill(Color.primary.opacity(colorScheme == .dark ? 0.14 : 0.10))
-                        .frame(height: 0.5)
-                        .padding(.horizontal, 14)
-                }
-            }
-        }
-        .padding(.vertical, 4)
-        .frame(width: 236)
-        .glassEffect(.regular.interactive(), in: RoundedRectangle(cornerRadius: 20, style: .continuous))
-    }
-
-    private func dismissAnimated(completion: (() -> Void)? = nil) {
-        guard !isDismissing else { return }
-        isDismissing = true
-        if reduceMotion {
-            withAnimation(.easeOut(duration: 0.12)) {
-                isPresented = false
-            }
-        } else {
-            withAnimation(.spring(duration: 0.22, bounce: 0.05)) {
-                isPresented = false
-            }
-        }
-        DispatchQueue.main.asyncAfter(deadline: .now() + 0.16) {
-            onDismiss()
-            completion?()
-        }
+        cache.setObject(rendered, forKey: key)
+        return rendered
     }
 }
 
-// MARK: - Right-to-Left Swipe-to-Reply Modifier (ScrollView & Swipe-Back Safe)
+// MARK: - Native iOS 26 Context Menu with Inline Horizontal Emoji Reaction Palette
+
+public struct MessageReactionPaletteMenu: View {
+    public let myCurrentReaction: String?
+    public let onSelectReaction: (String) -> Void
+
+    @Environment(\.colorScheme) private var colorScheme
+
+    public init(
+        myCurrentReaction: String?,
+        onSelectReaction: @escaping (String) -> Void
+    ) {
+        self.myCurrentReaction = myCurrentReaction
+        self.onSelectReaction = onSelectReaction
+    }
+
+    public var body: some View {
+        Picker(
+            "Реакции",
+            selection: Binding<String>(
+                get: { "" },
+                set: { emoji in
+                    guard !emoji.isEmpty else { return }
+                    onSelectReaction(emoji)
+                }
+            )
+        ) {
+            ForEach(MessengerReactionPolicy.quickEmojis, id: \.self) { emoji in
+                let emojiImage = EmojiPaletteImageCache.image(
+                    for: emoji,
+                    isSelected: myCurrentReaction == emoji,
+                    isDark: colorScheme == .dark
+                )
+                Label {
+                    Text(emoji)
+                } icon: {
+                    Image(uiImage: emojiImage)
+                        .renderingMode(.original)
+                }
+                .tag(emoji)
+            }
+        }
+        .pickerStyle(.palette)
+        .paletteSelectionEffect(.custom)
+    }
+}
+
+public struct NativeMessageContextMenuModifier: ViewModifier {
+    public let myCurrentReaction: String?
+    public let actions: [MessageContextAction]
+    public let previewCornerRadius: CGFloat
+    public let onSelectReaction: (String) -> Void
+
+    public init(
+        myCurrentReaction: String?,
+        actions: [MessageContextAction],
+        previewCornerRadius: CGFloat = 20,
+        onSelectReaction: @escaping (String) -> Void
+    ) {
+        self.myCurrentReaction = myCurrentReaction
+        self.actions = actions
+        self.previewCornerRadius = previewCornerRadius
+        self.onSelectReaction = onSelectReaction
+    }
+
+    public func body(content: Content) -> some View {
+        let regularActions = actions.filter { !$0.isDestructive }
+        let destructiveActions = actions.filter { $0.isDestructive }
+
+        content
+            .contentShape(
+                .contextMenuPreview,
+                RoundedRectangle(cornerRadius: previewCornerRadius, style: .continuous)
+            )
+            .contextMenu {
+                MessageReactionPaletteMenu(
+                    myCurrentReaction: myCurrentReaction,
+                    onSelectReaction: onSelectReaction
+                )
+
+                if !regularActions.isEmpty {
+                    Divider()
+                    ForEach(regularActions) { action in
+                        Button {
+                            action.handler()
+                        } label: {
+                            Label(action.title, systemImage: action.systemImage)
+                        }
+                    }
+                }
+
+                if !destructiveActions.isEmpty {
+                    Divider()
+                    ForEach(destructiveActions) { action in
+                        Button(role: .destructive) {
+                            action.handler()
+                        } label: {
+                            Label(action.title, systemImage: action.systemImage)
+                        }
+                        .tint(.red)
+                    }
+                }
+            }
+    }
+}
+
+public extension View {
+    func nativeMessageContextMenu(
+        myCurrentReaction: String?,
+        actions: [MessageContextAction],
+        previewCornerRadius: CGFloat = 20,
+        onSelectReaction: @escaping (String) -> Void
+    ) -> some View {
+        modifier(
+            NativeMessageContextMenuModifier(
+                myCurrentReaction: myCurrentReaction,
+                actions: actions,
+                previewCornerRadius: previewCornerRadius,
+                onSelectReaction: onSelectReaction
+            )
+        )
+    }
+}
+
+// MARK: - Native UIKit Pan Gesture for ScrollView-Safe Swipe-to-Reply
+
+private struct SwipeToReplyPanGesture: UIGestureRecognizerRepresentable {
+    let isEnabled: Bool
+    let onChanged: (CGFloat) -> Void
+    let onEnded: (CGFloat, CGFloat) -> Void
+    let onCancelled: () -> Void
+
+    func makeCoordinator(converter: CoordinateSpaceConverter) -> Coordinator {
+        Coordinator(isEnabled: isEnabled)
+    }
+
+    func makeUIGestureRecognizer(context: Context) -> UIPanGestureRecognizer {
+        let recognizer = UIPanGestureRecognizer()
+        recognizer.delegate = context.coordinator
+        recognizer.maximumNumberOfTouches = 1
+        recognizer.cancelsTouchesInView = true
+        return recognizer
+    }
+
+    func updateUIGestureRecognizer(_ recognizer: UIPanGestureRecognizer, context: Context) {
+        context.coordinator.isEnabled = isEnabled
+        recognizer.isEnabled = isEnabled
+    }
+
+    func handleUIGestureRecognizerAction(_ recognizer: UIPanGestureRecognizer, context: Context) {
+        let translationX = recognizer.translation(in: recognizer.view).x
+        let velocityX = recognizer.velocity(in: recognizer.view).x
+
+        switch recognizer.state {
+        case .began, .changed:
+            onChanged(translationX)
+        case .ended:
+            onEnded(translationX, velocityX)
+        case .cancelled, .failed:
+            onCancelled()
+        default:
+            break
+        }
+    }
+
+    final class Coordinator: NSObject, UIGestureRecognizerDelegate {
+        var isEnabled: Bool
+
+        init(isEnabled: Bool) {
+            self.isEnabled = isEnabled
+        }
+
+        func gestureRecognizerShouldBegin(_ gestureRecognizer: UIGestureRecognizer) -> Bool {
+            guard isEnabled, let pan = gestureRecognizer as? UIPanGestureRecognizer else {
+                return false
+            }
+            let velocity = pan.velocity(in: pan.view)
+            let translation = pan.translation(in: pan.view)
+            let dx = abs(velocity.x) > 10 ? velocity.x : translation.x
+            let dy = abs(velocity.y) > 10 ? velocity.y : translation.y
+            return dx < 0 && abs(dx) > abs(dy) * MessengerSwipeReplyPolicy.horizontalDominanceRatio
+        }
+
+        func gestureRecognizer(
+            _ gestureRecognizer: UIGestureRecognizer,
+            shouldRecognizeSimultaneouslyWith otherGestureRecognizer: UIGestureRecognizer
+        ) -> Bool {
+            false
+        }
+    }
+}
 
 public struct MessageSwipeToReplyModifier: ViewModifier {
     public let isEnabled: Bool
@@ -245,13 +270,6 @@ public struct MessageSwipeToReplyModifier: ViewModifier {
 
     @State private var offsetX: CGFloat = 0
     @State private var didCrossThreshold: Bool = false
-    @State private var axisLock: AxisLock = .undecided
-
-    private enum AxisLock {
-        case undecided
-        case horizontal
-        case vertical
-    }
 
     public init(isEnabled: Bool = true, onTriggerReply: @escaping () -> Void) {
         self.isEnabled = isEnabled
@@ -269,38 +287,22 @@ public struct MessageSwipeToReplyModifier: ViewModifier {
                     .glassForeground()
                     .frame(width: 34, height: 34)
                     .glassEffect(.regular, in: Circle())
-                    .scaleEffect(didCrossThreshold ? 1.12 : (0.55 + 0.45 * progress))
-                    .opacity(Double(min(1, progress * 1.25)))
+                    .scaleEffect(didCrossThreshold ? 1.14 : (0.55 + 0.45 * progress))
+                    .opacity(Double(min(1, progress * 1.3)))
+                    .offset(x: (1 - progress) * 14)
                     .padding(.trailing, 14)
-                    .animation(.spring(duration: 0.22, bounce: 0.35), value: didCrossThreshold)
+                    .animation(.spring(duration: 0.24, bounce: 0.38), value: didCrossThreshold)
                     .allowsHitTesting(false)
             }
 
             content
                 .offset(x: offsetX)
         }
-        .simultaneousGesture(
-            DragGesture(minimumDistance: 14, coordinateSpace: .local)
-                .onChanged { value in
-                    guard isEnabled else { return }
-                    switch axisLock {
-                    case .vertical:
-                        return
-                    case .undecided:
-                        if MessengerSwipeReplyPolicy.shouldLockVertical(translation: value.translation) {
-                            axisLock = .vertical
-                            return
-                        }
-                        if MessengerSwipeReplyPolicy.shouldLockHorizontal(translation: value.translation) {
-                            axisLock = .horizontal
-                        } else {
-                            return
-                        }
-                    case .horizontal:
-                        break
-                    }
-
-                    let damped = MessengerSwipeReplyPolicy.rubberBandOffset(rawTranslationX: value.translation.width)
+        .gesture(
+            SwipeToReplyPanGesture(
+                isEnabled: isEnabled,
+                onChanged: { rawX in
+                    let damped = MessengerSwipeReplyPolicy.rubberBandOffset(rawTranslationX: rawX)
                     offsetX = damped
 
                     let crossedNow = (-damped) >= MessengerSwipeReplyPolicy.triggerDistance
@@ -310,17 +312,17 @@ public struct MessageSwipeToReplyModifier: ViewModifier {
                     } else if !crossedNow && didCrossThreshold {
                         didCrossThreshold = false
                     }
-                }
-                .onEnded { value in
+                },
+                onEnded: { rawX, velocityX in
                     let alreadyFiredHaptic = didCrossThreshold
-                    let shouldTrigger = axisLock == .horizontal && MessengerSwipeReplyPolicy.shouldTriggerReply(
+                    let predictedX = rawX + velocityX * 0.14
+                    let shouldTrigger = MessengerSwipeReplyPolicy.shouldTriggerReply(
                         offsetX: offsetX,
-                        predictedTranslationX: value.predictedEndTranslation.width
+                        predictedTranslationX: predictedX
                     )
-                    axisLock = .undecided
                     didCrossThreshold = false
 
-                    withAnimation(.spring(duration: 0.34, bounce: 0.24)) {
+                    withAnimation(.spring(duration: 0.36, bounce: 0.22)) {
                         offsetX = 0
                     }
 
@@ -330,7 +332,14 @@ public struct MessageSwipeToReplyModifier: ViewModifier {
                         }
                         onTriggerReply()
                     }
+                },
+                onCancelled: {
+                    didCrossThreshold = false
+                    withAnimation(.spring(duration: 0.32, bounce: 0.16)) {
+                        offsetX = 0
+                    }
                 }
+            )
         )
     }
 }

@@ -130,7 +130,7 @@ public enum MessageContextMenuLayout {
 // MARK: - Quick Reactions & Race-Free Merge Policy
 
 public enum MessengerReactionPolicy {
-    public static let quickEmojis: [String] = ["❤️", "👍", "🔥", "😂", "🤯", "😢", "👏"]
+    public static let quickEmojis: [String] = ["❤️", "👍", "🔥", "😂", "🤯", "😢"]
 
     /// Toggles `emoji` for `userId`. Tapping the same emoji removes it; tapping a different emoji replaces it.
     public static func toggled(

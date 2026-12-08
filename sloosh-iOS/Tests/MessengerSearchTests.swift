@@ -121,17 +121,25 @@ struct MessengerSearchTests {
         check(!contentSource.contains(".sheet(item: $deepLinkManager.targetChannel)"), "Channel notifications route to real Messenger stack without modal channel sheet crutch")
 
         let chatSource = try String(contentsOfFile: "sloosh/Sources/UI/Messenger/ChatDetailView.swift", encoding: .utf8)
-        check(chatSource.contains("MessageContextMenuOverlay"), "ChatDetailView uses flagship long-press context menu overlay with reactions")
-        check(chatSource.contains(".messageSwipeToReply("), "ChatDetailView enables swipe-to-reply gesture")
+        check(chatSource.contains(".nativeMessageContextMenu("), "ChatDetailView uses native iOS 26 context menu with inline emoji palette")
+        check(chatSource.contains(".messageSwipeToReply"), "ChatDetailView enables native UIKit swipe-to-reply gesture")
         check(chatSource.contains("ForwardMessageSheet"), "ChatDetailView supports forwarding messages")
+        check(chatSource.contains("enum ChatSheetDestination") && chatSource.contains(".sheet(item: $activeSheet"), "ChatDetailView consolidates all sheets into one modifier so MovieSelectorSheet never collides")
         check(chatSource.contains(".sharedBackgroundVisibility(.hidden)"), "ChatDetailView hides toolbar pill so header avatar stays a crisp circle")
         check(chatSource.contains("colorScheme == .dark ? Color.black"), "ChatDetailView uses true black background in dark mode for bubble contrast")
         check(!chatSource.contains("iMessageReactionPickerView"), "Legacy two-step reaction picker is removed")
 
         let channelSource = try String(contentsOfFile: "sloosh/Sources/UI/Messenger/ChannelDetailView.swift", encoding: .utf8)
-        check(channelSource.contains("MessageContextMenuOverlay"), "ChannelDetailView uses unified long-press context menu overlay")
+        check(channelSource.contains("enum ChannelSheetDestination") && channelSource.contains(".sheet(item: $activeSheet"), "ChannelDetailView consolidates all sheets into one modifier")
         check(channelSource.contains("ForwardMessageSheet"), "ChannelDetailView supports forwarding posts")
         check(channelSource.contains(".sharedBackgroundVisibility(.hidden)"), "ChannelDetailView hides toolbar pill so channel avatar stays circular")
+
+        let postRowSource = try String(contentsOfFile: "sloosh/Sources/UI/Messenger/ChannelPostRowView.swift", encoding: .utf8)
+        check(postRowSource.contains(".nativeMessageContextMenu("), "ChannelPostRowView uses native iOS 26 context menu with inline emoji palette")
+
+        let overlaySource = try String(contentsOfFile: "sloosh/Sources/UI/Messenger/MessageContextMenuOverlay.swift", encoding: .utf8)
+        check(overlaySource.contains(".pickerStyle(.palette)"), "Native context menu embeds horizontal emoji reaction palette")
+        check(overlaySource.contains("UIGestureRecognizerRepresentable"), "Swipe-to-reply uses native UIKit pan gesture so ScrollView never wobbles or sticks")
 
         let repoSource = try String(contentsOfFile: "sloosh/Sources/Data/Repositories/MessengerRepository.swift", encoding: .utf8)
         check(repoSource.contains("messageDeliveryPublisher"), "MessengerRepository publishes instant delivery confirmation")

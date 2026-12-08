@@ -10,20 +10,34 @@ public struct ChatDetailView: View {
     @State private var scrollOffset: CGFloat = 0
     @State private var isSending: Bool = false
 
+    private enum ChatSheetDestination: Identifiable {
+        case movieSelector
+        case forward(ForwardPayload)
+        case directPlay(MediaCardPayload)
+
+        var id: String {
+            switch self {
+            case .movieSelector:
+                return "movieSelector"
+            case .forward(let payload):
+                return "forward_\(payload.id)"
+            case .directPlay(let media):
+                return "directPlay_\(media.id)"
+            }
+        }
+    }
+
     @State private var selectedMovieIdForDetails: String? = nil
-    @State private var selectedMediaForDirectPlay: MediaCardPayload? = nil
+    @State private var activeSheet: ChatSheetDestination? = nil
     @State private var selectedClipForPlayback: MovieClip? = nil
     @State private var pendingPlayerConfig: PlayerConfig? = nil
     @State private var activePlayerConfig: PlayerConfig? = nil
     @State private var isShowingInfo: Bool = false
-    @State private var showMovieSelector: Bool = false
     @State private var pollTask: Task<Void, Never>? = nil
 
     @State private var replyingMessage: ChatMessage? = nil
     @State private var editingMessage: ChatMessage? = nil
-    @State private var forwardPayload: ForwardPayload? = nil
 
-    @State private var contextMenuTarget: (message: ChatMessage, frame: CGRect)? = nil
     @State private var jumpToMessageId: String? = nil
     @State private var highlightedMessageId: String? = nil
     @State private var highlightResetTask: Task<Void, Never>? = nil
@@ -36,8 +50,6 @@ public struct ChatDetailView: View {
     @Environment(\.dismiss) private var dismiss
     @Environment(\.scenePhase) private var scenePhase
     @Environment(\.colorScheme) private var colorScheme
-
-    private let overlayCoordinateSpace = "chatDetailOverlaySpace"
 
     public init(peerUser: SlooshUser) {
         self.peerUser = peerUser
@@ -67,37 +79,7 @@ public struct ChatDetailView: View {
                 .safeAreaInset(edge: .bottom) {
                     inputBar
                 }
-
-            if let target = contextMenuTarget {
-                let isFromMe = target.message.senderId == currentUserId
-                MessageContextMenuOverlay(
-                    sourceFrame: target.frame,
-                    alignTrailing: isFromMe,
-                    myCurrentReaction: target.message.reactions?[currentUserId],
-                    actions: contextMenuActions(for: target.message, isFromMe: isFromMe),
-                    onSelectReaction: { emoji in
-                        addReaction(emoji, to: target.message)
-                    },
-                    onDismiss: {
-                        contextMenuTarget = nil
-                    }
-                ) {
-                    PeakMessageBubbleContent(
-                        message: target.message,
-                        peerUser: peerUser,
-                        isFromMe: isFromMe,
-                        allMessages: messages,
-                        isHighlighted: false,
-                        isPreview: true,
-                        onOpenMovie: { _ in },
-                        onPlayDirectly: { _ in },
-                        onJumpToMessage: { _ in }
-                    )
-                }
-                .zIndex(50)
-            }
         }
-        .coordinateSpace(name: overlayCoordinateSpace)
         .navigationTitle("")
         .navigationBarTitleDisplayMode(.inline)
         .toolbar {
@@ -160,25 +142,26 @@ public struct ChatDetailView: View {
         .navigationDestination(item: $selectedMovieIdForDetails) { movieId in
             DetailsView(movieId: movieId, navigationTransitionID: nil, navigationTransitionNamespace: nil)
         }
-        .sheet(isPresented: $showMovieSelector) {
-            MovieSelectorSheet { selected in
-                sendMediaCard(selected)
-            }
-        }
-        .sheet(item: $forwardPayload) { payload in
-            ForwardMessageSheet(payload: payload)
-        }
-        .sheet(item: $selectedMediaForDirectPlay, onDismiss: {
+        .sheet(item: $activeSheet, onDismiss: {
             if let pending = pendingPlayerConfig {
                 pendingPlayerConfig = nil
                 DispatchQueue.main.async {
                     activePlayerConfig = pending
                 }
             }
-        }) { media in
-            HomeDirectPlayWrapper(movieId: media.mediaId, fallbackTitle: media.title) { config in
-                pendingPlayerConfig = config
-                selectedMediaForDirectPlay = nil
+        }) { sheet in
+            switch sheet {
+            case .movieSelector:
+                MovieSelectorSheet { selected in
+                    sendMediaCard(selected)
+                }
+            case .forward(let payload):
+                ForwardMessageSheet(payload: payload)
+            case .directPlay(let media):
+                HomeDirectPlayWrapper(movieId: media.mediaId, fallbackTitle: media.title) { config in
+                    pendingPlayerConfig = config
+                    activeSheet = nil
+                }
             }
         }
         .fullScreenCover(item: $activePlayerConfig, onDismiss: {
@@ -282,8 +265,9 @@ public struct ChatDetailView: View {
                 title: "Переслать",
                 systemImage: "arrowshape.turn.up.right"
             ) {
+                isInputFocused = false
                 let author = isFromMe ? (AuthRepository.shared.currentUser?.displayTitle ?? "Вы") : peerUser.displayTitle
-                forwardPayload = .chatMessage(message: message, authorName: author)
+                activeSheet = .forward(.chatMessage(message: message, authorName: author))
             }
         ]
 
@@ -340,12 +324,6 @@ public struct ChatDetailView: View {
         isInputFocused = true
     }
 
-    private func presentContextMenu(for message: ChatMessage, frame: CGRect) {
-        isInputFocused = false
-        SlooshHaptics.lift()
-        contextMenuTarget = (message: message, frame: frame)
-    }
-
     private func triggerHighlight(for messageId: String) {
         highlightResetTask?.cancel()
         withAnimation(.easeOut(duration: 0.18)) {
@@ -391,7 +369,6 @@ public struct ChatDetailView: View {
                                 let isFromMe = message.senderId == currentUserId
                                 let showMeta = MessengerGroupingPolicy.shouldShowMeta(at: index, in: stubs)
                                 let showDate = MessengerGroupingPolicy.shouldShowDateSeparator(at: index, in: stubs)
-                                let isFocusedInMenu = contextMenuTarget?.message.id == message.id
 
                                 if showDate {
                                     dateSeparatorPill(timestampMs: message.timestampMs)
@@ -403,9 +380,9 @@ public struct ChatDetailView: View {
                                     isFromMe: isFromMe,
                                     showMeta: showMeta,
                                     allMessages: messages,
-                                    overlayCoordinateSpace: overlayCoordinateSpace,
+                                    myCurrentReaction: message.reactions?[currentUserId],
+                                    contextActions: contextMenuActions(for: message, isFromMe: isFromMe),
                                     isHighlighted: highlightedMessageId == message.id,
-                                    isHiddenForMenu: isFocusedInMenu,
                                     onOpenMovie: { movieId in
                                         selectedMovieIdForDetails = movieId
                                     },
@@ -413,7 +390,7 @@ public struct ChatDetailView: View {
                                         if media.isClip, let clip = media.toMovieClip() {
                                             selectedClipForPlayback = clip
                                         } else {
-                                            selectedMediaForDirectPlay = media
+                                            activeSheet = .directPlay(media)
                                         }
                                     },
                                     onJumpToMessage: { targetId in
@@ -425,14 +402,19 @@ public struct ChatDetailView: View {
                                     },
                                     onRetry: { msg in
                                         retryMessage(msg)
-                                    },
-                                    onLongPress: { msg, frame in
-                                        presentContextMenu(for: msg, frame: frame)
                                     }
                                 )
-                                .messageSwipeToReply(isEnabled: contextMenuTarget == nil) {
+                                .messageSwipeToReply {
                                     beginReply(to: message)
                                 }
+                                .transition(
+                                    .asymmetric(
+                                        insertion: .move(edge: .bottom)
+                                            .combined(with: .opacity)
+                                            .combined(with: .scale(scale: 0.94, anchor: isFromMe ? .bottomTrailing : .bottomLeading)),
+                                        removal: .opacity.combined(with: .scale(scale: 0.92))
+                                    )
+                                )
                                 .id(message.id)
                             }
                         }
@@ -449,7 +431,7 @@ public struct ChatDetailView: View {
                 }
                 .onChange(of: messages.count) { oldCount, newCount in
                     if newCount > oldCount, let lastId = messages.last?.id {
-                        withAnimation(.easeOut(duration: 0.22)) {
+                        withAnimation(.spring(duration: 0.34, bounce: 0.08)) {
                             proxy.scrollTo(lastId, anchor: .bottom)
                         }
                     }
@@ -464,8 +446,10 @@ public struct ChatDetailView: View {
                 }
                 .onChange(of: isInputFocused) { _, isFocused in
                     if isFocused, let lastId = messages.last?.id {
-                        DispatchQueue.main.asyncAfter(deadline: .now() + 0.05) {
-                            proxy.scrollTo(lastId, anchor: .bottom)
+                        DispatchQueue.main.asyncAfter(deadline: .now() + 0.08) {
+                            withAnimation(.spring(duration: 0.34, bounce: 0.06)) {
+                                proxy.scrollTo(lastId, anchor: .bottom)
+                            }
                         }
                     }
                 }
@@ -555,16 +539,20 @@ public struct ChatDetailView: View {
             // Attach Movie Button
             if editingMessage == nil {
                 Button {
-                    showMovieSelector = true
+                    isInputFocused = false
+                    SlooshHaptics.selection()
+                    activeSheet = .movieSelector
                 } label: {
                     Image(systemName: "film")
                         .font(.system(size: 16, weight: .semibold))
                         .foregroundStyle(.primary)
                         .glassForeground()
                         .frame(width: 40, height: 40)
+                        .contentShape(Circle())
                         .glassEffect(.regular.interactive(), in: Circle())
                 }
                 .buttonStyle(.glassPress)
+                .transition(.scale(scale: 0.6).combined(with: .opacity))
                 .accessibilityLabel("Прикрепить фильм")
             }
 
@@ -764,7 +752,14 @@ public struct ChatDetailView: View {
         let sortedMerged = merged.sorted(by: { $0.timestampMs < $1.timestampMs || ($0.timestampMs == $1.timestampMs && $0.id < $1.id) })
 
         if sortedMerged != self.messages {
-            self.messages = sortedMerged
+            let hadMessages = !self.messages.isEmpty
+            if hadMessages {
+                withAnimation(.spring(duration: 0.32, bounce: 0.12)) {
+                    self.messages = sortedMerged
+                }
+            } else {
+                self.messages = sortedMerged
+            }
         }
 
         await repo.markMessagesAsRead(chatId: chatId, peerUserId: peerUser.id, messages: sortedMerged)
@@ -832,9 +827,11 @@ public struct ChatDetailView: View {
             deliveryStatus: .sending
         )
 
-        replyingMessage = nil
-        self.messages.append(optimisticMessage)
-        self.messages.sort { $0.timestampMs < $1.timestampMs || ($0.timestampMs == $1.timestampMs && $0.id < $1.id) }
+        withAnimation(.spring(duration: 0.34, bounce: 0.16)) {
+            replyingMessage = nil
+            self.messages.append(optimisticMessage)
+            self.messages.sort { $0.timestampMs < $1.timestampMs || ($0.timestampMs == $1.timestampMs && $0.id < $1.id) }
+        }
 
         Task {
             _ = await repo.sendMessage(toPeerUser: peerUser, message: optimisticMessage)
@@ -890,13 +887,15 @@ public struct ChatDetailView: View {
         )
 
         messageText = ""
-        replyingMessage = nil
-        editingMessage = nil
         isSending = false
 
-        // Добавляем на UI мгновенно за 0мс без мигания и скачков
-        self.messages.append(optimisticMessage)
-        self.messages.sort { $0.timestampMs < $1.timestampMs || ($0.timestampMs == $1.timestampMs && $0.id < $1.id) }
+        // Добавляем на UI мгновенно с плавной нативной пружиной
+        withAnimation(.spring(duration: 0.34, bounce: 0.16)) {
+            replyingMessage = nil
+            editingMessage = nil
+            self.messages.append(optimisticMessage)
+            self.messages.sort { $0.timestampMs < $1.timestampMs || ($0.timestampMs == $1.timestampMs && $0.id < $1.id) }
+        }
 
         Task {
             _ = await repo.sendMessage(toPeerUser: peerUser, message: optimisticMessage)
@@ -1151,7 +1150,7 @@ private struct PeakMessageBubbleContent: View {
     }
 }
 
-// MARK: - Peak Message Bubble View (Long-Press Overlay Trigger + Reactions + Meta)
+// MARK: - Peak Message Bubble View (Native iOS 26 Context Menu + Palette Reactions + Meta)
 
 private struct PeakMessageBubbleView: View {
     let message: ChatMessage
@@ -1159,18 +1158,15 @@ private struct PeakMessageBubbleView: View {
     let isFromMe: Bool
     let showMeta: Bool
     let allMessages: [ChatMessage]
-    let overlayCoordinateSpace: String
+    let myCurrentReaction: String?
+    let contextActions: [MessageContextAction]
     let isHighlighted: Bool
-    let isHiddenForMenu: Bool
     let onOpenMovie: (String) -> Void
     let onPlayDirectly: (MediaCardPayload) -> Void
     let onJumpToMessage: (String) -> Void
     let onReact: (String, ChatMessage) -> Void
     let onRetry: ((ChatMessage) -> Void)?
-    let onLongPress: (ChatMessage, CGRect) -> Void
 
-    @State private var bubbleFrame: CGRect = .zero
-    @State private var isPressingForMenu: Bool = false
     @Environment(\.colorScheme) private var colorScheme
 
     private var outgoingMetaColor: Color {
@@ -1188,13 +1184,6 @@ private struct PeakMessageBubbleView: View {
             VStack(alignment: isFromMe ? .trailing : .leading, spacing: 5) {
                 ZStack(alignment: isFromMe ? .bottomTrailing : .bottomLeading) {
                     bubbleInteractiveContainer
-                        .onGeometryChange(for: CGRect.self) { proxy in
-                            proxy.frame(in: .named(overlayCoordinateSpace))
-                        } action: { newFrame in
-                            bubbleFrame = newFrame
-                        }
-                        .scaleEffect(isPressingForMenu ? 0.965 : 1.0)
-                        .animation(.spring(duration: 0.22, bounce: 0.2), value: isPressingForMenu)
 
                     if let msgReactions = message.reactions, !msgReactions.isEmpty {
                         reactionsOverlay(msgReactions)
@@ -1212,7 +1201,6 @@ private struct PeakMessageBubbleView: View {
         }
         .padding(.horizontal, 12)
         .padding(.vertical, showMeta ? 3.5 : 1.5)
-        .opacity(isHiddenForMenu ? 0 : 1)
     }
 
     @ViewBuilder
@@ -1234,22 +1222,22 @@ private struct PeakMessageBubbleView: View {
                 .onTapGesture(count: 2) {
                     onReact("❤️", message)
                 }
-                .onLongPressGesture(minimumDuration: 0.28, maximumDistance: 24) {
-                    isPressingForMenu = false
-                    onLongPress(message, bubbleFrame)
-                } onPressingChanged: { pressing in
-                    isPressingForMenu = pressing
+                .nativeMessageContextMenu(
+                    myCurrentReaction: myCurrentReaction,
+                    actions: contextActions,
+                    previewCornerRadius: 20
+                ) { emoji in
+                    onReact(emoji, message)
                 }
         } else {
-            // Media & WatchParty cards retain instant button taps while supporting long-press overlay
             content
-                .simultaneousGesture(
-                    LongPressGesture(minimumDuration: 0.32, maximumDistance: 24)
-                        .onEnded { _ in
-                            isPressingForMenu = false
-                            onLongPress(message, bubbleFrame)
-                        }
-                )
+                .nativeMessageContextMenu(
+                    myCurrentReaction: myCurrentReaction,
+                    actions: contextActions,
+                    previewCornerRadius: 18
+                ) { emoji in
+                    onReact(emoji, message)
+                }
         }
     }
 
@@ -1265,6 +1253,7 @@ private struct PeakMessageBubbleView: View {
                     Image(systemName: "clock")
                         .font(.system(size: 10, weight: .medium))
                         .foregroundColor(outgoingMetaColor)
+                        .contentTransition(.symbolEffect(.replace))
                 case .failed:
                     Button {
                         onRetry?(message)
@@ -1283,6 +1272,7 @@ private struct PeakMessageBubbleView: View {
                     Image(systemName: message.isRead == true ? "checkmark.circle.fill" : "checkmark.circle")
                         .font(.system(size: 11, weight: .medium))
                         .foregroundColor(message.isRead == true ? outgoingReadCheckmarkColor : outgoingMetaColor)
+                        .contentTransition(.symbolEffect(.replace))
                 }
             }
 

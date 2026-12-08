@@ -8,23 +8,37 @@ public struct ChannelDetailView: View {
     @ObservedObject private var repo = MessengerRepository.shared
     @Environment(\.dismiss) private var dismiss
 
+    private enum ChannelSheetDestination: Identifiable {
+        case movieSelector
+        case forward(ForwardPayload)
+        case directPlay(MediaCardPayload)
+
+        var id: String {
+            switch self {
+            case .movieSelector:
+                return "movieSelector"
+            case .forward(let payload):
+                return "forward_\(payload.id)"
+            case .directPlay(let media):
+                return "directPlay_\(media.id)"
+            }
+        }
+    }
+
     @State private var currentChannel: ChannelModel
     @State private var posts: [ChannelPost] = []
     @State private var inputText: String = ""
     @State private var attachedMedia: MediaCardPayload? = nil
     @State private var editingPost: ChannelPost? = nil
-    @State private var showMovieSelector: Bool = false
     @State private var isShowingInfo: Bool = false
     @State private var isMuted: Bool = false
     @State private var isSending: Bool = false
 
     @State private var selectedMovieIdForDetails: String? = nil
-    @State private var selectedMediaForDirectPlay: MediaCardPayload? = nil
+    @State private var activeSheet: ChannelSheetDestination? = nil
     @State private var pendingPlayerConfig: PlayerConfig? = nil
     @State private var activePlayerConfig: PlayerConfig? = nil
 
-    @State private var contextMenuTarget: (post: ChannelPost, frame: CGRect)? = nil
-    @State private var forwardPayload: ForwardPayload? = nil
     @State private var pendingReactionOverrides: [String: (emoji: String?, expiresAt: Date)] = [:]
 
     @State private var postToDelete: ChannelPost? = nil
@@ -33,8 +47,6 @@ public struct ChannelDetailView: View {
 
     @FocusState private var isInputFocused: Bool
     @Environment(\.colorScheme) private var colorScheme
-
-    private let overlayCoordinateSpace = "channelDetailOverlaySpace"
 
     public init(channel: ChannelModel) {
         self.channel = channel
@@ -107,47 +119,65 @@ public struct ChannelDetailView: View {
 
             postsFeed
                 .safeAreaInset(edge: .bottom) {
-                    VStack(spacing: 0) {
+                    VStack(spacing: 6) {
                         if let media = attachedMedia {
-                            HStack(spacing: 8) {
+                            HStack(spacing: 10) {
                                 Image(systemName: "film")
-                                    .foregroundColor(.primary)
+                                    .font(.system(size: 14, weight: .semibold))
+                                    .foregroundStyle(.primary)
                                 Text(media.title)
-                                    .font(.system(size: 13, weight: .semibold))
+                                    .font(.system(size: 13.5, weight: .semibold))
                                     .lineLimit(1)
                                 Spacer()
                                 Button {
-                                    attachedMedia = nil
+                                    withAnimation(.spring(duration: 0.28, bounce: 0.16)) {
+                                        attachedMedia = nil
+                                    }
                                 } label: {
-                                    Image(systemName: "xmark.circle.fill")
-                                        .foregroundColor(.secondary)
+                                    Image(systemName: "xmark")
+                                        .font(.system(size: 12, weight: .semibold))
+                                        .foregroundStyle(.secondary)
+                                        .padding(6)
+                                        .contentShape(Circle())
                                 }
+                                .buttonStyle(.plain)
                             }
-                            .padding(.horizontal, 16)
+                            .padding(.horizontal, 14)
                             .padding(.vertical, 8)
-                            .background(Color(UIColor.secondarySystemGroupedBackground))
+                            .glassEffect(.regular, in: RoundedRectangle(cornerRadius: 16, style: .continuous))
+                            .padding(.horizontal, inputBarHorizontalPadding)
+                            .transition(.move(edge: .bottom).combined(with: .opacity))
                         } else if let editing = editingPost {
-                            HStack {
+                            HStack(spacing: 10) {
+                                Capsule()
+                                    .fill(colorScheme == .dark ? Color.white : Color.black)
+                                    .frame(width: 2.5, height: 32)
                                 VStack(alignment: .leading, spacing: 2) {
                                     Text("Редактирование поста")
-                                        .font(.system(size: 12, weight: .bold))
-                                        .foregroundColor(.primary)
+                                        .font(.system(size: 12.5, weight: .semibold))
+                                        .foregroundStyle(.primary)
                                     Text(editing.text ?? "Медиа пост")
                                         .font(.system(size: 13))
-                                        .foregroundColor(.secondary)
+                                        .foregroundStyle(.secondary)
                                         .lineLimit(1)
                                 }
                                 Spacer()
                                 Button {
                                     cancelEditing()
                                 } label: {
-                                    Image(systemName: "xmark.circle.fill")
-                                        .foregroundColor(.secondary)
+                                    Image(systemName: "xmark")
+                                        .font(.system(size: 12, weight: .semibold))
+                                        .foregroundStyle(.secondary)
+                                        .padding(6)
+                                        .contentShape(Circle())
                                 }
+                                .buttonStyle(.plain)
                             }
-                            .padding(.horizontal, 16)
+                            .padding(.horizontal, 14)
                             .padding(.vertical, 8)
-                            .background(Color(UIColor.secondarySystemGroupedBackground))
+                            .glassEffect(.regular, in: RoundedRectangle(cornerRadius: 16, style: .continuous))
+                            .padding(.horizontal, inputBarHorizontalPadding)
+                            .transition(.move(edge: .bottom).combined(with: .opacity))
                         }
 
                         if isOwner {
@@ -156,27 +186,10 @@ public struct ChannelDetailView: View {
                             subscriberActionBar
                         }
                     }
+                    .animation(.spring(duration: 0.3, bounce: 0.18), value: attachedMedia?.id)
+                    .animation(.spring(duration: 0.3, bounce: 0.18), value: editingPost?.id)
                 }
-
-            if let target = contextMenuTarget {
-                MessageContextMenuOverlay(
-                    sourceFrame: target.frame,
-                    alignTrailing: false,
-                    myCurrentReaction: target.post.reactions?[currentUserId],
-                    actions: contextMenuActions(for: target.post),
-                    onSelectReaction: { emoji in
-                        toggleReaction(emoji: emoji, on: target.post)
-                    },
-                    onDismiss: {
-                        contextMenuTarget = nil
-                    }
-                ) {
-                    ChannelPostBubbleContent(post: target.post, isPreview: true)
-                }
-                .zIndex(50)
-            }
         }
-        .coordinateSpace(name: overlayCoordinateSpace)
         .navigationTitle("")
         .navigationBarTitleDisplayMode(.inline)
         .toolbar {
@@ -225,25 +238,28 @@ public struct ChannelDetailView: View {
         .navigationDestination(item: $selectedMovieIdForDetails) { movieId in
             DetailsView(movieId: movieId, navigationTransitionID: nil, navigationTransitionNamespace: nil)
         }
-        .sheet(isPresented: $showMovieSelector) {
-            MovieSelectorSheet { selected in
-                self.attachedMedia = selected
-            }
-        }
-        .sheet(item: $forwardPayload) { payload in
-            ForwardMessageSheet(payload: payload)
-        }
-        .sheet(item: $selectedMediaForDirectPlay, onDismiss: {
+        .sheet(item: $activeSheet, onDismiss: {
             if let pending = pendingPlayerConfig {
                 pendingPlayerConfig = nil
                 DispatchQueue.main.async {
                     activePlayerConfig = pending
                 }
             }
-        }) { media in
-            HomeDirectPlayWrapper(movieId: media.mediaId, fallbackTitle: media.title) { config in
-                pendingPlayerConfig = config
-                selectedMediaForDirectPlay = nil
+        }) { sheet in
+            switch sheet {
+            case .movieSelector:
+                MovieSelectorSheet { selected in
+                    withAnimation(.spring(duration: 0.3, bounce: 0.18)) {
+                        self.attachedMedia = selected
+                    }
+                }
+            case .forward(let payload):
+                ForwardMessageSheet(payload: payload)
+            case .directPlay(let media):
+                HomeDirectPlayWrapper(movieId: media.mediaId, fallbackTitle: media.title) { config in
+                    pendingPlayerConfig = config
+                    activeSheet = nil
+                }
             }
         }
         .fullScreenCover(item: $activePlayerConfig, onDismiss: {
@@ -295,7 +311,8 @@ public struct ChannelDetailView: View {
                 title: "Переслать",
                 systemImage: "arrowshape.turn.up.right"
             ) {
-                forwardPayload = .channelPost(post: post, channelName: currentChannel.name)
+                isInputFocused = false
+                activeSheet = .forward(.channelPost(post: post, channelName: currentChannel.name))
             }
         ]
 
@@ -386,22 +403,24 @@ public struct ChannelDetailView: View {
                                         post: post,
                                         isAuthor: isOwner,
                                         currentUserId: currentUserId,
-                                        overlayCoordinateSpace: overlayCoordinateSpace,
-                                        isHiddenForMenu: contextMenuTarget?.post.id == post.id,
+                                        contextActions: contextMenuActions(for: post),
                                         onOpenDetails: { movieId in
                                             selectedMovieIdForDetails = movieId
                                         },
                                         onPlayDirectly: { media in
-                                            selectedMediaForDirectPlay = media
+                                            activeSheet = .directPlay(media)
                                         },
                                         onToggleReaction: { emoji in
                                             toggleReaction(emoji: emoji, on: post)
-                                        },
-                                        onLongPress: { pressedPost, frame in
-                                            isInputFocused = false
-                                            SlooshHaptics.lift()
-                                            contextMenuTarget = (post: pressedPost, frame: frame)
                                         }
+                                    )
+                                    .transition(
+                                        .asymmetric(
+                                            insertion: .move(edge: .bottom)
+                                                .combined(with: .opacity)
+                                                .combined(with: .scale(scale: 0.94, anchor: .bottomLeading)),
+                                            removal: .opacity.combined(with: .scale(scale: 0.92))
+                                        )
                                     )
                                     .id(post.id)
                                 }
@@ -415,9 +434,11 @@ public struct ChannelDetailView: View {
                 .scrollDismissesKeyboard(.interactively)
                 .scrollEdgeEffectStyle(.soft, for: .all)
                 .defaultScrollAnchor(.bottom)
-                .onChange(of: posts.count) { _, _ in
-                    if let lastPost = posts.last {
-                        proxy.scrollTo(lastPost.id, anchor: .bottom)
+                .onChange(of: posts.count) { oldCount, newCount in
+                    if newCount > oldCount, let lastPost = posts.last {
+                        withAnimation(.spring(duration: 0.34, bounce: 0.08)) {
+                            proxy.scrollTo(lastPost.id, anchor: .bottom)
+                        }
                     }
                 }
             }
@@ -429,20 +450,20 @@ public struct ChannelDetailView: View {
     private var authorBroadcastingBar: some View {
         HStack(alignment: .bottom, spacing: 8) {
             Button {
-                showMovieSelector = true
+                isInputFocused = false
+                SlooshHaptics.selection()
+                activeSheet = .movieSelector
             } label: {
-                ZStack {
-                    Circle()
-                        .fill(attachedMedia != nil ? Color.primary : Color.primary.opacity(0.08))
-                        .frame(width: 40, height: 40)
-
-                    Image(systemName: "film.fill")
-                        .font(.system(size: 16, weight: .semibold))
-                        .foregroundColor(attachedMedia != nil ? Color(UIColor.systemBackground) : .primary)
-                }
-                .glassEffect(.regular.interactive(), in: Circle())
+                Image(systemName: attachedMedia != nil ? "film.fill" : "film")
+                    .font(.system(size: 16, weight: .semibold))
+                    .foregroundStyle(.primary)
+                    .glassForeground()
+                    .frame(width: 40, height: 40)
+                    .contentShape(Circle())
+                    .glassEffect(.regular.interactive(), in: Circle())
             }
-            .buttonStyle(.tactilePress)
+            .buttonStyle(.glassPress)
+            .accessibilityLabel("Прикрепить фильм")
 
             HStack(alignment: .bottom, spacing: 8) {
                 TextField("Опубликовать пост...", text: $inputText, axis: .vertical)
@@ -585,7 +606,13 @@ public struct ChannelDetailView: View {
         merged.append(contentsOf: pendingOptimistic)
         let sorted = merged.sorted(by: { $0.timestampMs < $1.timestampMs })
         if sorted != self.posts {
-            self.posts = sorted
+            if !self.posts.isEmpty {
+                withAnimation(.spring(duration: 0.32, bounce: 0.12)) {
+                    self.posts = sorted
+                }
+            } else {
+                self.posts = sorted
+            }
         }
     }
 
@@ -658,9 +685,11 @@ public struct ChannelDetailView: View {
                 viewsCount: 1
             )
 
-            self.posts.append(optimisticPost)
+            withAnimation(.spring(duration: 0.34, bounce: 0.16)) {
+                self.posts.append(optimisticPost)
+                self.attachedMedia = nil
+            }
             self.inputText = ""
-            self.attachedMedia = nil
             self.isSending = false
 
             Task {
@@ -670,16 +699,20 @@ public struct ChannelDetailView: View {
     }
 
     private func startEditing(post: ChannelPost) {
-        editingPost = post
-        inputText = post.text ?? ""
-        attachedMedia = post.media
+        withAnimation(.spring(duration: 0.3, bounce: 0.18)) {
+            editingPost = post
+            inputText = post.text ?? ""
+            attachedMedia = post.media
+        }
         isInputFocused = true
     }
 
     private func cancelEditing() {
-        editingPost = nil
-        inputText = ""
-        attachedMedia = nil
+        withAnimation(.spring(duration: 0.28, bounce: 0.16)) {
+            editingPost = nil
+            inputText = ""
+            attachedMedia = nil
+        }
     }
 
     private func togglePin(post: ChannelPost) {
@@ -691,7 +724,9 @@ public struct ChannelDetailView: View {
 
     private func deletePostAction(_ post: ChannelPost) {
         SlooshHaptics.destructive()
-        self.posts.removeAll(where: { $0.id == post.id })
+        withAnimation(.easeInOut(duration: 0.22)) {
+            self.posts.removeAll(where: { $0.id == post.id })
+        }
 
         Task {
             _ = await repo.deleteChannelPost(channelId: currentChannel.id, postId: post.id)
