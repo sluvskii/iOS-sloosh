@@ -72,6 +72,101 @@ public enum ToastDismissGesturePolicy {
     }
 }
 
+/// Чистая параметрическая модель анимации появления, живого перетаскивания, параллакса и ухода уведомления.
+/// Гарантирует 100% непрозрачность стекла во время смахивания, наклон с эффектом параллакса, масштаб и motion-blur.
+public struct ToastMotionState: Equatable, Sendable {
+    public let offsetX: CGFloat
+    public let offsetY: CGFloat
+    public let scale: CGFloat
+    public let pitchDegrees: Double
+    public let yawDegrees: Double
+    public let rollDegrees: Double
+    public let blurRadius: CGFloat
+    public let innerParallax: CGSize
+
+    public static let identity = ToastMotionState(
+        offsetX: 0,
+        offsetY: 0,
+        scale: 1,
+        pitchDegrees: 0,
+        yawDegrees: 0,
+        rollDegrees: 0,
+        blurRadius: 0,
+        innerParallax: .zero
+    )
+
+    public static func evaluate(
+        appearProgress: Double,
+        dismissProgress: Double,
+        dragOffset: CGSize,
+        isHolding: Bool,
+        offscreenTravel: CGFloat,
+        reduceMotion: Bool
+    ) -> ToastMotionState {
+        let a = min(1.0, max(0.0, appearProgress))
+        let d = min(1.0, max(0.0, dismissProgress))
+        let entrance = 1.0 - a
+
+        if reduceMotion {
+            let y = -CGFloat(entrance) * 24.0 - CGFloat(d) * 32.0 + dragOffset.height
+            return ToastMotionState(
+                offsetX: dragOffset.width,
+                offsetY: y,
+                scale: 1.0,
+                pitchDegrees: 0,
+                yawDegrees: 0,
+                rollDegrees: 0,
+                blurRadius: 0,
+                innerParallax: .zero
+            )
+        }
+
+        let dragUp = min(1.0, max(0.0, Double(-dragOffset.height) / 110.0))
+        let dragDown = min(1.0, max(0.0, Double(dragOffset.height) / 40.0))
+        let dragXRatio = min(1.0, max(-1.0, Double(dragOffset.width) / 24.0))
+
+        // Вертикальный перелёт от текущего смещения пальца полностью за верхний край без скачков.
+        let dismissTravel = max(CGFloat(0), offscreenTravel + dragOffset.height)
+        let offsetY = -CGFloat(entrance) * offscreenTravel
+            + dragOffset.height
+            - CGFloat(d) * dismissTravel
+        let offsetX = dragOffset.width * CGFloat(1.0 - d * 0.65)
+
+        // Уменьшение при появлении/смахивании/автоскрытии + мягкий отклик при удержании.
+        let entranceScale = 1.0 - entrance * 0.22
+        let holdFactor = (isHolding && dragOffset.height >= -6 && d < 0.01) ? 0.985 : 1.0
+        let dragScale = (1.0 - dragUp * 0.14) + dragDown * 0.02
+        let dismissScaleFactor = 1.0 - d * 0.30
+        let finalScale = CGFloat(max(0.64, entranceScale * holdFactor * dragScale * dismissScaleFactor))
+
+        // Объёмный 3D-наклон (тангаж по X при полёте вверх/вниз + лёгкий крен/рыскание вбок).
+        let pitch = (-entrance * 16.0) + (dragUp * 12.0) + (d * 22.0) - (dragDown * 8.0)
+        let yaw = dragXRatio * 9.0 * (1.0 - d * 0.5)
+        let roll = dragXRatio * 2.8 * (1.0 - d * 0.5)
+
+        // Оптический motion-blur на прилёте/улёте и ноль блюра в покое и при чтении под пальцем.
+        let entranceBlur = entrance * 9.0
+        let dragBlur = max(0.0, dragUp - 0.18) * 6.0
+        let dismissBlur = d * 11.0
+        let blur = CGFloat(min(12.0, max(entranceBlur, max(dragBlur, dismissBlur))))
+
+        // Многослойный параллакс содержимого относительно стеклянной капсулы.
+        let pY = CGFloat(entrance * 10.0 - dragUp * 5.0 - d * 10.0 + dragDown * 4.0)
+        let pX = dragOffset.width * CGFloat(0.35 * (1.0 - d * 0.5))
+
+        return ToastMotionState(
+            offsetX: offsetX,
+            offsetY: offsetY,
+            scale: finalScale,
+            pitchDegrees: pitch,
+            yawDegrees: yaw,
+            rollDegrees: roll,
+            blurRadius: blur,
+            innerParallax: CGSize(width: pX, height: pY)
+        )
+    }
+}
+
 /// Лёгкий токен элемента очереди для чистой, тестируемой логики дедупликации и заморозки.
 public struct ToastQueueToken: Equatable, Sendable {
     public let id: UUID

@@ -100,6 +100,42 @@ struct AppIntelligenceAndToastTests {
         check(ToastDismissGesturePolicy.resumedDuration(remaining: 0.1) == 2.2, "Resumed frozen toast grants minimum reading grace")
         check(ToastDismissGesturePolicy.resumedDuration(remaining: 3.5) == 3.5, "Resumed frozen toast preserves longer remaining time")
 
+        // MARK: - 3b. ToastMotionState (3D Tilt, Parallax, Scale & Motion Blur)
+
+        let enterStart = ToastMotionState.evaluate(
+            appearProgress: 0, dismissProgress: 0, dragOffset: .zero, isHolding: false, offscreenTravel: 240, reduceMotion: false
+        )
+        check(enterStart.offsetY == -240, "Entrance starts completely above top edge")
+        check(enterStart.scale < 0.85, "Entrance starts scaled down before unfurling")
+        check(enterStart.pitchDegrees < -10, "Entrance tilts subtly forward into place")
+        check(enterStart.blurRadius > 6, "Entrance applies soft optical focus blur")
+        check(enterStart.innerParallax.height > 0, "Entrance shifts content with layered parallax")
+
+        let rest = ToastMotionState.evaluate(
+            appearProgress: 1, dismissProgress: 0, dragOffset: .zero, isHolding: false, offscreenTravel: 240, reduceMotion: false
+        )
+        check(rest == .identity, "Settled notification sits crisp at exact identity transform")
+
+        let draggingUp = ToastMotionState.evaluate(
+            appearProgress: 1, dismissProgress: 0, dragOffset: CGSize(width: 12, height: -55), isHolding: true, offscreenTravel: 240, reduceMotion: false
+        )
+        check(draggingUp.scale < 1.0, "Swiping up scales capsule down smoothly")
+        check(draggingUp.pitchDegrees > 0, "Swiping up tilts capsule backward in 3D")
+        check(draggingUp.rollDegrees > 0 && draggingUp.yawDegrees > 0, "Horizontal drag adds 3D parallax tilt")
+        check(draggingUp.innerParallax.height < 0 && draggingUp.innerParallax.width > 0, "Internal content glides with multi-layer parallax")
+
+        let dismissEnd = ToastMotionState.evaluate(
+            appearProgress: 1, dismissProgress: 1, dragOffset: CGSize(width: 10, height: -45), isHolding: false, offscreenTravel: 240, reduceMotion: false
+        )
+        check(dismissEnd.offsetY == -240, "Swipe-up continues smoothly from finger offset to full offscreen edge")
+        check(dismissEnd.scale <= 0.68, "Dismissing capsule shrinks smoothly as it tucks into top bezel")
+        check(dismissEnd.blurRadius >= 9, "Dismissing capsule applies upward motion blur without opacity fade")
+
+        let reduceMotionEnd = ToastMotionState.evaluate(
+            appearProgress: 1, dismissProgress: 1, dragOffset: .zero, isHolding: false, offscreenTravel: 240, reduceMotion: true
+        )
+        check(reduceMotionEnd.blurRadius == 0 && reduceMotionEnd.pitchDegrees == 0 && reduceMotionEnd.scale == 1.0, "Reduce Motion keeps gentle translation without 3D tilt or blur")
+
         // MARK: - 4. ToastQueuePlanner (Freeze, Dedupe, Messenger Queuing, Priority)
 
         var planner = ToastQueuePlanner(maxPending: 3)
@@ -169,6 +205,7 @@ struct AppIntelligenceAndToastTests {
         check(!toastSource.contains("swipeOpacity"), "Swiping toast upward stays opaque and slides physically off-screen")
         check(toastSource.contains(".glassEffect(in: Capsule())"), "Toast notifications use the unified full-width Capsule Liquid Glass pill")
         check(!toastSource.contains("iconTile"), "Leading toast icons must stay clean without square backing tiles")
+        check(toastSource.contains("ToastMotionState.evaluate(") && toastSource.contains("rotation3DEffect("), "Toast uses physics-driven 3D tilt, parallax, scale and motion blur")
 
         let emptyStateSource = try String(contentsOfFile: "sloosh/Sources/UI/Shared/AppEmptyStateView.swift", encoding: .utf8)
         check(emptyStateSource.contains("static func networkError("), "Unified offline/error factory exists on AppEmptyStateView")

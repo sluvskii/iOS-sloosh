@@ -109,10 +109,13 @@ public final class ToastManager: ObservableObject {
 
     @Published public private(set) var currentToast: Toast?
     @Published public private(set) var isInteractionFrozen: Bool = false
+    @Published public private(set) var isDismissing: Bool = false
 
     private var planner = ToastQueuePlanner(maxPending: 3)
     private var payloadStore: [UUID: Toast] = [:]
     private var dismissTask: Task<Void, Never>?
+    private var dismissFinalizeTask: Task<Void, Never>?
+    private var nextQueuedPresentTask: Task<Void, Never>?
     private var activeDeadline: Date?
     private var remainingWhenFrozen: TimeInterval = 0
 
@@ -202,6 +205,24 @@ public final class ToastManager: ObservableObject {
 
     private func enqueue(_ toast: Toast) {
         ToastOverlayWindowHost.shared.attachIfNeeded()
+        nextQueuedPresentTask?.cancel()
+        nextQueuedPresentTask = nil
+
+        if isDismissing {
+            // Предыдущее уведомление уже улетает вверх — завершаем его уборку сразу, чтобы новое вошло чисто.
+            dismissFinalizeTask?.cancel()
+            dismissFinalizeTask = nil
+            isDismissing = false
+            if let oldId = currentToast?.id {
+                payloadStore.removeValue(forKey: oldId)
+            }
+            _ = planner.dismissActive()
+            var tx = Transaction()
+            tx.disablesAnimations = true
+            withTransaction(tx) {
+                self.currentToast = nil
+            }
+        }
 
         let token = ToastQueueToken(
             id: toast.id,
@@ -248,7 +269,10 @@ public final class ToastManager: ObservableObject {
 
     private func present(_ toast: Toast, token: ToastQueueToken, playHaptic: Bool) {
         dismissTask?.cancel()
+        dismissFinalizeTask?.cancel()
+        dismissFinalizeTask = nil
         isInteractionFrozen = false
+        isDismissing = false
         planner.isFrozen = false
 
         if playHaptic {
@@ -264,7 +288,9 @@ public final class ToastManager: ObservableObject {
             }
         }
 
-        withAnimation(.spring(response: 0.42, dampingFraction: 0.78)) {
+        var tx = Transaction()
+        tx.disablesAnimations = true
+        withTransaction(tx) {
             self.currentToast = toast
         }
 
@@ -278,14 +304,14 @@ public final class ToastManager: ObservableObject {
         dismissTask = Task { @MainActor [weak self] in
             try? await Task.sleep(nanoseconds: UInt64(safeDelay * 1_000_000_000))
             guard !Task.isCancelled, let self else { return }
-            guard !self.isInteractionFrozen, self.currentToast?.id == toastId else { return }
-            self.dismissCurrent(animated: true)
+            guard !self.isInteractionFrozen, !self.isDismissing, self.currentToast?.id == toastId else { return }
+            self.beginAnimatedDismiss()
         }
     }
 
     /// Вызывается в момент касания баннера — мгновенно замораживает автоскрытие.
     public func setInteractionFrozen(_ frozen: Bool) {
-        guard let activeId = currentToast?.id else { return }
+        guard !isDismissing, let activeId = currentToast?.id else { return }
         if frozen {
             guard !isInteractionFrozen else { return }
             isInteractionFrozen = true
@@ -307,18 +333,32 @@ public final class ToastManager: ObservableObject {
     }
 
     public func dismiss() {
-        dismissCurrent(animated: true)
+        beginAnimatedDismiss()
     }
 
-    fileprivate func dismissAfterSwipeOut() {
-        dismissCurrent(animated: false)
+    fileprivate func dismissBySwipe() {
+        beginAnimatedDismiss()
     }
 
-    private func dismissCurrent(animated: Bool) {
+    private func beginAnimatedDismiss() {
+        guard currentToast != nil, !isDismissing else { return }
         dismissTask?.cancel()
         dismissTask = nil
         activeDeadline = nil
         isInteractionFrozen = false
+        isDismissing = true
+
+        dismissFinalizeTask?.cancel()
+        dismissFinalizeTask = Task { @MainActor [weak self] in
+            try? await Task.sleep(nanoseconds: 300_000_000)
+            guard !Task.isCancelled, let self, self.isDismissing else { return }
+            self.finalizeDismiss()
+        }
+    }
+
+    private func finalizeDismiss() {
+        dismissFinalizeTask = nil
+        isDismissing = false
 
         if let finishedId = currentToast?.id {
             payloadStore.removeValue(forKey: finishedId)
@@ -326,22 +366,17 @@ public final class ToastManager: ObservableObject {
 
         let nextToken = planner.dismissActive()
 
-        if animated {
-            withAnimation(.spring(response: 0.34, dampingFraction: 0.86)) {
-                self.currentToast = nil
-            }
-        } else {
-            var tx = Transaction()
-            tx.disablesAnimations = true
-            withTransaction(tx) {
-                self.currentToast = nil
-            }
+        var tx = Transaction()
+        tx.disablesAnimations = true
+        withTransaction(tx) {
+            self.currentToast = nil
         }
 
         if let nextToken, let nextToast = payloadStore[nextToken.id] {
-            Task { @MainActor [weak self] in
-                try? await Task.sleep(nanoseconds: animated ? 260_000_000 : 120_000_000)
-                guard let self, self.currentToast == nil, self.planner.active?.id == nextToken.id else { return }
+            nextQueuedPresentTask?.cancel()
+            nextQueuedPresentTask = Task { @MainActor [weak self] in
+                try? await Task.sleep(nanoseconds: 110_000_000)
+                guard !Task.isCancelled, let self, self.currentToast == nil, self.planner.active?.id == nextToken.id else { return }
                 self.present(nextToast, token: nextToken, playHaptic: true)
             }
         }
@@ -446,7 +481,7 @@ private struct ToastWindowRootView: View {
                 ? max(safeTop + 12, 16)
                 : (safeTop + 54)
             // Полный уход за верхнюю физическую грань экрана (без прозрачности при смахивании)
-            let offscreenTravel: CGFloat = topOffset + 140
+            let offscreenTravel: CGFloat = topOffset + 160
 
             ZStack(alignment: .top) {
                 Color.clear
@@ -455,6 +490,7 @@ private struct ToastWindowRootView: View {
                 if let toast = manager.currentToast {
                     ToastBannerView(
                         toast: toast,
+                        isDismissing: manager.isDismissing,
                         offscreenTravel: offscreenTravel
                     )
                     .id(toast.id)
@@ -462,22 +498,18 @@ private struct ToastWindowRootView: View {
                         GeometryReader { bannerGeo in
                             Color.clear.preference(
                                 key: ToastBannerFrameKey.self,
-                                value: bannerGeo.frame(in: .global)
+                                value: manager.isDismissing ? .zero : bannerGeo.frame(in: .global)
                             )
                         }
                     )
                     .frame(maxWidth: isLandscape ? 460 : 520)
                     .padding(.horizontal, 24)
                     .padding(.top, topOffset)
-                    .transition(
-                        .offset(y: -offscreenTravel)
-                            .combined(with: .scale(scale: 0.92, anchor: .top))
-                    )
                 }
             }
             .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
             .onPreferenceChange(ToastBannerFrameKey.self) { frame in
-                if manager.currentToast != nil && frame.width > 1 && frame.height > 1 {
+                if manager.currentToast != nil && !manager.isDismissing && frame.width > 1 && frame.height > 1 {
                     onBannerFrameChange(frame)
                 } else {
                     onBannerFrameChange(nil)
@@ -488,9 +520,73 @@ private struct ToastWindowRootView: View {
                     onBannerFrameChange(nil)
                 }
             }
+            .onChange(of: manager.isDismissing) { _, dismissing in
+                if dismissing {
+                    onBannerFrameChange(nil)
+                }
+            }
         }
         .ignoresSafeArea()
         .preferredColorScheme(appTheme.colorScheme)
+    }
+}
+
+// MARK: - Animatable-драйвер физической кинематики (120fps наклон, параллакс, масштаб и motion-blur)
+
+private struct ToastMotionHost<Content: View>: View, Animatable {
+    var appearProgress: Double
+    var dismissProgress: Double
+    var dragX: CGFloat
+    var dragY: CGFloat
+    let isHolding: Bool
+    let offscreenTravel: CGFloat
+    let reduceMotion: Bool
+    @ViewBuilder let content: (CGSize) -> Content
+
+    var animatableData: AnimatablePair<
+        AnimatablePair<Double, Double>,
+        AnimatablePair<CGFloat, CGFloat>
+    > {
+        get {
+            AnimatablePair(
+                AnimatablePair(appearProgress, dismissProgress),
+                AnimatablePair(dragX, dragY)
+            )
+        }
+        set {
+            appearProgress = newValue.first.first
+            dismissProgress = newValue.first.second
+            dragX = newValue.second.first
+            dragY = newValue.second.second
+        }
+    }
+
+    var body: some View {
+        let motion = ToastMotionState.evaluate(
+            appearProgress: appearProgress,
+            dismissProgress: dismissProgress,
+            dragOffset: CGSize(width: dragX, height: dragY),
+            isHolding: isHolding,
+            offscreenTravel: offscreenTravel,
+            reduceMotion: reduceMotion
+        )
+
+        content(motion.innerParallax)
+            .blur(radius: motion.blurRadius)
+            .scaleEffect(motion.scale, anchor: .top)
+            .rotation3DEffect(
+                .degrees(motion.pitchDegrees),
+                axis: (x: 1, y: 0, z: 0),
+                anchor: .center,
+                perspective: 0.55
+            )
+            .rotation3DEffect(
+                .degrees(motion.yawDegrees),
+                axis: (x: 0, y: 1, z: 0),
+                perspective: 0.60
+            )
+            .rotationEffect(.degrees(motion.rollDegrees))
+            .offset(x: motion.offsetX, y: motion.offsetY)
     }
 }
 
@@ -498,11 +594,14 @@ private struct ToastWindowRootView: View {
 
 private struct ToastBannerView: View {
     let toast: Toast
+    let isDismissing: Bool
     let offscreenTravel: CGFloat
 
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @State private var appearProgress: Double = 0
+    @State private var dismissProgress: Double = 0
     @State private var dragOffset: CGSize = .zero
     @State private var isHolding: Bool = false
-    @State private var isSwipedOut: Bool = false
 
     private var accentColor: Color {
         if let explicit = toast.iconColor {
@@ -521,68 +620,84 @@ private struct ToastBannerView: View {
         return subtitle
     }
 
-    private var interactiveScale: CGFloat {
-        if isSwipedOut { return 0.94 }
-        if dragOffset.height < -6 {
-            return 1.0 - min(0.03, -dragOffset.height / 2400.0)
-        }
-        return isHolding ? 0.985 : 1.0
-    }
-
     var body: some View {
-        bannerContent
-            .scaleEffect(interactiveScale, anchor: .top)
-            .offset(x: dragOffset.width, y: dragOffset.height)
-            .animation(.spring(response: 0.3, dampingFraction: 0.82), value: isHolding)
-            .gesture(
-                DragGesture(minimumDistance: 0, coordinateSpace: .global)
-                    .onChanged { value in
-                        guard !isSwipedOut else { return }
-                        if !isHolding {
-                            isHolding = true
-                            ToastManager.shared.setInteractionFrozen(true)
-                        }
-                        dragOffset = ToastDismissGesturePolicy.rubberBandOffset(translation: value.translation)
+        ToastMotionHost(
+            appearProgress: appearProgress,
+            dismissProgress: dismissProgress,
+            dragX: dragOffset.width,
+            dragY: dragOffset.height,
+            isHolding: isHolding,
+            offscreenTravel: offscreenTravel,
+            reduceMotion: reduceMotion
+        ) { innerParallax in
+            bannerContent(innerParallax: innerParallax)
+        }
+        .task(id: toast.id) {
+            if reduceMotion {
+                appearProgress = 1
+                return
+            }
+            appearProgress = 0
+            await Task.yield()
+            guard !Task.isCancelled else { return }
+            withAnimation(.spring(response: 0.48, dampingFraction: 0.76)) {
+                appearProgress = 1
+            }
+        }
+        .onChange(of: isDismissing) { _, dismissing in
+            guard dismissing else { return }
+            isHolding = false
+            if reduceMotion {
+                dismissProgress = 1
+            } else {
+                withAnimation(.spring(response: 0.34, dampingFraction: 0.86)) {
+                    dismissProgress = 1
+                }
+            }
+        }
+        .gesture(
+            DragGesture(minimumDistance: 0, coordinateSpace: .global)
+                .onChanged { value in
+                    guard !isDismissing else { return }
+                    if !isHolding {
+                        isHolding = true
+                        ToastManager.shared.setInteractionFrozen(true)
                     }
-                    .onEnded { value in
-                        guard !isSwipedOut else { return }
-                        let translation = value.translation
-                        let predictedY = value.predictedEndTranslation.height
+                    dragOffset = ToastDismissGesturePolicy.rubberBandOffset(translation: value.translation)
+                }
+                .onEnded { value in
+                    guard !isDismissing else { return }
+                    let translation = value.translation
+                    let predictedY = value.predictedEndTranslation.height
 
-                        if ToastDismissGesturePolicy.isTap(translation: translation), let action = toast.action {
-                            isHolding = false
-                            ToastManager.shared.dismiss()
-                            action()
-                            return
-                        }
-
-                        if ToastDismissGesturePolicy.shouldDismiss(translationY: translation.height, predictedEndY: predictedY) {
-                            isHolding = false
-                            isSwipedOut = true
-                            withAnimation(.spring(response: 0.28, dampingFraction: 0.9)) {
-                                dragOffset = CGSize(width: 0, height: -offscreenTravel)
-                            }
-                            Task { @MainActor in
-                                try? await Task.sleep(nanoseconds: 250_000_000)
-                                ToastManager.shared.dismissAfterSwipeOut()
-                            }
-                        } else {
-                            isHolding = false
-                            withAnimation(.spring(response: 0.36, dampingFraction: 0.74)) {
-                                dragOffset = .zero
-                            }
-                            ToastManager.shared.setInteractionFrozen(false)
-                        }
+                    if ToastDismissGesturePolicy.isTap(translation: translation), let action = toast.action {
+                        isHolding = false
+                        ToastManager.shared.dismiss()
+                        action()
+                        return
                     }
-            )
-            .accessibilityElement(children: .combine)
-            .accessibilityAddTraits(toast.action != nil ? .isButton : .isStaticText)
-            .accessibilityHint("Смахните вверх, чтобы скрыть")
+
+                    if ToastDismissGesturePolicy.shouldDismiss(translationY: translation.height, predictedEndY: predictedY) {
+                        isHolding = false
+                        ToastManager.shared.dismissBySwipe()
+                    } else {
+                        isHolding = false
+                        withAnimation(.spring(response: 0.38, dampingFraction: 0.72)) {
+                            dragOffset = .zero
+                        }
+                        ToastManager.shared.setInteractionFrozen(false)
+                    }
+                }
+        )
+        .accessibilityElement(children: .combine)
+        .accessibilityAddTraits(toast.action != nil ? .isButton : .isStaticText)
+        .accessibilityHint("Смахните вверх, чтобы скрыть")
     }
 
-    private var bannerContent: some View {
+    private func bannerContent(innerParallax: CGSize) -> some View {
         HStack(spacing: 12) {
             leadingVisual
+                .offset(x: innerParallax.width * 1.15, y: innerParallax.height * 1.15)
 
             VStack(alignment: .leading, spacing: 2) {
                 HStack(alignment: .firstTextBaseline, spacing: 6) {
@@ -607,6 +722,7 @@ private struct ToastBannerView: View {
                         .multilineTextAlignment(.leading)
                 }
             }
+            .offset(x: innerParallax.width * 0.72, y: innerParallax.height * 0.72)
 
             Spacer(minLength: 0)
 
@@ -617,14 +733,17 @@ private struct ToastBannerView: View {
                     .padding(.horizontal, 12)
                     .padding(.vertical, 6)
                     .background(Color.primary.opacity(0.12), in: Capsule())
+                    .offset(x: innerParallax.width * 0.62, y: innerParallax.height * 0.62)
             } else if toast.action != nil {
                 Image(systemName: "chevron.right")
                     .font(.system(size: 13, weight: .semibold))
                     .foregroundStyle(.secondary)
+                    .offset(x: innerParallax.width * 0.62, y: innerParallax.height * 0.62)
             }
         }
         .padding(.horizontal, 20)
         .padding(.vertical, 14)
+        .clipShape(Capsule())
         .contentShape(Capsule())
         .glassEffect(in: Capsule())
     }
