@@ -22,7 +22,7 @@ public enum ToastStyle: String, Equatable, Sendable {
         if lowerIcon.contains("wifi.slash") || lowerIcon.contains("exclamationmark") {
             return .warning
         }
-        if lowerIcon.contains("checkmark") || lowerIcon.contains("wifi") && lowerTitle.contains("восстановлено") {
+        if lowerIcon.contains("checkmark") || (lowerIcon.contains("wifi") && lowerTitle.contains("восстановлено")) {
             return .success
         }
         return .neutral
@@ -43,18 +43,16 @@ public enum ToastPriority: Int, Comparable, Equatable, Sendable {
 
 /// Чистая математика жеста удержания/смахивания уведомления (покрывается CI-тестами).
 public enum ToastDismissGesturePolicy {
-    /// Сглаженное 2D-смещение с естественным резиновым сопротивлением вниз и по сторонам,
-    /// и 1:1 движением вверх для лёгкого смахивания.
+    /// Чистое вертикальное отслеживание пальца: 1:1 вверх, мягкое резиновое сопротивление вниз.
+    /// Без бокового шатания при касании/чтении.
     public static func rubberBandOffset(translation: CGSize) -> CGSize {
         let dy: CGFloat
         if translation.height < 0 {
             dy = translation.height
         } else {
-            dy = translation.height * 0.28 / (1.0 + translation.height / 140.0)
+            dy = translation.height * 0.24 / (1.0 + translation.height / 140.0)
         }
-        let absX = abs(translation.width)
-        let dx = translation.width * 0.14 / (1.0 + absX / 120.0)
-        return CGSize(width: dx, height: dy)
+        return CGSize(width: 0, height: dy)
     }
 
     public static func shouldDismiss(translationY: CGFloat, predictedEndY: CGFloat) -> Bool {
@@ -72,34 +70,28 @@ public enum ToastDismissGesturePolicy {
     }
 }
 
-/// Чистая параметрическая модель анимации появления, живого перетаскивания, параллакса и ухода уведомления.
-/// Гарантирует 100% непрозрачность стекла во время смахивания, наклон с эффектом параллакса, масштаб и motion-blur.
+/// Чистая параметрическая модель анимации появления, удержания и смахивания уведомления.
+/// Принцип Liquid Glass (iOS 26):
+/// - Внешняя капсула использует ТОЛЬКО 2D-трансформации (`offsetY`, `scale`), чтобы `.glassEffect(in: Capsule())`
+///   всегда оставался живым полупрозрачным стеклом и никогда не превращался в тёмную плашку от offscreen-растеризации.
+/// - Параллакс и мягкий фокус-блюр применяются только к внутреннему контенту (иконке и тексту).
 public struct ToastMotionState: Equatable, Sendable {
-    public let offsetX: CGFloat
     public let offsetY: CGFloat
     public let scale: CGFloat
-    public let pitchDegrees: Double
-    public let yawDegrees: Double
-    public let rollDegrees: Double
-    public let blurRadius: CGFloat
-    public let innerParallax: CGSize
+    public let contentBlurRadius: CGFloat
+    public let contentParallaxY: CGFloat
 
     public static let identity = ToastMotionState(
-        offsetX: 0,
         offsetY: 0,
         scale: 1,
-        pitchDegrees: 0,
-        yawDegrees: 0,
-        rollDegrees: 0,
-        blurRadius: 0,
-        innerParallax: .zero
+        contentBlurRadius: 0,
+        contentParallaxY: 0
     )
 
     public static func evaluate(
         appearProgress: Double,
         dismissProgress: Double,
-        dragOffset: CGSize,
-        isHolding: Bool,
+        dragOffsetY: CGFloat,
         offscreenTravel: CGFloat,
         reduceMotion: Bool
     ) -> ToastMotionState {
@@ -108,61 +100,41 @@ public struct ToastMotionState: Equatable, Sendable {
         let entrance = 1.0 - a
 
         if reduceMotion {
-            let y = -CGFloat(entrance) * 24.0 - CGFloat(d) * 32.0 + dragOffset.height
+            let y = -CGFloat(entrance) * 24.0 - CGFloat(d) * 32.0 + dragOffsetY
             return ToastMotionState(
-                offsetX: dragOffset.width,
                 offsetY: y,
                 scale: 1.0,
-                pitchDegrees: 0,
-                yawDegrees: 0,
-                rollDegrees: 0,
-                blurRadius: 0,
-                innerParallax: .zero
+                contentBlurRadius: 0,
+                contentParallaxY: 0
             )
         }
 
-        let dragUp = min(1.0, max(0.0, Double(-dragOffset.height) / 110.0))
-        let dragDown = min(1.0, max(0.0, Double(dragOffset.height) / 40.0))
-        let dragXRatio = min(1.0, max(-1.0, Double(dragOffset.width) / 24.0))
+        let dragUp = min(1.0, max(0.0, Double(-dragOffsetY) / 110.0))
+        let dragDown = min(1.0, max(0.0, Double(dragOffsetY) / 40.0))
 
-        // Вертикальный перелёт от текущего смещения пальца полностью за верхний край без скачков.
-        let dismissTravel = max(CGFloat(0), offscreenTravel + dragOffset.height)
+        // Бесшовный полёт от текущей позиции пальца полностью за верхнюю грань экрана.
+        let dismissTravel = max(CGFloat(0), offscreenTravel + dragOffsetY)
         let offsetY = -CGFloat(entrance) * offscreenTravel
-            + dragOffset.height
+            + dragOffsetY
             - CGFloat(d) * dismissTravel
-        let offsetX = dragOffset.width * CGFloat(1.0 - d * 0.65)
 
-        // Уменьшение при появлении/смахивании/автоскрытии + мягкий отклик при удержании.
-        let entranceScale = 1.0 - entrance * 0.22
-        let holdFactor = (isHolding && dragOffset.height >= -6 && d < 0.01) ? 0.985 : 1.0
-        let dragScale = (1.0 - dragUp * 0.14) + dragDown * 0.02
-        let dismissScaleFactor = 1.0 - d * 0.30
-        let finalScale = CGFloat(max(0.64, entranceScale * holdFactor * dragScale * dismissScaleFactor))
+        // Плавное монотонное уменьшение без скачков на порогах.
+        let entranceScale = 1.0 - entrance * 0.18
+        let dragScale = 1.0 - dragUp * 0.10
+        let dismissScale = 1.0 - d * 0.24
+        let finalScale = CGFloat(max(0.72, entranceScale * dragScale * dismissScale))
 
-        // Объёмный 3D-наклон (тангаж по X при полёте вверх/вниз + лёгкий крен/рыскание вбок).
-        let pitch = (-entrance * 16.0) + (dragUp * 12.0) + (d * 22.0) - (dragDown * 8.0)
-        let yaw = dragXRatio * 9.0 * (1.0 - d * 0.5)
-        let roll = dragXRatio * 2.8 * (1.0 - d * 0.5)
+        // Лёгкий фокус-блюр только для текста/иконки внутри стекла во время прилёта и улёта.
+        let contentBlur = CGFloat(min(6.0, max(entrance * 5.0, d * 5.5)))
 
-        // Оптический motion-blur на прилёте/улёте и ноль блюра в покое и при чтении под пальцем.
-        let entranceBlur = entrance * 9.0
-        let dragBlur = max(0.0, dragUp - 0.18) * 6.0
-        let dismissBlur = d * 11.0
-        let blur = CGFloat(min(12.0, max(entranceBlur, max(dragBlur, dismissBlur))))
-
-        // Многослойный параллакс содержимого относительно стеклянной капсулы.
-        let pY = CGFloat(entrance * 10.0 - dragUp * 5.0 - d * 10.0 + dragDown * 4.0)
-        let pX = dragOffset.width * CGFloat(0.35 * (1.0 - d * 0.5))
+        // Аккуратный вертикальный параллакс содержимого внутри капсулы.
+        let parallaxY = CGFloat(entrance * 6.0 - dragUp * 4.0 - d * 6.0 + dragDown * 2.5)
 
         return ToastMotionState(
-            offsetX: offsetX,
             offsetY: offsetY,
             scale: finalScale,
-            pitchDegrees: pitch,
-            yawDegrees: yaw,
-            rollDegrees: roll,
-            blurRadius: blur,
-            innerParallax: CGSize(width: pX, height: pY)
+            contentBlurRadius: contentBlur,
+            contentParallaxY: parallaxY
         )
     }
 }
@@ -211,13 +183,11 @@ public struct ToastQueuePlanner: Equatable, Sendable {
     }
 
     public mutating func enqueue(_ item: ToastQueueToken) -> EnqueueDecision {
-        // 1. Нет активного уведомления — показываем сразу
         guard let current = active else {
             active = item
             return .presentNow(item)
         }
 
-        // 2. Дубликат активного уведомления — мягко обновляем на месте
         if current.dedupeKey == item.dedupeKey {
             let refreshed = ToastQueueToken(
                 id: current.id,
@@ -230,25 +200,21 @@ public struct ToastQueuePlanner: Equatable, Sendable {
             return .refreshActive(refreshed)
         }
 
-        // 3. Пока пользователь держит/двигает баннер — никогда не сбрасываем его, ставим новое в очередь
         if isFrozen {
             appendToPending(item)
             return .queued
         }
 
-        // 4. Два разных уведомления мессенджера или urgent — показываем по очереди, не теряя первое
         if current.style == .messenger && item.style == .messenger && item.priority <= current.priority {
             appendToPending(item)
             return .queued
         }
 
-        // 5. Более высокий или равный приоритет (обычные статусы/ошибки) — плавно заменяем активное
         if item.priority >= current.priority {
             active = item
             return .presentNow(item)
         }
 
-        // 6. Менее важное уведомление ждёт окончания более важного
         appendToPending(item)
         return .queued
     }

@@ -531,33 +531,24 @@ private struct ToastWindowRootView: View {
     }
 }
 
-// MARK: - Animatable-драйвер физической кинематики (120fps наклон, параллакс, масштаб и motion-blur)
+// MARK: - Animatable-драйвер плавной кинематики (живой Liquid Glass + параллакс содержимого)
 
 private struct ToastMotionHost<Content: View>: View, Animatable {
     var appearProgress: Double
     var dismissProgress: Double
-    var dragX: CGFloat
     var dragY: CGFloat
-    let isHolding: Bool
     let offscreenTravel: CGFloat
     let reduceMotion: Bool
-    @ViewBuilder let content: (CGSize) -> Content
+    @ViewBuilder let content: (_ parallaxY: CGFloat, _ blurRadius: CGFloat) -> Content
 
-    var animatableData: AnimatablePair<
-        AnimatablePair<Double, Double>,
-        AnimatablePair<CGFloat, CGFloat>
-    > {
+    var animatableData: AnimatablePair<AnimatablePair<Double, Double>, CGFloat> {
         get {
-            AnimatablePair(
-                AnimatablePair(appearProgress, dismissProgress),
-                AnimatablePair(dragX, dragY)
-            )
+            AnimatablePair(AnimatablePair(appearProgress, dismissProgress), dragY)
         }
         set {
             appearProgress = newValue.first.first
             dismissProgress = newValue.first.second
-            dragX = newValue.second.first
-            dragY = newValue.second.second
+            dragY = newValue.second
         }
     }
 
@@ -565,28 +556,16 @@ private struct ToastMotionHost<Content: View>: View, Animatable {
         let motion = ToastMotionState.evaluate(
             appearProgress: appearProgress,
             dismissProgress: dismissProgress,
-            dragOffset: CGSize(width: dragX, height: dragY),
-            isHolding: isHolding,
+            dragOffsetY: dragY,
             offscreenTravel: offscreenTravel,
             reduceMotion: reduceMotion
         )
 
-        content(motion.innerParallax)
-            .blur(radius: motion.blurRadius)
+        // Важно для iOS 26: никаких внешних эффектов размытия или 3D-матриц поверх .glassEffect —
+        // только чистые 2D-трансформации, чтобы Liquid Glass никогда не пропадал и не чернел.
+        content(motion.contentParallaxY, motion.contentBlurRadius)
             .scaleEffect(motion.scale, anchor: .top)
-            .rotation3DEffect(
-                .degrees(motion.pitchDegrees),
-                axis: (x: 1, y: 0, z: 0),
-                anchor: .center,
-                perspective: 0.55
-            )
-            .rotation3DEffect(
-                .degrees(motion.yawDegrees),
-                axis: (x: 0, y: 1, z: 0),
-                perspective: 0.60
-            )
-            .rotationEffect(.degrees(motion.rollDegrees))
-            .offset(x: motion.offsetX, y: motion.offsetY)
+            .offset(y: motion.offsetY)
     }
 }
 
@@ -600,8 +579,7 @@ private struct ToastBannerView: View {
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @State private var appearProgress: Double = 0
     @State private var dismissProgress: Double = 0
-    @State private var dragOffset: CGSize = .zero
-    @State private var isHolding: Bool = false
+    @State private var dragOffsetY: CGFloat = 0
 
     private var accentColor: Color {
         if let explicit = toast.iconColor {
@@ -624,13 +602,11 @@ private struct ToastBannerView: View {
         ToastMotionHost(
             appearProgress: appearProgress,
             dismissProgress: dismissProgress,
-            dragX: dragOffset.width,
-            dragY: dragOffset.height,
-            isHolding: isHolding,
+            dragY: dragOffsetY,
             offscreenTravel: offscreenTravel,
             reduceMotion: reduceMotion
-        ) { innerParallax in
-            bannerContent(innerParallax: innerParallax)
+        ) { parallaxY, blurRadius in
+            bannerContent(parallaxY: parallaxY, blurRadius: blurRadius)
         }
         .task(id: toast.id) {
             if reduceMotion {
@@ -638,15 +614,14 @@ private struct ToastBannerView: View {
                 return
             }
             appearProgress = 0
-            await Task.yield()
+            try? await Task.sleep(nanoseconds: 16_000_000)
             guard !Task.isCancelled else { return }
-            withAnimation(.spring(response: 0.48, dampingFraction: 0.76)) {
+            withAnimation(.spring(response: 0.44, dampingFraction: 0.78)) {
                 appearProgress = 1
             }
         }
         .onChange(of: isDismissing) { _, dismissing in
             guard dismissing else { return }
-            isHolding = false
             if reduceMotion {
                 dismissProgress = 1
             } else {
@@ -659,11 +634,8 @@ private struct ToastBannerView: View {
             DragGesture(minimumDistance: 0, coordinateSpace: .global)
                 .onChanged { value in
                     guard !isDismissing else { return }
-                    if !isHolding {
-                        isHolding = true
-                        ToastManager.shared.setInteractionFrozen(true)
-                    }
-                    dragOffset = ToastDismissGesturePolicy.rubberBandOffset(translation: value.translation)
+                    ToastManager.shared.setInteractionFrozen(true)
+                    dragOffsetY = ToastDismissGesturePolicy.rubberBandOffset(translation: value.translation).height
                 }
                 .onEnded { value in
                     guard !isDismissing else { return }
@@ -671,19 +643,16 @@ private struct ToastBannerView: View {
                     let predictedY = value.predictedEndTranslation.height
 
                     if ToastDismissGesturePolicy.isTap(translation: translation), let action = toast.action {
-                        isHolding = false
                         ToastManager.shared.dismiss()
                         action()
                         return
                     }
 
                     if ToastDismissGesturePolicy.shouldDismiss(translationY: translation.height, predictedEndY: predictedY) {
-                        isHolding = false
                         ToastManager.shared.dismissBySwipe()
                     } else {
-                        isHolding = false
-                        withAnimation(.spring(response: 0.38, dampingFraction: 0.72)) {
-                            dragOffset = .zero
+                        withAnimation(.spring(response: 0.34, dampingFraction: 0.76)) {
+                            dragOffsetY = 0
                         }
                         ToastManager.shared.setInteractionFrozen(false)
                     }
@@ -694,10 +663,10 @@ private struct ToastBannerView: View {
         .accessibilityHint("Смахните вверх, чтобы скрыть")
     }
 
-    private func bannerContent(innerParallax: CGSize) -> some View {
+    private func bannerContent(parallaxY: CGFloat, blurRadius: CGFloat) -> some View {
         HStack(spacing: 12) {
             leadingVisual
-                .offset(x: innerParallax.width * 1.15, y: innerParallax.height * 1.15)
+                .offset(y: parallaxY * 1.1)
 
             VStack(alignment: .leading, spacing: 2) {
                 HStack(alignment: .firstTextBaseline, spacing: 6) {
@@ -722,7 +691,7 @@ private struct ToastBannerView: View {
                         .multilineTextAlignment(.leading)
                 }
             }
-            .offset(x: innerParallax.width * 0.72, y: innerParallax.height * 0.72)
+            .offset(y: parallaxY * 0.7)
 
             Spacer(minLength: 0)
 
@@ -733,17 +702,17 @@ private struct ToastBannerView: View {
                     .padding(.horizontal, 12)
                     .padding(.vertical, 6)
                     .background(Color.primary.opacity(0.12), in: Capsule())
-                    .offset(x: innerParallax.width * 0.62, y: innerParallax.height * 0.62)
+                    .offset(y: parallaxY * 0.6)
             } else if toast.action != nil {
                 Image(systemName: "chevron.right")
                     .font(.system(size: 13, weight: .semibold))
                     .foregroundStyle(.secondary)
-                    .offset(x: innerParallax.width * 0.62, y: innerParallax.height * 0.62)
+                    .offset(y: parallaxY * 0.6)
             }
         }
+        .blur(radius: blurRadius)
         .padding(.horizontal, 20)
         .padding(.vertical, 14)
-        .clipShape(Capsule())
         .contentShape(Capsule())
         .glassEffect(in: Capsule())
     }
