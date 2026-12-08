@@ -4,7 +4,7 @@ import UIKit
 public struct ChatDetailView: View {
     public let peerUser: SlooshUser
 
-    @StateObject private var repo = MessengerRepository.shared
+    @ObservedObject private var repo = MessengerRepository.shared
     @State private var messages: [ChatMessage] = []
     @State private var messageText: String = ""
     @State private var scrollOffset: CGFloat = 0
@@ -16,10 +16,18 @@ public struct ChatDetailView: View {
     @State private var pendingPlayerConfig: PlayerConfig? = nil
     @State private var activePlayerConfig: PlayerConfig? = nil
     @State private var isShowingInfo: Bool = false
+    @State private var showMovieSelector: Bool = false
     @State private var pollTask: Task<Void, Never>? = nil
 
     @State private var replyingMessage: ChatMessage? = nil
     @State private var editingMessage: ChatMessage? = nil
+    @State private var forwardPayload: ForwardPayload? = nil
+
+    @State private var contextMenuTarget: (message: ChatMessage, frame: CGRect)? = nil
+    @State private var jumpToMessageId: String? = nil
+    @State private var highlightedMessageId: String? = nil
+    @State private var highlightResetTask: Task<Void, Never>? = nil
+    @State private var pendingReactionOverrides: [String: (emoji: String?, expiresAt: Date)] = [:]
 
     @State private var isPeerTyping: Bool = false
     @State private var livePresence: (isOnline: Bool, lastSeenMs: Int64?)
@@ -29,6 +37,8 @@ public struct ChatDetailView: View {
     @Environment(\.scenePhase) private var scenePhase
     @Environment(\.colorScheme) private var colorScheme
 
+    private let overlayCoordinateSpace = "chatDetailOverlaySpace"
+
     public init(peerUser: SlooshUser) {
         self.peerUser = peerUser
         let cached = UserPresenceService.shared.getCachedPresence(userId: peerUser.id) ?? (peerUser.isCurrentlyOnline, peerUser.lastSeenMs)
@@ -37,16 +47,57 @@ public struct ChatDetailView: View {
         _messages = State(initialValue: MessengerRepository.shared.loadMessagesFromDisk(chatId: chatId))
     }
 
+    private var chatCanvasBackground: Color {
+        colorScheme == .dark ? Color.black : Color(UIColor.systemGroupedBackground)
+    }
+
+    private var currentUserId: String {
+        AuthRepository.shared.currentUser?.id ?? ""
+    }
+
+    private var currentChatId: String {
+        repo.getOrCreateChatId(peerUserId: peerUser.id)
+    }
+
     public var body: some View {
         ZStack {
-            // Нативный глубокий задник iOS (в светлой теме не слепяще-белый, а нативный systemGroupedBackground)
-            Color(UIColor.systemGroupedBackground).ignoresSafeArea()
+            chatCanvasBackground.ignoresSafeArea()
 
             messageList
                 .safeAreaInset(edge: .bottom) {
                     inputBar
                 }
+
+            if let target = contextMenuTarget {
+                let isFromMe = target.message.senderId == currentUserId
+                MessageContextMenuOverlay(
+                    sourceFrame: target.frame,
+                    alignTrailing: isFromMe,
+                    myCurrentReaction: target.message.reactions?[currentUserId],
+                    actions: contextMenuActions(for: target.message, isFromMe: isFromMe),
+                    onSelectReaction: { emoji in
+                        addReaction(emoji, to: target.message)
+                    },
+                    onDismiss: {
+                        contextMenuTarget = nil
+                    }
+                ) {
+                    PeakMessageBubbleContent(
+                        message: target.message,
+                        peerUser: peerUser,
+                        isFromMe: isFromMe,
+                        allMessages: messages,
+                        isHighlighted: false,
+                        isPreview: true,
+                        onOpenMovie: { _ in },
+                        onPlayDirectly: { _ in },
+                        onJumpToMessage: { _ in }
+                    )
+                }
+                .zIndex(50)
+            }
         }
+        .coordinateSpace(name: overlayCoordinateSpace)
         .navigationTitle("")
         .navigationBarTitleDisplayMode(.inline)
         .toolbar {
@@ -79,6 +130,7 @@ public struct ChatDetailView: View {
                 .buttonStyle(.plain)
                 .accessibilityHint("Открыть профиль собеседника")
             }
+            .sharedBackgroundVisibility(.hidden)
 
             ToolbarItem(placement: .topBarTrailing) {
                 Button {
@@ -88,13 +140,18 @@ public struct ChatDetailView: View {
                     SlooshAvatarView(
                         avatarSource: peerUser.avatarUrl,
                         fallbackText: peerUser.displayTitle,
-                        size: 30,
+                        size: 36,
                         showOnline: true,
                         isOnline: online
                     )
+                    .frame(width: 36, height: 36)
+                    .contentShape(Circle())
                 }
+                .buttonStyle(.plain)
+                .frame(width: 36, height: 36)
                 .accessibilityLabel("Профиль: \(peerUser.displayTitle)")
             }
+            .sharedBackgroundVisibility(.hidden)
         }
         .toolbarVisibility(.hidden, for: .tabBar)
         .navigationDestination(isPresented: $isShowingInfo) {
@@ -102,6 +159,14 @@ public struct ChatDetailView: View {
         }
         .navigationDestination(item: $selectedMovieIdForDetails) { movieId in
             DetailsView(movieId: movieId, navigationTransitionID: nil, navigationTransitionNamespace: nil)
+        }
+        .sheet(isPresented: $showMovieSelector) {
+            MovieSelectorSheet { selected in
+                sendMediaCard(selected)
+            }
+        }
+        .sheet(item: $forwardPayload) { payload in
+            ForwardMessageSheet(payload: payload)
         }
         .sheet(item: $selectedMediaForDirectPlay, onDismiss: {
             if let pending = pendingPlayerConfig {
@@ -131,8 +196,18 @@ public struct ChatDetailView: View {
                 .preferredColorScheme(.dark)
                 .environment(\.colorScheme, .dark)
         }
+        .onReceive(repo.messageDeliveryPublisher) { event in
+            guard event.chatId == currentChatId else { return }
+            if let idx = self.messages.firstIndex(where: { $0.id == event.messageId }) {
+                if self.messages[idx].deliveryStatus != event.status {
+                    withAnimation(.easeInOut(duration: 0.18)) {
+                        self.messages[idx].deliveryStatus = event.status
+                    }
+                }
+            }
+        }
         .task {
-            let chatId = repo.getOrCreateChatId(peerUserId: peerUser.id)
+            let chatId = currentChatId
             let cached = repo.loadMessagesFromDisk(chatId: chatId)
             if !cached.isEmpty {
                 self.messages = cached
@@ -144,7 +219,7 @@ public struct ChatDetailView: View {
             self.livePresence = (online, lastSeen)
         }
         .onChange(of: messageText) { _, newVal in
-            let chatId = repo.getOrCreateChatId(peerUserId: peerUser.id)
+            let chatId = currentChatId
             if !newVal.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
                 UserPresenceService.shared.sendTyping(chatId: chatId)
             } else {
@@ -152,7 +227,7 @@ public struct ChatDetailView: View {
             }
         }
         .onChange(of: scenePhase) { _, phase in
-            let chatId = repo.getOrCreateChatId(peerUserId: peerUser.id)
+            let chatId = currentChatId
             if phase == .active && activePlayerConfig == nil {
                 repo.setActiveChat(chatId)
                 startPolling()
@@ -162,7 +237,7 @@ public struct ChatDetailView: View {
             }
         }
         .onChange(of: activePlayerConfig != nil) { _, isPlaying in
-            let chatId = repo.getOrCreateChatId(peerUserId: peerUser.id)
+            let chatId = currentChatId
             if isPlaying {
                 repo.clearActiveChat(chatId)
                 pollTask?.cancel()
@@ -172,36 +247,155 @@ public struct ChatDetailView: View {
             }
         }
         .onAppear {
-            let chatId = repo.getOrCreateChatId(peerUserId: peerUser.id)
+            let chatId = currentChatId
             if activePlayerConfig == nil && scenePhase == .active {
                 repo.setActiveChat(chatId)
                 startPolling()
             }
         }
         .onDisappear {
-            let chatId = repo.getOrCreateChatId(peerUserId: peerUser.id)
+            let chatId = currentChatId
             repo.clearActiveChat(chatId)
             UserPresenceService.shared.clearTyping(chatId: chatId)
             pollTask?.cancel()
             pollTask = nil
+            highlightResetTask?.cancel()
+            highlightResetTask = nil
         }
         .fullWidthSwipeBack()
         .tint(Color.primary)
     }
 
-    // MARK: - Message List (Minute-Grouping Enabled)
+    // MARK: - Context Menu Actions
+
+    private func contextMenuActions(for message: ChatMessage, isFromMe: Bool) -> [MessageContextAction] {
+        var list: [MessageContextAction] = [
+            MessageContextAction(
+                id: "reply",
+                title: "Ответить",
+                systemImage: "arrowshape.turn.up.left"
+            ) {
+                beginReply(to: message)
+            },
+            MessageContextAction(
+                id: "forward",
+                title: "Переслать",
+                systemImage: "arrowshape.turn.up.right"
+            ) {
+                let author = isFromMe ? (AuthRepository.shared.currentUser?.displayTitle ?? "Вы") : peerUser.displayTitle
+                forwardPayload = .chatMessage(message: message, authorName: author)
+            }
+        ]
+
+        if let text = message.text?.trimmingCharacters(in: .whitespacesAndNewlines), !text.isEmpty, message.type == .text {
+            list.append(
+                MessageContextAction(
+                    id: "copy",
+                    title: "Скопировать",
+                    systemImage: "doc.on.doc"
+                ) {
+                    UIPasteboard.general.string = text
+                    SlooshHaptics.copy()
+                    ToastManager.shared.show(icon: "doc.on.doc", title: "Скопировано")
+                }
+            )
+        }
+
+        if isFromMe && message.type == .text {
+            list.append(
+                MessageContextAction(
+                    id: "edit",
+                    title: "Редактировать",
+                    systemImage: "pencil"
+                ) {
+                    withAnimation(.spring(response: 0.32, dampingFraction: 0.82)) {
+                        editingMessage = message
+                        replyingMessage = nil
+                        messageText = message.text ?? ""
+                    }
+                    isInputFocused = true
+                }
+            )
+        }
+
+        list.append(
+            MessageContextAction(
+                id: "delete",
+                title: "Удалить у всех",
+                systemImage: "trash",
+                isDestructive: true
+            ) {
+                deleteMessage(message)
+            }
+        )
+
+        return list
+    }
+
+    private func beginReply(to msg: ChatMessage) {
+        withAnimation(.spring(response: 0.32, dampingFraction: 0.82)) {
+            replyingMessage = msg
+            editingMessage = nil
+        }
+        isInputFocused = true
+    }
+
+    private func presentContextMenu(for message: ChatMessage, frame: CGRect) {
+        isInputFocused = false
+        SlooshHaptics.lift()
+        contextMenuTarget = (message: message, frame: frame)
+    }
+
+    private func triggerHighlight(for messageId: String) {
+        highlightResetTask?.cancel()
+        withAnimation(.easeOut(duration: 0.18)) {
+            highlightedMessageId = messageId
+        }
+        highlightResetTask = Task {
+            try? await Task.sleep(nanoseconds: 1_100_000_000)
+            guard !Task.isCancelled else { return }
+            await MainActor.run {
+                withAnimation(.easeOut(duration: 0.35)) {
+                    if highlightedMessageId == messageId {
+                        highlightedMessageId = nil
+                    }
+                }
+            }
+        }
+    }
+
+    // MARK: - Message List (Minute-Grouping + Calendar Date Pills + Swipe-to-Reply)
+
+    private var messageStubs: [MessengerMessageStub] {
+        messages.map { msg in
+            MessengerMessageStub(
+                id: msg.id,
+                senderId: msg.senderId,
+                timestampMs: msg.timestampMs,
+                hasReactions: msg.reactions?.isEmpty == false,
+                isPendingOrFailed: msg.deliveryStatus == .sending || msg.deliveryStatus == .failed
+            )
+        }
+    }
 
     private var messageList: some View {
         ScrollViewReader { proxy in
             GeometryReader { geometry in
+                let stubs = messageStubs
                 ScrollView {
                     VStack(spacing: 0) {
                         Spacer(minLength: 0)
 
                         LazyVStack(spacing: 0) {
-                            ForEach(messages) { message in
-                                let isFromMe = message.senderId == (AuthRepository.shared.currentUser?.id ?? "")
-                                let showMeta = shouldShowMeta(for: message)
+                            ForEach(Array(messages.enumerated()), id: \.element.id) { index, message in
+                                let isFromMe = message.senderId == currentUserId
+                                let showMeta = MessengerGroupingPolicy.shouldShowMeta(at: index, in: stubs)
+                                let showDate = MessengerGroupingPolicy.shouldShowDateSeparator(at: index, in: stubs)
+                                let isFocusedInMenu = contextMenuTarget?.message.id == message.id
+
+                                if showDate {
+                                    dateSeparatorPill(timestampMs: message.timestampMs)
+                                }
 
                                 PeakMessageBubbleView(
                                     message: message,
@@ -209,6 +403,9 @@ public struct ChatDetailView: View {
                                     isFromMe: isFromMe,
                                     showMeta: showMeta,
                                     allMessages: messages,
+                                    overlayCoordinateSpace: overlayCoordinateSpace,
+                                    isHighlighted: highlightedMessageId == message.id,
+                                    isHiddenForMenu: isFocusedInMenu,
                                     onOpenMovie: { movieId in
                                         selectedMovieIdForDetails = movieId
                                     },
@@ -219,31 +416,23 @@ public struct ChatDetailView: View {
                                             selectedMediaForDirectPlay = media
                                         }
                                     },
-                                    onReply: { msg in
-                                        withAnimation(.spring(response: 0.32, dampingFraction: 0.82)) {
-                                            replyingMessage = msg
-                                            editingMessage = nil
-                                        }
-                                        isInputFocused = true
-                                    },
-                                    onEdit: { msg in
-                                        withAnimation(.spring(response: 0.32, dampingFraction: 0.82)) {
-                                            editingMessage = msg
-                                            replyingMessage = nil
-                                            messageText = msg.text ?? ""
-                                        }
-                                        isInputFocused = true
-                                    },
-                                    onDelete: { msg in
-                                        deleteMessage(msg)
+                                    onJumpToMessage: { targetId in
+                                        SlooshHaptics.selection()
+                                        jumpToMessageId = targetId
                                     },
                                     onReact: { emoji, msg in
                                         addReaction(emoji, to: msg)
                                     },
                                     onRetry: { msg in
                                         retryMessage(msg)
+                                    },
+                                    onLongPress: { msg, frame in
+                                        presentContextMenu(for: msg, frame: frame)
                                     }
                                 )
+                                .messageSwipeToReply(isEnabled: contextMenuTarget == nil) {
+                                    beginReply(to: message)
+                                }
                                 .id(message.id)
                             }
                         }
@@ -260,8 +449,18 @@ public struct ChatDetailView: View {
                 }
                 .onChange(of: messages.count) { oldCount, newCount in
                     if newCount > oldCount, let lastId = messages.last?.id {
-                        proxy.scrollTo(lastId, anchor: .bottom)
+                        withAnimation(.easeOut(duration: 0.22)) {
+                            proxy.scrollTo(lastId, anchor: .bottom)
+                        }
                     }
+                }
+                .onChange(of: jumpToMessageId) { _, targetId in
+                    guard let targetId else { return }
+                    withAnimation(.spring(duration: 0.4, bounce: 0.12)) {
+                        proxy.scrollTo(targetId, anchor: .center)
+                    }
+                    triggerHighlight(for: targetId)
+                    jumpToMessageId = nil
                 }
                 .onChange(of: isInputFocused) { _, isFocused in
                     if isFocused, let lastId = messages.last?.id {
@@ -279,8 +478,15 @@ public struct ChatDetailView: View {
         }
     }
 
-    private func shouldShowMeta(for message: ChatMessage) -> Bool {
-        return true
+    private func dateSeparatorPill(timestampMs: Int64) -> some View {
+        Text(MessengerGroupingPolicy.formatDateHeader(timestampMs: timestampMs))
+            .font(.system(size: 12, weight: .semibold))
+            .foregroundStyle(.secondary)
+            .padding(.horizontal, 12)
+            .padding(.vertical, 5)
+            .glassEffect(.regular, in: Capsule())
+            .padding(.top, 12)
+            .padding(.bottom, 8)
     }
 
     // MARK: - Animated Telegram Style Input Bar (iOS 26+ Liquid Glass)
@@ -312,15 +518,15 @@ public struct ChatDetailView: View {
     }
 
     private var collapsedHorizontalPadding: CGFloat {
-        deviceBottomSafeArea + 2
+        min(20, max(12, deviceBottomSafeArea * 0.45))
     }
 
     private var inputBarHorizontalPadding: CGFloat {
-        isInputFocused ? 6 : collapsedHorizontalPadding
+        isInputFocused ? 8 : collapsedHorizontalPadding
     }
 
     private var inputBarVerticalPadding: CGFloat {
-        isInputFocused ? 8 : 2
+        isInputFocused ? 8 : 4
     }
 
     private func replyHeaderTitle(for msg: ChatMessage) -> String {
@@ -338,11 +544,30 @@ public struct ChatDetailView: View {
         if msg.type == .media, let media = msg.media {
             return media.title
         }
+        if msg.type == .watchParty, let party = msg.watchParty {
+            return "Совместный просмотр: \(party.title)"
+        }
         return "Медиа"
     }
 
     private var inputBar: some View {
         HStack(alignment: .bottom, spacing: 8) {
+            // Attach Movie Button
+            if editingMessage == nil {
+                Button {
+                    showMovieSelector = true
+                } label: {
+                    Image(systemName: "film")
+                        .font(.system(size: 16, weight: .semibold))
+                        .foregroundStyle(.primary)
+                        .glassForeground()
+                        .frame(width: 40, height: 40)
+                        .glassEffect(.regular.interactive(), in: Circle())
+                }
+                .buttonStyle(.glassPress)
+                .accessibilityLabel("Прикрепить фильм")
+            }
+
             // Floating Glass Text Field Capsule / Morphing Box (Telegram-style inline reply/edit)
             VStack(alignment: .leading, spacing: isExpandedInput ? 8 : 4) {
                 // 1. Inline Reply Preview
@@ -454,7 +679,7 @@ public struct ChatDetailView: View {
                 Button {
                     sendMessage()
                 } label: {
-                    Image(systemName: "arrow.up")
+                    Image(systemName: editingMessage != nil ? "checkmark" : "arrow.up")
                         .font(.system(size: 17, weight: .bold))
                         .foregroundColor(colorScheme == .dark ? .black : .white)
                         .glassForeground(isInverted: true)
@@ -487,8 +712,12 @@ public struct ChatDetailView: View {
 
     private func syncMessages(remoteList: [ChatMessage]) async {
         let filteredRemote = remoteList.filter { !repo.isMessageDeletedLocally($0.id) }
-        let currentUserId = AuthRepository.shared.currentUser?.id ?? ""
-        let chatId = repo.getOrCreateChatId(peerUserId: peerUser.id)
+        let uid = currentUserId
+        let chatId = currentChatId
+        let now = Date()
+
+        // Prune expired reaction overrides
+        pendingReactionOverrides = pendingReactionOverrides.filter { $0.value.expiresAt > now }
 
         if let maxRemote = filteredRemote.map(\.timestampMs).max() {
             repo.updateMonotonicBaseline(with: maxRemote)
@@ -496,13 +725,13 @@ public struct ChatDetailView: View {
 
         // 1. Сохраняем свежие оптимистичные сообщения (только если не удалены локально!)
         let pendingLocals = self.messages.filter { local in
-            local.senderId == currentUserId &&
+            local.senderId == uid &&
             !repo.isMessageDeletedLocally(local.id) &&
             (local.deliveryStatus == .sending || local.deliveryStatus == .failed || repo.isMessageInOutbox(chatId: chatId, messageId: local.id)) &&
             !filteredRemote.contains(where: { $0.id == local.id })
         }
 
-        // 2. Умное слияние реакций и статуса доставки
+        // 2. Умное слияние реакций и статуса доставки (без отката свежих реакций)
         var mergedRemote: [ChatMessage] = []
         for remoteMsg in filteredRemote {
             var msg = remoteMsg
@@ -510,16 +739,22 @@ public struct ChatDetailView: View {
                 if msg.deliveryStatus == nil {
                     msg.deliveryStatus = localMsg.deliveryStatus ?? .sent
                 }
-                if let localReactions = localMsg.reactions, let myEmoji = localReactions[currentUserId] {
-                    var dict = remoteMsg.reactions ?? [:]
-                    dict[currentUserId] = myEmoji
-                    msg.reactions = dict
-                } else if let localReactions = localMsg.reactions, localReactions[currentUserId] == nil, var dict = remoteMsg.reactions {
-                    dict.removeValue(forKey: currentUserId)
-                    msg.reactions = dict.isEmpty ? nil : dict
-                }
             } else if msg.deliveryStatus == nil {
                 msg.deliveryStatus = .sent
+            }
+
+            if let override = pendingReactionOverrides[msg.id] {
+                if remoteMsg.reactions?[uid] == override.emoji {
+                    // Server caught up — clear override
+                    pendingReactionOverrides.removeValue(forKey: msg.id)
+                } else {
+                    msg.reactions = MessengerReactionPolicy.merged(
+                        remote: remoteMsg.reactions,
+                        hasPendingLocalOverride: true,
+                        localEmoji: override.emoji,
+                        userId: uid
+                    )
+                }
             }
             mergedRemote.append(msg)
         }
@@ -528,16 +763,15 @@ public struct ChatDetailView: View {
         merged.append(contentsOf: pendingLocals)
         let sortedMerged = merged.sorted(by: { $0.timestampMs < $1.timestampMs || ($0.timestampMs == $1.timestampMs && $0.id < $1.id) })
 
-        guard sortedMerged != self.messages else { return }
-
-        // Обновляем список сообщений мгновенно и нативно
-        self.messages = sortedMerged
+        if sortedMerged != self.messages {
+            self.messages = sortedMerged
+        }
 
         await repo.markMessagesAsRead(chatId: chatId, peerUserId: peerUser.id, messages: sortedMerged)
     }
 
     private func loadMessages() async {
-        let chatId = repo.getOrCreateChatId(peerUserId: peerUser.id)
+        let chatId = currentChatId
         let list = await repo.fetchMessages(chatId: chatId)
         await syncMessages(remoteList: list)
     }
@@ -546,9 +780,12 @@ public struct ChatDetailView: View {
         pollTask?.cancel()
         pollTask = Task {
             while !Task.isCancelled {
-                try? await Task.sleep(nanoseconds: 2_500_000_000)
+                let policy = NetworkMonitor.shared.adaptivePolicy
+                let intervalSeconds = max(1.6, min(4.0, policy.messengerPollIntervalSeconds * 0.55))
+                try? await Task.sleep(nanoseconds: UInt64(intervalSeconds * 1_000_000_000))
                 if Task.isCancelled { break }
-                let chatId = repo.getOrCreateChatId(peerUserId: peerUser.id)
+                guard NetworkMonitor.shared.isConnected else { continue }
+                let chatId = currentChatId
 
                 async let fetchMsg = repo.fetchMessages(chatId: chatId)
                 async let fetchPresence = UserPresenceService.shared.fetchUserPresence(userId: peerUser.id)
@@ -572,11 +809,43 @@ public struct ChatDetailView: View {
         }
     }
 
+    private func sendMediaCard(_ media: MediaCardPayload) {
+        let uid = currentUserId
+        guard !uid.isEmpty else { return }
+        let replyId = replyingMessage?.id
+        let highestKnownTs = self.messages.map(\.timestampMs).max() ?? 0
+        let monotonicTs = repo.generateMonotonicTimestamp(after: highestKnownTs)
+        let msgId = "msg_\(monotonicTs)_\(UUID().uuidString.prefix(8).lowercased())"
+
+        SlooshHaptics.send()
+
+        let optimisticMessage = ChatMessage(
+            id: msgId,
+            senderId: uid,
+            receiverId: peerUser.id,
+            type: .media,
+            text: nil,
+            media: media,
+            timestampMs: monotonicTs,
+            replyToId: replyId,
+            isRead: false,
+            deliveryStatus: .sending
+        )
+
+        replyingMessage = nil
+        self.messages.append(optimisticMessage)
+        self.messages.sort { $0.timestampMs < $1.timestampMs || ($0.timestampMs == $1.timestampMs && $0.id < $1.id) }
+
+        Task {
+            _ = await repo.sendMessage(toPeerUser: peerUser, message: optimisticMessage)
+        }
+    }
+
     private func sendMessage() {
         let trimmed = messageText.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return }
 
-        let chatId = repo.getOrCreateChatId(peerUserId: peerUser.id)
+        let chatId = currentChatId
         UserPresenceService.shared.clearTyping(chatId: chatId)
 
         SlooshHaptics.send()
@@ -596,13 +865,13 @@ public struct ChatDetailView: View {
             }
 
             Task {
-                _ = await repo.postMessageToFirebase(chatId: chatId, message: updatedMsg, peerUser: peerUser)
+                _ = await repo.editMessage(chatId: chatId, message: updatedMsg, peerUser: peerUser)
             }
             return
         }
 
         let replyId = replyingMessage?.id
-        let currentUserId = AuthRepository.shared.currentUser?.id ?? ""
+        let uid = currentUserId
         let highestKnownTs = self.messages.map(\.timestampMs).max() ?? 0
         let monotonicTs = repo.generateMonotonicTimestamp(after: highestKnownTs)
         let msgId = "msg_\(monotonicTs)_\(UUID().uuidString.prefix(8).lowercased())"
@@ -610,7 +879,7 @@ public struct ChatDetailView: View {
         // Оптимистичное создание сообщения за 0мс с единым стабильным ID и строго монотонным временем!
         let optimisticMessage = ChatMessage(
             id: msgId,
-            senderId: currentUserId,
+            senderId: uid,
             receiverId: peerUser.id,
             type: .text,
             text: trimmed,
@@ -635,7 +904,7 @@ public struct ChatDetailView: View {
     }
 
     private func retryMessage(_ msg: ChatMessage) {
-        let chatId = repo.getOrCreateChatId(peerUserId: peerUser.id)
+        let chatId = currentChatId
         let highestKnownTs = self.messages.map(\.timestampMs).max() ?? 0
         let newTs = repo.generateMonotonicTimestamp(after: highestKnownTs)
 
@@ -661,39 +930,29 @@ public struct ChatDetailView: View {
     }
 
     private func addReaction(_ emoji: String, to msg: ChatMessage) {
-        guard let myId = AuthRepository.shared.currentUser?.id else { return }
+        let myId = currentUserId
+        guard !myId.isEmpty else { return }
         SlooshHaptics.like()
 
-        var newReactions = msg.reactions ?? [:]
-        if newReactions[myId] == emoji {
-            newReactions.removeValue(forKey: myId)
-        } else {
-            newReactions[myId] = emoji
-        }
-
-        let updatedMsg = ChatMessage(
-            id: msg.id,
-            senderId: msg.senderId,
-            receiverId: msg.receiverId,
-            type: msg.type,
-            text: msg.text,
-            media: msg.media,
-            timestampMs: msg.timestampMs,
-            replyToId: msg.replyToId,
-            reactions: newReactions.isEmpty ? nil : newReactions,
-            isEdited: msg.isEdited,
-            isRead: msg.isRead
+        let updatedReactions = MessengerReactionPolicy.toggled(
+            current: msg.reactions,
+            userId: myId,
+            emoji: emoji
         )
+        let myResultEmoji = updatedReactions?[myId]
+        pendingReactionOverrides[msg.id] = (emoji: myResultEmoji, expiresAt: Date().addingTimeInterval(8.0))
 
-        // МГНОВЕННОЕ обновление на UI за 0мс с плавной нативной анимацией
+        // Preserve every field (watchParty, deliveryStatus, forwardedFromName, etc.)
+        var updatedMsg = msg
+        updatedMsg.reactions = updatedReactions
+
         if let idx = self.messages.firstIndex(where: { $0.id == msg.id }) {
             withAnimation(.spring(response: 0.28, dampingFraction: 0.72)) {
                 self.messages[idx] = updatedMsg
             }
         }
 
-        let chatId = repo.getOrCreateChatId(peerUserId: peerUser.id)
-
+        let chatId = currentChatId
         Task {
             _ = await repo.toggleChatMessageReaction(chatId: chatId, messageId: msg.id, emoji: emoji)
         }
@@ -705,7 +964,7 @@ public struct ChatDetailView: View {
         withAnimation(.easeInOut(duration: 0.22)) {
             self.messages.removeAll(where: { $0.id == msg.id })
         }
-        let chatId = repo.getOrCreateChatId(peerUserId: peerUser.id)
+        let chatId = currentChatId
         repo.saveMessagesToDisk(self.messages, chatId: chatId)
         Task {
             await repo.deleteMessage(chatId: chatId, messageId: msg.id, peerUser: peerUser)
@@ -713,75 +972,45 @@ public struct ChatDetailView: View {
     }
 }
 
-private struct iMessageReactionPickerView: View {
-    let onSelect: (String) -> Void
-    private let emojis = ["❤️", "👍", "🔥", "😂", "😢", "👏"]
-
-    var body: some View {
-        HStack(spacing: 10) {
-            ForEach(emojis, id: \.self) { emoji in
-                Button {
-                    onSelect(emoji)
-                } label: {
-                    Text(emoji)
-                        .font(.system(size: 24))
-                        .padding(.horizontal, 4)
-                        .padding(.vertical, 2)
-                        .contentShape(Rectangle())
-                }
-                .buttonStyle(.tactilePress)
-            }
-        }
-        .padding(.horizontal, 14)
-        .padding(.vertical, 8)
-        .glassEffect(.regular.interactive(), in: Capsule())
-        .shadow(color: .black.opacity(0.2), radius: 10, x: 0, y: 5)
-    }
-}
-
-// MARK: - Adaptive Monochrome Messenger Theme Colors
+// MARK: - Adaptive High-Contrast Monochrome Messenger Theme Colors
 
 private let outgoingBubbleColor = Color(UIColor { trait in
     trait.userInterfaceStyle == .dark
-        ? UIColor(red: 0.20, green: 0.20, blue: 0.21, alpha: 1.0)
-        : UIColor(red: 0.88, green: 0.88, blue: 0.90, alpha: 1.0)
+        ? UIColor(red: 0.25, green: 0.25, blue: 0.275, alpha: 1.0)
+        : UIColor(red: 0.87, green: 0.87, blue: 0.90, alpha: 1.0)
 })
 
 private let incomingBubbleColor = Color(UIColor { trait in
     trait.userInterfaceStyle == .dark
-        ? UIColor(red: 0.11, green: 0.11, blue: 0.12, alpha: 1.0)
+        ? UIColor(red: 0.145, green: 0.145, blue: 0.16, alpha: 1.0)
         : UIColor.systemBackground
 })
 
 private let activeReactionBgColor = Color(UIColor { trait in
     trait.userInterfaceStyle == .dark
-        ? UIColor(white: 0.32, alpha: 1.0)
-        : UIColor(red: 0.88, green: 0.88, blue: 0.90, alpha: 1.0)
+        ? UIColor(white: 0.34, alpha: 1.0)
+        : UIColor(red: 0.86, green: 0.86, blue: 0.89, alpha: 1.0)
 })
 
 private let inactiveReactionBgColor = Color(UIColor { trait in
     trait.userInterfaceStyle == .dark
-        ? UIColor(white: 0.16, alpha: 0.95)
+        ? UIColor(white: 0.17, alpha: 0.96)
         : UIColor.systemBackground
 })
 
-// MARK: - Peak Message Bubble View (Adaptive Theme + Minute Grouping)
+// MARK: - Reusable Bubble Content (Shared by Live Feed & Elevated Context Menu Preview)
 
-private struct PeakMessageBubbleView: View {
+private struct PeakMessageBubbleContent: View {
     let message: ChatMessage
     let peerUser: SlooshUser
     let isFromMe: Bool
-    let showMeta: Bool
     let allMessages: [ChatMessage]
+    let isHighlighted: Bool
+    let isPreview: Bool
     let onOpenMovie: (String) -> Void
     let onPlayDirectly: (MediaCardPayload) -> Void
-    let onReply: (ChatMessage) -> Void
-    let onEdit: (ChatMessage) -> Void
-    let onDelete: (ChatMessage) -> Void
-    let onReact: (String, ChatMessage) -> Void
-    let onRetry: ((ChatMessage) -> Void)?
+    let onJumpToMessage: (String) -> Void
 
-    @State private var showReactionPicker: Bool = false
     @Environment(\.colorScheme) private var colorScheme
 
     private var outgoingTextColor: Color {
@@ -789,11 +1018,7 @@ private struct PeakMessageBubbleView: View {
     }
 
     private var outgoingMetaColor: Color {
-        colorScheme == .dark ? Color.white.opacity(0.65) : .secondary
-    }
-
-    private var outgoingReadCheckmarkColor: Color {
-        colorScheme == .dark ? .white : .primary
+        colorScheme == .dark ? Color.white.opacity(0.68) : .secondary
     }
 
     private var repliedMessage: ChatMessage? {
@@ -812,192 +1037,219 @@ private struct PeakMessageBubbleView: View {
         }
     }
 
-    var body: some View {
-        HStack(alignment: .bottom, spacing: 6) {
-            if isFromMe { Spacer(minLength: 60) }
+    private func repliedPreviewText(_ replied: ChatMessage) -> String {
+        if let text = replied.text, !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            return text
+        }
+        if replied.type == .media, let title = replied.media?.title {
+            return title
+        }
+        if replied.type == .watchParty, let title = replied.watchParty?.title {
+            return "Совместный просмотр: \(title)"
+        }
+        return "Медиа"
+    }
 
-            VStack(alignment: isFromMe ? .trailing : .leading, spacing: 5) {
-                if showReactionPicker {
-                    iMessageReactionPickerView { emoji in
-                        onReact(emoji, message)
-                        withAnimation(.spring(response: 0.28, dampingFraction: 0.8)) {
-                            showReactionPicker = false
+    @ViewBuilder
+    private var forwardedBadge: some View {
+        if let forwardedFrom = message.forwardedFromName?.trimmingCharacters(in: .whitespacesAndNewlines),
+           !forwardedFrom.isEmpty {
+            HStack(spacing: 4) {
+                Image(systemName: "arrowshape.turn.up.right.fill")
+                    .font(.system(size: 10, weight: .semibold))
+                Text("Переслано от \(forwardedFrom)")
+                    .font(.system(size: 12, weight: .medium))
+                    .lineLimit(1)
+            }
+            .foregroundColor(isFromMe ? outgoingMetaColor : .secondary)
+        }
+    }
+
+    var body: some View {
+        Group {
+            if message.type == .watchParty, let party = message.watchParty {
+                VStack(alignment: isFromMe ? .trailing : .leading, spacing: 4) {
+                    forwardedBadge
+                        .padding(.horizontal, 4)
+
+                    WatchPartyInviteCardView(payload: party, isFromMe: isFromMe) { invite in
+                        guard !isPreview else { return }
+                        let cid = invite.chatId ?? MessengerRepository.shared.getOrCreateChatId(peerUserId: peerUser.id)
+                        WatchPartyRepository.shared.acceptInviteFromChat(partyId: invite.partyId, chatId: cid)
+                    }
+                }
+            } else if message.type == .media, let media = message.media {
+                VStack(alignment: isFromMe ? .trailing : .leading, spacing: 4) {
+                    forwardedBadge
+                        .padding(.horizontal, 4)
+
+                    MediaMessageCardView(media: media, onOpenDetails: { movieId in
+                        guard !isPreview else { return }
+                        onOpenMovie(movieId)
+                    }, onPlayDirectly: { payload in
+                        guard !isPreview else { return }
+                        onPlayDirectly(payload)
+                    }, onOpenTierList: { tierId in
+                        guard !isPreview else { return }
+                        if let url = DeepLinkManager.makeTierURL(id: tierId) {
+                            DeepLinkManager.shared.handleURL(url)
+                        }
+                    })
+                }
+            } else {
+                VStack(alignment: .leading, spacing: 5) {
+                    forwardedBadge
+
+                    // Replied Message Quote (tap jumps smoothly to original message)
+                    if let replied = repliedMessage {
+                        HStack(spacing: 8) {
+                            Capsule()
+                                .fill(colorScheme == .dark ? Color.white.opacity(0.85) : Color.black.opacity(0.75))
+                                .frame(width: 2.5)
+
+                            VStack(alignment: .leading, spacing: 2) {
+                                Text(repliedAuthorTitle)
+                                    .font(.system(size: 13, weight: .semibold))
+                                    .foregroundColor(isFromMe ? outgoingTextColor : .primary)
+                                    .lineLimit(1)
+                                Text(repliedPreviewText(replied))
+                                    .font(.system(size: 13, weight: .regular))
+                                    .foregroundColor(isFromMe ? outgoingMetaColor : .secondary)
+                                    .lineLimit(1)
+                            }
+                        }
+                        .padding(.horizontal, 4)
+                        .padding(.vertical, 3)
+                        .contentShape(Rectangle())
+                        .onTapGesture {
+                            guard !isPreview else { return }
+                            onJumpToMessage(replied.id)
                         }
                     }
-                    .transition(.scale(scale: 0.35).combined(with: .opacity).combined(with: .move(edge: .bottom)))
-                }
 
+                    // Text content
+                    if let text = message.text, !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                        Text(text)
+                            .font(.system(size: 16))
+                            .foregroundColor(isFromMe ? outgoingTextColor : .primary)
+                    }
+                }
+                .padding(.horizontal, 14)
+                .padding(.vertical, 10)
+                .background(
+                    RoundedRectangle(cornerRadius: 20, style: .continuous)
+                        .fill(isFromMe ? outgoingBubbleColor : incomingBubbleColor)
+                )
+            }
+        }
+        .overlay(
+            RoundedRectangle(cornerRadius: 20, style: .continuous)
+                .stroke(Color.primary.opacity(isHighlighted ? 0.55 : 0), lineWidth: 2)
+        )
+        .scaleEffect(isHighlighted ? 1.02 : 1.0)
+        .animation(.spring(duration: 0.28, bounce: 0.25), value: isHighlighted)
+    }
+}
+
+// MARK: - Peak Message Bubble View (Long-Press Overlay Trigger + Reactions + Meta)
+
+private struct PeakMessageBubbleView: View {
+    let message: ChatMessage
+    let peerUser: SlooshUser
+    let isFromMe: Bool
+    let showMeta: Bool
+    let allMessages: [ChatMessage]
+    let overlayCoordinateSpace: String
+    let isHighlighted: Bool
+    let isHiddenForMenu: Bool
+    let onOpenMovie: (String) -> Void
+    let onPlayDirectly: (MediaCardPayload) -> Void
+    let onJumpToMessage: (String) -> Void
+    let onReact: (String, ChatMessage) -> Void
+    let onRetry: ((ChatMessage) -> Void)?
+    let onLongPress: (ChatMessage, CGRect) -> Void
+
+    @State private var bubbleFrame: CGRect = .zero
+    @State private var isPressingForMenu: Bool = false
+    @Environment(\.colorScheme) private var colorScheme
+
+    private var outgoingMetaColor: Color {
+        colorScheme == .dark ? Color.white.opacity(0.65) : .secondary
+    }
+
+    private var outgoingReadCheckmarkColor: Color {
+        colorScheme == .dark ? .white : .primary
+    }
+
+    var body: some View {
+        HStack(alignment: .bottom, spacing: 6) {
+            if isFromMe { Spacer(minLength: 56) }
+
+            VStack(alignment: isFromMe ? .trailing : .leading, spacing: 5) {
                 ZStack(alignment: isFromMe ? .bottomTrailing : .bottomLeading) {
-                    bubbleBody
-                        .onTapGesture(count: 2) {
-                            onReact("❤️", message)
+                    bubbleInteractiveContainer
+                        .onGeometryChange(for: CGRect.self) { proxy in
+                            proxy.frame(in: .named(overlayCoordinateSpace))
+                        } action: { newFrame in
+                            bubbleFrame = newFrame
                         }
+                        .scaleEffect(isPressingForMenu ? 0.965 : 1.0)
+                        .animation(.spring(duration: 0.22, bounce: 0.2), value: isPressingForMenu)
 
                     if let msgReactions = message.reactions, !msgReactions.isEmpty {
                         reactionsOverlay(msgReactions)
                             .transition(.scale(scale: 0.01, anchor: isFromMe ? .bottomTrailing : .bottomLeading).combined(with: .opacity))
                     }
                 }
-                .padding(.bottom, (message.reactions?.isEmpty == false) ? 8 : 0)
+                .padding(.bottom, (message.reactions?.isEmpty == false) ? 10 : 0)
 
                 if showMeta {
                     metaRow
                 }
             }
 
-            if !isFromMe { Spacer(minLength: 60) }
+            if !isFromMe { Spacer(minLength: 56) }
         }
         .padding(.horizontal, 12)
-        .padding(.vertical, showMeta ? 3 : 1)
-        .animation(.spring(response: 0.32, dampingFraction: 0.78), value: showReactionPicker)
+        .padding(.vertical, showMeta ? 3.5 : 1.5)
+        .opacity(isHiddenForMenu ? 0 : 1)
     }
 
     @ViewBuilder
-    private var bubbleBody: some View {
-        if message.type == .watchParty, let party = message.watchParty {
-            WatchPartyInviteCardView(payload: party, isFromMe: isFromMe) { invite in
-                let cid = invite.chatId ?? MessengerRepository.shared.getOrCreateChatId(peerUserId: peerUser.id)
-                WatchPartyRepository.shared.acceptInviteFromChat(partyId: invite.partyId, chatId: cid)
-            }
-            .contextMenu {
-                Group {
-                    Button {
-                        withAnimation(.spring(response: 0.3, dampingFraction: 0.78)) {
-                            showReactionPicker.toggle()
-                        }
-                    } label: {
-                        Label("Реакция...", systemImage: "face.smiling")
-                    }
+    private var bubbleInteractiveContainer: some View {
+        let content = PeakMessageBubbleContent(
+            message: message,
+            peerUser: peerUser,
+            isFromMe: isFromMe,
+            allMessages: allMessages,
+            isHighlighted: isHighlighted,
+            isPreview: false,
+            onOpenMovie: onOpenMovie,
+            onPlayDirectly: onPlayDirectly,
+            onJumpToMessage: onJumpToMessage
+        )
 
-                    Button {
-                        onReply(message)
-                    } label: {
-                        Label("Ответить", systemImage: "arrowshape.turn.up.left")
-                    }
+        if message.type == .text {
+            content
+                .onTapGesture(count: 2) {
+                    onReact("❤️", message)
                 }
-                .tint(Color.primary)
-
-                Button(role: .destructive) {
-                    onDelete(message)
-                } label: {
-                    Label("Удалить у всех", systemImage: "trash")
+                .onLongPressGesture(minimumDuration: 0.28, maximumDistance: 24) {
+                    isPressingForMenu = false
+                    onLongPress(message, bubbleFrame)
+                } onPressingChanged: { pressing in
+                    isPressingForMenu = pressing
                 }
-                .tint(.red)
-            }
-        } else if message.type == .media, let media = message.media {
-            MediaMessageCardView(media: media, onOpenDetails: { movieId in
-                onOpenMovie(movieId)
-            }, onPlayDirectly: { payload in
-                onPlayDirectly(payload)
-            }, onOpenTierList: { tierId in
-                if let url = DeepLinkManager.makeTierURL(id: tierId) {
-                    DeepLinkManager.shared.handleURL(url)
-                }
-            })
-            .contextMenu {
-                Group {
-                    Button {
-                        withAnimation(.spring(response: 0.3, dampingFraction: 0.78)) {
-                            showReactionPicker.toggle()
-                        }
-                    } label: {
-                        Label("Реакция...", systemImage: "face.smiling")
-                    }
-
-                    Button {
-                        onReply(message)
-                    } label: {
-                        Label("Ответить", systemImage: "arrowshape.turn.up.left")
-                    }
-                }
-                .tint(Color.primary)
-
-                Button(role: .destructive) {
-                    onDelete(message)
-                } label: {
-                    Label("Удалить у всех", systemImage: "trash")
-                }
-                .tint(.red)
-            }
         } else {
-            VStack(alignment: .leading, spacing: 4) {
-                // Replied Message Header
-                if let replied = repliedMessage {
-                    HStack(spacing: 8) {
-                        Capsule()
-                            .fill(colorScheme == .dark ? Color.white : Color.black)
-                            .frame(width: 2.5)
-
-                        VStack(alignment: .leading, spacing: 3) {
-                            Text(repliedAuthorTitle)
-                                .font(.system(size: 13, weight: .semibold))
-                                .foregroundColor(isFromMe ? outgoingTextColor : .primary)
-                                .lineLimit(1)
-                            Text(replied.text?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty == false ? (replied.text ?? "") : (replied.type == .media ? (replied.media?.title ?? "Медиа") : "Медиа"))
-                                .font(.system(size: 13, weight: .regular))
-                                .foregroundColor(isFromMe ? outgoingMetaColor : .secondary)
-                                .lineLimit(1)
+            // Media & WatchParty cards retain instant button taps while supporting long-press overlay
+            content
+                .simultaneousGesture(
+                    LongPressGesture(minimumDuration: 0.32, maximumDistance: 24)
+                        .onEnded { _ in
+                            isPressingForMenu = false
+                            onLongPress(message, bubbleFrame)
                         }
-                    }
-                    .padding(.horizontal, 4)
-                    .padding(.top, 2)
-                }
-
-                // Text content
-                if let text = message.text, !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-                    Text(text)
-                        .font(.system(size: 16))
-                        .foregroundColor(isFromMe ? outgoingTextColor : .primary)
-                }
-            }
-            .padding(.horizontal, 14)
-            .padding(.vertical, 10)
-            .background(
-                RoundedRectangle(cornerRadius: 20, style: .continuous)
-                    .fill(isFromMe ? outgoingBubbleColor : incomingBubbleColor)
-            )
-            .contextMenu {
-                Group {
-                    Button {
-                        withAnimation(.spring(response: 0.3, dampingFraction: 0.78)) {
-                            showReactionPicker.toggle()
-                        }
-                    } label: {
-                        Label("Реакция...", systemImage: "face.smiling")
-                    }
-
-                    Button {
-                        onReply(message)
-                    } label: {
-                        Label("Ответить", systemImage: "arrowshape.turn.up.left")
-                    }
-
-                    if let text = message.text, !text.isEmpty {
-                        Button {
-                            UIPasteboard.general.string = text
-                            SlooshHaptics.copy()
-                        } label: {
-                            Label("Скопировать", systemImage: "doc.on.doc")
-                        }
-                    }
-
-                    if isFromMe {
-                        Button {
-                            onEdit(message)
-                        } label: {
-                            Label("Редактировать", systemImage: "pencil")
-                        }
-                    }
-                }
-                .tint(Color.primary)
-
-                Button(role: .destructive) {
-                    onDelete(message)
-                } label: {
-                    Label("Удалить у всех", systemImage: "trash")
-                }
-                .tint(.red)
-            }
+                )
         }
     }
 
@@ -1045,18 +1297,20 @@ private struct PeakMessageBubbleView: View {
     @ViewBuilder
     private func reactionsOverlay(_ reactionsDict: [String: String]) -> some View {
         let grouped = Dictionary(grouping: reactionsDict.values, by: { $0 })
+            .map { (emoji: $0.key, count: $0.value.count) }
+            .sorted { $0.count != $1.count ? $0.count > $1.count : $0.emoji < $1.emoji }
         let currentUserId = AuthRepository.shared.currentUser?.id ?? ""
         HStack(spacing: 4) {
-            ForEach(grouped.map { ($0.key, $0.value.count) }, id: \.0) { emoji, count in
-                let isMyReaction = (reactionsDict[currentUserId] == emoji)
+            ForEach(grouped, id: \.emoji) { item in
+                let isMyReaction = (reactionsDict[currentUserId] == item.emoji)
                 Button {
-                    onReact(emoji, message)
+                    onReact(item.emoji, message)
                 } label: {
                     HStack(spacing: 3) {
-                        Text(emoji)
+                        Text(item.emoji)
                             .font(.system(size: 12.5))
-                        if count > 1 {
-                            Text("\(count)")
+                        if item.count > 1 {
+                            Text("\(item.count)")
                                 .font(.system(size: 11.5, weight: .bold))
                                 .foregroundColor(.primary)
                         }
@@ -1071,7 +1325,7 @@ private struct PeakMessageBubbleView: View {
                 .transition(.scale(scale: 0.01, anchor: .center).combined(with: .opacity))
             }
         }
-        .offset(y: 10)
+        .offset(y: 11)
         .padding(.horizontal, 8)
         .animation(.spring(response: 0.28, dampingFraction: 0.72), value: reactionsDict)
     }

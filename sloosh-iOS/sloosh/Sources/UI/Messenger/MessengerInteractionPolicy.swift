@@ -1,0 +1,261 @@
+import Foundation
+import CoreGraphics
+
+// MARK: - Swipe-to-Reply Gesture Policy
+
+public enum MessengerSwipeReplyPolicy {
+    public static let activationMinHorizontal: CGFloat = 12
+    public static let horizontalDominanceRatio: CGFloat = 1.35
+    public static let triggerDistance: CGFloat = 52
+    public static let maxVisualOffset: CGFloat = 76
+
+    /// Determines whether a drag vector should lock onto horizontal swipe-to-reply.
+    /// Strictly right-to-left (`dx < 0`) so left-to-right interactive swipe-back never conflicts.
+    public static func shouldLockHorizontal(translation: CGSize) -> Bool {
+        guard translation.width < -activationMinHorizontal else { return false }
+        let absX = abs(translation.width)
+        let absY = abs(translation.height)
+        return absX > absY * horizontalDominanceRatio
+    }
+
+    /// Determines whether a drag vector is clearly vertical scrolling.
+    public static func shouldLockVertical(translation: CGSize) -> Bool {
+        let absX = abs(translation.width)
+        let absY = abs(translation.height)
+        return absY > 10 && absY >= absX
+    }
+
+    /// Smooth right-to-left rubber-band translation (always <= 0).
+    /// Tracks 1:1 up to `triggerDistance`, then applies asymptotic resistance toward `maxVisualOffset`.
+    public static func rubberBandOffset(rawTranslationX: CGFloat) -> CGFloat {
+        guard rawTranslationX < 0 else { return 0 }
+        let distance = -rawTranslationX
+        if distance <= triggerDistance {
+            return -distance
+        }
+        let excess = distance - triggerDistance
+        let capSpan = max(1, maxVisualOffset - triggerDistance)
+        let damped = capSpan * (1.0 - exp(-excess / (capSpan * 1.85)))
+        return -(triggerDistance + damped)
+    }
+
+    /// Normalized 0...1 visual progress for the trailing reply badge.
+    public static func badgeProgress(offsetX: CGFloat) -> CGFloat {
+        let magnitude = max(0, -offsetX)
+        return min(1, max(0, (magnitude - 8) / max(1, triggerDistance - 8)))
+    }
+
+    /// Returns true when release should trigger replying to the swiped message.
+    public static func shouldTriggerReply(offsetX: CGFloat, predictedTranslationX: CGFloat) -> Bool {
+        let magnitude = -offsetX
+        if magnitude >= triggerDistance {
+            return true
+        }
+        return magnitude >= 26 && predictedTranslationX <= -(triggerDistance * 1.4)
+    }
+}
+
+// MARK: - Long-Press Context Menu Placement Layout
+
+public struct MessageContextMenuPlacement: Equatable, Sendable {
+    public let reactionBarOriginY: CGFloat
+    public let bubbleOriginY: CGFloat
+    public let bubbleHeight: CGFloat
+    public let actionMenuOriginY: CGFloat
+    public let isBubbleClippedToMaxHeight: Bool
+
+    public init(
+        reactionBarOriginY: CGFloat,
+        bubbleOriginY: CGFloat,
+        bubbleHeight: CGFloat,
+        actionMenuOriginY: CGFloat,
+        isBubbleClippedToMaxHeight: Bool
+    ) {
+        self.reactionBarOriginY = reactionBarOriginY
+        self.bubbleOriginY = bubbleOriginY
+        self.bubbleHeight = bubbleHeight
+        self.actionMenuOriginY = actionMenuOriginY
+        self.isBubbleClippedToMaxHeight = isBubbleClippedToMaxHeight
+    }
+}
+
+public enum MessageContextMenuLayout {
+    public static let reactionBarHeight: CGFloat = 52
+    public static let verticalSpacing: CGFloat = 10
+    public static let edgePadding: CGFloat = 14
+    public static let actionRowHeight: CGFloat = 46
+
+    public static func estimatedActionMenuHeight(actionCount: Int) -> CGFloat {
+        CGFloat(max(1, actionCount)) * actionRowHeight + 8
+    }
+
+    /// Computes vertical origins for [Reaction Bar] + [Focused Bubble] + [Action Menu]
+    /// so all three remain completely inside the safe viewport while staying close to the original bubble.
+    public static func resolve(
+        sourceFrame: CGRect,
+        containerHeight: CGFloat,
+        safeTop: CGFloat,
+        safeBottom: CGFloat,
+        actionCount: Int,
+        reactionBarHeight: CGFloat = reactionBarHeight,
+        spacing: CGFloat = verticalSpacing
+    ) -> MessageContextMenuPlacement {
+        let menuHeight = estimatedActionMenuHeight(actionCount: actionCount)
+        let topLimit = safeTop + edgePadding
+        let bottomLimit = max(topLimit + 120, containerHeight - safeBottom - edgePadding)
+        let availableHeight = max(120, bottomLimit - topLimit)
+
+        let chromeHeight = reactionBarHeight + menuHeight + spacing * 2
+        let maxBubbleHeight = max(84, availableHeight - chromeHeight)
+        let rawBubbleHeight = max(38, sourceFrame.height)
+        let fittedBubbleHeight = min(rawBubbleHeight, maxBubbleHeight)
+        let isClipped = rawBubbleHeight > maxBubbleHeight + 0.5
+
+        let minBubbleY = topLimit + reactionBarHeight + spacing
+        let maxBubbleY = max(minBubbleY, bottomLimit - menuHeight - spacing - fittedBubbleHeight)
+
+        let preferredBubbleY = sourceFrame.minY
+        let clampedBubbleY = min(max(preferredBubbleY, minBubbleY), maxBubbleY)
+
+        return MessageContextMenuPlacement(
+            reactionBarOriginY: clampedBubbleY - spacing - reactionBarHeight,
+            bubbleOriginY: clampedBubbleY,
+            bubbleHeight: fittedBubbleHeight,
+            actionMenuOriginY: clampedBubbleY + fittedBubbleHeight + spacing,
+            isBubbleClippedToMaxHeight: isClipped
+        )
+    }
+}
+
+// MARK: - Quick Reactions & Race-Free Merge Policy
+
+public enum MessengerReactionPolicy {
+    public static let quickEmojis: [String] = ["❤️", "👍", "🔥", "😂", "🤯", "😢", "👏"]
+
+    /// Toggles `emoji` for `userId`. Tapping the same emoji removes it; tapping a different emoji replaces it.
+    public static func toggled(
+        current: [String: String]?,
+        userId: String,
+        emoji: String
+    ) -> [String: String]? {
+        guard !userId.isEmpty, !emoji.isEmpty else { return current }
+        var map = current ?? [:]
+        if map[userId] == emoji {
+            map.removeValue(forKey: userId)
+        } else {
+            map[userId] = emoji
+        }
+        return map.isEmpty ? nil : map
+    }
+
+    /// Merges remote reactions with an active optimistic local override for `userId`
+    /// so in-flight polls never revert the user's fresh reaction while still displaying peer reactions.
+    public static func merged(
+        remote: [String: String]?,
+        hasPendingLocalOverride: Bool,
+        localEmoji: String?,
+        userId: String
+    ) -> [String: String]? {
+        guard hasPendingLocalOverride, !userId.isEmpty else { return remote }
+        var map = remote ?? [:]
+        if let localEmoji, !localEmoji.isEmpty {
+            map[userId] = localEmoji
+        } else {
+            map.removeValue(forKey: userId)
+        }
+        return map.isEmpty ? nil : map
+    }
+}
+
+// MARK: - Message Grouping & Date Separator Policy
+
+public struct MessengerMessageStub: Equatable, Sendable {
+    public let id: String
+    public let senderId: String
+    public let timestampMs: Int64
+    public let hasReactions: Bool
+    public let isPendingOrFailed: Bool
+
+    public init(
+        id: String,
+        senderId: String,
+        timestampMs: Int64,
+        hasReactions: Bool,
+        isPendingOrFailed: Bool
+    ) {
+        self.id = id
+        self.senderId = senderId
+        self.timestampMs = timestampMs
+        self.hasReactions = hasReactions
+        self.isPendingOrFailed = isPendingOrFailed
+    }
+}
+
+public enum MessengerGroupingPolicy {
+    public static let burstIntervalMs: Int64 = 60_000
+
+    /// Shows the timestamp/read-receipt row on the final message of a same-sender 60s burst,
+    /// or whenever the message has reactions or pending/failed delivery status.
+    public static func shouldShowMeta(at index: Int, in items: [MessengerMessageStub]) -> Bool {
+        guard items.indices.contains(index) else { return true }
+        let current = items[index]
+        if current.hasReactions || current.isPendingOrFailed {
+            return true
+        }
+        let nextIndex = index + 1
+        guard items.indices.contains(nextIndex) else {
+            return true
+        }
+        let next = items[nextIndex]
+        if next.senderId != current.senderId {
+            return true
+        }
+        return (next.timestampMs - current.timestampMs) >= burstIntervalMs
+    }
+
+    /// Returns true when a calendar day divider should be inserted before `index`.
+    public static func shouldShowDateSeparator(
+        at index: Int,
+        in items: [MessengerMessageStub],
+        calendar: Calendar = .current
+    ) -> Bool {
+        guard items.indices.contains(index) else { return false }
+        if index == 0 { return true }
+        let prevDate = Date(timeIntervalSince1970: TimeInterval(items[index - 1].timestampMs) / 1000.0)
+        let curDate = Date(timeIntervalSince1970: TimeInterval(items[index].timestampMs) / 1000.0)
+        return !calendar.isDate(prevDate, inSameDayAs: curDate)
+    }
+
+    private static let dayMonthFormatter: DateFormatter = {
+        let formatter = DateFormatter()
+        formatter.locale = Locale(identifier: "ru_RU")
+        formatter.dateFormat = "d MMMM"
+        return formatter
+    }()
+
+    private static let dayMonthYearFormatter: DateFormatter = {
+        let formatter = DateFormatter()
+        formatter.locale = Locale(identifier: "ru_RU")
+        formatter.dateFormat = "d MMMM yyyy"
+        return formatter
+    }()
+
+    public static func formatDateHeader(
+        timestampMs: Int64,
+        now: Date = Date(),
+        calendar: Calendar = .current
+    ) -> String {
+        let date = Date(timeIntervalSince1970: TimeInterval(timestampMs) / 1000.0)
+        if calendar.isDate(date, inSameDayAs: now) {
+            return "Сегодня"
+        }
+        if let yesterday = calendar.date(byAdding: .day, value: -1, to: now),
+           calendar.isDate(date, inSameDayAs: yesterday) {
+            return "Вчера"
+        }
+        let sameYear = calendar.component(.year, from: date) == calendar.component(.year, from: now)
+        return sameYear
+            ? dayMonthFormatter.string(from: date)
+            : dayMonthYearFormatter.string(from: date)
+    }
+}

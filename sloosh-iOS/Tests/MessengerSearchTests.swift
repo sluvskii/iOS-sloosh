@@ -1,13 +1,17 @@
 import Foundation
+import CoreGraphics
 
 @main
 struct MessengerSearchTests {
-    static func main() {
+    static func main() throws {
         var count = 0
         func check(_ condition: Bool, _ description: String) {
-            precondition(condition, description)
+            precondition(condition, "FAIL: \(description)")
             count += 1
         }
+
+        // MARK: - 1. MessengerSearchQuery
+
         check(MessengerSearchQuery("").isEmpty, "Empty query")
         check(MessengerSearchQuery(" \n\t ").isEmpty, "Whitespace must not enter search mode")
         check(MessengerSearchQuery("  Анна \n").text == "Анна", "Trim both ends")
@@ -23,6 +27,117 @@ struct MessengerSearchTests {
         check(!MessengerSearchQuery("!!!").matches(name: "Анна", tag: "@anna"), "Punctuation must not become an empty tag match")
         check(MessengerSearchQuery("!!!").matches(name: "Анна", tag: "@anna", message: "Привет!!!"), "Punctuation still searches literal message text")
         check(!MessengerSearchQuery("anna smith").matches(name: "Анна", tag: "@annasmith"), "Internal spaces are not silently erased")
-        print("PASS: \(count) messenger search query cases")
+
+        // MARK: - 2. MessengerSwipeReplyPolicy
+
+        check(MessengerSwipeReplyPolicy.shouldLockHorizontal(translation: CGSize(width: -24, height: 4)), "Right-to-left horizontal drag locks swipe-to-reply")
+        check(!MessengerSwipeReplyPolicy.shouldLockHorizontal(translation: CGSize(width: 24, height: 2)), "Left-to-right drag never intercepts interactive swipe-back")
+        check(!MessengerSwipeReplyPolicy.shouldLockHorizontal(translation: CGSize(width: -18, height: 20)), "Diagonal vertical drag does not hijack scroll")
+        check(MessengerSwipeReplyPolicy.shouldLockVertical(translation: CGSize(width: -4, height: 18)), "Vertical drag locks scroll axis")
+        check(MessengerSwipeReplyPolicy.rubberBandOffset(rawTranslationX: 30) == 0, "Positive drag produces zero offset")
+        check(MessengerSwipeReplyPolicy.rubberBandOffset(rawTranslationX: -40) == -40, "Drag within threshold tracks 1:1")
+        let overDrag = MessengerSwipeReplyPolicy.rubberBandOffset(rawTranslationX: -180)
+        check(overDrag < -MessengerSwipeReplyPolicy.triggerDistance && overDrag > -MessengerSwipeReplyPolicy.maxVisualOffset, "Over-drag applies smooth resistance below maxVisualOffset")
+        check(MessengerSwipeReplyPolicy.badgeProgress(offsetX: -4) == 0, "Tiny jitter keeps reply badge hidden")
+        check(MessengerSwipeReplyPolicy.badgeProgress(offsetX: -52) == 1, "Reaching trigger distance brings badge to full progress")
+        check(MessengerSwipeReplyPolicy.shouldTriggerReply(offsetX: -52, predictedTranslationX: -52), "Crossing trigger distance activates reply")
+        check(MessengerSwipeReplyPolicy.shouldTriggerReply(offsetX: -30, predictedTranslationX: -85), "Fast leftward flick activates reply")
+        check(!MessengerSwipeReplyPolicy.shouldTriggerReply(offsetX: -20, predictedTranslationX: -24), "Short drag cancels reply cleanly")
+
+        // MARK: - 3. MessageContextMenuLayout
+
+        let topSource = CGRect(x: 20, y: 12, width: 200, height: 50)
+        let topPlacement = MessageContextMenuLayout.resolve(
+            sourceFrame: topSource,
+            containerHeight: 844,
+            safeTop: 59,
+            safeBottom: 34,
+            actionCount: 5
+        )
+        check(topPlacement.reactionBarOriginY >= 59 + MessageContextMenuLayout.edgePadding - 0.5, "Top-edge bubble shifts down so reaction bar stays inside safe top")
+        check(!topPlacement.isBubbleClippedToMaxHeight, "Normal bubble is never clipped")
+
+        let bottomSource = CGRect(x: 120, y: 760, width: 200, height: 60)
+        let bottomPlacement = MessageContextMenuLayout.resolve(
+            sourceFrame: bottomSource,
+            containerHeight: 844,
+            safeTop: 59,
+            safeBottom: 34,
+            actionCount: 5
+        )
+        let menuHeight = MessageContextMenuLayout.estimatedActionMenuHeight(actionCount: 5)
+        check(bottomPlacement.actionMenuOriginY + menuHeight <= 844 - 34 - MessageContextMenuLayout.edgePadding + 0.5, "Bottom-edge bubble shifts up so action menu stays inside safe bottom")
+
+        let giantSource = CGRect(x: 20, y: 120, width: 240, height: 700)
+        let giantPlacement = MessageContextMenuLayout.resolve(
+            sourceFrame: giantSource,
+            containerHeight: 844,
+            safeTop: 59,
+            safeBottom: 34,
+            actionCount: 5
+        )
+        check(giantPlacement.isBubbleClippedToMaxHeight, "Oversized bubble clips preview height so reactions and actions remain reachable")
+        check(giantPlacement.reactionBarOriginY >= 59 + MessageContextMenuLayout.edgePadding - 0.5, "Giant bubble reaction bar stays visible")
+        check(giantPlacement.actionMenuOriginY + menuHeight <= 844 - 34 - MessageContextMenuLayout.edgePadding + 0.5, "Giant bubble action menu stays visible")
+
+        // MARK: - 4. MessengerReactionPolicy
+
+        let r1 = MessengerReactionPolicy.toggled(current: nil, userId: "me", emoji: "❤️")
+        check(r1 == ["me": "❤️"], "Toggling reaction on empty map adds emoji")
+        let r2 = MessengerReactionPolicy.toggled(current: ["me": "❤️", "peer": "🔥"], userId: "me", emoji: "👍")
+        check(r2 == ["me": "👍", "peer": "🔥"], "Changing reaction replaces mine while preserving peer reaction")
+        let r3 = MessengerReactionPolicy.toggled(current: ["me": "👍"], userId: "me", emoji: "👍")
+        check(r3 == nil, "Toggling same reaction removes it and returns nil when empty")
+        let mergedKeep = MessengerReactionPolicy.merged(remote: ["peer": "😂"], hasPendingLocalOverride: true, localEmoji: "🔥", userId: "me")
+        check(mergedKeep == ["peer": "😂", "me": "🔥"], "Pending local reaction merges with new peer reaction without flicker")
+        let mergedRemove = MessengerReactionPolicy.merged(remote: ["me": "🔥", "peer": "😂"], hasPendingLocalOverride: true, localEmoji: nil, userId: "me")
+        check(mergedRemove == ["peer": "😂"], "Pending local reaction removal stays removed until server catches up")
+
+        // MARK: - 5. MessengerGroupingPolicy
+
+        let baseMs: Int64 = 1_750_000_000_000
+        let stubs = [
+            MessengerMessageStub(id: "1", senderId: "me", timestampMs: baseMs, hasReactions: false, isPendingOrFailed: false),
+            MessengerMessageStub(id: "2", senderId: "me", timestampMs: baseMs + 15_000, hasReactions: false, isPendingOrFailed: false),
+            MessengerMessageStub(id: "3", senderId: "peer", timestampMs: baseMs + 25_000, hasReactions: true, isPendingOrFailed: false),
+            MessengerMessageStub(id: "4", senderId: "peer", timestampMs: baseMs + 35_000, hasReactions: false, isPendingOrFailed: false)
+        ]
+        check(!MessengerGroupingPolicy.shouldShowMeta(at: 0, in: stubs), "First message in 60s same-sender burst hides redundant timestamp")
+        check(MessengerGroupingPolicy.shouldShowMeta(at: 1, in: stubs), "Last message before sender change shows timestamp")
+        check(MessengerGroupingPolicy.shouldShowMeta(at: 2, in: stubs), "Message with reactions always shows meta")
+        check(MessengerGroupingPolicy.shouldShowMeta(at: 3, in: stubs), "Final message in list always shows meta")
+
+        var cal = Calendar(identifier: .gregorian)
+        cal.timeZone = TimeZone(secondsFromGMT: 0)!
+        let nowDate = Date(timeIntervalSince1970: 1_750_000_000)
+        let yesterdayDate = cal.date(byAdding: .day, value: -1, to: nowDate)!
+        check(MessengerGroupingPolicy.formatDateHeader(timestampMs: Int64(nowDate.timeIntervalSince1970 * 1000), now: nowDate, calendar: cal) == "Сегодня", "Same-day header formats as Сегодня")
+        check(MessengerGroupingPolicy.formatDateHeader(timestampMs: Int64(yesterdayDate.timeIntervalSince1970 * 1000), now: nowDate, calendar: cal) == "Вчера", "Previous-day header formats as Вчера")
+
+        // MARK: - 6. Messenger Source Contracts
+
+        let contentSource = try String(contentsOfFile: "sloosh/Sources/UI/Home/ContentView.swift", encoding: .utf8)
+        check(!contentSource.contains(".sheet(item: $deepLinkManager.targetChatPeer)"), "Notifications route to real Messenger stack without modal chat sheet crutch")
+        check(!contentSource.contains(".sheet(item: $deepLinkManager.targetChannel)"), "Channel notifications route to real Messenger stack without modal channel sheet crutch")
+
+        let chatSource = try String(contentsOfFile: "sloosh/Sources/UI/Messenger/ChatDetailView.swift", encoding: .utf8)
+        check(chatSource.contains("MessageContextMenuOverlay"), "ChatDetailView uses flagship long-press context menu overlay with reactions")
+        check(chatSource.contains(".messageSwipeToReply("), "ChatDetailView enables swipe-to-reply gesture")
+        check(chatSource.contains("ForwardMessageSheet"), "ChatDetailView supports forwarding messages")
+        check(chatSource.contains(".sharedBackgroundVisibility(.hidden)"), "ChatDetailView hides toolbar pill so header avatar stays a crisp circle")
+        check(chatSource.contains("colorScheme == .dark ? Color.black"), "ChatDetailView uses true black background in dark mode for bubble contrast")
+        check(!chatSource.contains("iMessageReactionPickerView"), "Legacy two-step reaction picker is removed")
+
+        let channelSource = try String(contentsOfFile: "sloosh/Sources/UI/Messenger/ChannelDetailView.swift", encoding: .utf8)
+        check(channelSource.contains("MessageContextMenuOverlay"), "ChannelDetailView uses unified long-press context menu overlay")
+        check(channelSource.contains("ForwardMessageSheet"), "ChannelDetailView supports forwarding posts")
+        check(channelSource.contains(".sharedBackgroundVisibility(.hidden)"), "ChannelDetailView hides toolbar pill so channel avatar stays circular")
+
+        let repoSource = try String(contentsOfFile: "sloosh/Sources/Data/Repositories/MessengerRepository.swift", encoding: .utf8)
+        check(repoSource.contains("messageDeliveryPublisher"), "MessengerRepository publishes instant delivery confirmation")
+        check(repoSource.contains("func forwardMessage(") && repoSource.contains("func forwardChannelPost("), "MessengerRepository implements message and channel post forwarding")
+        check(repoSource.contains("func editMessage("), "MessengerRepository implements synced message editing")
+
+        print("PASS: \(count) messenger search, interaction, and contract cases")
     }
 }

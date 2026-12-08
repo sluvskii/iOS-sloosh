@@ -265,6 +265,7 @@ public struct ChatMessage: Identifiable, Codable, Sendable, Equatable, Hashable 
     public var isEdited: Bool?
     public var isRead: Bool?
     public var deliveryStatus: MessageDeliveryStatus?
+    public var forwardedFromName: String?
 
     public init(
         id: String = UUID().uuidString,
@@ -279,7 +280,8 @@ public struct ChatMessage: Identifiable, Codable, Sendable, Equatable, Hashable 
         reactions: [String: String]? = nil,
         isEdited: Bool? = nil,
         isRead: Bool? = nil,
-        deliveryStatus: MessageDeliveryStatus? = nil
+        deliveryStatus: MessageDeliveryStatus? = nil,
+        forwardedFromName: String? = nil
     ) {
         self.id = id
         self.senderId = senderId
@@ -294,6 +296,7 @@ public struct ChatMessage: Identifiable, Codable, Sendable, Equatable, Hashable 
         self.isEdited = isEdited
         self.isRead = isRead
         self.deliveryStatus = deliveryStatus
+        self.forwardedFromName = forwardedFromName
     }
 }
 

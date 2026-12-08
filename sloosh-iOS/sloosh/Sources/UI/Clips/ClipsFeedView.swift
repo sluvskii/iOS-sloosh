@@ -714,10 +714,24 @@ public struct ClipsFeedView: View {
         }
     }
 
+    private func routeToMessengerIfNeeded() {
+        guard !isModal, customClips == nil else { return }
+        guard deepLinkManager.targetChatPeer != nil || deepLinkManager.targetChannel != nil else { return }
+        showCommentsForClip = nil
+        sharingClip = nil
+        selectedDetailsMedia = nil
+        selectedAuthorUser = nil
+        fullPlayerConfig = nil
+        if !showsMessenger {
+            showsMessenger = true
+        }
+    }
+
     @StateObject private var clipsRepo = ClipsRepository.shared
     @StateObject private var authRepo = AuthRepository.shared
     @StateObject private var playback = ClipPlaybackCoordinator()
     @ObservedObject private var messengerRepo = MessengerRepository.shared
+    @ObservedObject private var deepLinkManager = DeepLinkManager.shared
     @Environment(\.scenePhase) private var scenePhase
     @Environment(\.dismiss) private var dismiss
 
@@ -821,10 +835,29 @@ public struct ClipsFeedView: View {
                 }
                 .ignoresSafeArea()
             }
-            .onAppear { isScreenVisible = true; updatePlaybackEligibility() }
+            .onAppear {
+                isScreenVisible = true
+                updatePlaybackEligibility()
+                routeToMessengerIfNeeded()
+            }
             .onDisappear {
                 isScreenVisible = false
                 playback.setPlaybackEnabled(false)
+            }
+            .onChange(of: isSelected) { _, selected in
+                if selected {
+                    routeToMessengerIfNeeded()
+                }
+            }
+            .onChange(of: deepLinkManager.targetChatPeer) { _, newPeer in
+                if newPeer != nil {
+                    routeToMessengerIfNeeded()
+                }
+            }
+            .onChange(of: deepLinkManager.targetChannel) { _, newChannel in
+                if newChannel != nil {
+                    routeToMessengerIfNeeded()
+                }
             }
             .toolbarVisibility(.hidden, for: .navigationBar)
             .navigationDestination(isPresented: $showsMessenger) {

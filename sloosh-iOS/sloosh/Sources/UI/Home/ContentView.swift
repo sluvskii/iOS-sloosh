@@ -274,50 +274,20 @@ struct ContentView: View {
                 if miniPlayer.isExpandedPresented {
                     miniPlayer.collapseFromExpanded()
                 }
+                if activePlayerConfig != nil {
+                    activePlayerConfig = nil
+                }
+                selectedTab = .clips
             }
             .onChange(of: deepLinkManager.targetChannel) { _, newChannel in
                 guard newChannel != nil else { return }
                 if miniPlayer.isExpandedPresented {
                     miniPlayer.collapseFromExpanded()
                 }
-            }
-            .sheet(item: $deepLinkManager.targetChatPeer) { peer in
-                NavigationStack {
-                    ChatDetailView(peerUser: peer)
-                        .toolbar {
-                            ToolbarItem(placement: .topBarLeading) {
-                                Button {
-                                    deepLinkManager.clearChatTarget()
-                                } label: {
-                                    Image(systemName: "xmark")
-                                        .font(.system(size: 15, weight: .semibold))
-                                        .foregroundStyle(.primary)
-                                }
-                                .tint(.primary)
-                                .accessibilityLabel("Закрыть чат")
-                            }
-                        }
+                if activePlayerConfig != nil {
+                    activePlayerConfig = nil
                 }
-                .presentationDragIndicator(.visible)
-            }
-            .sheet(item: $deepLinkManager.targetChannel) { channel in
-                NavigationStack {
-                    ChannelDetailView(channel: channel)
-                        .toolbar {
-                            ToolbarItem(placement: .topBarLeading) {
-                                Button {
-                                    deepLinkManager.clearChannelTarget()
-                                } label: {
-                                    Image(systemName: "xmark")
-                                        .font(.system(size: 15, weight: .semibold))
-                                        .foregroundStyle(.primary)
-                                }
-                                .tint(.primary)
-                                .accessibilityLabel("Закрыть канал")
-                            }
-                        }
-                }
-                .presentationDragIndicator(.visible)
+                selectedTab = .clips
             }
         }
         .overlay {

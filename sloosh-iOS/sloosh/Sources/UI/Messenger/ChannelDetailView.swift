@@ -23,6 +23,10 @@ public struct ChannelDetailView: View {
     @State private var pendingPlayerConfig: PlayerConfig? = nil
     @State private var activePlayerConfig: PlayerConfig? = nil
 
+    @State private var contextMenuTarget: (post: ChannelPost, frame: CGRect)? = nil
+    @State private var forwardPayload: ForwardPayload? = nil
+    @State private var pendingReactionOverrides: [String: (emoji: String?, expiresAt: Date)] = [:]
+
     @State private var postToDelete: ChannelPost? = nil
     @State private var showDeletePostAlert: Bool = false
     @State private var pollTask: Task<Void, Never>? = nil
@@ -30,10 +34,17 @@ public struct ChannelDetailView: View {
     @FocusState private var isInputFocused: Bool
     @Environment(\.colorScheme) private var colorScheme
 
+    private let overlayCoordinateSpace = "channelDetailOverlaySpace"
+
     public init(channel: ChannelModel) {
         self.channel = channel
         self._currentChannel = State(initialValue: channel)
         self._posts = State(initialValue: MessengerRepository.shared.loadChannelPostsFromDisk(channelId: channel.id))
+        self._isMuted = State(initialValue: MessengerRepository.shared.isChannelMuted(channelId: channel.id))
+    }
+
+    private var channelCanvasBackground: Color {
+        colorScheme == .dark ? Color.black : Color(UIColor.systemGroupedBackground)
     }
 
     private var isOwner: Bool {
@@ -79,26 +90,24 @@ public struct ChannelDetailView: View {
     }
 
     private var collapsedHorizontalPadding: CGFloat {
-        deviceBottomSafeArea + 2
+        min(20, max(12, deviceBottomSafeArea * 0.45))
     }
 
     private var inputBarHorizontalPadding: CGFloat {
-        isInputFocused ? 6 : collapsedHorizontalPadding
+        isInputFocused ? 8 : collapsedHorizontalPadding
     }
 
     private var inputBarVerticalPadding: CGFloat {
-        isInputFocused ? 8 : 2
+        isInputFocused ? 8 : 4
     }
 
     public var body: some View {
         ZStack {
-            // Native grouped background matching ChatDetailView
-            Color(UIColor.systemGroupedBackground).ignoresSafeArea()
+            channelCanvasBackground.ignoresSafeArea()
 
             postsFeed
                 .safeAreaInset(edge: .bottom) {
                     VStack(spacing: 0) {
-                        // Attached Media Card Banner
                         if let media = attachedMedia {
                             HStack(spacing: 8) {
                                 Image(systemName: "film")
@@ -117,9 +126,7 @@ public struct ChannelDetailView: View {
                             .padding(.horizontal, 16)
                             .padding(.vertical, 8)
                             .background(Color(UIColor.secondarySystemGroupedBackground))
-                        }
-                        // Edit post banner
-                        else if let editing = editingPost {
+                        } else if let editing = editingPost {
                             HStack {
                                 VStack(alignment: .leading, spacing: 2) {
                                     Text("Редактирование поста")
@@ -150,7 +157,26 @@ public struct ChannelDetailView: View {
                         }
                     }
                 }
+
+            if let target = contextMenuTarget {
+                MessageContextMenuOverlay(
+                    sourceFrame: target.frame,
+                    alignTrailing: false,
+                    myCurrentReaction: target.post.reactions?[currentUserId],
+                    actions: contextMenuActions(for: target.post),
+                    onSelectReaction: { emoji in
+                        toggleReaction(emoji: emoji, on: target.post)
+                    },
+                    onDismiss: {
+                        contextMenuTarget = nil
+                    }
+                ) {
+                    ChannelPostBubbleContent(post: target.post, isPreview: true)
+                }
+                .zIndex(50)
+            }
         }
+        .coordinateSpace(name: overlayCoordinateSpace)
         .navigationTitle("")
         .navigationBarTitleDisplayMode(.inline)
         .toolbar {
@@ -171,6 +197,7 @@ public struct ChannelDetailView: View {
                 }
                 .buttonStyle(.plain)
             }
+            .sharedBackgroundVisibility(.hidden)
 
             ToolbarItem(placement: .topBarTrailing) {
                 Button {
@@ -179,12 +206,17 @@ public struct ChannelDetailView: View {
                     SlooshAvatarView(
                         avatarSource: currentChannel.avatarUrl,
                         fallbackText: currentChannel.name,
-                        size: 30,
+                        size: 36,
                         isChannel: false
                     )
+                    .frame(width: 36, height: 36)
+                    .contentShape(Circle())
                 }
+                .buttonStyle(.plain)
+                .frame(width: 36, height: 36)
                 .accessibilityLabel("О канале: \(currentChannel.name)")
             }
+            .sharedBackgroundVisibility(.hidden)
         }
         .toolbarVisibility(.hidden, for: .tabBar)
         .navigationDestination(isPresented: $isShowingInfo) {
@@ -197,6 +229,9 @@ public struct ChannelDetailView: View {
             MovieSelectorSheet { selected in
                 self.attachedMedia = selected
             }
+        }
+        .sheet(item: $forwardPayload) { payload in
+            ForwardMessageSheet(payload: payload)
         }
         .sheet(item: $selectedMediaForDirectPlay, onDismiss: {
             if let pending = pendingPlayerConfig {
@@ -247,7 +282,70 @@ public struct ChannelDetailView: View {
             pollTask?.cancel()
             pollTask = nil
         }
+        .fullWidthSwipeBack()
         .tint(Color.primary)
+    }
+
+    // MARK: - Context Menu Actions
+
+    private func contextMenuActions(for post: ChannelPost) -> [MessageContextAction] {
+        var list: [MessageContextAction] = [
+            MessageContextAction(
+                id: "forward",
+                title: "Переслать",
+                systemImage: "arrowshape.turn.up.right"
+            ) {
+                forwardPayload = .channelPost(post: post, channelName: currentChannel.name)
+            }
+        ]
+
+        if let text = post.text?.trimmingCharacters(in: .whitespacesAndNewlines), !text.isEmpty {
+            list.append(
+                MessageContextAction(
+                    id: "copy",
+                    title: "Скопировать текст",
+                    systemImage: "doc.on.doc"
+                ) {
+                    UIPasteboard.general.string = text
+                    SlooshHaptics.copy()
+                    ToastManager.shared.show(icon: "doc.on.doc", title: "Скопировано")
+                }
+            )
+        }
+
+        if isOwner {
+            list.append(
+                MessageContextAction(
+                    id: "pin",
+                    title: post.isPinned ? "Открепить" : "Закрепить",
+                    systemImage: post.isPinned ? "pin.slash" : "pin"
+                ) {
+                    togglePin(post: post)
+                }
+            )
+            list.append(
+                MessageContextAction(
+                    id: "edit",
+                    title: "Редактировать",
+                    systemImage: "pencil"
+                ) {
+                    startEditing(post: post)
+                }
+            )
+            list.append(
+                MessageContextAction(
+                    id: "delete",
+                    title: "Удалить пост",
+                    systemImage: "trash",
+                    isDestructive: true
+                ) {
+                    postToDelete = post
+                    showDeletePostAlert = true
+                }
+            )
+        }
+
+        return list
     }
 
     // MARK: - Posts Feed
@@ -257,7 +355,6 @@ public struct ChannelDetailView: View {
             GeometryReader { geometry in
                 ScrollView {
                     VStack(spacing: 0) {
-                        // Pinned Post Floating Bar
                         if let pinned = pinnedPost {
                             PinnedPostBar(
                                 post: pinned,
@@ -289,6 +386,8 @@ public struct ChannelDetailView: View {
                                         post: post,
                                         isAuthor: isOwner,
                                         currentUserId: currentUserId,
+                                        overlayCoordinateSpace: overlayCoordinateSpace,
+                                        isHiddenForMenu: contextMenuTarget?.post.id == post.id,
                                         onOpenDetails: { movieId in
                                             selectedMovieIdForDetails = movieId
                                         },
@@ -298,15 +397,10 @@ public struct ChannelDetailView: View {
                                         onToggleReaction: { emoji in
                                             toggleReaction(emoji: emoji, on: post)
                                         },
-                                        onEditPost: {
-                                            startEditing(post: post)
-                                        },
-                                        onTogglePin: {
-                                            togglePin(post: post)
-                                        },
-                                        onDeletePost: {
-                                            postToDelete = post
-                                            showDeletePostAlert = true
+                                        onLongPress: { pressedPost, frame in
+                                            isInputFocused = false
+                                            SlooshHaptics.lift()
+                                            contextMenuTarget = (post: pressedPost, frame: frame)
                                         }
                                     )
                                     .id(post.id)
@@ -334,7 +428,6 @@ public struct ChannelDetailView: View {
 
     private var authorBroadcastingBar: some View {
         HStack(alignment: .bottom, spacing: 8) {
-            // Attach Movie Button
             Button {
                 showMovieSelector = true
             } label: {
@@ -351,7 +444,6 @@ public struct ChannelDetailView: View {
             }
             .buttonStyle(.tactilePress)
 
-            // Floating Glass Text Field
             HStack(alignment: .bottom, spacing: 8) {
                 TextField("Опубликовать пост...", text: $inputText, axis: .vertical)
                     .font(.system(size: 16))
@@ -369,12 +461,11 @@ public struct ChannelDetailView: View {
             )
             .animation(.easeInOut(duration: 0.2), value: isMultilineInput)
 
-            // Send Button
             if hasTextToSending {
                 Button {
                     publishPostAction()
                 } label: {
-                    Image(systemName: "arrow.up")
+                    Image(systemName: editingPost != nil ? "checkmark" : "arrow.up")
                         .font(.system(size: 17, weight: .bold))
                         .foregroundColor(colorScheme == .dark ? .black : .white)
                         .glassForeground(isInverted: true)
@@ -416,6 +507,7 @@ public struct ChannelDetailView: View {
                             .font(.system(size: 15, weight: .semibold))
                     }
                     .foregroundColor(.primary)
+                    .glassForeground()
                     .frame(maxWidth: .infinity)
                     .frame(height: 48)
                     .glassEffect(in: Capsule())
@@ -432,6 +524,7 @@ public struct ChannelDetailView: View {
                             .font(.system(size: 16, weight: .bold))
                     }
                     .foregroundColor(.primary)
+                    .glassForeground()
                     .frame(maxWidth: .infinity)
                     .frame(height: 48)
                     .glassEffect(in: Capsule())
@@ -459,28 +552,30 @@ public struct ChannelDetailView: View {
     // MARK: - Actions
 
     private func syncPosts(remoteList: [ChannelPost]) {
-        let now = Int64(Date().timeIntervalSince1970 * 1000)
-        let currentUserId = AuthRepository.shared.currentUser?.id ?? ""
+        let nowMs = Int64(Date().timeIntervalSince1970 * 1000)
+        let uid = currentUserId
+        let now = Date()
+        pendingReactionOverrides = pendingReactionOverrides.filter { $0.value.expiresAt > now }
 
-        // 1. Сохраняем свежие оптимистичные посты
         let pendingOptimistic = self.posts.filter { local in
-            local.authorId == currentUserId &&
-            (now - local.timestampMs) < 15_000 &&
+            local.authorId == uid &&
+            (nowMs - local.timestampMs) < 15_000 &&
             !remoteList.contains(where: { $0.id == local.id })
         }
 
-        // 2. Умное слияние реакций к постам: не затираем реакцию пользователя старыми ответами
         var mergedRemote: [ChannelPost] = []
         for remotePost in remoteList {
             var post = remotePost
-            if let localPost = self.posts.first(where: { $0.id == remotePost.id }) {
-                if let localReactions = localPost.reactions, let myEmoji = localReactions[currentUserId] {
-                    var dict = remotePost.reactions ?? [:]
-                    dict[currentUserId] = myEmoji
-                    post.reactions = dict
-                } else if let localReactions = localPost.reactions, localReactions[currentUserId] == nil, var dict = remotePost.reactions {
-                    dict.removeValue(forKey: currentUserId)
-                    post.reactions = dict.isEmpty ? nil : dict
+            if let override = pendingReactionOverrides[post.id] {
+                if remotePost.reactions?[uid] == override.emoji {
+                    pendingReactionOverrides.removeValue(forKey: post.id)
+                } else {
+                    post.reactions = MessengerReactionPolicy.merged(
+                        remote: remotePost.reactions,
+                        hasPendingLocalOverride: true,
+                        localEmoji: override.emoji,
+                        userId: uid
+                    )
                 }
             }
             mergedRemote.append(post)
@@ -505,8 +600,9 @@ public struct ChannelDetailView: View {
         pollTask?.cancel()
         pollTask = Task {
             while !Task.isCancelled {
-                try? await Task.sleep(nanoseconds: 2_000_000_000)
+                try? await Task.sleep(nanoseconds: 2_500_000_000)
                 if Task.isCancelled { break }
+                guard NetworkMonitor.shared.isConnected else { continue }
                 let list = await repo.fetchChannelPosts(channelId: currentChannel.id)
                 await MainActor.run {
                     self.syncPosts(remoteList: list)
@@ -562,7 +658,6 @@ public struct ChannelDetailView: View {
                 viewsCount: 1
             )
 
-            // Мгновенное добавление поста на экран за 0 миллисекунд
             self.posts.append(optimisticPost)
             self.inputText = ""
             self.attachedMedia = nil
@@ -604,20 +699,20 @@ public struct ChannelDetailView: View {
     }
 
     private func toggleReaction(emoji: String, on post: ChannelPost) {
-        guard let myId = AuthRepository.shared.currentUser?.id else { return }
+        let myId = currentUserId
+        guard !myId.isEmpty else { return }
         SlooshHaptics.like()
 
-        var newReactions = post.reactions ?? [:]
-        if newReactions[myId] == emoji {
-            newReactions.removeValue(forKey: myId)
-        } else {
-            newReactions[myId] = emoji
-        }
+        let updatedReactions = MessengerReactionPolicy.toggled(
+            current: post.reactions,
+            userId: myId,
+            emoji: emoji
+        )
+        pendingReactionOverrides[post.id] = (emoji: updatedReactions?[myId], expiresAt: Date().addingTimeInterval(8.0))
 
         var updatedPost = post
-        updatedPost.reactions = newReactions.isEmpty ? nil : newReactions
+        updatedPost.reactions = updatedReactions
 
-        // МГНОВЕННОЕ обновление на UI за 0 миллисекунд с плавной анимацией
         if let idx = self.posts.firstIndex(where: { $0.id == post.id }) {
             withAnimation(.spring(response: 0.28, dampingFraction: 0.72)) {
                 self.posts[idx] = updatedPost
@@ -632,12 +727,18 @@ public struct ChannelDetailView: View {
     }
 
     private func subscribeAction() {
+        SlooshHaptics.action()
         Task {
             _ = await repo.subscribeToChannel(channel: currentChannel)
         }
     }
 
     private func toggleMuteAction() {
+        SlooshHaptics.selection()
         isMuted.toggle()
+        let newMuted = isMuted
+        Task {
+            await repo.setChannelMuted(channelId: currentChannel.id, isMuted: newMuted)
+        }
     }
 }

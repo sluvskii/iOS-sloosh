@@ -4,10 +4,13 @@ import SwiftUI
 public struct MessengerView: View {
     @ObservedObject private var repo = MessengerRepository.shared
     @ObservedObject private var authRepo = AuthRepository.shared
+    @ObservedObject private var deepLinkManager = DeepLinkManager.shared
     @Environment(\.dismiss) private var dismiss
+    @Environment(\.colorScheme) private var colorScheme
     @State private var searchQuery = ""
     @State private var scrollOffset: CGFloat = 0
     @State private var selectedPeerUser: SlooshUser?
+    @State private var selectedChannel: ChannelModel?
     @State private var pendingPeerUser: SlooshUser?
     @State private var showAuthSheet = false
     @State private var showNewChatSheet = false
@@ -34,7 +37,7 @@ public struct MessengerView: View {
 
     public var body: some View {
         ZStack {
-            Color(UIColor.systemBackground).ignoresSafeArea()
+            (colorScheme == .dark ? Color.black : Color(UIColor.systemBackground)).ignoresSafeArea()
             if !authRepo.isAuthenticated {
                 AppEmptyStateView(
                     icon: "bubble.left.and.bubble.right",
@@ -70,6 +73,9 @@ public struct MessengerView: View {
         }
         .navigationDestination(item: $selectedPeerUser) { peer in
             ChatDetailView(peerUser: peer)
+        }
+        .navigationDestination(item: $selectedChannel) { channel in
+            ChannelDetailView(channel: channel)
         }
         .sheet(isPresented: $showNewChatSheet, onDismiss: {
             // Push only after dismissal, not during the sheet's transition.
@@ -107,10 +113,25 @@ public struct MessengerView: View {
             await repo.fetchSubscribedChannels()
         }
         .task(id: query.text) { await searchPeople() }
+        .onAppear {
+            guard deepLinkManager.targetChatPeer != nil || deepLinkManager.targetChannel != nil else { return }
+            Task { @MainActor in
+                try? await Task.sleep(nanoseconds: 50_000_000)
+                consumeMessengerDeepLinkIfNeeded()
+            }
+        }
+        .onChange(of: deepLinkManager.targetChatPeer) { _, _ in
+            consumeMessengerDeepLinkIfNeeded()
+        }
+        .onChange(of: deepLinkManager.targetChannel) { _, _ in
+            consumeMessengerDeepLinkIfNeeded()
+        }
         .onChange(of: authRepo.currentUser?.id) { _, _ in
             searchQuery = ""
             foundUsers = []
             pendingPeerUser = nil
+            selectedPeerUser = nil
+            selectedChannel = nil
             showNewChatSheet = false
         }
         .fullWidthSwipeBack()
@@ -144,6 +165,7 @@ public struct MessengerView: View {
                         } label: {
                             Label("Удалить чат", systemImage: "trash")
                         }
+                        .tint(.red)
                     }
                     PeakDivider().padding(.leading, 86)
                 }
@@ -191,6 +213,45 @@ public struct MessengerView: View {
             .padding(.horizontal, 16)
             .padding(.top, 16)
             .padding(.bottom, 6)
+    }
+
+    @MainActor
+    private func consumeMessengerDeepLinkIfNeeded() {
+        guard authRepo.isAuthenticated else { return }
+
+        if let peer = deepLinkManager.targetChatPeer {
+            deepLinkManager.clearChatTarget()
+            showNewChatSheet = false
+            selectedChannel = nil
+            if selectedPeerUser?.id == peer.id {
+                return
+            }
+            if selectedPeerUser != nil {
+                selectedPeerUser = nil
+                Task { @MainActor in
+                    try? await Task.sleep(nanoseconds: 120_000_000)
+                    selectedPeerUser = peer
+                }
+            } else {
+                selectedPeerUser = peer
+            }
+        } else if let channel = deepLinkManager.targetChannel {
+            deepLinkManager.clearChannelTarget()
+            showNewChatSheet = false
+            selectedPeerUser = nil
+            if selectedChannel?.id == channel.id {
+                return
+            }
+            if selectedChannel != nil {
+                selectedChannel = nil
+                Task { @MainActor in
+                    try? await Task.sleep(nanoseconds: 120_000_000)
+                    selectedChannel = channel
+                }
+            } else {
+                selectedChannel = channel
+            }
+        }
     }
 
     @MainActor
@@ -435,6 +496,45 @@ private struct NewChatSheet: View {
         .presentationDragIndicator(.visible)
         .presentationBackground { Color.clear.glassEffect(in: .rect) }
         .tint(.primary)
+    }
+
+    @MainActor
+    private func consumeMessengerDeepLinkIfNeeded() {
+        guard authRepo.isAuthenticated else { return }
+
+        if let peer = deepLinkManager.targetChatPeer {
+            deepLinkManager.clearChatTarget()
+            showNewChatSheet = false
+            selectedChannel = nil
+            if selectedPeerUser?.id == peer.id {
+                return
+            }
+            if selectedPeerUser != nil {
+                selectedPeerUser = nil
+                Task { @MainActor in
+                    try? await Task.sleep(nanoseconds: 120_000_000)
+                    selectedPeerUser = peer
+                }
+            } else {
+                selectedPeerUser = peer
+            }
+        } else if let channel = deepLinkManager.targetChannel {
+            deepLinkManager.clearChannelTarget()
+            showNewChatSheet = false
+            selectedPeerUser = nil
+            if selectedChannel?.id == channel.id {
+                return
+            }
+            if selectedChannel != nil {
+                selectedChannel = nil
+                Task { @MainActor in
+                    try? await Task.sleep(nanoseconds: 120_000_000)
+                    selectedChannel = channel
+                }
+            } else {
+                selectedChannel = channel
+            }
+        }
     }
 
     @MainActor
