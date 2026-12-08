@@ -296,7 +296,7 @@ public struct ChatDetailView: View {
                 ) {
                     UIPasteboard.general.string = text
                     SlooshHaptics.copy()
-                    ToastManager.shared.show(icon: "doc.on.doc", title: "Скопировано")
+                    ToastManager.shared.show(title: "Скопировано", icon: "doc.on.doc")
                 }
             )
         }

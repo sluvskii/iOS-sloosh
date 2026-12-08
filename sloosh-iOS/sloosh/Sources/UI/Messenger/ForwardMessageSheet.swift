@@ -375,17 +375,17 @@ public struct ForwardMessageSheet: View {
                         subtitle = "Получателей: \(count)"
                     }
                     ToastManager.shared.show(
-                        icon: "arrowshape.turn.up.right.fill",
                         title: "Переслано",
                         subtitle: subtitle,
+                        icon: "arrowshape.turn.up.right.fill",
                         style: .success
                     )
                     onForwarded?(count)
                     dismiss()
                 } else {
                     ToastManager.shared.show(
-                        icon: "exclamationmark.triangle.fill",
                         title: "Не удалось переслать",
+                        icon: "exclamationmark.triangle.fill",
                         style: .error
                     )
                 }
