@@ -8,6 +8,7 @@ final class StudioCatalogViewModel: ObservableObject {
     @Published var items: [MediaDto] = []
     @Published var isLoading = false
     @Published var isAppending = false
+    @Published var hasError = false
     @Published var currentPage = 1
     @Published var totalPages = 1
     @Published var directPlaybackMovie: MediaDto? = nil
@@ -28,6 +29,7 @@ final class StudioCatalogViewModel: ObservableObject {
     func loadInitial(force: Bool = false) async {
         guard !isLoading else { return }
         isLoading = true
+        hasError = false
         defer { isLoading = false }
         
         do {
@@ -37,8 +39,11 @@ final class StudioCatalogViewModel: ObservableObject {
             }
             self.currentPage = 1
             self.totalPages = result.totalPages
+            self.hasError = false
         } catch {
-            // Preserve existing cached items on transient failure
+            if self.items.isEmpty {
+                self.hasError = true
+            }
         }
     }
     
@@ -67,6 +72,7 @@ struct StudioCatalogView: View {
     let studioId: String
     let studioName: String
     @StateObject private var viewModel: StudioCatalogViewModel
+    @ObservedObject private var networkMonitor = NetworkMonitor.shared
     @State private var pendingPlayerConfig: PlayerConfig? = nil
     @Namespace private var navigationTransition
     @AppStorage("cardDensity") private var cardDensity: CardDensity = .regular
@@ -102,7 +108,7 @@ struct StudioCatalogView: View {
                     }
                     .padding(padding)
                 } else if viewModel.items.isEmpty {
-                    if !NetworkMonitor.shared.isConnected {
+                    if !networkMonitor.isConnected || viewModel.hasError {
                         AppEmptyStateView.networkError {
                             Task { await viewModel.loadInitial(force: true) }
                         }

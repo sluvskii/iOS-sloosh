@@ -6,6 +6,7 @@ trap 'rm -rf "$test_dir"' EXIT
 swiftc -parse-as-library -target "$(uname -m)-apple-macosx15.0" \
   sloosh/Sources/Data/Network/AppIntelligencePolicy.swift \
   sloosh/Sources/UI/Shared/ToastPolicy.swift \
+  sloosh/Sources/UI/Shared/SnowfallPolicy.swift \
   Tests/AppIntelligenceAndToastTests.swift \
   -o "$test_dir/app-intelligence-tests"
 "$test_dir/app-intelligence-tests"

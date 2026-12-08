@@ -63,6 +63,9 @@ struct WatchPartyFriendPickerSheet: View {
         .task {
             await messengerRepo.fetchConversations()
         }
+        .autoRetryOnReconnect(when: messengerRepo.conversations.isEmpty) {
+            await messengerRepo.fetchConversations()
+        }
     }
 
     // MARK: - Row

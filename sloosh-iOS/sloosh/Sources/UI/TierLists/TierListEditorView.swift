@@ -29,6 +29,63 @@ struct TierListEditorView: View {
     @State private var autosaveTask: Task<Void, Never>?
     @State private var autosaveState: TierDraftAutosaveState
 
+    private enum TierEditorSheetDestination: Identifiable {
+        case addMovies
+        case exportImage
+        case editRow(EditableRowBox)
+        case itemActions(TierListItem)
+
+        var id: String {
+            switch self {
+            case .addMovies: return "addMovies"
+            case .exportImage: return "exportImage"
+            case .editRow(let box): return "editRow_\(box.id)"
+            case .itemActions(let item): return "itemActions_\(item.id)"
+            }
+        }
+    }
+
+    private var activeEditorSheet: Binding<TierEditorSheetDestination?> {
+        Binding(
+            get: {
+                if let item = tappedItem { return .itemActions(item) }
+                if let row = editingRow { return .editRow(EditableRowBox(row: row)) }
+                if showExportSheet { return .exportImage }
+                if showAddSheet { return .addMovies }
+                return nil
+            },
+            set: { newValue in
+                switch newValue {
+                case .addMovies:
+                    showExportSheet = false
+                    editingRow = nil
+                    tappedItem = nil
+                    showAddSheet = true
+                case .exportImage:
+                    showAddSheet = false
+                    editingRow = nil
+                    tappedItem = nil
+                    showExportSheet = true
+                case .editRow(let box):
+                    showAddSheet = false
+                    showExportSheet = false
+                    tappedItem = nil
+                    editingRow = box.row
+                case .itemActions(let item):
+                    showAddSheet = false
+                    showExportSheet = false
+                    editingRow = nil
+                    tappedItem = item
+                case .none:
+                    showAddSheet = false
+                    showExportSheet = false
+                    editingRow = nil
+                    tappedItem = nil
+                }
+            }
+        )
+    }
+
     private var editSnapshot: TierEditorSnapshot {
         TierEditorSnapshot(title: title, subtitle: subtitle, rows: rows, unranked: unranked)
     }
@@ -90,6 +147,7 @@ struct TierListEditorView: View {
                             .symbolRenderingMode(.monochrome)
                             .font(.system(size: 16, weight: .semibold))
                             .foregroundStyle(.primary)
+                            .glassForeground(isEnabled: !(undoHistory.isEmpty || isDraggingCard || isPublishing))
                     }
                     .tint(.primary)
                     .disabled(undoHistory.isEmpty || isDraggingCard || isPublishing)
@@ -136,6 +194,7 @@ struct TierListEditorView: View {
                             .symbolRenderingMode(.monochrome)
                             .font(.system(size: 16, weight: .semibold))
                             .foregroundStyle(.primary)
+                            .glassForeground(isEnabled: !(isDraggingCard || isPublishing))
                     }
                     .tint(.primary)
                     .disabled(isDraggingCard || isPublishing)
@@ -173,44 +232,43 @@ struct TierListEditorView: View {
                 }
                 scheduleAutosave()
             }
-            .sheet(isPresented: $showAddSheet) { addSheet }
-            .sheet(isPresented: $showExportSheet) {
-                TierListExportSheet(
-                    list: draftSnapshot,
-                    authorName: AuthRepository.shared.currentUser?.displayTitle ?? draft.authorName
-                )
-            }
-            .sheet(item: Binding(
-                get: { editingRow.map { EditableRowBox(row: $0) } },
-                set: { editingRow = $0?.row }
-            )) { box in
-                rowEditSheet(box: box)
-            }
-            .sheet(item: $tappedItem) { item in
-                TierItemQuickActionSheet(
-                    item: item,
-                    rows: rows,
-                    currentRowId: currentRowId(for: item),
-                    onMoveToRow: { rowId in
-                        moveItem(item, toRowId: rowId)
-                        tappedItem = nil
-                    },
-                    onMoveToPool: {
-                        moveItemToPool(item)
-                        tappedItem = nil
-                    },
-                    onOpenDetails: {
-                        tappedItem = nil
-                        openDetails(item)
-                    },
-                    onRemove: {
-                        removeItem(item)
-                        tappedItem = nil
-                    }
-                )
-                .presentationDetents([.height(292)])
-                .presentationDragIndicator(.visible)
-                .presentationBackground { Color.clear.glassEffect(in: .rect) }
+            .sheet(item: activeEditorSheet) { sheet in
+                switch sheet {
+                case .addMovies:
+                    addSheet
+                case .exportImage:
+                    TierListExportSheet(
+                        list: draftSnapshot,
+                        authorName: AuthRepository.shared.currentUser?.displayTitle ?? draft.authorName
+                    )
+                case .editRow(let box):
+                    rowEditSheet(box: box)
+                case .itemActions(let item):
+                    TierItemQuickActionSheet(
+                        item: item,
+                        rows: rows,
+                        currentRowId: currentRowId(for: item),
+                        onMoveToRow: { rowId in
+                            moveItem(item, toRowId: rowId)
+                            tappedItem = nil
+                        },
+                        onMoveToPool: {
+                            moveItemToPool(item)
+                            tappedItem = nil
+                        },
+                        onOpenDetails: {
+                            tappedItem = nil
+                            openDetails(item)
+                        },
+                        onRemove: {
+                            removeItem(item)
+                            tappedItem = nil
+                        }
+                    )
+                    .presentationDetents([.height(292)])
+                    .presentationDragIndicator(.visible)
+                    .presentationBackground { Color.clear.glassEffect(in: .rect) }
+                }
             }
             .alert("Не удалось опубликовать", isPresented: Binding(get: { publishError != nil }, set: { if !$0 { publishError = nil } })) {
                 Button("Понятно", role: .cancel) {}

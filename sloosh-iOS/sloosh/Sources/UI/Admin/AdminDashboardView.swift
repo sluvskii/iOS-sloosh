@@ -1732,7 +1732,7 @@ public struct AdminDashboardView: View {
             await MainActor.run {
                 ToastManager.shared.show(
                     title: "Не удалось загрузить тайтл",
-                    subtitle: error.localizedDescription,
+                    subtitle: UserFacingError.message(for: error, fallback: "Проверьте соединение и попробуйте снова."),
                     icon: "exclamationmark.triangle"
                 )
             }
@@ -1956,6 +1956,7 @@ private struct AdminUserDetailSheet: View {
                     }
                     .font(.system(size: 15, weight: .semibold))
                     .foregroundStyle(.primary)
+                    .tint(.primary)
                 }
             }
         }

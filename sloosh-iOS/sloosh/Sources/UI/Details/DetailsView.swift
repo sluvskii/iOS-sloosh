@@ -645,6 +645,63 @@ struct DetailsView: View {
     @ObservedObject private var mediaOverrides = MediaOverridesRepository.shared
     @AppStorage("autoAdvanceBackdrops") private var autoAdvanceBackdrops = false
 
+    private enum DetailsOuterSheetDestination: Identifiable {
+        case shareToFriend
+        case artworkPicker
+        case trailer(TrailerVideoDto)
+        case directPlay(MediaDto)
+
+        var id: String {
+            switch self {
+            case .shareToFriend: return "shareToFriend"
+            case .artworkPicker: return "artworkPicker"
+            case .trailer(let trailer): return "trailer_\(trailer.id)"
+            case .directPlay(let movie): return "directPlay_\(movie.id)"
+            }
+        }
+    }
+
+    private var activeOuterSheet: Binding<DetailsOuterSheetDestination?> {
+        Binding(
+            get: {
+                if let movie = directPlaybackMovie { return .directPlay(movie) }
+                if let trailer = selectedTrailer { return .trailer(trailer) }
+                if showArtworkPickerSheet { return .artworkPicker }
+                if showShareToFriendSheet { return .shareToFriend }
+                return nil
+            },
+            set: { newValue in
+                switch newValue {
+                case .shareToFriend:
+                    showArtworkPickerSheet = false
+                    selectedTrailer = nil
+                    directPlaybackMovie = nil
+                    showShareToFriendSheet = true
+                case .artworkPicker:
+                    showShareToFriendSheet = false
+                    selectedTrailer = nil
+                    directPlaybackMovie = nil
+                    showArtworkPickerSheet = true
+                case .trailer(let trailer):
+                    showShareToFriendSheet = false
+                    showArtworkPickerSheet = false
+                    directPlaybackMovie = nil
+                    selectedTrailer = trailer
+                case .directPlay(let movie):
+                    showShareToFriendSheet = false
+                    showArtworkPickerSheet = false
+                    selectedTrailer = nil
+                    directPlaybackMovie = movie
+                case .none:
+                    showShareToFriendSheet = false
+                    showArtworkPickerSheet = false
+                    selectedTrailer = nil
+                    directPlaybackMovie = nil
+                }
+            }
+        )
+    }
+
     private var isAnyModalPresented: Bool {
         showSourceSheet || showPlayer || showShareToFriendSheet || showArtworkPickerSheet || selectedTrailer != nil || directPlaybackMovie != nil
     }
@@ -1179,22 +1236,14 @@ struct DetailsView: View {
         } message: {
             Text("Вы действительно хотите удалить этот фильм из памяти устройства?")
         }
-        .sheet(isPresented: $showShareToFriendSheet) {
-            if let details = viewModel.details {
-                ShareToFriendSheet(movie: details)
-                    .environment(\.colorScheme, .dark)
-                    .preferredColorScheme(.dark)
-            }
-        }
         .autoRetryOnReconnect(when: viewModel.details == nil && !viewModel.isLoading) {
             await viewModel.loadDetails(id: movieId, type: mediaType, force: true, studio: initialStudio)
         }
-        .sheet(item: $selectedTrailer) { trailer in
-            TrailerPlayerSheetView(trailer: trailer)
-                .environment(\.colorScheme, .dark)
-                .preferredColorScheme(.dark)
+        .onDisappear {
+            sourceFetchTask?.cancel()
+            sourceFetchTask = nil
         }
-        .sheet(item: $directPlaybackMovie, onDismiss: {
+        .sheet(item: activeOuterSheet, onDismiss: {
             if let pending = pendingDirectPlayerConfig {
                 pendingDirectPlayerConfig = nil
                 DispatchQueue.main.async {
@@ -1219,19 +1268,31 @@ struct DetailsView: View {
                     showPlayer = true
                 }
             }
-        }) { movie in
-            HomeDirectPlayWrapper(
-                movieId: movie.id,
-                fallbackTitle: movie.title ?? movie.name ?? movie.originalTitle ?? "",
-                initialKpId: movie.externalIds?.kp
-            ) { config in
-                pendingDirectPlayerConfig = config
-                directPlaybackMovie = nil
-            }
-        }
-        .sheet(isPresented: $showArtworkPickerSheet) {
-            if let details = viewModel.details {
-                MediaArtworkPickerSheet(details: details)
+        }) { sheet in
+            switch sheet {
+            case .shareToFriend:
+                if let details = viewModel.details {
+                    ShareToFriendSheet(movie: details)
+                        .environment(\.colorScheme, .dark)
+                        .preferredColorScheme(.dark)
+                }
+            case .trailer(let trailer):
+                TrailerPlayerSheetView(trailer: trailer)
+                    .environment(\.colorScheme, .dark)
+                    .preferredColorScheme(.dark)
+            case .directPlay(let movie):
+                HomeDirectPlayWrapper(
+                    movieId: movie.id,
+                    fallbackTitle: movie.title ?? movie.name ?? movie.originalTitle ?? "",
+                    initialKpId: movie.externalIds?.kp
+                ) { config in
+                    pendingDirectPlayerConfig = config
+                    directPlaybackMovie = nil
+                }
+            case .artworkPicker:
+                if let details = viewModel.details {
+                    MediaArtworkPickerSheet(details: details)
+                }
             }
         }
 
@@ -2692,9 +2753,11 @@ struct EpisodeDetailsSheet: View {
                             isWatched.toggle()
                             onWatchedToggle(isWatched)
                         } label: {
+                            let tint: Color = isWatched ? Color.slooshAccent : .primary
                             Image(systemName: isWatched ? "checkmark.circle.fill" : "checkmark.circle")
                                 .font(.system(size: 17, weight: .medium))
-                                .foregroundStyle(isWatched ? Color.slooshAccent : .primary)
+                                .foregroundStyle(tint)
+                                .glassForeground(isEnabled: GlassForegroundAppearance.shouldBlend(tint: tint))
                         }
                         .tint(isWatched ? Color.slooshAccent : .primary)
                         .accessibilityLabel(isWatched ? "Отметить непросмотренной" : "Отметить просмотренной")

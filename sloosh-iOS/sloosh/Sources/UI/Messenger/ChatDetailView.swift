@@ -27,6 +27,41 @@ public struct ChatDetailView: View {
         }
     }
 
+    private enum ChatCoverDestination: Identifiable {
+        case player(PlayerConfig)
+        case clip(MovieClip)
+
+        var id: String {
+            switch self {
+            case .player(let config): return "player_\(config.id)"
+            case .clip(let clip): return "clip_\(clip.id)"
+            }
+        }
+    }
+
+    private var activeChatCover: Binding<ChatCoverDestination?> {
+        Binding(
+            get: {
+                if let config = activePlayerConfig { return .player(config) }
+                if let clip = selectedClipForPlayback { return .clip(clip) }
+                return nil
+            },
+            set: { newValue in
+                switch newValue {
+                case .player(let config):
+                    selectedClipForPlayback = nil
+                    activePlayerConfig = config
+                case .clip(let clip):
+                    activePlayerConfig = nil
+                    selectedClipForPlayback = clip
+                case .none:
+                    activePlayerConfig = nil
+                    selectedClipForPlayback = nil
+                }
+            }
+        )
+    }
+
     @State private var selectedMovieIdForDetails: String? = nil
     @State private var activeSheet: ChatSheetDestination? = nil
     @State private var selectedClipForPlayback: MovieClip? = nil
@@ -164,20 +199,21 @@ public struct ChatDetailView: View {
                 }
             }
         }
-        .fullScreenCover(item: $activePlayerConfig, onDismiss: {
+        .fullScreenCover(item: activeChatCover, onDismiss: {
             activePlayerConfig = nil
-        }) { config in
-            PlayerView(config: config)
-                .preferredColorScheme(.dark)
-                .environment(\.colorScheme, .dark)
-        }
-        .fullScreenCover(item: $selectedClipForPlayback, onDismiss: {
             selectedClipForPlayback = nil
-        }) { clip in
-            let fullClip = ClipsRepository.shared.clips.first(where: { $0.id == clip.id }) ?? clip
-            ClipsFeedView(customClips: [fullClip], initialClipId: fullClip.id, isModal: true)
-                .preferredColorScheme(.dark)
-                .environment(\.colorScheme, .dark)
+        }) { cover in
+            switch cover {
+            case .player(let config):
+                PlayerView(config: config)
+                    .preferredColorScheme(.dark)
+                    .environment(\.colorScheme, .dark)
+            case .clip(let clip):
+                let fullClip = ClipsRepository.shared.clips.first(where: { $0.id == clip.id }) ?? clip
+                ClipsFeedView(customClips: [fullClip], initialClipId: fullClip.id, isModal: true)
+                    .preferredColorScheme(.dark)
+                    .environment(\.colorScheme, .dark)
+            }
         }
         .onReceive(repo.messageDeliveryPublisher) { event in
             guard event.chatId == currentChatId else { return }

@@ -38,6 +38,86 @@ struct ProfileView: View {
     @State private var pendingPlayerConfig: PlayerConfig?
     @State private var playerConfig: PlayerConfig?
 
+    private enum ProfileSheetDestination: Identifiable {
+        case editProfile
+        case adminDashboard
+        case directPlay(MediaDto)
+
+        var id: String {
+            switch self {
+            case .editProfile: return "editProfile"
+            case .adminDashboard: return "adminDashboard"
+            case .directPlay(let movie): return "directPlay_\(movie.id)"
+            }
+        }
+    }
+
+    private enum ProfileCoverDestination: Identifiable {
+        case auth
+        case player(PlayerConfig)
+
+        var id: String {
+            switch self {
+            case .auth: return "auth"
+            case .player(let config): return "player_\(config.id)"
+            }
+        }
+    }
+
+    private var activeProfileSheet: Binding<ProfileSheetDestination?> {
+        Binding(
+            get: {
+                if let movie = directPlaybackMovie { return .directPlay(movie) }
+                if showAdminDashboard { return .adminDashboard }
+                if showEditProfileSheet { return .editProfile }
+                return nil
+            },
+            set: { newValue in
+                switch newValue {
+                case .editProfile:
+                    showAdminDashboard = false
+                    directPlaybackMovie = nil
+                    showEditProfileSheet = true
+                case .adminDashboard:
+                    showEditProfileSheet = false
+                    directPlaybackMovie = nil
+                    showAdminDashboard = true
+                case .directPlay(let movie):
+                    showEditProfileSheet = false
+                    showAdminDashboard = false
+                    directPlaybackMovie = movie
+                case .none:
+                    showEditProfileSheet = false
+                    showAdminDashboard = false
+                    directPlaybackMovie = nil
+                }
+            }
+        )
+    }
+
+    private var activeProfileCover: Binding<ProfileCoverDestination?> {
+        Binding(
+            get: {
+                if let playerConfig { return .player(playerConfig) }
+                if showAuthSheet { return .auth }
+                return nil
+            },
+            set: { newValue in
+                switch newValue {
+                case .auth:
+                    playerConfig = nil
+                    showAuthSheet = true
+                case .player(let config):
+                    showAuthSheet = false
+                    playerConfig = config
+                case .none:
+                    showAuthSheet = false
+                    playerConfig = nil
+                }
+            }
+        )
+    }
+
     private var profileHeaderTitle: String {
         if authRepo.isAuthenticated {
             if let tag = authRepo.currentUser?.displayTag, !tag.isEmpty {
@@ -163,15 +243,6 @@ struct ProfileView: View {
             .navigationDestination(isPresented: $showsSettings) {
                 SettingsView()
             }
-            .fullScreenCover(isPresented: $showAuthSheet) {
-                AuthView()
-            }
-            .sheet(isPresented: $showEditProfileSheet) {
-                EditProfileSheet()
-            }
-            .sheet(isPresented: $showAdminDashboard) {
-                AdminDashboardView()
-            }
             .navigationDestination(isPresented: $showMyProfile) {
                 if let user = authRepo.currentUser {
                     let displayName = (user.displayName?.isEmpty == false ? user.displayName! : nil) ?? user.displayTitle
@@ -195,29 +266,41 @@ struct ProfileView: View {
             } message: {
                 Text("Вы действительно хотите выйти из своего аккаунта?")
             }
-            .sheet(item: $directPlaybackMovie, onDismiss: {
+            .sheet(item: activeProfileSheet, onDismiss: {
                 if let pending = pendingPlayerConfig {
                     pendingPlayerConfig = nil
                     DispatchQueue.main.async {
                         playerConfig = pending
                     }
                 }
-            }) { movie in
-                HomeDirectPlayWrapper(
-                    movieId: movie.id,
-                    fallbackTitle: movie.title ?? movie.name ?? movie.originalTitle ?? "",
-                    initialKpId: movie.externalIds?.kp
-                ) { config in
-                    pendingPlayerConfig = config
-                    directPlaybackMovie = nil
+            }) { sheet in
+                switch sheet {
+                case .editProfile:
+                    EditProfileSheet()
+                case .adminDashboard:
+                    AdminDashboardView()
+                case .directPlay(let movie):
+                    HomeDirectPlayWrapper(
+                        movieId: movie.id,
+                        fallbackTitle: movie.title ?? movie.name ?? movie.originalTitle ?? "",
+                        initialKpId: movie.externalIds?.kp
+                    ) { config in
+                        pendingPlayerConfig = config
+                        directPlaybackMovie = nil
+                    }
                 }
             }
-            .fullScreenCover(item: $playerConfig, onDismiss: {
+            .fullScreenCover(item: activeProfileCover, onDismiss: {
                 playerConfig = nil
-            }) { config in
-                PlayerView(config: config)
-                    .preferredColorScheme(.dark)
-                    .environment(\.colorScheme, .dark)
+            }) { cover in
+                switch cover {
+                case .auth:
+                    AuthView()
+                case .player(let config):
+                    PlayerView(config: config)
+                        .preferredColorScheme(.dark)
+                        .environment(\.colorScheme, .dark)
+                }
             }
             .onChange(of: selectedCategory) { _, newValue in
                 UserContextMemory.save(newValue.rawValue, forKey: UserContextMemory.profileCategoryKey)

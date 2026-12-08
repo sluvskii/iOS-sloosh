@@ -4,6 +4,7 @@ struct GenreCatalogView: View {
     let genre: String
     let mediaType: String?
     @StateObject private var viewModel: GenreCatalogViewModel
+    @ObservedObject private var networkMonitor = NetworkMonitor.shared
     @State private var pendingPlayerConfig: PlayerConfig? = nil
     @Namespace private var navigationTransition
     @AppStorage("cardDensity") private var cardDensity: CardDensity = .regular
@@ -43,7 +44,7 @@ struct GenreCatalogView: View {
                     }
                     .padding(padding)
                 } else if viewModel.items.isEmpty {
-                    if !NetworkMonitor.shared.isConnected {
+                    if !networkMonitor.isConnected || viewModel.hasError {
                         AppEmptyStateView.networkError {
                             Task { await viewModel.loadInitial(force: true) }
                         }
@@ -149,6 +150,7 @@ class GenreCatalogViewModel: ObservableObject {
     @Published var items: [MediaDto] = []
     @Published var isLoading = false
     @Published var isAppending = false
+    @Published var hasError = false
     @Published var canLoadMore = true
     @Published var directPlaybackMovie: MediaDto? = nil
     @Published var playerConfig: PlayerConfig? = nil
@@ -163,6 +165,7 @@ class GenreCatalogViewModel: ObservableObject {
     func loadInitial(force: Bool = false) async {
         guard !isLoading else { return }
         isLoading = true
+        hasError = false
         defer { isLoading = false }
 
         do {
@@ -175,7 +178,11 @@ class GenreCatalogViewModel: ObservableObject {
             }
             page = 1
             canLoadMore = !raw.isEmpty
+            hasError = false
         } catch {
+            if items.isEmpty {
+                hasError = true
+            }
             print("Failed to load genre catalog: \(error)")
         }
     }

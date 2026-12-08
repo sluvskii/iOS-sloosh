@@ -18,6 +18,7 @@ struct SettingsView: View {
     @AppStorage("showOriginalTitle") private var showOriginalTitle = true
     @AppStorage("autoAdvanceBackdrops") private var autoAdvanceBackdrops = false
     @AppStorage(SlooshHaptics.settingsKey) private var hapticsEnabled = true
+    @AppStorage(SnowfallPolicy.settingsKey) private var winterSnowEnabled = SnowfallPolicy.defaultEnabled
     @ObservedObject private var iconManager = AppIconManager.shared
     @ObservedObject private var cacheManager = CacheManager.shared
     @ObservedObject private var subtitleSettings = SubtitleSettings.shared
@@ -229,6 +230,19 @@ struct SettingsView: View {
                             .frame(width: 24)
                         
                         Text("Тактильный отклик")
+                            .font(.body)
+                    }
+                }
+
+                // Зимний снегопад (Metal)
+                Toggle(isOn: $winterSnowEnabled) {
+                    HStack(spacing: 12) {
+                        Image(systemName: "snowflake")
+                            .foregroundStyle(Color.slooshAccent)
+                            .font(.system(size: 18))
+                            .frame(width: 24)
+                        
+                        Text("Снегопад")
                             .font(.body)
                     }
                 }

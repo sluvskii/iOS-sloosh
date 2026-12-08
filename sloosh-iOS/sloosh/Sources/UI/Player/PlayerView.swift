@@ -1607,6 +1607,8 @@ class PlayerViewModel: ObservableObject {
         prepareForDismiss()
         guard !isCleaningUp else { return }
         isCleaningUp = true
+        thumbnailTask?.cancel()
+        thumbnailTask = nil
         PlaybackAnalyticsService.shared.stopWatching()
         WatchPartyRepository.shared.leaveSession()
 

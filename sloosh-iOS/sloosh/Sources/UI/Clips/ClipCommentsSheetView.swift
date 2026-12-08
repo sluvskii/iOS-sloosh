@@ -125,6 +125,9 @@ public struct ClipCommentsSheetView: View {
         .task {
             await loadComments()
         }
+        .autoRetryOnReconnect(when: comments.isEmpty && !isLoading) {
+            await loadComments()
+        }
         .sheet(isPresented: $showEditProfileSheet) {
             EditProfileSheet()
         }
@@ -252,7 +255,8 @@ public struct ClipCommentsSheetView: View {
             } label: {
                 Image(systemName: "person.crop.circle.fill")
                     .font(.system(size: 38))
-                    .foregroundStyle(.white.opacity(0.6))
+                    .foregroundStyle(.white)
+                    .glassForeground()
                     .frame(width: 38, height: 38)
                     .glassEffect(.regular.interactive(), in: Circle())
                     .clipShape(Circle())

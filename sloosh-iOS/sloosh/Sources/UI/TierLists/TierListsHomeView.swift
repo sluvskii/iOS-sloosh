@@ -293,6 +293,7 @@ struct TierListsHomeView: View {
                     .symbolRenderingMode(.monochrome)
                     .font(.system(size: 17, weight: .semibold))
                     .foregroundStyle(.primary)
+                    .glassForeground()
             }
             .tint(.primary)
             .accessibilityLabel("Новый тир-лист")

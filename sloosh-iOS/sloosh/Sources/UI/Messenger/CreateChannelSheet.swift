@@ -17,6 +17,7 @@ public struct CreateChannelSheet: View {
     @State private var isCheckingTag: Bool = false
     @State private var tagStatusMessage: String? = nil
     @State private var isTagAvailable: Bool = false
+    @State private var tagCheckTask: Task<Void, Never>? = nil
     @State private var isCreating: Bool = false
     @State private var errorMessage: String? = nil
 
@@ -71,6 +72,7 @@ public struct CreateChannelSheet: View {
                         dismiss()
                     }
                     .foregroundColor(.secondary)
+                    .tint(.primary)
                 }
             }
         }
@@ -79,6 +81,10 @@ public struct CreateChannelSheet: View {
         .presentationDragIndicator(.visible)
         .presentationBackground {
             Color.clear.glassEffect(in: .rect)
+        }
+        .onDisappear {
+            tagCheckTask?.cancel()
+            tagCheckTask = nil
         }
     }
 
@@ -266,6 +272,7 @@ public struct CreateChannelSheet: View {
                 }
             }
             .foregroundColor(.primary)
+            .glassForeground(isEnabled: isFormValid)
             .frame(maxWidth: .infinity)
             .frame(height: 52)
             .glassEffect(in: Capsule())
@@ -277,8 +284,10 @@ public struct CreateChannelSheet: View {
     // MARK: - Actions
 
     private func checkTagRealtime(_ rawTag: String) {
+        tagCheckTask?.cancel()
         let clean = TagValidator.sanitize(rawTag)
         guard !clean.isEmpty else {
+            isCheckingTag = false
             tagStatusMessage = nil
             isTagAvailable = false
             return
@@ -286,15 +295,20 @@ public struct CreateChannelSheet: View {
 
         let validation = TagValidator.validate(clean)
         guard validation.isValid else {
+            isCheckingTag = false
             tagStatusMessage = validation.message
             isTagAvailable = false
             return
         }
 
         isCheckingTag = true
-        Task {
+        tagCheckTask = Task {
+            try? await Task.sleep(for: .milliseconds(250))
+            guard !Task.isCancelled else { return }
             let result = await repo.checkChannelTagAvailability(tag: clean)
+            guard !Task.isCancelled else { return }
             await MainActor.run {
+                guard self.cleanTag == clean else { return }
                 self.isCheckingTag = false
                 self.isTagAvailable = result.isAvailable
                 self.tagStatusMessage = result.message

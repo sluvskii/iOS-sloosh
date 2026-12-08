@@ -30,6 +30,45 @@ struct SearchView: View {
     @Namespace private var navigationTransition
     @AppStorage("cardDensity") private var cardDensity: CardDensity = .regular
 
+    private enum SearchSheetDestination: Identifiable {
+        case filters
+        case directPlay(MediaDto)
+
+        var id: String {
+            switch self {
+            case .filters: return "filters"
+            case .directPlay(let movie): return "directPlay_\(movie.id)"
+            }
+        }
+    }
+
+    private var activeSearchSheet: Binding<SearchSheetDestination?> {
+        Binding(
+            get: {
+                if let movie = viewModel.directPlaybackMovie {
+                    return .directPlay(movie)
+                }
+                if showFilters {
+                    return .filters
+                }
+                return nil
+            },
+            set: { newValue in
+                switch newValue {
+                case .filters:
+                    viewModel.directPlaybackMovie = nil
+                    showFilters = true
+                case .directPlay(let movie):
+                    showFilters = false
+                    viewModel.directPlaybackMovie = movie
+                case .none:
+                    showFilters = false
+                    viewModel.directPlaybackMovie = nil
+                }
+            }
+        )
+    }
+
     private var hasSearchContextChrome: Bool {
         !viewModel.isDiscovery && (!viewModel.searchFilters.isEmpty || viewModel.resolvedQuery != nil)
     }
@@ -133,24 +172,26 @@ struct SearchView: View {
                     .animation(.easeInOut(duration: 0.2), value: viewModel.isLoading)
                 }
             }
-            .sheet(isPresented: $showFilters) {
-                SearchFilterSheet(filters: $viewModel.searchFilters, context: .search)
-            }
-            .sheet(item: $viewModel.directPlaybackMovie, onDismiss: {
+            .sheet(item: activeSearchSheet, onDismiss: {
                 if let pending = pendingPlayerConfig {
                     pendingPlayerConfig = nil
                     DispatchQueue.main.async {
                         viewModel.playerConfig = pending
                     }
                 }
-            }) { movie in
-                HomeDirectPlayWrapper(
-                    movieId: movie.id,
-                    fallbackTitle: movie.title ?? movie.name ?? movie.originalTitle ?? "",
-                    initialKpId: movie.externalIds?.kp
-                ) { config in
-                    pendingPlayerConfig = config
-                    viewModel.directPlaybackMovie = nil
+            }) { sheet in
+                switch sheet {
+                case .filters:
+                    SearchFilterSheet(filters: $viewModel.searchFilters, context: .search)
+                case .directPlay(let movie):
+                    HomeDirectPlayWrapper(
+                        movieId: movie.id,
+                        fallbackTitle: movie.title ?? movie.name ?? movie.originalTitle ?? "",
+                        initialKpId: movie.externalIds?.kp
+                    ) { config in
+                        pendingPlayerConfig = config
+                        viewModel.directPlaybackMovie = nil
+                    }
                 }
             }
             .fullScreenCover(item: $viewModel.playerConfig, onDismiss: {

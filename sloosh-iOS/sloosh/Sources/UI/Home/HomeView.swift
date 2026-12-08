@@ -56,6 +56,45 @@ struct HomeView: View {
     @State private var requestedCategory: HomeCategory? = nil
     @State private var headerCategory: HomeCategory? = nil
 
+    private enum HomeSheetDestination: Identifiable {
+        case filters
+        case directPlay(MediaDto)
+
+        var id: String {
+            switch self {
+            case .filters: return "filters"
+            case .directPlay(let movie): return "directPlay_\(movie.id)"
+            }
+        }
+    }
+
+    private var activeHomeSheet: Binding<HomeSheetDestination?> {
+        Binding(
+            get: {
+                if let movie = viewModel.directPlaybackMovie {
+                    return .directPlay(movie)
+                }
+                if viewModel.showFilters {
+                    return .filters
+                }
+                return nil
+            },
+            set: { newValue in
+                switch newValue {
+                case .filters:
+                    viewModel.directPlaybackMovie = nil
+                    viewModel.showFilters = true
+                case .directPlay(let movie):
+                    viewModel.showFilters = false
+                    viewModel.directPlaybackMovie = movie
+                case .none:
+                    viewModel.showFilters = false
+                    viewModel.directPlaybackMovie = nil
+                }
+            }
+        )
+    }
+
     var body: some View {
         NavigationStack {
             HomeCategoryContentView(
@@ -139,9 +178,6 @@ struct HomeView: View {
             .onChange(of: viewModel.searchFilters) { _, _ in
                 Task { await viewModel.applyCurrentSelection(force: true) }
             }
-            .sheet(isPresented: $viewModel.showFilters) {
-                SearchFilterSheet(filters: $viewModel.searchFilters, context: .home)
-            }
             .navigationDestination(item: Binding<DeepLinkMovie?>(
                 get: {
                     deepLinkManager.targetMovieId.map { DeepLinkMovie(id: $0) }
@@ -156,22 +192,27 @@ struct HomeView: View {
                     navigationTransitionNamespace: nil
                 )
             }
-            .sheet(item: $viewModel.directPlaybackMovie, onDismiss: {
+            .sheet(item: activeHomeSheet, onDismiss: {
                 if let pending = pendingPlayerConfig {
                     pendingPlayerConfig = nil
                     DispatchQueue.main.async {
                         viewModel.playerConfig = pending
                     }
                 }
-            }) { movie in
-                HomeDirectPlayWrapper(
-                    movieId: movie.id,
-                    mediaType: movie.type,
-                    fallbackTitle: movie.title ?? movie.name ?? movie.originalTitle ?? "",
-                    initialKpId: movie.externalIds?.kp
-                ) { config in
-                    pendingPlayerConfig = config
-                    viewModel.directPlaybackMovie = nil
+            }) { sheet in
+                switch sheet {
+                case .filters:
+                    SearchFilterSheet(filters: $viewModel.searchFilters, context: .home)
+                case .directPlay(let movie):
+                    HomeDirectPlayWrapper(
+                        movieId: movie.id,
+                        mediaType: movie.type,
+                        fallbackTitle: movie.title ?? movie.name ?? movie.originalTitle ?? "",
+                        initialKpId: movie.externalIds?.kp
+                    ) { config in
+                        pendingPlayerConfig = config
+                        viewModel.directPlaybackMovie = nil
+                    }
                 }
             }
             .fullScreenCover(item: $viewModel.playerConfig, onDismiss: {

@@ -14,6 +14,7 @@ public struct EditProfileSheet: View {
     @State private var isCheckingTag: Bool = false
     @State private var tagStatusMessage: String? = nil
     @State private var isTagAvailable: Bool = true
+    @State private var tagCheckTask: Task<Void, Never>? = nil
     @State private var isSaving: Bool = false
     @State private var errorMessage: String? = nil
 
@@ -85,6 +86,10 @@ public struct EditProfileSheet: View {
             self.displayName = user?.displayName ?? ""
             self.tag = user?.tag ?? ""
             self.avatarDataString = user?.photoURL
+        }
+        .onDisappear {
+            tagCheckTask?.cancel()
+            tagCheckTask = nil
         }
     }
 
@@ -253,14 +258,17 @@ public struct EditProfileSheet: View {
     // MARK: - Actions
 
     private func checkTagRealtime(_ rawTag: String) {
+        tagCheckTask?.cancel()
         let clean = TagValidator.sanitize(rawTag)
         guard !clean.isEmpty else {
+            isCheckingTag = false
             tagStatusMessage = nil
             isTagAvailable = true
             return
         }
 
         if clean == currentTagClean {
+            isCheckingTag = false
             tagStatusMessage = "Ваш текущий тег"
             isTagAvailable = true
             return
@@ -268,15 +276,20 @@ public struct EditProfileSheet: View {
 
         let validation = TagValidator.validate(clean)
         guard validation.isValid else {
+            isCheckingTag = false
             tagStatusMessage = validation.message
             isTagAvailable = false
             return
         }
 
         isCheckingTag = true
-        Task {
+        tagCheckTask = Task {
+            try? await Task.sleep(for: .milliseconds(250))
+            guard !Task.isCancelled else { return }
             let result = await messengerRepo.checkUserTagAvailability(tag: clean)
+            guard !Task.isCancelled else { return }
             await MainActor.run {
+                guard self.inputTagClean == clean else { return }
                 self.isCheckingTag = false
                 self.isTagAvailable = result.isAvailable
                 self.tagStatusMessage = result.message
@@ -304,7 +317,7 @@ public struct EditProfileSheet: View {
                 self.isSaving = false
                 if res.success {
                     SlooshHaptics.success()
-                    ToastManager.shared.show(title: "Профиль обновлен", icon: "checkmark.circle.fill")
+                    ToastManager.shared.show(title: "Профиль обновлён", icon: "checkmark.circle.fill")
                     dismiss()
                 } else {
                     SlooshHaptics.error()

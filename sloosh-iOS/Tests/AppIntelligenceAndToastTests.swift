@@ -225,7 +225,33 @@ struct AppIntelligenceAndToastTests {
 
         let settingsSource = try String(contentsOfFile: "sloosh/Sources/UI/Settings/SettingsView.swift", encoding: .utf8)
         check(settingsSource.contains("SlooshHaptics.settingsKey"), "Settings exposes user toggle for tactile feedback")
+        check(settingsSource.contains("SnowfallPolicy.settingsKey"), "Settings exposes user toggle for winter snowfall")
 
-        print("PASS: \(passed) app intelligence, toast queue, and haptics centralization checks")
+        // MARK: - 6. Winter Snowfall Policy & Shader Clock
+
+        check(SnowfallPolicy.defaultEnabled, "Winter snowfall is enabled by default")
+        check(SnowfallPolicy.shouldRender(isEnabled: true, reduceMotion: false, isSuppressedByVideo: false), "Snowfall renders when enabled and active")
+        check(!SnowfallPolicy.shouldRender(isEnabled: false, reduceMotion: false, isSuppressedByVideo: false), "Snowfall respects user Settings toggle")
+        check(!SnowfallPolicy.shouldRender(isEnabled: true, reduceMotion: true, isSuppressedByVideo: false), "Snowfall hides cleanly under Reduce Motion")
+        check(!SnowfallPolicy.shouldRender(isEnabled: true, reduceMotion: false, isSuppressedByVideo: true), "Snowfall hides cleanly during video/Clips playback")
+        check(SnowfallPolicy.isAnimationPaused(isEnabled: true, reduceMotion: false, isSceneActive: false, isLowPowerMode: false, isSuppressedByVideo: false), "Snowfall pauses when scene is inactive")
+        check(SnowfallPolicy.isAnimationPaused(isEnabled: true, reduceMotion: false, isSceneActive: true, isLowPowerMode: true, isSuppressedByVideo: false), "Snowfall pauses under Low Power Mode")
+
+        var snowClock = SnowfallClock()
+        let t0 = Date(timeIntervalSince1970: 1_000)
+        snowClock.setRunning(true, at: t0)
+        check(abs(snowClock.time(at: t0.addingTimeInterval(4.5)) - 4.5) < 0.001, "Snowfall clock advances smoothly while running")
+        snowClock.setRunning(false, at: t0.addingTimeInterval(4.5))
+        check(abs(snowClock.time(at: t0.addingTimeInterval(50.0)) - 4.5) < 0.001, "Snowfall clock freezes cleanly while paused")
+        snowClock.setRunning(true, at: t0.addingTimeInterval(50.0))
+        check(abs(snowClock.time(at: t0.addingTimeInterval(51.5)) - 6.0) < 0.001, "Snowfall clock resumes without catch-up jump")
+
+        let snowfallMetal = try String(contentsOfFile: "sloosh/Sources/UI/Snowfall.metal", encoding: .utf8)
+        check(snowfallMetal.contains("[[ stitchable ]] half4 winterSnowfall("), "Metal stitchable snowfall shader is present")
+
+        let contentViewSource = try String(contentsOfFile: "sloosh/Sources/UI/Home/ContentView.swift", encoding: .utf8)
+        check(contentViewSource.contains("SnowfallOverlayView("), "ContentView mounts SnowfallOverlayView")
+
+        print("PASS: \(passed) app intelligence, toast queue, snowfall shader policy, and haptics centralization checks")
     }
 }

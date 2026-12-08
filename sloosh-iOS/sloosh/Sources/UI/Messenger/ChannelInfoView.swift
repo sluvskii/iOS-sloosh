@@ -8,11 +8,22 @@ public struct ChannelInfoView: View {
     @ObservedObject private var repo = MessengerRepository.shared
     @Environment(\.dismiss) private var dismiss
 
+    private enum ChannelConfirmAction: Identifiable {
+        case deleteChannel
+        case leaveChannel
+
+        var id: String {
+            switch self {
+            case .deleteChannel: return "deleteChannel"
+            case .leaveChannel: return "leaveChannel"
+            }
+        }
+    }
+
     @State private var currentChannel: ChannelModel
     @State private var isMuted: Bool = false
     @State private var showEditSheet: Bool = false
-    @State private var showDeleteConfirm: Bool = false
-    @State private var showLeaveConfirm: Bool = false
+    @State private var pendingConfirmAction: ChannelConfirmAction? = nil
     @State private var isActionLoading: Bool = false
     @State private var scrollOffset: CGFloat = 0
 
@@ -113,7 +124,7 @@ public struct ChannelInfoView: View {
             Section {
                 if isOwner {
                     Button(role: .destructive) {
-                        showDeleteConfirm = true
+                        pendingConfirmAction = .deleteChannel
                     } label: {
                         HStack(spacing: 12) {
                             Image(systemName: "trash.fill")
@@ -145,7 +156,7 @@ public struct ChannelInfoView: View {
                     }
 
                     Button(role: .destructive) {
-                        showLeaveConfirm = true
+                        pendingConfirmAction = .leaveChannel
                     } label: {
                         HStack(spacing: 12) {
                             Image(systemName: "rectangle.portrait.and.arrow.right")
@@ -204,26 +215,31 @@ public struct ChannelInfoView: View {
             }
         }
         .confirmationDialog(
-            "Удалить канал «\(currentChannel.name)»?",
-            isPresented: $showDeleteConfirm,
+            pendingConfirmAction == .deleteChannel
+                ? "Удалить канал «\(currentChannel.name)»?"
+                : "Покинуть канал «\(currentChannel.name)»?",
+            isPresented: Binding(
+                get: { pendingConfirmAction != nil },
+                set: { if !$0 { pendingConfirmAction = nil } }
+            ),
             titleVisibility: .visible
         ) {
-            Button("Удалить канал", role: .destructive) {
-                deleteChannelAction()
+            if pendingConfirmAction == .deleteChannel {
+                Button("Удалить канал", role: .destructive) {
+                    deleteChannelAction()
+                }
+            } else if pendingConfirmAction == .leaveChannel {
+                Button("Покинуть канал", role: .destructive) {
+                    leaveChannelAction()
+                }
             }
-            Button("Отмена", role: .cancel) {}
+            Button("Отмена", role: .cancel) {
+                pendingConfirmAction = nil
+            }
         } message: {
-            Text("Все посты и подписчики канала будут удалены без возможности восстановления.")
-        }
-        .confirmationDialog(
-            "Покинуть канал «\(currentChannel.name)»?",
-            isPresented: $showLeaveConfirm,
-            titleVisibility: .visible
-        ) {
-            Button("Покинуть канал", role: .destructive) {
-                leaveChannelAction()
+            if pendingConfirmAction == .deleteChannel {
+                Text("Все посты и подписчики канала будут удалены без возможности восстановления.")
             }
-            Button("Отмена", role: .cancel) {}
         }
         .tint(Color.primary)
     }
@@ -294,6 +310,7 @@ public struct EditChannelSheet: View {
     @State private var isCheckingTag: Bool = false
     @State private var tagStatusMessage: String? = nil
     @State private var isTagAvailable: Bool = true
+    @State private var tagCheckTask: Task<Void, Never>? = nil
     @State private var isSaving: Bool = false
     @State private var errorMessage: String? = nil
     @State private var scrollOffset: CGFloat = 0
@@ -363,6 +380,10 @@ public struct EditChannelSheet: View {
         .presentationDragIndicator(.visible)
         .presentationBackground {
             Color.clear.glassEffect(in: .rect)
+        }
+        .onDisappear {
+            tagCheckTask?.cancel()
+            tagCheckTask = nil
         }
     }
 
@@ -534,6 +555,7 @@ public struct EditChannelSheet: View {
                 }
             }
             .foregroundColor(.primary)
+            .glassForeground(isEnabled: isFormValid)
             .frame(maxWidth: .infinity)
             .frame(height: 52)
             .glassEffect(in: Capsule())
@@ -543,14 +565,17 @@ public struct EditChannelSheet: View {
     }
 
     private func checkTagRealtime(_ rawTag: String) {
+        tagCheckTask?.cancel()
         let clean = TagValidator.sanitize(rawTag)
         guard !clean.isEmpty else {
+            isCheckingTag = false
             tagStatusMessage = nil
             isTagAvailable = false
             return
         }
 
         if clean == channel.tag {
+            isCheckingTag = false
             tagStatusMessage = "Текущий тег канала"
             isTagAvailable = true
             return
@@ -558,15 +583,20 @@ public struct EditChannelSheet: View {
 
         let validation = TagValidator.validate(clean)
         guard validation.isValid else {
+            isCheckingTag = false
             tagStatusMessage = validation.message
             isTagAvailable = false
             return
         }
 
         isCheckingTag = true
-        Task {
+        tagCheckTask = Task {
+            try? await Task.sleep(for: .milliseconds(250))
+            guard !Task.isCancelled else { return }
             let result = await repo.checkChannelTagAvailability(tag: clean, excludingChannelId: channel.id)
+            guard !Task.isCancelled else { return }
             await MainActor.run {
+                guard self.cleanTag == clean else { return }
                 self.isCheckingTag = false
                 self.isTagAvailable = result.isAvailable
                 self.tagStatusMessage = result.message

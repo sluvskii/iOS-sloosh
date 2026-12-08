@@ -894,6 +894,7 @@ struct PersonPhotoGalleryView: View {
                             .font(.system(size: 15, weight: .semibold))
                     }
                     .foregroundStyle(.white)
+                    .glassForeground()
                     .padding(.horizontal, 22)
                     .padding(.vertical, 12)
                     .glassEffect(.regular.interactive(), in: Capsule())

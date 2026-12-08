@@ -95,8 +95,10 @@ struct TierTargetPickerSheet: View {
                             .symbolRenderingMode(.monochrome)
                             .font(.system(size: 16, weight: .semibold))
                             .foregroundStyle(.primary)
+                            .glassForeground()
                     }
                     .tint(.primary)
+                    .accessibilityLabel("Новый тир-лист")
                 }
             }
         }

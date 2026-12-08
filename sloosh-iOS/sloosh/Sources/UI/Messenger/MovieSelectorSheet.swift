@@ -71,6 +71,10 @@ public struct MovieSelectorSheet: View {
                     isLoadingPopular = false
                 }
             }
+            .onDisappear {
+                searchTask?.cancel()
+                searchTask = nil
+            }
         }
         .tint(Color.primary)
         .presentationBackground { Color.clear.glassEffect(in: .rect) }

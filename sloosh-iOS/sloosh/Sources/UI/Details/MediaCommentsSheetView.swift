@@ -27,6 +27,18 @@ struct MediaCommentsSheetView: View {
     @StateObject private var repo = MediaCommentsRepository.shared
     @StateObject private var authRepo = AuthRepository.shared
 
+    private enum CommentConfirmAction: Identifiable {
+        case delete(MediaComment)
+        case report(MediaComment)
+
+        var id: String {
+            switch self {
+            case .delete(let c): return "delete_\(c.id)"
+            case .report(let c): return "report_\(c.id)"
+            }
+        }
+    }
+
     @State private var commentText: String = ""
     @State private var isSpoiler: Bool = false
     @State private var isSending: Bool = false
@@ -34,8 +46,7 @@ struct MediaCommentsSheetView: View {
     @State private var showEditProfileSheet: Bool = false
     @State private var showAuthSheet: Bool = false
     @State private var showSignOutAlert: Bool = false
-    @State private var deleteTarget: MediaComment?
-    @State private var reportTarget: MediaComment?
+    @State private var pendingCommentAction: CommentConfirmAction?
     @State private var cooldownRemaining: Int = 0
     @State private var cooldownTask: Task<Void, Never>?
     @FocusState private var isInputFocused: Bool
@@ -184,6 +195,9 @@ struct MediaCommentsSheetView: View {
             repo.primeFromDisk(mediaKey: mediaKey)
             await repo.fetch(mediaKey: mediaKey)
         }
+        .autoRetryOnReconnect(when: hasError) {
+            await repo.fetch(mediaKey: mediaKey, force: true)
+        }
         .onDisappear {
             cooldownTask?.cancel()
             cooldownTask = nil
@@ -195,32 +209,36 @@ struct MediaCommentsSheetView: View {
             AuthView()
         }
         .confirmationDialog(
-            "Удалить комментарий?",
+            {
+                switch pendingCommentAction {
+                case .delete: return "Удалить комментарий?"
+                case .report: return "Пожаловаться на комментарий"
+                case .none: return ""
+                }
+            }(),
             isPresented: Binding(
-                get: { deleteTarget != nil },
-                set: { if !$0 { deleteTarget = nil } }
+                get: { pendingCommentAction != nil },
+                set: { if !$0 { pendingCommentAction = nil } }
             ),
-            presenting: deleteTarget
-        ) { comment in
-            Button("Удалить", role: .destructive) {
-                delete(comment)
+            titleVisibility: .visible,
+            presenting: pendingCommentAction
+        ) { action in
+            switch action {
+            case .delete(let comment):
+                Button("Удалить", role: .destructive) {
+                    delete(comment)
+                }
+                Button("Отмена", role: .cancel) {}
+            case .report(let comment):
+                Button("Спам") { sendReport(comment, reason: "spam") }
+                Button("Оскорбления") { sendReport(comment, reason: "abuse") }
+                Button("Спойлер без пометки") { sendReport(comment, reason: "spoiler") }
+                Button("Отмена", role: .cancel) {}
             }
-            Button("Отмена", role: .cancel) {}
-        } message: { _ in
-            Text("Комментарий исчезнет для всех пользователей.")
-        }
-        .confirmationDialog(
-            "Пожаловаться на комментарий",
-            isPresented: Binding(
-                get: { reportTarget != nil },
-                set: { if !$0 { reportTarget = nil } }
-            ),
-            presenting: reportTarget
-        ) { comment in
-            Button("Спам") { sendReport(comment, reason: "spam") }
-            Button("Оскорбления") { sendReport(comment, reason: "abuse") }
-            Button("Спойлер без пометки") { sendReport(comment, reason: "spoiler") }
-            Button("Отмена", role: .cancel) {}
+        } message: { action in
+            if case .delete = action {
+                Text("Комментарий исчезнет для всех пользователей.")
+            }
         }
         .alert("Выйти из аккаунта?", isPresented: $showSignOutAlert) {
             Button("Выйти", role: .destructive) {
@@ -356,13 +374,13 @@ struct MediaCommentsSheetView: View {
 
             if isOwn(comment) {
                 Button(role: .destructive) {
-                    deleteTarget = comment
+                    pendingCommentAction = .delete(comment)
                 } label: {
                     Label("Удалить", systemImage: "trash")
                 }
             } else {
                 Button {
-                    reportTarget = comment
+                    pendingCommentAction = .report(comment)
                 } label: {
                     Label("Пожаловаться", systemImage: "flag")
                 }
@@ -571,8 +589,17 @@ struct MediaCommentsSheetView: View {
                 Button(role: .destructive) {
                     showSignOutAlert = true
                 } label: {
-                    Label("Выйти из аккаунта", systemImage: "rectangle.portrait.and.arrow.right")
+                    Label {
+                        Text("Выйти из аккаунта")
+                    } icon: {
+                        if let img = UIImage(systemName: "rectangle.portrait.and.arrow.right")?.withTintColor(.systemRed, renderingMode: .alwaysOriginal) {
+                            Image(uiImage: img)
+                        } else {
+                            Image(systemName: "rectangle.portrait.and.arrow.right")
+                        }
+                    }
                 }
+                .tint(.red)
             } label: {
                 SlooshAvatarView(userProfile: user, size: 38)
                     .frame(width: 38, height: 38)
@@ -591,7 +618,8 @@ struct MediaCommentsSheetView: View {
             } label: {
                 Image(systemName: "person.crop.circle.fill")
                     .font(.system(size: 38))
-                    .foregroundStyle(.white.opacity(0.6))
+                    .foregroundStyle(.white)
+                    .glassForeground()
                     .frame(width: 38, height: 38)
                     .glassEffect(.regular.interactive(), in: Circle())
                     .clipShape(Circle())

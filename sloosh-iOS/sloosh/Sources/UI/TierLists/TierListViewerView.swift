@@ -20,6 +20,41 @@ struct TierListViewerView: View {
     @State private var showExportSheet = false
     @State private var detailsItem: TierListItem?
 
+    private enum ViewerSheetDestination: Identifiable {
+        case friend
+        case export
+
+        var id: String {
+            switch self {
+            case .friend: return "friend"
+            case .export: return "export"
+            }
+        }
+    }
+
+    private var activeViewerSheet: Binding<ViewerSheetDestination?> {
+        Binding(
+            get: {
+                if showExportSheet { return .export }
+                if showFriendSheet { return .friend }
+                return nil
+            },
+            set: { newValue in
+                switch newValue {
+                case .friend:
+                    showExportSheet = false
+                    showFriendSheet = true
+                case .export:
+                    showFriendSheet = false
+                    showExportSheet = true
+                case .none:
+                    showFriendSheet = false
+                    showExportSheet = false
+                }
+            }
+        )
+    }
+
     init(listId: String, initialList: TierList? = nil) {
         self.listId = listId
         self.initialList = initialList
@@ -70,12 +105,14 @@ struct TierListViewerView: View {
                     onDismiss: {}
                 )
             }
-            .sheet(isPresented: $showFriendSheet) {
-                friendSheet
-            }
-            .sheet(isPresented: $showExportSheet) {
-                if let current = list {
-                    TierListExportSheet(list: current, authorName: current.authorName)
+            .sheet(item: activeViewerSheet) { sheet in
+                switch sheet {
+                case .friend:
+                    friendSheet
+                case .export:
+                    if let current = list {
+                        TierListExportSheet(list: current, authorName: current.authorName)
+                    }
                 }
             }
             .confirmationDialog("Удалить тир-лист?", isPresented: $showDeleteConfirmation, titleVisibility: .visible) {
@@ -228,6 +265,7 @@ struct TierListViewerView: View {
                     .symbolRenderingMode(.monochrome)
                     .font(.system(size: 16, weight: .semibold))
                     .foregroundStyle(isLiked ? Color.red : Color.primary)
+                    .glassForeground(isEnabled: !isLiked)
                     .symbolEffect(.bounce, value: isLiked)
             }
             .tint(isLiked ? Color.red : Color.primary)
@@ -243,6 +281,7 @@ struct TierListViewerView: View {
                     .symbolRenderingMode(.monochrome)
                     .font(.system(size: 16, weight: .semibold))
                     .foregroundStyle(.primary)
+                    .glassForeground()
             }
             .tint(.primary)
             .disabled(list == nil)
@@ -283,6 +322,7 @@ struct TierListViewerView: View {
                     .symbolRenderingMode(.monochrome)
                     .font(.system(size: 16, weight: .semibold))
                     .foregroundStyle(.primary)
+                    .glassForeground()
             }
             .tint(.primary)
             .disabled(list == nil)

@@ -75,16 +75,18 @@ struct ShareToFriendSheet: View {
                 }
 
                 // Кнопка Системный Шеринг
-                ToolbarItem(placement: .primaryAction) {
-                    Button {
-                        showSystemShareSheet = true
-                    } label: {
-                        Image(systemName: "square.and.arrow.up")
-                            .font(.system(size: 16, weight: .semibold))
-                            .foregroundStyle(.primary)
-                            .glassForeground()
+                if clip != nil || tierList != nil || movieShareUrl != nil {
+                    ToolbarItem(placement: .primaryAction) {
+                        Button {
+                            showSystemShareSheet = true
+                        } label: {
+                            Image(systemName: "square.and.arrow.up")
+                                .font(.system(size: 16, weight: .semibold))
+                                .foregroundStyle(.primary)
+                                .glassForeground()
+                        }
+                        .tint(.primary)
                     }
-                    .tint(.primary)
                 }
             }
             .task {

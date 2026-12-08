@@ -132,6 +132,13 @@ struct ContentView: View {
                         }
                     }
                 }
+
+                // Мягкий зимний снегопад (Metal-шейдер), скрывается на видео-вкладке и во время воспроизведения
+                SnowfallOverlayView(
+                    isSuppressedByVideo: selectedTab == .clips
+                        || activePlayerConfig != nil
+                        || miniPlayer.isExpandedPresented
+                )
                 
                 if UIDevice.current.userInterfaceIdiom == .phone && proxy.safeAreaInsets.top > 20 && selectedTab != .clips {
                     // Telegram DeviceMetrics thresholds:

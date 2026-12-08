@@ -778,6 +778,41 @@ public struct ClipsFeedView: View {
     @State private var lastTapTime: Date = Date.distantPast
     @State private var scrollOffsetY: CGFloat = 0.0
 
+    private enum ClipsSheetDestination: Identifiable {
+        case comments(MovieClip)
+        case share(MovieClip)
+
+        var id: String {
+            switch self {
+            case .comments(let clip): return "comments_\(clip.id)"
+            case .share(let clip): return "share_\(clip.id)"
+            }
+        }
+    }
+
+    private var activeClipsSheet: Binding<ClipsSheetDestination?> {
+        Binding(
+            get: {
+                if let clip = sharingClip { return .share(clip) }
+                if let clip = showCommentsForClip { return .comments(clip) }
+                return nil
+            },
+            set: { newValue in
+                switch newValue {
+                case .comments(let clip):
+                    sharingClip = nil
+                    showCommentsForClip = clip
+                case .share(let clip):
+                    showCommentsForClip = nil
+                    sharingClip = clip
+                case .none:
+                    showCommentsForClip = nil
+                    sharingClip = nil
+                }
+            }
+        )
+    }
+
     private var currentVisibleClip: MovieClip? {
         let targetId = settledClipId ?? currentClipId
         if let targetId {
@@ -901,18 +936,20 @@ public struct ClipsFeedView: View {
                 ensurePlaybackStarted()
             }
         }
-        .sheet(item: $showCommentsForClip) { clip in
-            ClipCommentsSheetView(clip: clip) { user in
-                showCommentsForClip = nil
-                DispatchQueue.main.asyncAfter(deadline: .now() + 0.25) {
-                    selectedAuthorUser = user
+        .sheet(item: activeClipsSheet) { sheet in
+            switch sheet {
+            case .comments(let clip):
+                ClipCommentsSheetView(clip: clip) { user in
+                    showCommentsForClip = nil
+                    DispatchQueue.main.asyncAfter(deadline: .now() + 0.25) {
+                        selectedAuthorUser = user
+                    }
                 }
+                .presentationDetents([.fraction(0.65)], selection: $commentsSheetDetent)
+                .presentationBackgroundInteraction(.enabled(upThrough: .fraction(0.65)))
+            case .share(let clip):
+                ShareToFriendSheet(clip: clip)
             }
-            .presentationDetents([.fraction(0.65)], selection: $commentsSheetDetent)
-            .presentationBackgroundInteraction(.enabled(upThrough: .fraction(0.65)))
-        }
-        .sheet(item: $sharingClip) { clip in
-            ShareToFriendSheet(clip: clip)
         }
         .fullScreenCover(item: $fullPlayerConfig, onDismiss: {
             fullPlayerConfig = nil
