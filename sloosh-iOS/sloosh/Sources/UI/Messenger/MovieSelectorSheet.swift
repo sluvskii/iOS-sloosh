@@ -161,13 +161,7 @@ public struct MovieSelectorSheet: View {
                                 .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
 
                                 if let rating = movie.rating ?? movie.ratings?.kp, rating > 0 {
-                                    Text(String(format: "%.1f", rating))
-                                        .font(.system(size: 10, weight: .heavy))
-                                        .foregroundColor(.white)
-                                        .padding(.horizontal, 5)
-                                        .padding(.vertical, 2)
-                                        .background(Color.rating(rating))
-                                        .clipShape(RoundedRectangle(cornerRadius: 6, style: .continuous))
+                                    MediaCardBadge(style: .rating(rating), size: .compact)
                                         .padding(5)
                                 }
                             }

@@ -126,7 +126,6 @@ struct HomeView: View {
                         Image(systemName: "arrow.up.arrow.down")
                             .font(.system(size: 17, weight: .semibold))
                             .foregroundStyle(.primary)
-                            .glassForeground()
                     }
                     .tint(.primary)
                     .accessibilityLabel("Сортировка: \(viewModel.selectedFilter.title)")
@@ -826,21 +825,10 @@ struct MoviePosterCard: View {
                 RemotePosterView(url: url, fallbackUrl: fallbackPosterURL)
                 
                 if movie.isUnreleased {
-                    Text("Скоро")
-                        .font(.system(size: 11, weight: .bold))
-                        .foregroundColor(.white)
-                        .padding(.horizontal, 6)
-                        .padding(.vertical, 3)
-                        .glassEffect(.regular, in: RoundedRectangle(cornerRadius: 6, style: .continuous))
+                    MediaCardBadge(style: .upcoming())
                         .padding(8)
                 } else if movie.effectiveRating > 0 {
-                    Text(String(format: "%.1f", movie.effectiveRating))
-                        .font(.system(size: 13, weight: .heavy))
-                        .foregroundColor(.white)
-                        .padding(.horizontal, 5)
-                        .padding(.vertical, 3)
-                        .background(Color.rating(movie.effectiveRating))
-                        .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
+                    MediaCardBadge(style: .rating(movie.effectiveRating))
                         .padding(8)
                 }
             }
@@ -883,21 +871,10 @@ struct MoviePosterCard: View {
         }
         .overlay(alignment: .topLeading) {
             if movie.isUnreleased {
-                Text("Скоро")
-                    .font(.system(size: 11, weight: .bold))
-                    .foregroundColor(.white)
-                    .padding(.horizontal, 6)
-                    .padding(.vertical, 3)
-                    .glassEffect(.regular, in: RoundedRectangle(cornerRadius: 6, style: .continuous))
+                MediaCardBadge(style: .upcoming())
                     .padding(8)
             } else if movie.effectiveRating > 0 {
-                Text(String(format: "%.1f", movie.effectiveRating))
-                    .font(.system(size: 12, weight: .heavy))
-                    .foregroundColor(.white)
-                    .padding(.horizontal, 5)
-                    .padding(.vertical, 3)
-                    .background(Color.rating(movie.effectiveRating))
-                    .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
+                MediaCardBadge(style: .rating(movie.effectiveRating))
                     .padding(8)
             }
         }

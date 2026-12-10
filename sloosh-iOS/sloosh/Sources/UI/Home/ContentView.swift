@@ -198,7 +198,12 @@ struct ContentView: View {
                     }
             }
             .onChange(of: proxy.safeAreaInsets, initial: true) { _, newInsets in
-                if contentSafeAreaInsets != newInsets {
+                if proxy.size.height > proxy.size.width {
+                    FloatingMiniPlayerGeometry.recordPortraitSafeArea(size: proxy.size, insets: newInsets)
+                    if contentSafeAreaInsets != newInsets {
+                        contentSafeAreaInsets = newInsets
+                    }
+                } else if contentSafeAreaInsets == EdgeInsets() {
                     contentSafeAreaInsets = newInsets
                 }
             }

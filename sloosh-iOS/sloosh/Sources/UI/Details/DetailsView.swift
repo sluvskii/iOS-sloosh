@@ -2163,13 +2163,7 @@ private struct DetailsPrimaryMetadataRow: View {
     var body: some View {
         HStack(spacing: 8) {
             if let rating = details.ratings?.kp ?? details.ratings?.imdb ?? details.ratings?.tmdb, rating > 0 {
-                Text(String(format: "%.1f", rating))
-                    .font(.system(size: 12, weight: .heavy))
-                    .foregroundColor(.white)
-                    .padding(.horizontal, 5)
-                    .padding(.vertical, 3)
-                    .background(Color.rating(rating))
-                    .clipShape(RoundedRectangle(cornerRadius: 6, style: .continuous))
+                MediaCardBadge(style: .rating(rating))
             }
 
             if let ageRating = details.ageRating, !ageRating.isEmpty {
@@ -2573,20 +2567,9 @@ struct EpisodeDetailsSheet: View {
                                 return nil
                             }()
                             if let rating = ratingVal {
-                                Text(String(format: "%.1f", rating))
-                                    .font(.system(size: 12, weight: .heavy))
-                                    .foregroundColor(.white)
-                                    .padding(.horizontal, 5)
-                                    .padding(.vertical, 3)
-                                    .background(Color.rating(rating))
-                                    .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
+                                MediaCardBadge(style: .rating(rating))
                             } else if item.episode == 0 {
-                                Text("Пилот")
-                                    .font(.system(size: 12, weight: .bold))
-                                    .foregroundColor(.white)
-                                    .padding(.horizontal, 8)
-                                    .padding(.vertical, 4)
-                                    .background(Color.clear.glassEffect(in: RoundedRectangle(cornerRadius: 8, style: .continuous)))
+                                MediaCardBadge(style: .tag("Пилот"))
                             }
                             
                             let airDate = item.seasonEpisode?.airDate ?? item.meta?.airDate ?? (item.episode == 0 ? (details?.releaseDate) : nil)
@@ -3072,13 +3055,7 @@ struct EpisodeCellView: View {
                     if let rating = ratingVal {
                         VStack {
                             HStack {
-                                Text(String(format: "%.1f", rating))
-                                    .font(.system(size: 10, weight: .heavy))
-                                    .foregroundColor(.white)
-                                    .padding(.horizontal, 5)
-                                    .padding(.vertical, 3)
-                                    .background(Color.rating(rating))
-                                    .clipShape(RoundedRectangle(cornerRadius: 6, style: .continuous))
+                                MediaCardBadge(style: .rating(rating), size: .compact)
                                     .padding(6)
                                 Spacer()
                             }
@@ -3087,12 +3064,7 @@ struct EpisodeCellView: View {
                     } else if episode == 0 {
                         VStack {
                             HStack {
-                                Text("Пилот")
-                                    .font(.system(size: 10, weight: .bold))
-                                    .foregroundColor(.white)
-                                    .padding(.horizontal, 6)
-                                    .padding(.vertical, 3)
-                                    .background(Color.clear.glassEffect(in: RoundedRectangle(cornerRadius: 6, style: .continuous)))
+                                MediaCardBadge(style: .tag("Пилот"), size: .compact)
                                     .padding(6)
                                 Spacer()
                             }
@@ -3103,17 +3075,11 @@ struct EpisodeCellView: View {
                     // Unreleased badge on top-left of the card
                     VStack {
                         HStack {
-                            HStack(spacing: 4) {
-                                Image(systemName: "calendar")
-                                    .font(.system(size: 9, weight: .semibold))
-                                let rawDate = seasonEpisode?.airDate ?? meta?.airDate
-                                Text(rawDate.map { formatShortAirDate($0) } ?? "Скоро")
-                                    .font(.system(size: 10, weight: .bold))
-                            }
-                            .foregroundColor(.white)
-                            .padding(.horizontal, 6)
-                            .padding(.vertical, 3)
-                            .background(Color.clear.glassEffect(in: RoundedRectangle(cornerRadius: 6, style: .continuous)))
+                            let rawDate = seasonEpisode?.airDate ?? meta?.airDate
+                            MediaCardBadge(
+                                style: .upcoming(rawDate.map { formatShortAirDate($0) } ?? "Скоро", systemImage: "calendar"),
+                                size: .compact
+                            )
                             .padding(6)
                             Spacer()
                         }

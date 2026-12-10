@@ -169,13 +169,7 @@ public struct MediaMessageCardView: View {
                             .glassEffect(.regular, in: Capsule())
                             .padding(7)
                         } else if let rating = media.rating, rating > 0 {
-                            Text(String(format: "%.1f", rating))
-                                .font(.system(size: 12, weight: .heavy))
-                                .foregroundColor(.white)
-                                .padding(.horizontal, 6)
-                                .padding(.vertical, 3)
-                                .background(Color.rating(rating))
-                                .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
+                            MediaCardBadge(style: .rating(rating))
                                 .padding(8)
                         }
                     }

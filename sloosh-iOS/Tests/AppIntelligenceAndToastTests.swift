@@ -269,6 +269,31 @@ struct AppIntelligenceAndToastTests {
         let playerSource = try String(contentsOfFile: "sloosh/Sources/UI/Player/PlayerView.swift", encoding: .utf8)
         check(!playerSource.contains("automatic: true"), "PlayerView never switches stream sources automatically behind the user's back")
 
-        print("PASS: \(passed) app intelligence, toast queue, snowfall shader policy, orientation lock, and haptics centralization checks")
+        // MARK: - 8. Seamless Mini-Player Rotation Morph, Home Filter Icon & Unified Glass Badges
+
+        let morphSource = try String(contentsOfFile: "sloosh/Sources/UI/Player/MiniPlayerMorphTransition.swift", encoding: .utf8)
+        check(morphSource.contains("viewWillTransition(to size: CGSize, with coordinator:"), "MiniPlayerMorphTransition synchronizes rotation and morph in a single UIKit transition")
+        check(morphSource.contains("AppDelegate.orientationLock"), "MorphRootViewController follows AppDelegate.orientationLock without forcing premature portrait rotation")
+        check(morphSource.contains("recordPortraitSafeArea"), "FloatingMiniPlayerGeometry tracks portrait safe area insets for pixel-exact handoff")
+
+        let containerSource = try String(contentsOfFile: "sloosh/Sources/UI/Player/PlayerContainerView.swift", encoding: .utf8)
+        check(!containerSource.contains("onPrepareMinimize"), "PlayerContainerView launches seamless combined rotate+morph without a 280ms pre-rotation pause")
+
+        let homeSource = try String(contentsOfFile: "sloosh/Sources/UI/Home/HomeView.swift", encoding: .utf8)
+        check(homeSource.contains("MediaCardBadge(style: .upcoming())"), "Home cards use unified MediaCardBadge for upcoming titles")
+        check(homeSource.contains("MediaCardBadge(style: .rating("), "Home cards use unified MediaCardBadge for ratings")
+        if let sortRange = homeSource.range(of: "arrow.up.arrow.down"),
+           let principalRange = homeSource.range(of: "ToolbarItem(placement: .principal)") {
+            let sortSlice = String(homeSource[sortRange.lowerBound..<principalRange.lowerBound])
+            check(!sortSlice.contains(".glassForeground("), "Home leading sort menu icon keeps full native opacity without dimming")
+        } else {
+            check(false, "Expected Home leading sort toolbar item")
+        }
+
+        let helpersSource = try String(contentsOfFile: "sloosh/Sources/UI/Shared/MediaHelpers.swift", encoding: .utf8)
+        check(helpersSource.contains("struct MediaCardBadge: View"), "Unified MediaCardBadge component exists")
+        check(helpersSource.contains(".glassEffect(.regular.tint(tintColor), in: shape)"), "MediaCardBadge uses tinted native Liquid Glass for both ratings and upcoming badges")
+
+        print("PASS: \(passed) app intelligence, toast queue, snowfall shader policy, orientation lock, seamless morph, and unified glass badge checks")
     }
 }

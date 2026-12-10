@@ -246,13 +246,7 @@ struct ShareToFriendSheet: View {
 
                 HStack(spacing: 6) {
                     if let rating = movie.ratings?.kp, rating > 0 {
-                        Text(String(format: "%.1f", rating))
-                            .font(.system(size: 11, weight: .heavy))
-                            .foregroundStyle(.white)
-                            .padding(.horizontal, 6)
-                            .padding(.vertical, 2)
-                            .background(Color.rating(rating))
-                            .clipShape(RoundedRectangle(cornerRadius: 5, style: .continuous))
+                        MediaCardBadge(style: .rating(rating), size: .compact)
                     }
 
                     let yearStr = movie.year?.description

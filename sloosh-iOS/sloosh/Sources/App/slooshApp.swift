@@ -21,18 +21,24 @@ class AppDelegate: NSObject, UIApplicationDelegate {
 
             guard let windowScene = activeWindowScene() else { return }
             notifyAllWindows(in: windowScene)
-            windowScene.requestGeometryUpdate(.iOS(interfaceOrientations: .landscape)) { _ in }
+            if windowScene.interfaceOrientation.isLandscape {
+                windowScene.requestGeometryUpdate(.iOS(interfaceOrientations: .landscape)) { _ in }
+                return
+            }
+
+            // Мгновенно выводим сцену из портрета (работает с 0мс задержкой даже при включённом замке ориентации),
+            // а после завершения поворота ослабляем маску до .landscape, чтобы работали обе стороны.
+            windowScene.requestGeometryUpdate(.iOS(interfaceOrientations: .landscapeRight)) { _ in }
 
             let verifyItem = DispatchWorkItem {
                 guard AppDelegate.orientationGeneration == generation,
                       AppDelegate.orientationLock == .landscape,
-                      let scene = activeWindowScene(),
-                      !scene.interfaceOrientation.isLandscape else { return }
+                      let scene = activeWindowScene() else { return }
 
-                notifyAllWindows(in: scene)
-                // Явно выводим сцену из портрета (включая режим системной блокировки ориентации),
-                // затем ослабляем маску до .landscape, чтобы работали обе горизонтальные ориентации.
-                scene.requestGeometryUpdate(.iOS(interfaceOrientations: .landscapeRight)) { _ in }
+                if !scene.interfaceOrientation.isLandscape {
+                    notifyAllWindows(in: scene)
+                    scene.requestGeometryUpdate(.iOS(interfaceOrientations: .landscapeRight)) { _ in }
+                }
 
                 let relaxItem = DispatchWorkItem {
                     guard AppDelegate.orientationGeneration == generation,
@@ -42,10 +48,10 @@ class AppDelegate: NSObject, UIApplicationDelegate {
                     currentScene.requestGeometryUpdate(.iOS(interfaceOrientations: .landscape)) { _ in }
                 }
                 AppDelegate.pendingOrientationWorkItem = relaxItem
-                DispatchQueue.main.asyncAfter(deadline: .now() + 0.35, execute: relaxItem)
+                DispatchQueue.main.asyncAfter(deadline: .now() + 0.24, execute: relaxItem)
             }
             AppDelegate.pendingOrientationWorkItem = verifyItem
-            DispatchQueue.main.asyncAfter(deadline: .now() + 0.22, execute: verifyItem)
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.20, execute: verifyItem)
         }
         if Thread.isMainThread {
             apply()
@@ -64,6 +70,9 @@ class AppDelegate: NSObject, UIApplicationDelegate {
 
             guard let windowScene = activeWindowScene() else { return }
             notifyAllWindows(in: windowScene)
+            if windowScene.interfaceOrientation == .portrait {
+                return
+            }
             windowScene.requestGeometryUpdate(.iOS(interfaceOrientations: .portrait)) { _ in }
 
             let verifyItem = DispatchWorkItem {

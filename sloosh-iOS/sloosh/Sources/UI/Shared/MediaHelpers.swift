@@ -32,6 +32,113 @@ extension Color {
     }
 }
 
+// MARK: - Единые Liquid Glass плашки карточек (Рейтинг / Скоро / Пилот)
+
+struct MediaCardBadge: View {
+    enum Size {
+        case regular
+        case compact
+
+        var cornerRadius: CGFloat {
+            switch self {
+            case .regular: return 8
+            case .compact: return 6.5
+            }
+        }
+
+        var fontSize: CGFloat {
+            switch self {
+            case .regular: return 12
+            case .compact: return 10.5
+            }
+        }
+
+        var iconSize: CGFloat {
+            switch self {
+            case .regular: return 10
+            case .compact: return 9
+            }
+        }
+
+        var horizontalPadding: CGFloat {
+            switch self {
+            case .regular: return 6.5
+            case .compact: return 5.5
+            }
+        }
+
+        var verticalPadding: CGFloat {
+            switch self {
+            case .regular: return 3.5
+            case .compact: return 2.5
+            }
+        }
+
+        var minHeight: CGFloat {
+            switch self {
+            case .regular: return 22
+            case .compact: return 18
+            }
+        }
+    }
+
+    enum Style {
+        case rating(Double)
+        case upcoming(String = "Скоро", systemImage: String? = nil)
+        case tag(String)
+    }
+
+    let style: Style
+    var size: Size = .regular
+
+    private var tintColor: Color {
+        switch style {
+        case .rating(let value):
+            return Color.rating(value).opacity(0.82)
+        case .upcoming, .tag:
+            return Color(red: 0.14, green: 0.15, blue: 0.19).opacity(0.44)
+        }
+    }
+
+    private var shape: RoundedRectangle {
+        RoundedRectangle(cornerRadius: size.cornerRadius, style: .continuous)
+    }
+
+    var body: some View {
+        content
+            .foregroundStyle(.white)
+            .padding(.horizontal, size.horizontalPadding)
+            .padding(.vertical, size.verticalPadding)
+            .frame(minHeight: size.minHeight)
+            .glassEffect(.regular.tint(tintColor), in: shape)
+            .environment(\.colorScheme, .dark)
+    }
+
+    @ViewBuilder
+    private var content: some View {
+        switch style {
+        case .rating(let value):
+            Text(String(format: "%.1f", value))
+                .font(.system(size: size.fontSize, weight: .heavy).monospacedDigit())
+                .lineLimit(1)
+        case .upcoming(let title, let icon):
+            HStack(spacing: 4) {
+                if let icon {
+                    Image(systemName: icon)
+                        .font(.system(size: size.iconSize, weight: .bold))
+                }
+                Text(title)
+                    .font(.system(size: size.fontSize, weight: .bold))
+                    .lineLimit(1)
+            }
+        case .tag(let title):
+            Text(title)
+                .font(.system(size: size.fontSize, weight: .bold))
+                .lineLimit(1)
+        }
+    }
+}
+
 // MARK: - Anime & Cartoon Detection
 
 /// Определяет, является ли медиа аниме (японская анимация).

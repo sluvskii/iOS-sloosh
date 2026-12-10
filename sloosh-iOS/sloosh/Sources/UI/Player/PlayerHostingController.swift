@@ -12,13 +12,7 @@ final class PlayerHostingController<Content: View>: UIHostingController<Content>
     private var hasAppearedFromMiniPlayer: Bool = false
 
     override var supportedInterfaceOrientations: UIInterfaceOrientationMask {
-        if isDismissingOrMinimizing {
-            return .portrait
-        }
-        if startsFromMiniPlayer && !hasAppearedFromMiniPlayer {
-            return .portrait
-        }
-        return .landscape
+        isDismissingOrMinimizing ? .portrait : .landscape
     }
 
     private var isLeavingHierarchy: Bool {
@@ -31,7 +25,7 @@ final class PlayerHostingController<Content: View>: UIHostingController<Content>
     }
 
     override var preferredInterfaceOrientationForPresentation: UIInterfaceOrientation {
-        startsFromMiniPlayer ? .portrait : .landscapeRight
+        .landscapeRight
     }
 
     override var shouldAutorotate: Bool { true }
@@ -61,9 +55,7 @@ final class PlayerHostingController<Content: View>: UIHostingController<Content>
         isDismissingOrMinimizing = false
         overrideUserInterfaceStyle = .dark
         view.tintColor = .white
-        if !startsFromMiniPlayer {
-            AppDelegate.lockToLandscape()
-        }
+        AppDelegate.lockToLandscape()
     }
 
     func hideTopModalForMorph() {
@@ -80,9 +72,11 @@ final class PlayerHostingController<Content: View>: UIHostingController<Content>
         super.viewDidAppear(animated)
         if startsFromMiniPlayer && !hasAppearedFromMiniPlayer {
             hasAppearedFromMiniPlayer = true
-            DispatchQueue.main.asyncAfter(deadline: .now() + 0.045) {
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.035) { [weak self] in
                 PlayerMiniSessionManager.shared.finishExpandHandoff()
-                AppDelegate.lockToLandscape()
+                if self?.isDismissingOrMinimizing != true {
+                    AppDelegate.lockToLandscape()
+                }
             }
         } else if !isDismissingOrMinimizing {
             AppDelegate.lockToLandscape()

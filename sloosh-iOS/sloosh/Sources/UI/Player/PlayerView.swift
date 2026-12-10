@@ -20,9 +20,6 @@ struct PlayerPresenter: UIViewControllerRepresentable {
             onDismiss: {
                 context.coordinator.dismissPlayer()
             },
-            onPrepareMinimize: {
-                context.coordinator.prepareMinimizeOrientation()
-            },
             onMinimize: { isZoomedToFill in
                 context.coordinator.minimizePlayer(isZoomedToFill: isZoomedToFill)
             }
@@ -66,21 +63,6 @@ struct PlayerPresenter: UIViewControllerRepresentable {
             self.vm = vm
             self.onDismiss = onDismiss
             self.onMinimize = onMinimize
-        }
-
-        func prepareMinimizeOrientation() {
-            guard !dismissCalled, !isMinimizing else { return }
-            if Thread.isMainThread {
-                MainActor.assumeIsolated {
-                    hostingController?.isDismissingOrMinimizing = true
-                    AppDelegate.lockToPortrait()
-                }
-            } else {
-                Task { @MainActor in
-                    self.hostingController?.isDismissingOrMinimizing = true
-                    AppDelegate.lockToPortrait()
-                }
-            }
         }
 
         func dismissPlayer() {

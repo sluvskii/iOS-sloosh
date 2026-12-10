@@ -6,7 +6,6 @@ import AVKit
 struct PlayerContainerView: View {
     @ObservedObject var vm: PlayerViewModel
     let onDismiss: () -> Void
-    var onPrepareMinimize: (() -> Void)? = nil
     var onMinimize: ((Bool) -> Void)? = nil
 
     @ObservedObject private var watchPartyRepo = WatchPartyRepository.shared
@@ -55,13 +54,12 @@ struct PlayerContainerView: View {
             guard !isTransitioningMinimize else { return }
             isTransitioningMinimize = true
             hideTask?.cancel()
-            withAnimation(.easeOut(duration: 0.14)) {
+            withAnimation(.easeOut(duration: 0.10)) {
                 showControls = false
             }
-            // Сначала выполняем штатный поворот экрана в портрет, затем запускаем морфинг в угол
-            onPrepareMinimize?()
+            // Короткое скрытие контролов — затем сразу единый бесшовный поворот и перелёт в мини-плеер
             Task { @MainActor in
-                try? await Task.sleep(for: .milliseconds(280))
+                try? await Task.sleep(for: .milliseconds(70))
                 onMinimize(isZoomedToFill)
             }
         }
