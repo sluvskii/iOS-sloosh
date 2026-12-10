@@ -156,10 +156,18 @@ enum AllohaRuntimeParser {
                     ?? itemMasterURL
                     ?? itemAdaptiveURL
                 if let chosenAudioURL {
+                    let audioIdStr: String = {
+                        if let rawId = item["audioId"] {
+                            let s = String(describing: rawId).trimmingCharacters(in: .whitespacesAndNewlines)
+                            if !s.isEmpty && s != "<null>" { return s }
+                        }
+                        return ""
+                    }()
                     audioVariants.append([
                         "id": "\(index)-\(chosenAudioURL.absoluteString)",
                         "title": audioVariantTitle(from: item, index: index),
                         "url": chosenAudioURL.absoluteString,
+                        "audioId": audioIdStr,
                         "qualityVariants": sortedItemVariants
                     ])
                     perDubQualities.append(sortedItemVariants)
@@ -183,7 +191,27 @@ enum AllohaRuntimeParser {
             guard let pickedURL else { continue }
 
             let skips = extractSkips(from: object)
-            return [
+            var edgeSessionDict: [String: Any]? = nil
+            if let wsUrl = (object["pnr"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines), !wsUrl.isEmpty,
+               let sid = (object["pnk"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines), !sid.isEmpty {
+                let pnw: Int = {
+                    if let n = object["pnw"] as? Int { return n }
+                    if let n = object["pnw"] as? NSNumber { return n.intValue }
+                    if let s = object["pnw"] as? String, let n = Int(s) { return n }
+                    return 0
+                }()
+                let pnc: [String] = (object["pnc"] as? [Any])?.compactMap {
+                    let s = String(describing: $0).trimmingCharacters(in: .whitespacesAndNewlines)
+                    return s.isEmpty ? nil : s
+                } ?? []
+                edgeSessionDict = [
+                    "wsUrl": wsUrl,
+                    "sid": sid,
+                    "refreshSeconds": pnw,
+                    "playlistControls": pnc
+                ]
+            }
+            var parsedResult: [String: Any] = [
                 "videoURL": pickedURL,
                 "audioTracks": [],
                 "audioVariants": deduplicatedAudioVariants,
@@ -194,6 +222,10 @@ enum AllohaRuntimeParser {
                 "introRange": (skips["intro"] ?? NSNull()) as Any,
                 "outroRange": (skips["outro"] ?? NSNull()) as Any
             ]
+            if let edgeSessionDict {
+                parsedResult["edgeSession"] = edgeSessionDict
+            }
+            return parsedResult
         }
 
         return nil
@@ -870,5 +902,164 @@ enum AllohaStreamHeaderPolicy {
             return nil
         }
         return trimmed
+    }
+}
+
+/// Pure-Foundation configuration and protocol helpers for Alloha's live WebSocket
+/// edge-token keepalive session (`pnr` / `pnk` / `pnw` / `pnc` -> `config_update`).
+struct AllohaEdgeSessionConfig: Equatable, Sendable {
+    struct ConfigUpdate: Equatable, Sendable {
+        let edgeHash: String
+        let playlistHash: String?
+        let ttlSeconds: Int
+    }
+
+    let wsURL: String
+    let sid: String
+    let refreshSeconds: Int
+    let playlistControls: [String]
+    let origin: String
+    let userAgent: String
+    let resolution: String
+    let trackId: String
+
+    init(
+        wsURL: String,
+        sid: String,
+        refreshSeconds: Int = 0,
+        playlistControls: [String] = [],
+        origin: String,
+        userAgent: String,
+        resolution: String,
+        trackId: String
+    ) {
+        self.wsURL = wsURL.trimmingCharacters(in: .whitespacesAndNewlines)
+        self.sid = sid.trimmingCharacters(in: .whitespacesAndNewlines)
+        self.refreshSeconds = max(0, refreshSeconds)
+        self.playlistControls = playlistControls
+        self.origin = origin.trimmingCharacters(in: .whitespacesAndNewlines)
+        self.userAgent = userAgent.trimmingCharacters(in: .whitespacesAndNewlines)
+        self.resolution = Self.normalizedResolution(from: resolution)
+        self.trackId = trackId.trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
+    init?(
+        dictionary: [String: Any]?,
+        headers: [String: String],
+        resolution: String?,
+        trackId: String?
+    ) {
+        guard let dict = dictionary,
+              let ws = (dict["wsUrl"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines), !ws.isEmpty,
+              let sid = (dict["sid"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines), !sid.isEmpty else {
+            return nil
+        }
+        let lowerHeaders = Dictionary(uniqueKeysWithValues: headers.map { ($0.key.lowercased(), $0.value) })
+        let origin = lowerHeaders["origin"]
+            ?? lowerHeaders["referer"].flatMap { URL(string: $0) }.flatMap { url in
+                guard let scheme = url.scheme, let host = url.host else { return nil }
+                return "\(scheme)://\(host)"
+            }
+            ?? ""
+        let ua = lowerHeaders["user-agent"]
+            ?? "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.0 Safari/605.1.15"
+        let pnw: Int = {
+            if let n = dict["refreshSeconds"] as? Int { return n }
+            if let n = dict["refreshSeconds"] as? NSNumber { return n.intValue }
+            return 0
+        }()
+        let pnc = (dict["playlistControls"] as? [String]) ?? []
+
+        self.init(
+            wsURL: ws,
+            sid: sid,
+            refreshSeconds: pnw,
+            playlistControls: pnc,
+            origin: origin,
+            userAgent: ua,
+            resolution: Self.normalizedResolution(from: resolution),
+            trackId: trackId ?? ""
+        )
+    }
+
+    var sessionIdentity: String {
+        "\(wsURL)|\(sid)"
+    }
+
+    func websocketURL(nowMs: Int64 = Int64(Date().timeIntervalSince1970 * 1000)) -> URL? {
+        guard var comps = URLComponents(string: wsURL) else { return nil }
+        var items = comps.queryItems ?? []
+        items.removeAll { $0.name == "sid" || $0.name == "v" || $0.name == "t" }
+        items.append(URLQueryItem(name: "sid", value: sid))
+        items.append(URLQueryItem(name: "v", value: "2.1"))
+        items.append(URLQueryItem(name: "t", value: String(nowMs)))
+        comps.queryItems = items
+        return comps.url
+    }
+
+    /// Proactive refresh interval (seconds) so `playback_start` requests a fresh `edge_hash`
+    /// well before nginx invalidates the current token.
+    func nextRefreshDelaySeconds(ttlSeconds: Int) -> TimeInterval {
+        let effectiveTtl = ttlSeconds > 0 ? ttlSeconds : (refreshSeconds > 0 ? refreshSeconds : 60)
+        let bounded = refreshSeconds > 0 ? min(effectiveTtl, refreshSeconds) : effectiveTtl
+        return TimeInterval(max(20, bounded - 15))
+    }
+
+    static func normalizedResolution(from qualityLabel: String?) -> String {
+        guard let raw = qualityLabel?.trimmingCharacters(in: .whitespacesAndNewlines), !raw.isEmpty else {
+            return "1080"
+        }
+        let digits = raw.filter(\.isNumber)
+        if !digits.isEmpty {
+            return digits
+        }
+        return "1080"
+    }
+
+    static func makePlaybackMessageJSON(
+        type: String,
+        currentTime: Double,
+        resolution: String,
+        trackId: String,
+        speed: Double = 1.0,
+        subtitle: Int = -1,
+        nowMs: Int64 = Int64(Date().timeIntervalSince1970 * 1000)
+    ) -> String? {
+        let payload: [String: Any] = [
+            "type": type,
+            "current_time": max(0, Int(currentTime.isFinite ? floor(currentTime) : 0)),
+            "resolution": normalizedResolution(from: resolution),
+            "track_id": trackId,
+            "speed": speed,
+            "subtitle": subtitle,
+            "ts": nowMs
+        ]
+        guard let data = try? JSONSerialization.data(withJSONObject: payload),
+              let text = String(data: data, encoding: .utf8) else {
+            return nil
+        }
+        return text
+    }
+
+    static func parseConfigUpdate(from text: String) -> ConfigUpdate? {
+        guard let data = text.data(using: .utf8),
+              let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+              (json["type"] as? String) == "config_update",
+              let edgeHash = (json["edge_hash"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines),
+              !edgeHash.isEmpty else {
+            return nil
+        }
+        let playlistHash = (json["playlist_hash"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let ttl: Int = {
+            if let n = json["ttl"] as? Int { return n }
+            if let n = json["ttl"] as? NSNumber { return n.intValue }
+            if let s = json["ttl"] as? String, let n = Int(s) { return n }
+            return 60
+        }()
+        return ConfigUpdate(
+            edgeHash: edgeHash,
+            playlistHash: (playlistHash?.isEmpty == false) ? playlistHash : nil,
+            ttlSeconds: ttl
+        )
     }
 }

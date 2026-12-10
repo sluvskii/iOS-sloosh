@@ -2346,6 +2346,12 @@ class PlayerViewModel: ObservableObject {
             targetVoiceover = matchedTitle
             persistVoiceoverSelection(matchedTitle, recordAffinity: true)
             HlsProxyServer.shared.updatePreferredVoice(matchedTitle)
+            let fastAudioId = (fastVariant["audioId"] as? String) ?? ""
+            HlsProxyServer.shared.updateAllohaEdgePlaybackContext(
+                resolution: self.currentQualityKey,
+                trackId: fastAudioId.isEmpty ? nil : fastAudioId,
+                currentTime: savedTime
+            )
             saveCurrentProgress()
 
             self.masterStreamURL = nil
@@ -2578,6 +2584,7 @@ class PlayerViewModel: ObservableObject {
             return
         }
         self.currentQualityKey = key
+        HlsProxyServer.shared.updateAllohaEdgePlaybackContext(resolution: key, currentTime: self.currentTime)
         
         if let newPreference = VideoQualityPreference(rawValue: key) {
             self.targetQualityPreference = newPreference
@@ -3551,6 +3558,7 @@ class PlayerViewModel: ObservableObject {
                     if abs(self.currentTime - t) >= 0.1 {
                         self.currentTime = t
                     }
+                    HlsProxyServer.shared.updateAllohaEdgePlaybackContext(currentTime: t)
                     WatchPartyRepository.shared.evaluateDrift(
                         localCurrentTime: t,
                         duration: self.currentDuration,
@@ -4103,6 +4111,20 @@ class PlayerViewModel: ObservableObject {
         )
         let (initialPlaybackUrl, initialBitrate) = selectPreservedPlaybackTarget(fallbackUrl: resolvedUrl)
         playVideo(url: initialPlaybackUrl, headers: headers, voices: proxyVoiceList().isEmpty ? voices : proxyVoiceList(), subtitles: resolvedSubtitles)
+        if let edgeSessionDict = resolved["edgeSession"] as? [String: Any] {
+            let activeAudioId = (matchedInitialVariant?["audioId"] as? String)
+                ?? (audioVariants.first?["audioId"] as? String)
+                ?? ""
+            if let edgeConfig = AllohaEdgeSessionConfig(
+                dictionary: edgeSessionDict,
+                headers: headers,
+                resolution: self.currentQualityKey ?? self.targetQualityPreference?.rawValue,
+                trackId: activeAudioId
+            ) {
+                let startSec = self.pendingSeekPosition ?? self.currentTime
+                HlsProxyServer.shared.startAllohaEdgeSession(config: edgeConfig, initialTime: startSec)
+            }
+        }
         if let initialBitrate, initialBitrate > 0 {
             player?.currentItem?.preferredPeakBitRate = initialBitrate
         }

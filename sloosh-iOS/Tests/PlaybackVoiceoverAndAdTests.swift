@@ -884,6 +884,62 @@ struct PlaybackVoiceoverAndAdTests {
         check(AllohaStreamHeaderPolicy.effectiveHeaders(from: legacyHeaders, isPlaylist: true)["Accepts-Controls"] == "legacy_ctrl_1", "Legacy single accepts-controls falls back cleanly for playlists")
         check(AllohaStreamHeaderPolicy.effectiveHeaders(from: legacyHeaders, isPlaylist: false)["Accepts-Controls"] == "legacy_ctrl_1", "Legacy single accepts-controls falls back cleanly for segments")
 
+        // 15. Alloha live WebSocket edge session config, keepalive protocol, and parser extraction
+        let bnsiWithEdge: [String: Any] = [
+            "pnr": "wss://player.example/ws/",
+            "pnk": "sid_token_123+abc",
+            "pnw": 90,
+            "pnc": ["pl_tok_1", "pl_tok_2"],
+            "hlsSource": [
+                [
+                    "label": "(Russian) Дубляж",
+                    "audioId": 2,
+                    "quality": [
+                        "1080": "https://cdn.example/1080/master.m3u8"
+                    ]
+                ]
+            ]
+        ]
+        let bnsiEdgeData = try! JSONSerialization.data(withJSONObject: bnsiWithEdge)
+        let bnsiEdgeJSON = String(data: bnsiEdgeData, encoding: .utf8)!
+        let parsedEdge = AllohaRuntimeParser.parsePayload(
+            bnsiEdgeJSON,
+            baseURL: "https://player.example/",
+            headers: ["origin": "https://player.example", "user-agent": "TestUA/1.0"]
+        )
+        let parsedEdgeDict = parsedEdge?["edgeSession"] as? [String: Any]
+        let parsedVariants = parsedEdge?["audioVariants"] as? [[String: Any]]
+        check(parsedEdgeDict?["wsUrl"] as? String == "wss://player.example/ws/", "parsePayload extracts pnr WebSocket URL into edgeSession")
+        check(parsedEdgeDict?["sid"] as? String == "sid_token_123+abc", "parsePayload extracts pnk sid into edgeSession")
+        check((parsedEdgeDict?["playlistControls"] as? [String])?.count == 2, "parsePayload extracts pnc playlist controls array")
+        check(parsedVariants?.first?["audioId"] as? String == "2", "parsePayload preserves audioId on each audioVariant")
+
+        let edgeCfg = AllohaEdgeSessionConfig(
+            dictionary: parsedEdgeDict,
+            headers: ["origin": "https://player.example", "user-agent": "TestUA/1.0"],
+            resolution: "1080p",
+            trackId: parsedVariants?.first?["audioId"] as? String
+        )
+        check(edgeCfg != nil, "AllohaEdgeSessionConfig initializes from parsed edgeSession dictionary")
+        check(edgeCfg?.resolution == "1080" && edgeCfg?.trackId == "2", "AllohaEdgeSessionConfig normalizes resolution digits and keeps trackId")
+        let wsUrlStr = edgeCfg?.websocketURL(nowMs: 1_700_000_000_000)?.absoluteString ?? ""
+        check(wsUrlStr.contains("wss://player.example/ws/?") && wsUrlStr.contains("v=2.1") && wsUrlStr.contains("t=1700000000000"), "websocketURL constructs v=2.1 query with sid and timestamp")
+        check(edgeCfg?.nextRefreshDelaySeconds(ttlSeconds: 60) == 45, "nextRefreshDelaySeconds schedules refresh 15s before 60s TTL expiry")
+        check(edgeCfg?.nextRefreshDelaySeconds(ttlSeconds: 120) == 75, "nextRefreshDelaySeconds respects pnw (90s) bound when smaller than TTL")
+
+        let startMsg = AllohaEdgeSessionConfig.makePlaybackMessageJSON(
+            type: "playback_start",
+            currentTime: 676.9,
+            resolution: "720p",
+            trackId: "2",
+            nowMs: 1_700_000_000_000
+        ) ?? ""
+        check(startMsg.contains("\"type\":\"playback_start\"") && startMsg.contains("\"resolution\":\"720\"") && startMsg.contains("\"track_id\":\"2\"") && startMsg.contains("\"current_time\":676"), "makePlaybackMessageJSON encodes Alloha WS playback_start payload")
+
+        let parsedUpdate = AllohaEdgeSessionConfig.parseConfigUpdate(from: "{\"type\":\"config_update\",\"edge_hash\":\"edge_new_99\",\"ttl\":60,\"ts\":123}")
+        check(parsedUpdate?.edgeHash == "edge_new_99" && parsedUpdate?.ttlSeconds == 60 && parsedUpdate?.playlistHash == nil, "parseConfigUpdate extracts edge_hash and ttl from WS config_update")
+        check(AllohaEdgeSessionConfig.parseConfigUpdate(from: "{\"type\":\"ping\"}") == nil, "parseConfigUpdate ignores non-config_update WS frames")
+
         print("PASS: \(count) playback voiceover and ad-filtering tests")
     }
 

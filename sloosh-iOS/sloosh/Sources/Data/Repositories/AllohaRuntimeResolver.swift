@@ -290,9 +290,11 @@ final class AllohaRuntimeResolver: NSObject, WKNavigationDelegate, WKScriptMessa
                         guard let variantUrl = item["url"] as? String, !variantUrl.isEmpty else { return nil }
                         let title = (item["title"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)
                         let qualityVariants = (item["qualityVariants"] as? [[String: Any]]) ?? []
+                        let audioId = (item["audioId"] as? String) ?? ""
                         return [
                             "title": (title?.isEmpty == false) ? title! : "Unknown",
                             "url": variantUrl,
+                            "audioId": audioId,
                             "qualityVariants": qualityVariants
                         ]
                     }
@@ -306,6 +308,9 @@ final class AllohaRuntimeResolver: NSObject, WKNavigationDelegate, WKScriptMessa
                         "introRange": (parsed["introRange"] ?? NSNull()) as Any,
                         "outroRange": (parsed["outroRange"] ?? NSNull()) as Any
                     ]
+                    if let edgeSession = parsed["edgeSession"] {
+                        result["edgeSession"] = edgeSession
+                    }
                     if let fg = fileGroupInfo {
                         if let active = fg.activeGroupId { result["activeFileGroupId"] = active }
                         result["fileGroupsById"] = fg.groupsByTranslationId
@@ -327,6 +332,9 @@ final class AllohaRuntimeResolver: NSObject, WKNavigationDelegate, WKScriptMessa
                     "introRange": (parsed["introRange"] ?? NSNull()) as Any,
                     "outroRange": (parsed["outroRange"] ?? NSNull()) as Any
                 ]
+                if let edgeSession = parsed["edgeSession"] {
+                    result["edgeSession"] = edgeSession
+                }
                 if let fg = fileGroupInfo {
                     if let active = fg.activeGroupId { result["activeFileGroupId"] = active }
                     result["fileGroupsById"] = fg.groupsByTranslationId

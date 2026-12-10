@@ -181,6 +181,7 @@ final class DownloadManager: NSObject, ObservableObject, URLSessionDownloadDeleg
     private var preferredHostByItem: [String: String] = [:]
     private var reResolveAttemptsByItem: [String: Int] = [:]
     private var synthesizedSegmentsByItem: [String: Int] = [:]
+    private var activeEdgeSessions: [String: AllohaEdgeSessionManager] = [:]
 
     private let concurrencyLimit = 4
     private let maxReResolveAttempts = 2
@@ -518,6 +519,7 @@ final class DownloadManager: NSObject, ObservableObject, URLSessionDownloadDeleg
         }
 
         recoveringSegmentsByItem.removeValue(forKey: id)
+        activeEdgeSessions.removeValue(forKey: id)?.stop()
         cancelTasks(for: id)
     }
 
@@ -552,6 +554,7 @@ final class DownloadManager: NSObject, ObservableObject, URLSessionDownloadDeleg
         preferredHostByItem.removeValue(forKey: itemId)
         reResolveAttemptsByItem.removeValue(forKey: itemId)
         synthesizedSegmentsByItem.removeValue(forKey: itemId)
+        activeEdgeSessions.removeValue(forKey: itemId)?.stop()
     }
 
     private func clearDownloadedMediaFiles(in taskDir: URL) {
@@ -735,6 +738,32 @@ final class DownloadManager: NSObject, ObservableObject, URLSessionDownloadDeleg
                     h["User-Agent"] = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/133.0.0.0 Safari/537.36"
                 }
                 headers = h
+                if let edgeSessionDict = resolved["edgeSession"] as? [String: Any] {
+                    let trackId = (matchingVariant?["audioId"] as? String)
+                        ?? (audioVariants.first?["audioId"] as? String)
+                        ?? ""
+                    if let edgeConfig = AllohaEdgeSessionConfig(
+                        dictionary: edgeSessionDict,
+                        headers: h,
+                        resolution: preferredQuality,
+                        trackId: trackId
+                    ) {
+                        activeEdgeSessions.removeValue(forKey: itemId)?.stop()
+                        let manager = AllohaEdgeSessionManager()
+                        activeEdgeSessions[itemId] = manager
+                        manager.start(config: edgeConfig, initialTime: 0) { [weak self] edgeHash, playlistHash in
+                            Task { @MainActor [weak self] in
+                                guard let self, var manifest = self.activeManifests[itemId] else { return }
+                                manifest.headers[AllohaStreamHeaderPolicy.segmentControlKey] = edgeHash
+                                manifest.headers["accepts-controls"] = edgeHash
+                                if let playlistHash, !playlistHash.isEmpty {
+                                    manifest.headers[AllohaStreamHeaderPolicy.playlistControlKey] = playlistHash
+                                }
+                                self.activeManifests[itemId] = manifest
+                            }
+                        }
+                    }
+                }
             }
         }
 
@@ -1746,6 +1775,7 @@ final class DownloadManager: NSObject, ObservableObject, URLSessionDownloadDeleg
         }
 
         recoveringSegmentsByItem.removeValue(forKey: id)
+        activeEdgeSessions.removeValue(forKey: id)?.stop()
         cancelTasks(for: id)
 
         if let item = downloads.first(where: { $0.id == id }) {
@@ -2160,6 +2190,7 @@ final class DownloadManager: NSObject, ObservableObject, URLSessionDownloadDeleg
     }
 
     func finalizeAndAssembleMP4(for itemId: String, silent: Bool = false) async {
+        activeEdgeSessions.removeValue(forKey: itemId)?.stop()
         guard !assemblingItemIds.contains(itemId) else { return }
         assemblingItemIds.insert(itemId)
         defer { assemblingItemIds.remove(itemId) }

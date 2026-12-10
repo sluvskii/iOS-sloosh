@@ -104,6 +104,7 @@ class HlsProxyServer {
     private var cleanTargetByTimeWindow: [TimeWindowTarget] = []
     private var blackoutTimeWindows: [BlackoutTimeWindow] = []
     private var lastBannerDetectedAt: Date? = nil
+    private var allohaEdgeSession: AllohaEdgeSessionManager? = nil
 
     // Фоновая задача iOS: не даёт системе заморозить процесс пока прокси активен в фоне
     private var backgroundTaskId: UIBackgroundTaskIdentifier = .invalid
@@ -288,6 +289,16 @@ class HlsProxyServer {
             return self.isListenerAlive && self.listener != nil
         }
 
+        let edgeSessionToStop: AllohaEdgeSessionManager? = stateLock.withLock {
+            let shouldDropEdge = isCollaps || mediaId == "local"
+            let existing = shouldDropEdge ? self.allohaEdgeSession : nil
+            if shouldDropEdge {
+                self.allohaEdgeSession = nil
+            }
+            return existing
+        }
+        edgeSessionToStop?.stop()
+
         if isAlreadyRunning { return }
 
         do {
@@ -408,9 +419,57 @@ class HlsProxyServer {
             self.preferredVoiceName = voiceName
         }
     }
+
+    func startAllohaEdgeSession(config: AllohaEdgeSessionConfig, initialTime: Double = 0) {
+        let manager: AllohaEdgeSessionManager = stateLock.withLock {
+            if let existing = self.allohaEdgeSession, existing.activeSessionIdentity == config.sessionIdentity {
+                return existing
+            }
+            let previous = self.allohaEdgeSession
+            let created = AllohaEdgeSessionManager()
+            self.allohaEdgeSession = created
+            if let previous {
+                queue.async { previous.stop() }
+            }
+            return created
+        }
+
+        manager.start(config: config, initialTime: initialTime) { [weak self] edgeHash, playlistHash in
+            self?.stateLock.withLock {
+                self?.headers[AllohaStreamHeaderPolicy.segmentControlKey] = edgeHash
+                self?.headers["accepts-controls"] = edgeHash
+                if let playlistHash, !playlistHash.isEmpty {
+                    self?.headers[AllohaStreamHeaderPolicy.playlistControlKey] = playlistHash
+                }
+            }
+        }
+    }
+
+    func updateAllohaEdgePlaybackContext(resolution: String? = nil, trackId: String? = nil, currentTime: Double? = nil) {
+        let manager = stateLock.withLock { self.allohaEdgeSession }
+        manager?.updatePlaybackContext(resolution: resolution, trackId: trackId, currentTime: currentTime)
+    }
+
+    func stopAllohaEdgeSession() {
+        let manager: AllohaEdgeSessionManager? = stateLock.withLock {
+            let existing = self.allohaEdgeSession
+            self.allohaEdgeSession = nil
+            return existing
+        }
+        manager?.stop()
+    }
+
+    private func refreshAllohaHeadersFor403(isPlaylist: Bool) async -> [String: String]? {
+        let manager = stateLock.withLock { self.allohaEdgeSession }
+        guard let manager else { return nil }
+        guard await manager.requestFreshEdgeHash(timeout: 3.0) != nil else { return nil }
+        let updatedHeaders = stateLock.withLock { self.headers }
+        return AllohaStreamHeaderPolicy.effectiveHeaders(from: updatedHeaders, isPlaylist: isPlaylist)
+    }
     
     func stop() {
         endBackgroundTaskIfNeeded()
+        stopAllohaEdgeSession()
         let listenerToCancel: NWListener? = stateLock.withLock {
             let existing = listener
             listener = nil
@@ -705,7 +764,7 @@ class HlsProxyServer {
                     return
                 }
 
-                let (data, response): (Data, URLResponse) = try await {
+                var (data, response): (Data, URLResponse) = try await {
                     do {
                         return try await self.session.data(for: request)
                     } catch {
@@ -715,6 +774,29 @@ class HlsProxyServer {
                         return try await self.session.data(for: request)
                     }
                 }()
+                guard !Task.isCancelled else { return }
+                if let firstHttp = response as? HTTPURLResponse,
+                   firstHttp.statusCode == 403,
+                   !currentIsCollaps,
+                   let refreshedHeaders = await self.refreshAllohaHeadersFor403(isPlaylist: true) {
+                    var retryRequest = URLRequest(url: realUrl)
+                    for (k, v) in refreshedHeaders {
+                        retryRequest.setValue(v, forHTTPHeaderField: k)
+                    }
+                    if let range = incomingHeaders["range"] {
+                        retryRequest.setValue(range, forHTTPHeaderField: "Range")
+                    }
+                    if retryRequest.value(forHTTPHeaderField: "User-Agent") == nil {
+                        retryRequest.setValue("Mozilla/5.0 (Windows NT 10.0; Win64; x64)", forHTTPHeaderField: "User-Agent")
+                    }
+                    if retryRequest.value(forHTTPHeaderField: "Accept") == nil {
+                        retryRequest.setValue("*/*", forHTTPHeaderField: "Accept")
+                    }
+                    if let retried = try? await self.session.data(for: retryRequest) {
+                        data = retried.0
+                        response = retried.1
+                    }
+                }
                 guard !Task.isCancelled else { return }
                 guard let httpResponse = response as? HTTPURLResponse else {
                     AppDiagnostics.shared.log("HlsProxyServer fetchAndServe: invalid response for \(realUrl.path)")
@@ -1211,7 +1293,10 @@ class HlsProxyServer {
                 }
                 finishVideoTracker()
             } : nil,
-            onInspectionFinished: finishVideoTracker
+            onInspectionFinished: finishVideoTracker,
+            onRefreshAuthHeaders: (!isCollaps) ? { [weak self] in
+                await self?.refreshAllohaHeadersFor403(isPlaylist: false)
+            } : nil
         )
 
         streamContext.start()
@@ -2027,11 +2112,13 @@ final class ProxyStreamContext: @unchecked Sendable {
     private let onHostPoisoned: ((String) -> Void)?
     private let onHostClean: ((String, String, String?) -> Void)?
     private let onInspectionFinished: (() -> Void)?
+    private let onRefreshAuthHeaders: (@Sendable () async -> [String: String]?)?
 
     private let edgeQueue = DispatchQueue(label: "com.sloosh.ios.hlsproxy.edge", attributes: .concurrent)
     private let lock = NSLock()
     private var isCancelled = false
     private var hasSentHeaders = false
+    private var hasRetriedAuth = false
     private var pendingDecisionCommitted = false
     private var activeTaskId: Int = -1
     private var activeHandle: ActiveHandle?
@@ -2070,7 +2157,8 @@ final class ProxyStreamContext: @unchecked Sendable {
         onAllHostsBlackout: (() -> Void)?,
         onHostPoisoned: ((String) -> Void)?,
         onHostClean: ((String, String, String?) -> Void)?,
-        onInspectionFinished: (() -> Void)?
+        onInspectionFinished: (() -> Void)?,
+        onRefreshAuthHeaders: (@Sendable () async -> [String: String]?)? = nil
     ) {
         self.connection = connection
         self.realUrl = realUrl
@@ -2098,6 +2186,7 @@ final class ProxyStreamContext: @unchecked Sendable {
         self.onHostPoisoned = onHostPoisoned
         self.onHostClean = onHostClean
         self.onInspectionFinished = onInspectionFinished
+        self.onRefreshAuthHeaders = onRefreshAuthHeaders
     }
 
     private func buildHandle(for attempt: ProxySegmentAttempt) -> ActiveHandle {
@@ -2248,6 +2337,62 @@ final class ProxyStreamContext: @unchecked Sendable {
         return 0
     }
 
+    private func retryAfterAuthRefresh(refreshHandler: @escaping @Sendable () async -> [String: String]?) async {
+        let refreshedHeaders = await refreshHandler()
+        let stillAlive = lock.withLock { !isCancelled && !hasSentHeaders }
+        guard stillAlive else { return }
+
+        guard let refreshedHeaders, !refreshedHeaders.isEmpty else {
+            AppDiagnostics.shared.log("HlsProxyServer: edge token refresh failed for \(realUrl.lastPathComponent), returning 503")
+            lock.withLock { isCancelled = true }
+            finishVideoInspectionOnce()
+            HlsProxyServer.send503(on: connection)
+            return
+        }
+
+        var retryReq = URLRequest(url: realUrl)
+        for (k, v) in refreshedHeaders {
+            retryReq.setValue(v, forHTTPHeaderField: k)
+        }
+        if let range = initialAttempt.request.value(forHTTPHeaderField: "Range") {
+            retryReq.setValue(range, forHTTPHeaderField: "Range")
+        }
+        if retryReq.value(forHTTPHeaderField: "User-Agent") == nil,
+           let ua = initialAttempt.request.value(forHTTPHeaderField: "User-Agent") {
+            retryReq.setValue(ua, forHTTPHeaderField: "User-Agent")
+        }
+        if retryReq.value(forHTTPHeaderField: "Accept") == nil {
+            retryReq.setValue("*/*", forHTTPHeaderField: "Accept")
+        }
+        retryReq.cachePolicy = .reloadIgnoringLocalCacheData
+
+        let retryAttempt = ProxySegmentAttempt(
+            request: retryReq,
+            targetKey: initialAttempt.targetKey,
+            useFailoverSession: true,
+            directIp: nil,
+            stripRefererOrigin: false,
+            delayMs: 0
+        )
+        let newHandle = buildHandle(for: retryAttempt)
+        let canLaunch: Bool = lock.withLock {
+            guard !isCancelled, !hasSentHeaders else { return false }
+            activeHandle = newHandle
+            activeTaskId = newHandle.taskId
+            pendingHeaderData = nil
+            pendingBuffer.removeAll(keepingCapacity: true)
+            return true
+        }
+        guard canLaunch else {
+            newHandle.cancel()
+            return
+        }
+        if case .urlSession(let task, _, _, _, _) = newHandle {
+            sessionDelegate?.register(task: task, context: self)
+        }
+        newHandle.resume()
+    }
+
     func didReceiveResponse(
         taskId: Int,
         response: URLResponse,
@@ -2279,6 +2424,27 @@ final class ProxyStreamContext: @unchecked Sendable {
 
         let statusCode = httpResponse.statusCode
         guard statusCode >= 200 && statusCode < 400 else {
+            if statusCode == 403, let refreshHandler = onRefreshAuthHeaders {
+                let oldHandleToUnregister: ActiveHandle? = lock.withLock {
+                    guard !isCancelled, taskId == activeTaskId, !hasSentHeaders, !hasRetriedAuth else { return nil }
+                    hasRetriedAuth = true
+                    let prev = activeHandle
+                    activeHandle = nil
+                    activeTaskId = -1
+                    return prev
+                }
+                if let oldHandleToUnregister {
+                    if case .urlSession(let oldTask, _, _, _, _) = oldHandleToUnregister {
+                        sessionDelegate?.unregister(task: oldTask)
+                    }
+                    AppDiagnostics.shared.log("HlsProxyServer: upstream HTTP 403 on \(stateCheck.activeTargetKey) (\(realUrl.lastPathComponent)), refreshing edge token...")
+                    completionHandler(.cancel)
+                    Task { [weak self] in
+                        await self?.retryAfterAuthRefresh(refreshHandler: refreshHandler)
+                    }
+                    return
+                }
+            }
             if stateCheck.hasFallback && trySwitchToFallback(fromTaskId: taskId, cancelOldTask: false) {
                 AppDiagnostics.shared.log("HlsProxyServer: upstream HTTP \(statusCode) on \(stateCheck.activeTargetKey) (\(realUrl.lastPathComponent)), switching to fallback")
                 completionHandler(.cancel)
@@ -2288,6 +2454,7 @@ final class ProxyStreamContext: @unchecked Sendable {
                 completionHandler(.cancel)
                 return
             }
+            AppDiagnostics.shared.log("HlsProxyServer: upstream HTTP \(statusCode) on \(stateCheck.activeTargetKey) (\(realUrl.lastPathComponent)), returning 503")
             lock.withLock { isCancelled = true }
             finishVideoInspectionOnce()
             HlsProxyServer.send503(on: connection)
