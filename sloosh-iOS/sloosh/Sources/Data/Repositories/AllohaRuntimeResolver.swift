@@ -51,6 +51,7 @@ final class AllohaRuntimeResolver: NSObject, WKNavigationDelegate, WKScriptMessa
     private var baseURL: URL?
     private var startedAt: Date = Date()
     private var hasScheduledPartialAuthWindow = false
+    private var lastDiagSummary: String = ""
 
     func resolve(iframeUrl: String) async throws -> [String: Any] {
         if let cached = Self.iframeCache[iframeUrl], cached.expiresAt > Date() {
@@ -88,18 +89,15 @@ final class AllohaRuntimeResolver: NSObject, WKNavigationDelegate, WKScriptMessa
         guard !didFinish else { return }
         startedAt = Date()
         hasScheduledPartialAuthWindow = false
+        lastDiagSummary = ""
         let provider = SharedWebViewProvider.shared
         let webView = provider.createIsolatedWebView(for: self, delegate: self)
         self.webView = webView
         let ua = Self.nextUserAgent()
         webView.customUserAgent = ua
 
-        var baseComponents = URLComponents(url: url, resolvingAgainstBaseURL: false)
-        baseComponents?.query = nil
-        let baseOriginUrl = baseComponents?.url ?? url.deletingLastPathComponent()
-
-        // Предварительно заполняем Referer/Origin/UA; WS edge_hash / playlist_hash / Authorizations
-        // доезжают следом и перехватываются в bootstrapScript.
+        // Предварительно заполняем Referer/Origin/UA самого iframe; WS edge_hash / pnc / Authorizations
+        // доезжают следом и перехватываются в bootstrapScript внутри cross-origin iframe.
         if let scheme = url.scheme, let host = url.host {
             let portSuffix = url.port.map { ":\($0)" } ?? ""
             let origin = "\(scheme)://\(host)\(portSuffix)"
@@ -111,7 +109,10 @@ final class AllohaRuntimeResolver: NSObject, WKNavigationDelegate, WKScriptMessa
         startTimeout()
 
         let loadUrl = AllohaStreamHeaderPolicy.iframeURLWithAutoplay(url)
-        webView.loadHTMLString(Self.wrapperHTML(for: loadUrl), baseURL: baseOriginUrl)
+        // КРИТИЧНО: wrapper HTML обязан быть cross-origin относительно iframe, иначе внутри iframe
+        // `window.frameElement !== null` включает анти-embed ветку плеера и портит подпись /bnsi.
+        let wrapperBaseURL = AllohaStreamHeaderPolicy.crossOriginWrapperBaseURL(for: loadUrl)
+        webView.loadHTMLString(Self.wrapperHTML(for: loadUrl), baseURL: wrapperBaseURL)
     }
 
     private func startTimeout() {
@@ -120,8 +121,9 @@ final class AllohaRuntimeResolver: NSObject, WKNavigationDelegate, WKScriptMessa
             let elapsedMs = Int(Date().timeIntervalSince(self.startedAt) * 1000)
             let host = self.baseURL?.host ?? "unknown"
             let readiness = AllohaStreamHeaderPolicy.authReadiness(for: self.headers)
+            let diagSuffix = self.lastDiagSummary.isEmpty ? "" : ", diag=\(self.lastDiagSummary)"
             AppDiagnostics.shared.log(
-                "[AllohaRuntimeResolver] Timeout after \(elapsedMs)ms (host=\(host), hlsSource=\(self.bestHlsSourcePayload != nil), master=\(self.bestMasterPayload != nil), segCtrl=\(readiness.hasSegmentControl), plAuth=\(readiness.hasPlaylistAuth), payloads=\(self.pendingPayloads.count))"
+                "[AllohaRuntimeResolver] Timeout after \(elapsedMs)ms (host=\(host), hlsSource=\(self.bestHlsSourcePayload != nil), master=\(self.bestMasterPayload != nil), segCtrl=\(readiness.hasSegmentControl), plCtrl=\(readiness.hasPlaylistControl), bearer=\(readiness.hasBearerAuth), payloads=\(self.pendingPayloads.count)\(diagSuffix))"
             )
             self.finish(
                 with: NSError(
@@ -132,7 +134,7 @@ final class AllohaRuntimeResolver: NSObject, WKNavigationDelegate, WKScriptMessa
             )
         }
         timeoutTask = task
-        DispatchQueue.main.asyncAfter(deadline: .now() + 14, execute: task)
+        DispatchQueue.main.asyncAfter(deadline: .now() + 18, execute: task)
     }
 
     // MARK: - WKNavigationDelegate
@@ -172,8 +174,19 @@ final class AllohaRuntimeResolver: NSObject, WKNavigationDelegate, WKScriptMessa
             return
         }
 
+        if let msgType = body["type"] as? String, msgType == "diag",
+           let diagPayload = body["payload"] as? String, !diagPayload.isEmpty {
+            lastDiagSummary = String(diagPayload.prefix(160))
+            return
+        }
+
         if let incoming = Self.stringDictionary(from: body["headers"]) {
-            headers.merge(incoming) { _, new in new }
+            for (k, v) in incoming {
+                if (k == "origin" || k == "referer") && !v.lowercased().hasPrefix("http") {
+                    continue
+                }
+                headers[k] = v
+            }
             resolveBestPayloadIfReady()
         }
 
@@ -361,14 +374,14 @@ final class AllohaRuntimeResolver: NSObject, WKNavigationDelegate, WKScriptMessa
     }
 
     private var hasFullAllohaAuthHeaders: Bool {
-        let r = AllohaStreamHeaderPolicy.authReadiness(for: headers)
-        return r.hasSegmentControl && r.hasPlaylistAuth
+        AllohaStreamHeaderPolicy.authReadiness(for: headers).hasFullAuth
     }
 
     private var hasAllohaPlaybackHeaders: Bool {
         let r = AllohaStreamHeaderPolicy.authReadiness(for: headers)
         return r.hasSegmentControl
-            || r.hasPlaylistAuth
+            || r.hasPlaylistControl
+            || r.hasBearerAuth
             || headers["accepts-controls"]?.isEmpty == false
     }
 
@@ -466,18 +479,55 @@ final class AllohaRuntimeResolver: NSObject, WKNavigationDelegate, WKScriptMessa
 
     fileprivate static let bootstrapScript = """
     (function() {
+      // Исполняем хуки только внутри cross-origin http(s) iframe плеера, чтобы верхний wrapper
+      // (https://sloosh.app/) и служебные about:blank/srcdoc фреймы не затирали origin/referer и diag.
+      if (window === window.top) return;
+      if (!window.location || !/^https?:$/i.test(String(window.location.protocol || ''))) return;
       if (window.__neoAllohaResolverInstalled) return;
       window.__neoAllohaResolverInstalled = true;
 
       var capturedHeaders = {};
       var lastPayload = '';
       var lastM3u8 = '';
+      var lastDiag = '';
+      var lastBnsiStatus = 0;
       var sawHlsSourceAt = 0;
       var playNudged = false;
 
       function post(type, payload) {
         try {
           window.webkit.messageHandlers.allohaResolver.postMessage({ type: type, payload: payload || '', headers: capturedHeaders });
+        } catch(e) {}
+      }
+
+      function reportDiag(win) {
+        try {
+          if (!win) return;
+          var pl = win.__pl || {};
+          var hlsSup = (win.Hls && typeof win.Hls.isSupported === 'function') ? (win.Hls.isSupported() ? 1 : 0) : -1;
+          var fe = -1;
+          try { fe = win.frameElement !== null ? 1 : 0; } catch(e) { fe = 0; }
+          var errEl = win.document ? win.document.querySelector('.error_message:not(.hidden)') : null;
+          var errCls = errEl ? String(errEl.className || '').replace(/\\s+/g, '.') : '';
+          var summary = 'bnsi=' + lastBnsiStatus + '|step=' + (pl.step || '') + '|rsn=' + (pl.reason || '') + '|hls=' + hlsSup + '|fe=' + fe + (errCls ? '|err=' + errCls : '');
+          if (summary !== lastDiag) {
+            lastDiag = summary;
+            post('diag', summary);
+          }
+        } catch(e) {}
+      }
+
+      function extractPlaylistControlFromJson(text) {
+        try {
+          var parsed = JSON.parse(text);
+          if (!parsed) return;
+          var plTokens = (Array.isArray(parsed.pnc) && parsed.pnc.length > 0)
+            ? parsed.pnc
+            : ((Array.isArray(parsed.pnp) && parsed.pnp.length > 0) ? parsed.pnp : null);
+          if (plTokens && !capturedHeaders['x-sloosh-playlist-control']) {
+            putHeader('x-sloosh-playlist-control', String(plTokens[0]));
+            post('headers', '');
+          }
         } catch(e) {}
       }
 
@@ -505,6 +555,9 @@ final class AllohaRuntimeResolver: NSObject, WKNavigationDelegate, WKScriptMessa
         if (lower === 'authorizations' || lower === 'authorization') {
           putHeader(lower, value);
           post('headers', '');
+          return;
+        }
+        if (lower === 'borth' || lower === 'content-type' || lower === 'x-requested-with') {
           return;
         }
         putHeader(lower, value);
@@ -540,7 +593,8 @@ final class AllohaRuntimeResolver: NSObject, WKNavigationDelegate, WKScriptMessa
               videos[i].volume = 0;
             } catch(e) {}
           }
-          if (sawHlsSourceAt > 0 && !playNudged && !capturedHeaders['x-sloosh-segment-control'] && (Date.now() - sawHlsSourceAt) >= 650) {
+          var needsAuth = !capturedHeaders['x-sloosh-segment-control'] || (!capturedHeaders['authorizations'] && !capturedHeaders['authorization']);
+          if (sawHlsSourceAt > 0 && !playNudged && needsAuth && (Date.now() - sawHlsSourceAt) >= 650) {
             playNudged = true;
             var playBtn = win.document.querySelector('.allplay__control--overlaid, [data-allplay="play"], .plyr__control--overlaid');
             if (playBtn && typeof playBtn.click === 'function') {
@@ -555,8 +609,11 @@ final class AllohaRuntimeResolver: NSObject, WKNavigationDelegate, WKScriptMessa
 
       function defaultHeaders(win) {
         try {
-          putHeader('origin', win.location.origin);
-          putHeader('referer', win.location.origin + '/');
+          var orig = (win.location && win.location.origin) ? String(win.location.origin) : '';
+          if (orig && orig !== 'null' && /^https?:\\/\\//i.test(orig)) {
+            putHeader('origin', orig);
+            putHeader('referer', orig + '/');
+          }
           putHeader('user-agent', win.navigator.userAgent);
           putHeader('accept', '*/*');
           putHeader('sec-fetch-dest', 'empty');
@@ -694,15 +751,14 @@ final class AllohaRuntimeResolver: NSObject, WKNavigationDelegate, WKScriptMessa
                 var responseUrl = this.responseURL || this.__neoAllohaUrl || '';
                 var responseText = '';
                 try { responseText = this.responseText || ''; } catch(e) {}
-                // Перехватываем /bnsi/ и любой JSON, содержащий hlsSource (и начальные playlist_hash из pnp)
+                if (responseUrl.indexOf('/bnsi/') !== -1) {
+                  lastBnsiStatus = this.status || 0;
+                  reportDiag(win);
+                }
+                // Перехватываем /bnsi/ и любой JSON, содержащий hlsSource (и начальные playlist-токены из pnc/pnp)
                 if (responseText && (responseUrl.indexOf('/bnsi/') !== -1 || responseText.indexOf('hlsSource') !== -1)) {
-                  if (!sawHlsSourceAt) sawHlsSourceAt = Date.now();
-                  try {
-                    var parsed = JSON.parse(responseText);
-                    if (parsed && Array.isArray(parsed.pnp) && parsed.pnp.length > 0 && !capturedHeaders['x-sloosh-playlist-control']) {
-                      putHeader('x-sloosh-playlist-control', String(parsed.pnp[0]));
-                    }
-                  } catch(e) {}
+                  if (!sawHlsSourceAt && responseText.indexOf('hlsSource') !== -1) sawHlsSourceAt = Date.now();
+                  extractPlaylistControlFromJson(responseText);
                   report(responseText);
                 } else if (looksPlayable(responseText)) {
                   report(responseText);
@@ -733,10 +789,17 @@ final class AllohaRuntimeResolver: NSObject, WKNavigationDelegate, WKScriptMessa
               return originalFetch.apply(this, arguments).then(function(response) {
                 try {
                   var responseUrl = response.url || '';
+                  if (responseUrl.indexOf('/bnsi/') !== -1) {
+                    lastBnsiStatus = response.status || 0;
+                    reportDiag(win);
+                  }
                   if (looksPlayable(responseUrl)) post('payload', responseUrl);
                   var clone = response.clone();
                   clone.text().then(function(text) {
-                    if (text && text.indexOf('hlsSource') !== -1 && !sawHlsSourceAt) sawHlsSourceAt = Date.now();
+                    if (text && text.indexOf('hlsSource') !== -1) {
+                      if (!sawHlsSourceAt) sawHlsSourceAt = Date.now();
+                      extractPlaylistControlFromJson(text);
+                    }
                     report(text);
                   }).catch(function(){});
                 } catch(e) {}
@@ -769,6 +832,7 @@ final class AllohaRuntimeResolver: NSObject, WKNavigationDelegate, WKScriptMessa
         install(window);
         scan(window);
         muteAndNudgePlayback(window);
+        reportDiag(window);
         try {
           var frames = document.querySelectorAll('iframe');
           for (var i = 0; i < frames.length; i++) {

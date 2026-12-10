@@ -822,7 +822,7 @@ struct PlaybackVoiceoverAndAdTests {
             "HTML error probe payload >=188B is classified as notTransportStream"
         )
 
-        // 14. Alloha split playlist_hash / edge_hash / Authorizations header policy & autoplay normalization
+        // 14. Alloha split playlist_hash / edge_hash / Authorizations header policy, cross-origin wrapper & autoplay
         let rawIframe = URL(string: "https://player.example/?token_movie=abc&translation=66")!
         let autoplayIframe = AllohaStreamHeaderPolicy.iframeURLWithAutoplay(rawIframe)
         check(autoplayIframe.absoluteString.contains("autoplay=1"), "iframeURLWithAutoplay appends autoplay=1 when missing")
@@ -832,29 +832,47 @@ struct PlaybackVoiceoverAndAdTests {
         let upgradedAutoplay = AllohaStreamHeaderPolicy.iframeURLWithAutoplay(zeroAutoplay)
         check(upgradedAutoplay.absoluteString.contains("autoplay=1") && !upgradedAutoplay.absoluteString.contains("autoplay=0"), "iframeURLWithAutoplay upgrades autoplay=0 to autoplay=1")
 
+        let wrapperForBalancer = AllohaStreamHeaderPolicy.crossOriginWrapperBaseURL(for: rawIframe)
+        check(wrapperForBalancer.scheme == "https" && wrapperForBalancer.host != rawIframe.host, "crossOriginWrapperBaseURL uses a strictly cross-origin HTTPS host for balancer iframes")
+        let sameNameIframe = URL(string: "https://sloosh.app/?token_movie=abc")!
+        let wrapperForSameName = AllohaStreamHeaderPolicy.crossOriginWrapperBaseURL(for: sameNameIframe)
+        check(wrapperForSameName.scheme == "https" && wrapperForSameName.host != sameNameIframe.host, "crossOriginWrapperBaseURL avoids same-origin even if iframe host is sloosh.app")
+
         let partialHeaders = [
             "referer": "https://player.example/",
             "authorizations": "Bearer guard_token_1",
             AllohaStreamHeaderPolicy.playlistControlKey: "pl_hash_1"
         ]
         let partialReady = AllohaStreamHeaderPolicy.authReadiness(for: partialHeaders)
-        check(partialReady.hasPlaylistAuth && !partialReady.hasSegmentControl, "Playlist-only auth is recognized as partial until WS edge_hash arrives")
+        check(partialReady.hasPlaylistAuth && partialReady.hasBearerAuth && !partialReady.hasSegmentControl && !partialReady.hasFullAuth, "Playlist-only auth is recognized as partial until WS edge_hash arrives")
+
+        let missingBearerHeaders = [
+            "referer": "https://player.example/",
+            AllohaStreamHeaderPolicy.playlistControlKey: "pnc_hash_1",
+            AllohaStreamHeaderPolicy.segmentControlKey: "edge_hash_1"
+        ]
+        let missingBearerReady = AllohaStreamHeaderPolicy.authReadiness(for: missingBearerHeaders)
+        check(missingBearerReady.hasSegmentControl && missingBearerReady.hasPlaylistControl && !missingBearerReady.hasBearerAuth && !missingBearerReady.hasFullAuth, "edge_hash + pnc without Authorizations Bearer stays partial until xhrSetup fires")
 
         let fullHeaders = [
             "referer": "https://player.example/",
             "origin": "https://player.example",
             "authorizations": "Bearer guard_token_1",
             "accepts-controls": "edge_hash_1",
+            "borth": "internal_bnsi_sig",
+            "content-type": "application/x-www-form-urlencoded",
+            "x-requested-with": "XMLHttpRequest",
             AllohaStreamHeaderPolicy.playlistControlKey: "pl_hash_1",
             AllohaStreamHeaderPolicy.segmentControlKey: "edge_hash_1",
             "x-neo-config-ttl": "180"
         ]
         let fullReady = AllohaStreamHeaderPolicy.authReadiness(for: fullHeaders)
-        check(fullReady.hasPlaylistAuth && fullReady.hasSegmentControl, "Combined playlist + segment auth reports full readiness")
+        check(fullReady.hasPlaylistAuth && fullReady.hasSegmentControl && fullReady.hasBearerAuth && fullReady.hasFullAuth, "Combined playlist + segment + Bearer auth reports full readiness")
 
         let playlistEffective = AllohaStreamHeaderPolicy.effectiveHeaders(from: fullHeaders, isPlaylist: true)
         check(playlistEffective["Accepts-Controls"] == "pl_hash_1", "Playlist requests route playlist_hash to Accepts-Controls")
         check(playlistEffective["authorizations"] == "Bearer guard_token_1", "Playlist requests preserve Authorizations Bearer header")
+        check(!playlistEffective.keys.contains(where: { ["borth", "content-type", "x-requested-with"].contains($0.lowercased()) }), "Playlist headers strip internal /bnsi AJAX headers (borth, content-type, x-requested-with)")
         check(!playlistEffective.keys.contains(where: { $0.lowercased().hasPrefix("x-sloosh-") || $0.lowercased().hasPrefix("x-neo-") }), "Playlist headers strip internal x-sloosh/x-neo keys")
 
         let segmentEffective = AllohaStreamHeaderPolicy.effectiveHeaders(from: fullHeaders, isPlaylist: false)

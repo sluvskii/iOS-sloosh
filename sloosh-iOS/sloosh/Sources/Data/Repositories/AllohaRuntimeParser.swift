@@ -789,14 +789,33 @@ enum AllohaStreamHeaderPolicy {
         return comps.url ?? url
     }
 
+    /// Returns a strictly cross-origin HTTPS baseURL for the wrapper document that hosts the
+    /// Alloha `<iframe>`. Alloha's player intentionally corrupts its `/bnsi` `Borth` signature
+    /// whenever `window.frameElement !== null` (which is true in same-origin iframes).
+    static func crossOriginWrapperBaseURL(for iframeURL: URL) -> URL {
+        let host = (iframeURL.host ?? "").lowercased()
+        if host == "sloosh.app" || host.hasSuffix(".sloosh.app") {
+            return URL(string: "https://embed.sloosh.local/")!
+        }
+        return URL(string: "https://sloosh.app/")!
+    }
+
     /// Evaluates whether captured headers contain complete or partial Alloha playback auth.
-    static func authReadiness(for headers: [String: String]) -> (hasSegmentControl: Bool, hasPlaylistAuth: Bool) {
+    static func authReadiness(for headers: [String: String]) -> (
+        hasSegmentControl: Bool,
+        hasPlaylistControl: Bool,
+        hasBearerAuth: Bool,
+        hasPlaylistAuth: Bool,
+        hasFullAuth: Bool
+    ) {
         let lower = lowercased(headers)
         let hasSegment = nonEmpty(lower[segmentControlKey]) != nil
-        let hasPlaylist = nonEmpty(lower["authorizations"]) != nil
+        let hasPlaylistCtrl = nonEmpty(lower[playlistControlKey]) != nil
+        let hasBearer = nonEmpty(lower["authorizations"]) != nil
             || nonEmpty(lower["authorization"]) != nil
-            || nonEmpty(lower[playlistControlKey]) != nil
-        return (hasSegment, hasPlaylist)
+        let hasPlaylist = hasBearer || hasPlaylistCtrl
+        let hasFull = hasSegment && hasBearer && hasPlaylistCtrl
+        return (hasSegment, hasPlaylistCtrl, hasBearer, hasPlaylist, hasFull)
     }
 
     /// Computes upstream-safe HTTP headers for a playlist (`.m3u8`) or media segment request.
@@ -808,7 +827,12 @@ enum AllohaStreamHeaderPolicy {
 
         for (k, v) in rawHeaders {
             let lk = k.lowercased()
-            if lk.hasPrefix("x-sloosh-") || lk.hasPrefix("x-neo-") || lk == "accepts-controls" {
+            if lk.hasPrefix("x-sloosh-")
+                || lk.hasPrefix("x-neo-")
+                || lk == "accepts-controls"
+                || lk == "borth"
+                || lk == "content-type"
+                || lk == "x-requested-with" {
                 continue
             }
             result[k] = v
