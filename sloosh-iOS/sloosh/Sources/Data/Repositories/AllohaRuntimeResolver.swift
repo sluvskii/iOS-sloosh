@@ -490,7 +490,7 @@ final class AllohaRuntimeResolver: NSObject, WKNavigationDelegate, WKScriptMessa
         if (!name || !value) return;
         var lower = String(name).toLowerCase();
         var urlStr = String(reqUrl || '');
-        var isM3u8 = /\.m3u8(\?|$)/i.test(urlStr);
+        var isM3u8 = /\\.m3u8(\\?|$)/i.test(urlStr);
         if (lower === 'accepts-controls') {
           if (isM3u8) {
             putHeader('x-sloosh-playlist-control', value);
