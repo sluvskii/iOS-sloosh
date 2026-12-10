@@ -762,3 +762,89 @@ enum AllohaRuntimeParser {
         )
     }
 }
+
+/// Pure-Foundation policy for Alloha's split playlist (`playlist_hash` + `Authorizations`)
+/// vs media-segment (`edge_hash`) stream auth headers, plus iframe autoplay normalization.
+enum AllohaStreamHeaderPolicy {
+    static let playlistControlKey = "x-sloosh-playlist-control"
+    static let segmentControlKey = "x-sloosh-segment-control"
+
+    /// Ensures `autoplay=1` is present on the resolver iframe URL so the player boots its
+    /// WebSocket `config_update` (`edge_hash` / `playlist_hash`) and `xhrSetup` (`Authorizations`)
+    /// without waiting for a manual play click.
+    static func iframeURLWithAutoplay(_ url: URL) -> URL {
+        guard var comps = URLComponents(url: url, resolvingAgainstBaseURL: false) else {
+            return url
+        }
+        var items = comps.queryItems ?? []
+        if let existingIdx = items.firstIndex(where: { $0.name.lowercased() == "autoplay" }) {
+            if items[existingIdx].value == "1" {
+                return url
+            }
+            items[existingIdx] = URLQueryItem(name: "autoplay", value: "1")
+        } else {
+            items.append(URLQueryItem(name: "autoplay", value: "1"))
+        }
+        comps.queryItems = items
+        return comps.url ?? url
+    }
+
+    /// Evaluates whether captured headers contain complete or partial Alloha playback auth.
+    static func authReadiness(for headers: [String: String]) -> (hasSegmentControl: Bool, hasPlaylistAuth: Bool) {
+        let lower = lowercased(headers)
+        let hasSegment = nonEmpty(lower[segmentControlKey]) != nil
+        let hasPlaylist = nonEmpty(lower["authorizations"]) != nil
+            || nonEmpty(lower["authorization"]) != nil
+            || nonEmpty(lower[playlistControlKey]) != nil
+        return (hasSegment, hasPlaylist)
+    }
+
+    /// Computes upstream-safe HTTP headers for a playlist (`.m3u8`) or media segment request.
+    /// Routes `x-sloosh-playlist-control` to `Accepts-Controls` on playlists and
+    /// `x-sloosh-segment-control` on segments, and strips all internal `x-sloosh-*` / `x-neo-*` keys.
+    static func effectiveHeaders(from rawHeaders: [String: String], isPlaylist: Bool) -> [String: String] {
+        var result: [String: String] = [:]
+        let lower = lowercased(rawHeaders)
+
+        for (k, v) in rawHeaders {
+            let lk = k.lowercased()
+            if lk.hasPrefix("x-sloosh-") || lk.hasPrefix("x-neo-") || lk == "accepts-controls" {
+                continue
+            }
+            result[k] = v
+        }
+
+        let controlToken: String?
+        if isPlaylist {
+            controlToken = nonEmpty(lower[playlistControlKey])
+                ?? nonEmpty(lower["accepts-controls"])
+                ?? nonEmpty(lower[segmentControlKey])
+        } else {
+            controlToken = nonEmpty(lower[segmentControlKey])
+                ?? nonEmpty(lower["accepts-controls"])
+                ?? nonEmpty(lower[playlistControlKey])
+        }
+
+        if let controlToken {
+            result["Accepts-Controls"] = controlToken
+        }
+
+        return result
+    }
+
+    private static func lowercased(_ dict: [String: String]) -> [String: String] {
+        var out: [String: String] = [:]
+        out.reserveCapacity(dict.count)
+        for (k, v) in dict {
+            out[k.lowercased()] = v
+        }
+        return out
+    }
+
+    private static func nonEmpty(_ value: String?) -> String? {
+        guard let trimmed = value?.trimmingCharacters(in: .whitespacesAndNewlines), !trimmed.isEmpty else {
+            return nil
+        }
+        return trimmed
+    }
+}

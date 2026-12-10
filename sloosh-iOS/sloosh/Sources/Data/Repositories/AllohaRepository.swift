@@ -37,7 +37,7 @@ class AllohaTrustedSessionDelegate: NSObject, @preconcurrency URLSessionDelegate
     func urlSession(_ session: URLSession, task: URLSessionTask, willPerformHTTPRedirection response: HTTPURLResponse, newRequest request: URLRequest, completionHandler: @escaping @Sendable (URLRequest?) -> Void) {
         var redirectedRequest = request
         if let originalRequest = task.originalRequest {
-            let headersToPreserve = ["Range", "Referer", "Origin", "Accept", "User-Agent"]
+            let headersToPreserve = ["Range", "Referer", "Origin", "Accept", "User-Agent", "Accepts-Controls", "Authorizations", "Authorization"]
             for header in headersToPreserve {
                 if let value = originalRequest.value(forHTTPHeaderField: header) {
                     redirectedRequest.setValue(value, forHTTPHeaderField: header)

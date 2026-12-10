@@ -49,6 +49,8 @@ final class AllohaRuntimeResolver: NSObject, WKNavigationDelegate, WKScriptMessa
     private var bestFileListPayload: String?
     private var continuation: CheckedContinuation<[String: Any], Error>?
     private var baseURL: URL?
+    private var startedAt: Date = Date()
+    private var hasScheduledPartialAuthWindow = false
 
     func resolve(iframeUrl: String) async throws -> [String: Any] {
         if let cached = Self.iframeCache[iframeUrl], cached.expiresAt > Date() {
@@ -84,6 +86,8 @@ final class AllohaRuntimeResolver: NSObject, WKNavigationDelegate, WKScriptMessa
     @MainActor
     private func start(with url: URL) {
         guard !didFinish else { return }
+        startedAt = Date()
+        hasScheduledPartialAuthWindow = false
         let provider = SharedWebViewProvider.shared
         let webView = provider.createIsolatedWebView(for: self, delegate: self)
         self.webView = webView
@@ -94,7 +98,8 @@ final class AllohaRuntimeResolver: NSObject, WKNavigationDelegate, WKScriptMessa
         baseComponents?.query = nil
         let baseOriginUrl = baseComponents?.url ?? url.deletingLastPathComponent()
 
-        // Предварительно заполняем Referer/Origin/UA: CDN Alloha принимает их даже без задержки 4.5s на WS config_update
+        // Предварительно заполняем Referer/Origin/UA; WS edge_hash / playlist_hash / Authorizations
+        // доезжают следом и перехватываются в bootstrapScript.
         if let scheme = url.scheme, let host = url.host {
             let portSuffix = url.port.map { ":\($0)" } ?? ""
             let origin = "\(scheme)://\(host)\(portSuffix)"
@@ -105,12 +110,19 @@ final class AllohaRuntimeResolver: NSObject, WKNavigationDelegate, WKScriptMessa
 
         startTimeout()
 
-        webView.loadHTMLString(Self.wrapperHTML(for: url), baseURL: baseOriginUrl)
+        let loadUrl = AllohaStreamHeaderPolicy.iframeURLWithAutoplay(url)
+        webView.loadHTMLString(Self.wrapperHTML(for: loadUrl), baseURL: baseOriginUrl)
     }
 
     private func startTimeout() {
         let task = DispatchWorkItem { [weak self] in
             guard let self, !self.didFinish else { return }
+            let elapsedMs = Int(Date().timeIntervalSince(self.startedAt) * 1000)
+            let host = self.baseURL?.host ?? "unknown"
+            let readiness = AllohaStreamHeaderPolicy.authReadiness(for: self.headers)
+            AppDiagnostics.shared.log(
+                "[AllohaRuntimeResolver] Timeout after \(elapsedMs)ms (host=\(host), hlsSource=\(self.bestHlsSourcePayload != nil), master=\(self.bestMasterPayload != nil), segCtrl=\(readiness.hasSegmentControl), plAuth=\(readiness.hasPlaylistAuth), payloads=\(self.pendingPayloads.count))"
+            )
             self.finish(
                 with: NSError(
                     domain: "SlooshCore",
@@ -120,7 +132,38 @@ final class AllohaRuntimeResolver: NSObject, WKNavigationDelegate, WKScriptMessa
             )
         }
         timeoutTask = task
-        DispatchQueue.main.asyncAfter(deadline: .now() + 10, execute: task)
+        DispatchQueue.main.asyncAfter(deadline: .now() + 14, execute: task)
+    }
+
+    // MARK: - WKNavigationDelegate
+
+    func webView(
+        _ webView: WKWebView,
+        didReceive challenge: URLAuthenticationChallenge,
+        completionHandler: @escaping @MainActor (URLSession.AuthChallengeDisposition, URLCredential?) -> Void
+    ) {
+        if challenge.protectionSpace.authenticationMethod == NSURLAuthenticationMethodServerTrust,
+           let trust = challenge.protectionSpace.serverTrust {
+            completionHandler(.useCredential, URLCredential(trust: trust))
+            return
+        }
+        completionHandler(.performDefaultHandling, nil)
+    }
+
+    func webView(_ webView: WKWebView, didFailProvisionalNavigation navigation: WKNavigation!, withError error: Error) {
+        let nsErr = error as NSError
+        guard !(nsErr.domain == NSURLErrorDomain && nsErr.code == NSURLErrorCancelled) else { return }
+        AppDiagnostics.shared.log("[AllohaRuntimeResolver] Provisional nav error (host=\(baseURL?.host ?? "unknown")): \(nsErr.domain) \(nsErr.code) \(nsErr.localizedDescription)")
+    }
+
+    func webView(_ webView: WKWebView, didFail navigation: WKNavigation!, withError error: Error) {
+        let nsErr = error as NSError
+        guard !(nsErr.domain == NSURLErrorDomain && nsErr.code == NSURLErrorCancelled) else { return }
+        AppDiagnostics.shared.log("[AllohaRuntimeResolver] Nav error (host=\(baseURL?.host ?? "unknown")): \(nsErr.domain) \(nsErr.code) \(nsErr.localizedDescription)")
+    }
+
+    func webViewWebContentProcessDidTerminate(_ webView: WKWebView) {
+        AppDiagnostics.shared.log("[AllohaRuntimeResolver] WebContent process terminated (host=\(baseURL?.host ?? "unknown"))")
     }
 
     func userContentController(_ userContentController: WKUserContentController, didReceive message: WKScriptMessage) {
@@ -161,28 +204,40 @@ final class AllohaRuntimeResolver: NSObject, WKNavigationDelegate, WKScriptMessa
 
         if payload.contains("hlsSource") {
             bestHlsSourcePayload = payload
-            // Заголовки Referer/Origin уже выставлены; ждём лишь короткое окно для WS/XHR заголовков и сразу отдаём поток
-            let delay: TimeInterval = hasAllohaPlaybackHeaders ? 0.15 : 0.45
-            scheduleFallbackResolve(for: payload, delay: delay)
-            if hasAllohaPlaybackHeaders {
+            // Ждём полную пару заголовков (WS edge_hash для сегментов + playlist_hash/Authorizations для .m3u8).
+            // Как только оба придут, resolveBestPayloadIfReady() завершит резолв мгновенно;
+            // иначе даём WS и xhrSetup до 4.5с на подключение вместо обрыва через 0.45с.
+            if hasFullAllohaAuthHeaders {
+                scheduleFallbackResolve(for: payload, delay: 0.15)
                 resolveBestAvailablePayload(fallback: payload)
+            } else if hasAllohaPlaybackHeaders {
+                hasScheduledPartialAuthWindow = true
+                scheduleFallbackResolve(for: payload, delay: 2.6)
+            } else {
+                scheduleFallbackResolve(for: payload, delay: 4.5)
             }
             return
         }
 
         if isPlayablePayload(payload) {
             bestDirectPayload = payload
-            scheduleFallbackResolve(for: payload, delay: hasAllohaPlaybackHeaders ? 0.35 : 0.85)
+            let delay: TimeInterval = hasFullAllohaAuthHeaders ? 0.35 : (hasAllohaPlaybackHeaders ? 2.2 : 3.5)
+            scheduleFallbackResolve(for: payload, delay: delay)
         }
     }
 
     private func resolveBestPayloadIfReady() {
         guard !didFinish else { return }
-        if hasAllohaPlaybackHeaders && (bestHlsSourcePayload != nil || bestMasterPayload != nil) {
+        if hasFullAllohaAuthHeaders && (bestHlsSourcePayload != nil || bestMasterPayload != nil) {
             resolveBestAvailablePayload(fallback: bestHlsSourcePayload ?? bestMasterPayload ?? "")
-        } else if hasAllohaPlaybackHeaders && bestDirectPayload != nil {
-            // Нет hlsSource, но есть прямая ссылка + заголовки
+        } else if hasFullAllohaAuthHeaders && bestDirectPayload != nil {
             resolveBestAvailablePayload(fallback: bestDirectPayload ?? "")
+        } else if hasAllohaPlaybackHeaders && !hasScheduledPartialAuthWindow,
+                  let best = bestHlsSourcePayload ?? bestMasterPayload {
+            // Получили одну половину заголовков (например, Authorizations с master.m3u8) —
+            // даём 2.6с, чтобы доехал WS edge_hash для сегментов.
+            hasScheduledPartialAuthWindow = true
+            scheduleFallbackResolve(for: best, delay: 2.6)
         }
     }
 
@@ -305,10 +360,16 @@ final class AllohaRuntimeResolver: NSObject, WKNavigationDelegate, WKScriptMessa
         DispatchQueue.main.asyncAfter(deadline: .now() + delay, execute: task)
     }
 
+    private var hasFullAllohaAuthHeaders: Bool {
+        let r = AllohaStreamHeaderPolicy.authReadiness(for: headers)
+        return r.hasSegmentControl && r.hasPlaylistAuth
+    }
+
     private var hasAllohaPlaybackHeaders: Bool {
-        headers["authorizations"]?.isEmpty == false
+        let r = AllohaStreamHeaderPolicy.authReadiness(for: headers)
+        return r.hasSegmentControl
+            || r.hasPlaylistAuth
             || headers["accepts-controls"]?.isEmpty == false
-            || headers["authorization"]?.isEmpty == false
     }
 
     private func isLikelyURL(_ payload: String) -> Bool {
@@ -340,6 +401,16 @@ final class AllohaRuntimeResolver: NSObject, WKNavigationDelegate, WKScriptMessa
     private func finish(with result: [String: Any]) {
         guard !didFinish else { return }
         didFinish = true
+
+        let elapsedMs = Int(Date().timeIntervalSince(startedAt) * 1000)
+        let host = baseURL?.host ?? "unknown"
+        let readiness = AllohaStreamHeaderPolicy.authReadiness(for: headers)
+        let variantsCount = (result["audioVariants"] as? [[String: Any]])?.count ?? 0
+        let hasAuth = (headers["authorizations"]?.isEmpty == false) || (headers["authorization"]?.isEmpty == false)
+        let hasPlCtrl = headers[AllohaStreamHeaderPolicy.playlistControlKey]?.isEmpty == false
+        AppDiagnostics.shared.log(
+            "[AllohaRuntimeResolver] Resolved host=\(host) in \(elapsedMs)ms (edge=\(readiness.hasSegmentControl), plCtrl=\(hasPlCtrl), auth=\(hasAuth), variants=\(variantsCount))"
+        )
 
         if let originalUrl = baseURL?.absoluteString {
             Self.iframeCache[originalUrl] = (result: result, expiresAt: Date().addingTimeInterval(Self.cacheTtl))
@@ -401,6 +472,8 @@ final class AllohaRuntimeResolver: NSObject, WKNavigationDelegate, WKScriptMessa
       var capturedHeaders = {};
       var lastPayload = '';
       var lastM3u8 = '';
+      var sawHlsSourceAt = 0;
+      var playNudged = false;
 
       function post(type, payload) {
         try {
@@ -411,6 +484,73 @@ final class AllohaRuntimeResolver: NSObject, WKNavigationDelegate, WKScriptMessa
       function putHeader(name, value) {
         if (!name || !value) return;
         capturedHeaders[String(name).toLowerCase()] = String(value);
+      }
+
+      function captureRequestHeader(name, value, reqUrl) {
+        if (!name || !value) return;
+        var lower = String(name).toLowerCase();
+        var urlStr = String(reqUrl || '');
+        var isM3u8 = /\.m3u8(\?|$)/i.test(urlStr);
+        if (lower === 'accepts-controls') {
+          if (isM3u8) {
+            putHeader('x-sloosh-playlist-control', value);
+            if (!capturedHeaders['accepts-controls']) putHeader('accepts-controls', value);
+          } else {
+            putHeader('x-sloosh-segment-control', value);
+            putHeader('accepts-controls', value);
+          }
+          post('headers', '');
+          return;
+        }
+        if (lower === 'authorizations' || lower === 'authorization') {
+          putHeader(lower, value);
+          post('headers', '');
+          return;
+        }
+        putHeader(lower, value);
+      }
+
+      function captureWsConfigMessage(raw) {
+        try {
+          var msg = typeof raw === 'string' ? JSON.parse(raw) : null;
+          if (msg && msg.type === 'config_update') {
+            var updated = false;
+            if (msg.edge_hash) {
+              putHeader('accepts-controls', msg.edge_hash);
+              putHeader('x-sloosh-segment-control', msg.edge_hash);
+              updated = true;
+            }
+            if (msg.playlist_hash) {
+              putHeader('x-sloosh-playlist-control', msg.playlist_hash);
+              updated = true;
+            }
+            if (msg.ttl) putHeader('x-neo-config-ttl', String(msg.ttl));
+            if (updated) post('headers', '');
+          }
+        } catch(e) {}
+      }
+
+      function muteAndNudgePlayback(win) {
+        try {
+          if (!win || !win.document) return;
+          var videos = win.document.querySelectorAll('video');
+          for (var i = 0; i < videos.length; i++) {
+            try {
+              videos[i].muted = true;
+              videos[i].volume = 0;
+            } catch(e) {}
+          }
+          if (sawHlsSourceAt > 0 && !playNudged && !capturedHeaders['x-sloosh-segment-control'] && (Date.now() - sawHlsSourceAt) >= 650) {
+            playNudged = true;
+            var playBtn = win.document.querySelector('.allplay__control--overlaid, [data-allplay="play"], .plyr__control--overlaid');
+            if (playBtn && typeof playBtn.click === 'function') {
+              try { playBtn.click(); } catch(e) {}
+            }
+            if (videos.length > 0 && videos[0].paused && typeof videos[0].play === 'function') {
+              try { var p = videos[0].play(); if (p && p.catch) p.catch(function(){}); } catch(e) {}
+            }
+          }
+        } catch(e) {}
       }
 
       function defaultHeaders(win) {
@@ -527,20 +667,11 @@ final class AllohaRuntimeResolver: NSObject, WKNavigationDelegate, WKScriptMessa
               try {
                 ws.addEventListener('message', function(event) {
                   try {
-                    var msg = typeof event.data === 'string' ? JSON.parse(event.data) : null;
-                    if (msg && msg.type === 'config_update' && msg.edge_hash) {
-                      putHeader('accepts-controls', msg.edge_hash);
-                      if (msg.ttl) putHeader('x-neo-config-ttl', String(msg.ttl));
-                      post('headers', '');
-                    }
+                    captureWsConfigMessage(event.data);
                     if (typeof event.data === 'string' && looksPlayable(event.data)) {
                       report(event.data);
                     }
-                  } catch(e) {
-                    if (typeof event.data === 'string' && looksPlayable(event.data)) {
-                      report(event.data);
-                    }
-                  }
+                  } catch(e) {}
                 });
               } catch(e) {}
               return ws;
@@ -563,16 +694,25 @@ final class AllohaRuntimeResolver: NSObject, WKNavigationDelegate, WKScriptMessa
                 var responseUrl = this.responseURL || this.__neoAllohaUrl || '';
                 var responseText = '';
                 try { responseText = this.responseText || ''; } catch(e) {}
-                // Перехватываем /bnsi/ и любой JSON, содержащий hlsSource
-                if (responseUrl.indexOf('/bnsi/') !== -1 && responseText) report(responseText);
-                if (responseText && responseText.indexOf('hlsSource') !== -1) report(responseText);
-                if (looksPlayable(responseText)) report(responseText);
+                // Перехватываем /bnsi/ и любой JSON, содержащий hlsSource (и начальные playlist_hash из pnp)
+                if (responseText && (responseUrl.indexOf('/bnsi/') !== -1 || responseText.indexOf('hlsSource') !== -1)) {
+                  if (!sawHlsSourceAt) sawHlsSourceAt = Date.now();
+                  try {
+                    var parsed = JSON.parse(responseText);
+                    if (parsed && Array.isArray(parsed.pnp) && parsed.pnp.length > 0 && !capturedHeaders['x-sloosh-playlist-control']) {
+                      putHeader('x-sloosh-playlist-control', String(parsed.pnp[0]));
+                    }
+                  } catch(e) {}
+                  report(responseText);
+                } else if (looksPlayable(responseText)) {
+                  report(responseText);
+                }
                 if (responseUrl.indexOf('master.m3u8') !== -1 && responseUrl !== lastM3u8) { lastM3u8 = responseUrl; post('payload', responseUrl); }
               });
               return originalOpen.apply(this, arguments);
             };
             win.XMLHttpRequest.prototype.setRequestHeader = function(name, value) {
-              putHeader(name, value);
+              captureRequestHeader(name, value, this.__neoAllohaUrl);
               return originalSetHeader.apply(this, arguments);
             };
           }
@@ -583,10 +723,10 @@ final class AllohaRuntimeResolver: NSObject, WKNavigationDelegate, WKScriptMessa
               try {
                 var requestUrl = (typeof input === 'string') ? input : (input && input.url ? input.url : '');
                 if (init && init.headers) {
-                  if (typeof init.headers.forEach === 'function') init.headers.forEach(function(value, name) { putHeader(name, value); });
-                  else for (var key in init.headers) putHeader(key, init.headers[key]);
+                  if (typeof init.headers.forEach === 'function') init.headers.forEach(function(value, name) { captureRequestHeader(name, value, requestUrl); });
+                  else for (var key in init.headers) captureRequestHeader(key, init.headers[key], requestUrl);
                 }
-                if (input && input.headers && typeof input.headers.forEach === 'function') input.headers.forEach(function(value, name) { putHeader(name, value); });
+                if (input && input.headers && typeof input.headers.forEach === 'function') input.headers.forEach(function(value, name) { captureRequestHeader(name, value, requestUrl); });
                 if (looksPlayable(requestUrl)) post('payload', requestUrl);
               } catch(e) {}
 
@@ -595,7 +735,10 @@ final class AllohaRuntimeResolver: NSObject, WKNavigationDelegate, WKScriptMessa
                   var responseUrl = response.url || '';
                   if (looksPlayable(responseUrl)) post('payload', responseUrl);
                   var clone = response.clone();
-                  clone.text().then(function(text) { report(text); }).catch(function(){});
+                  clone.text().then(function(text) {
+                    if (text && text.indexOf('hlsSource') !== -1 && !sawHlsSourceAt) sawHlsSourceAt = Date.now();
+                    report(text);
+                  }).catch(function(){});
                 } catch(e) {}
                 return response;
               });
@@ -609,20 +752,11 @@ final class AllohaRuntimeResolver: NSObject, WKNavigationDelegate, WKScriptMessa
                 this.__neoAllohaWsHooked = true;
                 this.addEventListener('message', function(event) {
                   try {
-                    var msg = typeof event.data === 'string' ? JSON.parse(event.data) : null;
-                    if (msg && msg.type === 'config_update' && msg.edge_hash) {
-                      putHeader('accepts-controls', msg.edge_hash);
-                      if (msg.ttl) putHeader('x-neo-config-ttl', String(msg.ttl));
-                      post('headers', '');
-                    }
+                    captureWsConfigMessage(event.data);
                     if (typeof event.data === 'string' && looksPlayable(event.data)) {
                       report(event.data);
                     }
-                  } catch(e) {
-                    if (typeof event.data === 'string' && looksPlayable(event.data)) {
-                      report(event.data);
-                    }
-                  }
+                  } catch(e) {}
                 });
               }
               return originalSend.apply(this, arguments);
@@ -634,12 +768,14 @@ final class AllohaRuntimeResolver: NSObject, WKNavigationDelegate, WKScriptMessa
       function tick() {
         install(window);
         scan(window);
+        muteAndNudgePlayback(window);
         try {
           var frames = document.querySelectorAll('iframe');
           for (var i = 0; i < frames.length; i++) {
             try {
               install(frames[i].contentWindow);
               scan(frames[i].contentWindow);
+              muteAndNudgePlayback(frames[i].contentWindow);
             } catch(e) {}
           }
         } catch(e) {}
@@ -675,10 +811,13 @@ final class SharedWebViewProvider {
             .first(where: { $0.activationState == .foregroundActive || $0.activationState == .foregroundInactive }),
            let keyWindow = windowScene.windows.first(where: \.isKeyWindow) ?? windowScene.windows.first,
            let rootView = keyWindow.rootViewController?.view {
-            let host = UIView(frame: .init(x: -2000, y: -2000, width: 2, height: 2))
-            host.isHidden = true
+            // Невидимый, но НЕ isHidden контейнер позади UI: на iOS 26 WebKit не усыпляет
+            // таймеры, WebSocket и ManagedMediaSource-бустрап плеера, в отличие от isHidden = true.
+            let host = UIView(frame: .init(x: 0, y: 0, width: 320, height: 180))
+            host.isHidden = false
+            host.alpha = 0.001
             host.isUserInteractionEnabled = false
-            rootView.addSubview(host)
+            rootView.insertSubview(host, at: 0)
             self.hostView = host
             return host
         }
@@ -710,8 +849,9 @@ final class SharedWebViewProvider {
         )
         uc.add(WeakScriptMessageHandler(delegate: handler), name: "allohaResolver")
 
-        let newWebView = WKWebView(frame: .init(x: -2000, y: -2000, width: 2, height: 2), configuration: config)
-        newWebView.isHidden = true
+        let newWebView = WKWebView(frame: .init(x: 0, y: 0, width: 320, height: 180), configuration: config)
+        newWebView.isHidden = false
+        newWebView.isUserInteractionEnabled = false
         newWebView.isOpaque = false
         newWebView.backgroundColor = .clear
         newWebView.navigationDelegate = delegate

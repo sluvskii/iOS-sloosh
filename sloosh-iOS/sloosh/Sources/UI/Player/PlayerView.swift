@@ -1500,6 +1500,8 @@ class PlayerViewModel: ObservableObject {
                 return
             } catch {
                 guard let self, !Task.isCancelled else { return }
+                let host = URL(string: iframeUrl)?.host ?? "unknown"
+                AppDiagnostics.shared.log("[PlayerView] startParsing failed (host=\(host)): \(error.localizedDescription)")
 
                 if let localized = error as? LocalizedError, let desc = localized.errorDescription {
                     self.error = desc
@@ -4124,7 +4126,8 @@ class PlayerViewModel: ObservableObject {
     private func fetchAndUpdateQualitiesFromMaster(url: URL, headers: [String: String]) async {
         var request = URLRequest(url: url)
         request.timeoutInterval = 12
-        for (k, v) in headers {
+        let effectiveHeaders = AllohaStreamHeaderPolicy.effectiveHeaders(from: headers, isPlaylist: true)
+        for (k, v) in effectiveHeaders {
             request.setValue(v, forHTTPHeaderField: k)
         }
         if request.value(forHTTPHeaderField: "User-Agent") == nil {

@@ -659,7 +659,8 @@ class HlsProxyServer {
 
         var request = URLRequest(url: realUrl)
 
-        for (k, v) in currentHeaders {
+        let effectiveHeaders = AllohaStreamHeaderPolicy.effectiveHeaders(from: currentHeaders, isPlaylist: isPlaylist)
+        for (k, v) in effectiveHeaders {
             request.setValue(v, forHTTPHeaderField: k)
         }
         if let range = incomingHeaders["range"] {

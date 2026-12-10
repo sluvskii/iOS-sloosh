@@ -798,7 +798,9 @@ final class DownloadManager: NSObject, ObservableObject, URLSessionDownloadDeleg
         let isDirectMp4 = initialTargetUrl.pathExtension.lowercased() == "mp4" && !streamUrlString.lowercased().contains(".m3u8")
         if isDirectMp4 {
             var request = URLRequest(url: initialTargetUrl)
-            for (k, v) in headers { request.setValue(v, forHTTPHeaderField: k) }
+            for (k, v) in AllohaStreamHeaderPolicy.effectiveHeaders(from: headers, isPlaylist: false) {
+                request.setValue(v, forHTTPHeaderField: k)
+            }
             if request.value(forHTTPHeaderField: "User-Agent") == nil {
                 request.setValue("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36", forHTTPHeaderField: "User-Agent")
             }
@@ -821,9 +823,10 @@ final class DownloadManager: NSObject, ObservableObject, URLSessionDownloadDeleg
             }
         }
 
+        let playlistHeaders = AllohaStreamHeaderPolicy.effectiveHeaders(from: headers, isPlaylist: true)
         var fetchedPlaylist: (url: URL, content: String)? = nil
         for candidate in candidatePlaylistUrls {
-            if let data = try? await downloadDataDirectly(from: candidate, headers: headers),
+            if let data = try? await downloadDataDirectly(from: candidate, headers: playlistHeaders),
                let text = String(data: data, encoding: .utf8),
                text.contains("#EXTM3U") {
                 fetchedPlaylist = (candidate, text)
@@ -862,7 +865,7 @@ final class DownloadManager: NSObject, ObservableObject, URLSessionDownloadDeleg
             do {
                 let data = try await downloadDataWithFailover(
                     from: videoPlaylistUrl,
-                    headers: headers,
+                    headers: playlistHeaders,
                     failoverHosts: failoverHosts,
                     isCollaps: isCollaps
                 )
@@ -881,7 +884,7 @@ final class DownloadManager: NSObject, ObservableObject, URLSessionDownloadDeleg
             do {
                 let data = try await downloadDataWithFailover(
                     from: audioUrl,
-                    headers: headers,
+                    headers: playlistHeaders,
                     failoverHosts: failoverHosts,
                     isCollaps: isCollaps
                 )
@@ -949,12 +952,14 @@ final class DownloadManager: NSObject, ObservableObject, URLSessionDownloadDeleg
             downloadedSegmentsCache.removeValue(forKey: itemId)
         }
 
+        let segmentHeaders = AllohaStreamHeaderPolicy.effectiveHeaders(from: headers, isPlaylist: false)
+
         // Download all required decryption keys (with failover hosts; fail cleanly if missing)
         for keyRes in allResourcesKeys {
             do {
                 let keyData = try await downloadResourceWithRetry(
                     keyRes,
-                    headers: headers,
+                    headers: segmentHeaders,
                     failoverHosts: failoverHosts,
                     isCollaps: isCollaps
                 )
@@ -974,7 +979,7 @@ final class DownloadManager: NSObject, ObservableObject, URLSessionDownloadDeleg
             do {
                 let initData = try await downloadResourceWithRetry(
                     initRes,
-                    headers: headers,
+                    headers: segmentHeaders,
                     failoverHosts: failoverHosts,
                     isCollaps: isCollaps
                 )
@@ -1166,7 +1171,8 @@ final class DownloadManager: NSObject, ObservableObject, URLSessionDownloadDeleg
                     return entry.url
                 }()
                 var request = URLRequest(url: effectiveUrl)
-                for (k, v) in manifest.headers { request.setValue(v, forHTTPHeaderField: k) }
+                let segHeaders = AllohaStreamHeaderPolicy.effectiveHeaders(from: manifest.headers, isPlaylist: false)
+                for (k, v) in segHeaders { request.setValue(v, forHTTPHeaderField: k) }
                 if let start = entry.byteRangeStart, let len = entry.byteRangeLength, len > 0 {
                     request.setValue("bytes=\(start)-\(start + len - 1)", forHTTPHeaderField: "Range")
                 }
@@ -1548,7 +1554,8 @@ final class DownloadManager: NSObject, ObservableObject, URLSessionDownloadDeleg
             var request = URLRequest(url: attempt.url)
             request.cachePolicy = .reloadIgnoringLocalCacheData
             request.setValue("no-cache", forHTTPHeaderField: "Cache-Control")
-            for (k, v) in manifest.headers {
+            let segHeaders = AllohaStreamHeaderPolicy.effectiveHeaders(from: manifest.headers, isPlaylist: false)
+            for (k, v) in segHeaders {
                 let lower = k.lowercased()
                 if attempt.stripRefererOrigin && (lower == "referer" || lower == "origin") {
                     continue
