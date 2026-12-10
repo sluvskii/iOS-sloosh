@@ -745,7 +745,7 @@ final class DownloadManager: NSObject, ObservableObject, URLSessionDownloadDeleg
                     if let edgeConfig = AllohaEdgeSessionConfig(
                         dictionary: edgeSessionDict,
                         headers: h,
-                        resolution: preferredQuality,
+                        resolution: preferredQuality.rawValue,
                         trackId: trackId
                     ) {
                         activeEdgeSessions.removeValue(forKey: itemId)?.stop()
