@@ -252,6 +252,23 @@ struct AppIntelligenceAndToastTests {
         let contentViewSource = try String(contentsOfFile: "sloosh/Sources/UI/Home/ContentView.swift", encoding: .utf8)
         check(contentViewSource.contains("SnowfallOverlayView("), "ContentView mounts SnowfallOverlayView")
 
-        print("PASS: \(passed) app intelligence, toast queue, snowfall shader policy, and haptics centralization checks")
+        // MARK: - 7. Player Orientation Lock & Manual Source Selection Contracts
+
+        check(toastSource.contains("AppDelegate.orientationLock"), "ToastOverlayHostingController respects AppDelegate.orientationLock instead of unlocking portrait over fullscreen player")
+        check(!toastSource.contains("return .all") && !toastSource.contains("\n        .all\n") && !toastSource.contains("\r\n        .all\r\n"), "ToastOverlayHostingController must never return .all")
+        check(toastSource.contains("setVisible(false)"), "PassthroughToastWindow hides itself when no toast is active")
+
+        let appSource = try String(contentsOfFile: "sloosh/Sources/App/slooshApp.swift", encoding: .utf8)
+        check(appSource.contains("for child in vc.children"), "AppDelegate.notifyOrientationUpdate propagates orientation updates to child view controllers")
+        check(appSource.contains("orientationGeneration"), "AppDelegate guards delayed orientation retries with generation token")
+
+        let playerHostSource = try String(contentsOfFile: "sloosh/Sources/UI/Player/PlayerHostingController.swift", encoding: .utf8)
+        check(!playerHostSource.contains("isDismissingOrMinimizing || AppDelegate.orientationLock == .portrait"), "PlayerHostingController reports landscape immediately on normal presentation")
+        check(playerHostSource.contains("else if !isDismissingOrMinimizing"), "PlayerHostingController reinforces landscape lock in viewDidAppear")
+
+        let playerSource = try String(contentsOfFile: "sloosh/Sources/UI/Player/PlayerView.swift", encoding: .utf8)
+        check(!playerSource.contains("automatic: true"), "PlayerView never switches stream sources automatically behind the user's back")
+
+        print("PASS: \(passed) app intelligence, toast queue, snowfall shader policy, orientation lock, and haptics centralization checks")
     }
 }

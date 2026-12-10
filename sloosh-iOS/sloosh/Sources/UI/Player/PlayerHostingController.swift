@@ -12,7 +12,7 @@ final class PlayerHostingController<Content: View>: UIHostingController<Content>
     private var hasAppearedFromMiniPlayer: Bool = false
 
     override var supportedInterfaceOrientations: UIInterfaceOrientationMask {
-        if isDismissingOrMinimizing || AppDelegate.orientationLock == .portrait {
+        if isDismissingOrMinimizing {
             return .portrait
         }
         if startsFromMiniPlayer && !hasAppearedFromMiniPlayer {
@@ -84,6 +84,8 @@ final class PlayerHostingController<Content: View>: UIHostingController<Content>
                 PlayerMiniSessionManager.shared.finishExpandHandoff()
                 AppDelegate.lockToLandscape()
             }
+        } else if !isDismissingOrMinimizing {
+            AppDelegate.lockToLandscape()
         }
     }
 

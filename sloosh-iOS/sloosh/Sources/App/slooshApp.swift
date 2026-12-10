@@ -4,6 +4,8 @@ import TipKit
 
 class AppDelegate: NSObject, UIApplicationDelegate {
     static var orientationLock = UIInterfaceOrientationMask.portrait
+    private static var orientationGeneration: Int = 0
+    private static var pendingOrientationWorkItem: DispatchWorkItem?
 
     func application(_ application: UIApplication, supportedInterfaceOrientationsFor window: UIWindow?) -> UIInterfaceOrientationMask {
         return AppDelegate.orientationLock
@@ -11,14 +13,39 @@ class AppDelegate: NSObject, UIApplicationDelegate {
 
     static func lockToLandscape() {
         let apply = {
+            AppDelegate.pendingOrientationWorkItem?.cancel()
+            AppDelegate.pendingOrientationWorkItem = nil
+            AppDelegate.orientationGeneration &+= 1
+            let generation = AppDelegate.orientationGeneration
             AppDelegate.orientationLock = .landscape
-            let scenes = UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }
-            if let windowScene = scenes.first(where: { $0.activationState == .foregroundActive }) ?? scenes.first {
-                for window in windowScene.windows {
-                    notifyOrientationUpdate(from: window.rootViewController)
+
+            guard let windowScene = activeWindowScene() else { return }
+            notifyAllWindows(in: windowScene)
+            windowScene.requestGeometryUpdate(.iOS(interfaceOrientations: .landscape)) { _ in }
+
+            let verifyItem = DispatchWorkItem {
+                guard AppDelegate.orientationGeneration == generation,
+                      AppDelegate.orientationLock == .landscape,
+                      let scene = activeWindowScene(),
+                      !scene.interfaceOrientation.isLandscape else { return }
+
+                notifyAllWindows(in: scene)
+                // Явно выводим сцену из портрета (включая режим системной блокировки ориентации),
+                // затем ослабляем маску до .landscape, чтобы работали обе горизонтальные ориентации.
+                scene.requestGeometryUpdate(.iOS(interfaceOrientations: .landscapeRight)) { _ in }
+
+                let relaxItem = DispatchWorkItem {
+                    guard AppDelegate.orientationGeneration == generation,
+                          AppDelegate.orientationLock == .landscape,
+                          let currentScene = activeWindowScene() else { return }
+                    notifyAllWindows(in: currentScene)
+                    currentScene.requestGeometryUpdate(.iOS(interfaceOrientations: .landscape)) { _ in }
                 }
-                windowScene.requestGeometryUpdate(.iOS(interfaceOrientations: .landscape)) { _ in }
+                AppDelegate.pendingOrientationWorkItem = relaxItem
+                DispatchQueue.main.asyncAfter(deadline: .now() + 0.35, execute: relaxItem)
             }
+            AppDelegate.pendingOrientationWorkItem = verifyItem
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.22, execute: verifyItem)
         }
         if Thread.isMainThread {
             apply()
@@ -29,14 +56,26 @@ class AppDelegate: NSObject, UIApplicationDelegate {
 
     static func lockToPortrait() {
         let apply = {
+            AppDelegate.pendingOrientationWorkItem?.cancel()
+            AppDelegate.pendingOrientationWorkItem = nil
+            AppDelegate.orientationGeneration &+= 1
+            let generation = AppDelegate.orientationGeneration
             AppDelegate.orientationLock = .portrait
-            let scenes = UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }
-            if let windowScene = scenes.first(where: { $0.activationState == .foregroundActive }) ?? scenes.first {
-                for window in windowScene.windows {
-                    notifyOrientationUpdate(from: window.rootViewController)
-                }
-                windowScene.requestGeometryUpdate(.iOS(interfaceOrientations: .portrait)) { _ in }
+
+            guard let windowScene = activeWindowScene() else { return }
+            notifyAllWindows(in: windowScene)
+            windowScene.requestGeometryUpdate(.iOS(interfaceOrientations: .portrait)) { _ in }
+
+            let verifyItem = DispatchWorkItem {
+                guard AppDelegate.orientationGeneration == generation,
+                      AppDelegate.orientationLock == .portrait,
+                      let scene = activeWindowScene(),
+                      scene.interfaceOrientation != .portrait else { return }
+                notifyAllWindows(in: scene)
+                scene.requestGeometryUpdate(.iOS(interfaceOrientations: .portrait)) { _ in }
             }
+            AppDelegate.pendingOrientationWorkItem = verifyItem
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.22, execute: verifyItem)
         }
         if Thread.isMainThread {
             apply()
@@ -45,11 +84,26 @@ class AppDelegate: NSObject, UIApplicationDelegate {
         }
     }
 
+    private static func activeWindowScene() -> UIWindowScene? {
+        let scenes = UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }
+        return scenes.first(where: { $0.activationState == .foregroundActive }) ?? scenes.first
+    }
+
+    private static func notifyAllWindows(in windowScene: UIWindowScene) {
+        for window in windowScene.windows where !window.isHidden {
+            notifyOrientationUpdate(from: window.rootViewController)
+        }
+    }
+
     private static func notifyOrientationUpdate(from controller: UIViewController?) {
-        var current = controller
-        while let vc = current {
-            vc.setNeedsUpdateOfSupportedInterfaceOrientations()
-            current = vc.presentedViewController
+        guard let vc = controller else { return }
+        vc.setNeedsUpdateOfSupportedInterfaceOrientations()
+        vc.setNeedsStatusBarAppearanceUpdate()
+        for child in vc.children {
+            notifyOrientationUpdate(from: child)
+        }
+        if let presented = vc.presentedViewController {
+            notifyOrientationUpdate(from: presented)
         }
     }
     

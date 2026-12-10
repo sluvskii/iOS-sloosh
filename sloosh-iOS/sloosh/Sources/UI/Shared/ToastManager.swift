@@ -119,6 +119,10 @@ public final class ToastManager: ObservableObject {
     private var activeDeadline: Date?
     private var remainingWhenFrozen: TimeInterval = 0
 
+    fileprivate var hasActiveToast: Bool {
+        currentToast != nil
+    }
+
     private init() {}
 
     /// Универсальная точка показа уведомлений (обратно совместима со всеми вызовами в приложении).
@@ -255,6 +259,7 @@ public final class ToastManager: ObservableObject {
                 action: toast.action
             )
             payloadStore[refreshed.id] = updated
+            ToastOverlayWindowHost.shared.setVisible(true)
             currentToast = updated
             if isInteractionFrozen {
                 remainingWhenFrozen = max(remainingWhenFrozen, toast.duration)
@@ -287,6 +292,8 @@ public final class ToastManager: ObservableObject {
                 break
             }
         }
+
+        ToastOverlayWindowHost.shared.setVisible(true)
 
         var tx = Transaction()
         tx.disablesAnimations = true
@@ -371,6 +378,7 @@ public final class ToastManager: ObservableObject {
         withTransaction(tx) {
             self.currentToast = nil
         }
+        ToastOverlayWindowHost.shared.setVisible(false)
 
         if let nextToken, let nextToast = payloadStore[nextToken.id] {
             nextQueuedPresentTask?.cancel()
@@ -399,7 +407,11 @@ private final class PassthroughToastWindow: UIWindow {
 
 private final class ToastOverlayHostingController: UIHostingController<ToastWindowRootView> {
     override var supportedInterfaceOrientations: UIInterfaceOrientationMask {
-        .all
+        AppDelegate.orientationLock
+    }
+
+    override var prefersStatusBarHidden: Bool {
+        AppDelegate.orientationLock == .landscape
     }
 }
 
@@ -418,7 +430,8 @@ public final class ToastOverlayWindowHost {
             return
         }
         if attachedScene === activeScene, window != nil {
-            window?.isHidden = false
+            let shouldBeVisible = ToastManager.shared.hasActiveToast
+            window?.isHidden = !shouldBeVisible
             return
         }
 
@@ -432,10 +445,23 @@ public final class ToastOverlayWindowHost {
         let hosting = ToastOverlayHostingController(rootView: rootView)
         hosting.view.backgroundColor = .clear
         overlayWindow.rootViewController = hosting
-        overlayWindow.isHidden = false
+        overlayWindow.isHidden = !ToastManager.shared.hasActiveToast
 
         self.window = overlayWindow
         self.attachedScene = activeScene
+    }
+
+    public func setVisible(_ visible: Bool) {
+        if visible {
+            attachIfNeeded()
+            guard let window else { return }
+            window.isHidden = false
+            window.rootViewController?.setNeedsUpdateOfSupportedInterfaceOrientations()
+            window.rootViewController?.setNeedsStatusBarAppearanceUpdate()
+        } else {
+            window?.interactiveBannerFrame = nil
+            window?.isHidden = true
+        }
     }
 }
 

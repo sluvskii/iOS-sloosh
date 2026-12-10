@@ -624,7 +624,7 @@ class PlayerViewModel: ObservableObject {
     private var activeFileGroupId: String?
     private var mirrorUrlsByPrimaryUrl: [String: [String]] = [:]
     private var failedMirrorUrls: Set<String> = []
-    private var hasAutoFailedOverSource = false
+    private var hasAutoFullReResolved = false
     private var sourceToastDismissTask: Task<Void, Never>?
     private var nextEpisodePrewarmTask: Task<Void, Never>?
     private var prewarmedEpisodeKey: String?
@@ -752,6 +752,7 @@ class PlayerViewModel: ObservableObject {
         if hasStartedLoading { return } // Защита от двойного вызова
         acquirePlaybackFocus()
         hasStartedLoading = true
+        hasAutoFullReResolved = false
         if let posterUrl, !posterUrl.isEmpty { self.posterUrl = posterUrl }
         if let backdropUrl, !backdropUrl.isEmpty { self.backdropUrl = backdropUrl }
         if let logoUrl, !logoUrl.isEmpty { self.logoUrl = logoUrl }
@@ -771,11 +772,14 @@ class PlayerViewModel: ObservableObject {
         )
     }
 
-    /// Честный повтор: инвалидирует кеши и перезапрашивает свежий поток у Alloha / Collaps с сохранением позиции.
-    func retryPlayback() {
+    /// Честный повтор: инвалидирует кеши и перезапрашивает свежий поток у текущего источника с сохранением позиции.
+    func retryPlayback(resetFullReResolveBudget: Bool = true) {
         error = nil
         isLoading = true
         playbackRetryCount = 0
+        if resetFullReResolveBudget {
+            hasAutoFullReResolved = false
+        }
 
         // Сохраняем текущую позицию, чтобы после переподключения продолжить с неё
         saveCurrentProgress()
@@ -873,11 +877,6 @@ class PlayerViewModel: ObservableObject {
                 isTv: isTv
             )
             guard let result else {
-                if !hasAutoFailedOverSource && canSwitchStreamSource {
-                    hasAutoFailedOverSource = true
-                    switchStreamSource(to: .source1, automatic: true)
-                    return
-                }
                 isLoading = false
                 error = "Не удалось обновить ссылку на резервный видеопоток"
                 return
@@ -908,11 +907,6 @@ class PlayerViewModel: ObservableObject {
             }
 
             guard let freshUrl = streamUrl, !freshUrl.isEmpty else {
-                if !hasAutoFailedOverSource && canSwitchStreamSource {
-                    hasAutoFailedOverSource = true
-                    switchStreamSource(to: .source1, automatic: true)
-                    return
-                }
                 isLoading = false
                 self.error = "Не удалось обновить ссылку на видео"
                 return
@@ -935,11 +929,6 @@ class PlayerViewModel: ObservableObject {
                 tmdbId: tmdbId
             )
         } catch {
-            if !hasAutoFailedOverSource && canSwitchStreamSource {
-                hasAutoFailedOverSource = true
-                switchStreamSource(to: .source1, automatic: true)
-                return
-            }
             isLoading = false
             self.error = UserFacingError.message(for: error, fallback: "Не удалось обновить видеопоток. Попробуйте снова.")
         }
@@ -1529,15 +1518,6 @@ class PlayerViewModel: ObservableObject {
                 return
             } catch {
                 guard let self, !Task.isCancelled else { return }
-
-                let urlCode = (error as? URLError)?.code
-                let isOffline = urlCode == .notConnectedToInternet || urlCode == .networkConnectionLost || urlCode == .dataNotAllowed
-                if !isOffline, !self.hasAutoFailedOverSource, self.canSwitchStreamSource {
-                    self.hasAutoFailedOverSource = true
-                    let altSource: MediaStreamSource = (self.streamSource == .source1) ? .source2 : .source1
-                    self.switchStreamSource(to: altSource, automatic: true)
-                    return
-                }
 
                 if let localized = error as? LocalizedError, let desc = localized.errorDescription {
                     self.error = desc
@@ -3199,12 +3179,6 @@ class PlayerViewModel: ObservableObject {
                     }
                     return
                 }
-                if !self.hasAutoFailedOverSource && self.canSwitchStreamSource {
-                    self.hasAutoFailedOverSource = true
-                    let altSource: MediaStreamSource = (self.streamSource == .source1) ? .source2 : .source1
-                    self.switchStreamSource(to: altSource, automatic: true)
-                    return
-                }
                 self.error = "Воспроизведение было прервано. Нажмите «Попробовать снова»."
                 self.isLoading = false
                 self.isBuffering = false
@@ -3379,20 +3353,21 @@ class PlayerViewModel: ObservableObject {
                                 self.reloadPlayback(to: url, preferredPeakBitRate: self.player?.currentItem?.preferredPeakBitRate, qualityKey: self.currentQualityKey)
                             }
                         }
-                    } else if !self.hasAutoFailedOverSource && self.canSwitchStreamSource {
-                        self.hasAutoFailedOverSource = true
+                    } else if !self.hasAutoFullReResolved {
+                        self.hasAutoFullReResolved = true
+                        self.logDebug("setupPlayerItemObservers: stream reload retries exhausted, initiating one-time full re-resolve via retryPlayback()")
                         self.playbackRetryCount = 0
-                        let altSource: MediaStreamSource = (self.streamSource == .source1) ? .source2 : .source1
-                        self.logDebug("setupPlayerItemObservers: retries exhausted, failing over to \(altSource.rawValue)")
-                        self.switchStreamSource(to: altSource, automatic: true)
+                        self.retryPlayback(resetFullReResolveBudget: false)
                     } else {
-                        self.logDebug("setupPlayerItemObservers: stream reload retries exhausted, initiating full re-resolve via retryPlayback()")
-                        self.playbackRetryCount = 0
-                        self.retryPlayback()
+                        self.logDebug("setupPlayerItemObservers: all retries exhausted on current source, surfacing error")
+                        self.isLoading = false
+                        self.isBuffering = false
+                        self.error = "Не удалось загрузить видеопоток. Попробуйте снова или выберите другой источник."
                     }
                 } else if item.status == .readyToPlay {
                     self.isLoading = false
                     self.playbackRetryCount = 0
+                    self.hasAutoFullReResolved = false
                     self.logDebug("setupPlayerItemObservers: playerItem is readyToPlay")
                     self.applySeekIfNeeded(for: item)
                     Task {
@@ -4666,6 +4641,7 @@ class PlayerViewModel: ObservableObject {
         isSwitchingSource = true
         isLoading = true
         error = nil
+        hasAutoFullReResolved = false
         resolveTask?.cancel()
         resolver?.cancel()
         nextEpisodePrewarmTask?.cancel()
