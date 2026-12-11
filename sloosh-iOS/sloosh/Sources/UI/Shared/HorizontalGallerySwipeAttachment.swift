@@ -11,6 +11,23 @@ struct HorizontalGalleryScrollMetrics: Equatable {
     var topInset: CGFloat
     var viewportHeight: CGFloat
 
+    /// True when the reported scroll geometry belongs to a transient landscape pass
+    /// (for example while the fullscreen landscape player rotates the window scene over
+    /// portrait-only Home / Continue / Profile tabs on iPhone).
+    @MainActor
+    var isTransientPhoneLandscape: Bool {
+        guard UIDevice.current.userInterfaceIdiom == .phone else { return false }
+        return AppDelegate.orientationLock == .landscape || width > fullHeight + 1
+    }
+
+    static var portraitScreenWidth: CGFloat {
+        min(UIScreen.main.bounds.width, UIScreen.main.bounds.height)
+    }
+
+    static var portraitScreenHeight: CGFloat {
+        max(UIScreen.main.bounds.width, UIScreen.main.bounds.height)
+    }
+
     static func from(_ geometry: ScrollGeometry) -> HorizontalGalleryScrollMetrics {
         let visibleHeight = geometry.containerSize.height - geometry.contentInsets.top - geometry.contentInsets.bottom
         return HorizontalGalleryScrollMetrics(
@@ -28,19 +45,24 @@ struct HorizontalGalleryScrollMetrics: Equatable {
 @MainActor
 final class HorizontalGalleryMetricsBox<Category: Hashable> {
     var topOffset: CGFloat = 0
-    var width: CGFloat = UIScreen.main.bounds.width
-    var fullHeight: CGFloat = UIScreen.main.bounds.height
+    var width: CGFloat = HorizontalGalleryScrollMetrics.portraitScreenWidth
+    var fullHeight: CGFloat = HorizontalGalleryScrollMetrics.portraitScreenHeight
     var topInset: CGFloat = 0
-    var viewportHeight: CGFloat = max(320, UIScreen.main.bounds.height - 190)
+    var viewportHeight: CGFloat = max(320, HorizontalGalleryScrollMetrics.portraitScreenHeight - 190)
     var savedScrollOffsets: [Category: CGFloat] = [:]
     let swipe = HorizontalGallerySwipeController<Category>()
 
-    func apply(_ newMetrics: HorizontalGalleryScrollMetrics) {
+    @discardableResult
+    func apply(_ newMetrics: HorizontalGalleryScrollMetrics) -> Bool {
+        // Не перезаписываем портретные метрики экранов Главная/Продолжить/Профиль,
+        // пока полноэкранный плеер временно разворачивает сцену в landscape на iPhone.
+        guard !newMetrics.isTransientPhoneLandscape else { return false }
         topOffset = newMetrics.topOffset
         width = newMetrics.width
         fullHeight = newMetrics.fullHeight
         topInset = newMetrics.topInset
         viewportHeight = newMetrics.viewportHeight
+        return true
     }
 
     /// Computes how far an incoming scrolled pane must bleed upward behind the translucent top bar

@@ -358,6 +358,7 @@ private struct HomeGalleryStageView: View {
     let cardDensity: CardDensity
     let spacing: CGFloat
     let padding: CGFloat
+    let pageWidth: CGFloat
     let emptyStateHeight: CGFloat
     let extraTopBleedMargin: CGFloat
     let metrics: HorizontalGalleryMetricsBox<HomeCategory>
@@ -376,8 +377,8 @@ private struct HomeGalleryStageView: View {
     var body: some View {
         let all = HomeCategory.allCases
         let activeCategory = viewModel.selectedCategory
-        let pageWidth = max(1, metrics.width)
-        let fullPageHeight = max(UIScreen.main.bounds.height, metrics.fullHeight)
+        let pageWidth = max(1, self.pageWidth)
+        let fullPageHeight = max(HorizontalGalleryScrollMetrics.portraitScreenHeight, metrics.fullHeight)
         let stepStride = pageWidth + HorizontalGallerySwipeController<HomeCategory>.pageGap
         let offset = swipe.effectiveOffset(current: activeCategory, in: all, pageWidth: pageWidth)
 
@@ -581,7 +582,8 @@ struct HomeCategoryContentView: View {
 
     @AppStorage("cardDensity") private var cardDensity: CardDensity = .regular
     @State private var metrics = HorizontalGalleryMetricsBox<HomeCategory>()
-    @State private var viewportHeight: CGFloat = max(320, UIScreen.main.bounds.height - 190)
+    @State private var viewportWidth: CGFloat = HorizontalGalleryScrollMetrics.portraitScreenWidth
+    @State private var viewportHeight: CGFloat = max(320, HorizontalGalleryScrollMetrics.portraitScreenHeight - 190)
 
     var body: some View {
         let category = viewModel.selectedCategory
@@ -606,6 +608,7 @@ struct HomeCategoryContentView: View {
                         cardDensity: cardDensity,
                         spacing: spacing,
                         padding: padding,
+                        pageWidth: viewportWidth,
                         emptyStateHeight: max(280, viewportHeight - (viewModel.searchFilters.isEmpty ? 24 : 72)),
                         extraTopBleedMargin: viewModel.searchFilters.isEmpty ? 10 : 58,
                         metrics: metrics,
@@ -622,7 +625,10 @@ struct HomeCategoryContentView: View {
             .onScrollGeometryChange(for: HorizontalGalleryScrollMetrics.self) { geometry in
                 HorizontalGalleryScrollMetrics.from(geometry)
             } action: { _, newMetrics in
-                metrics.apply(newMetrics)
+                guard metrics.apply(newMetrics) else { return }
+                if abs(viewportWidth - newMetrics.width) > 1 {
+                    viewportWidth = newMetrics.width
+                }
                 if abs(viewportHeight - newMetrics.viewportHeight) > 1 {
                     viewportHeight = newMetrics.viewportHeight
                 }

@@ -186,7 +186,8 @@ private struct ContinueCategoryContentView: View {
     @ObservedObject var viewModel: ContinueViewModel
 
     @State private var metrics = HorizontalGalleryMetricsBox<MediaCollectionCategory>()
-    @State private var viewportHeight: CGFloat = max(320, UIScreen.main.bounds.height - 190)
+    @State private var viewportWidth: CGFloat = HorizontalGalleryScrollMetrics.portraitScreenWidth
+    @State private var viewportHeight: CGFloat = max(320, HorizontalGalleryScrollMetrics.portraitScreenHeight - 190)
 
     var body: some View {
         ScrollViewReader { scrollProxy in
@@ -198,6 +199,7 @@ private struct ContinueCategoryContentView: View {
                     requestedCategory: $requestedCategory,
                     headerCategory: $headerCategory,
                     viewModel: viewModel,
+                    pageWidth: viewportWidth,
                     emptyStateHeight: max(280, viewportHeight - 24),
                     metrics: metrics,
                     swipe: metrics.swipe,
@@ -208,7 +210,10 @@ private struct ContinueCategoryContentView: View {
             .onScrollGeometryChange(for: HorizontalGalleryScrollMetrics.self) { geometry in
                 HorizontalGalleryScrollMetrics.from(geometry)
             } action: { _, newMetrics in
-                metrics.apply(newMetrics)
+                guard metrics.apply(newMetrics) else { return }
+                if abs(viewportWidth - newMetrics.width) > 1 {
+                    viewportWidth = newMetrics.width
+                }
                 if abs(viewportHeight - newMetrics.viewportHeight) > 1 {
                     viewportHeight = newMetrics.viewportHeight
                 }
@@ -228,6 +233,7 @@ private struct ContinueGalleryStageView: View {
     @Binding var requestedCategory: MediaCollectionCategory?
     @Binding var headerCategory: MediaCollectionCategory?
     @ObservedObject var viewModel: ContinueViewModel
+    let pageWidth: CGFloat
     let emptyStateHeight: CGFloat
     let metrics: HorizontalGalleryMetricsBox<MediaCollectionCategory>
     @ObservedObject var swipe: HorizontalGallerySwipeController<MediaCollectionCategory>
@@ -236,8 +242,8 @@ private struct ContinueGalleryStageView: View {
     var body: some View {
         let all = MediaCollectionCategory.allCases
         let activeCategory = selectedCategory
-        let pageWidth = max(1, metrics.width)
-        let fullPageHeight = max(UIScreen.main.bounds.height, metrics.fullHeight)
+        let pageWidth = max(1, self.pageWidth)
+        let fullPageHeight = max(HorizontalGalleryScrollMetrics.portraitScreenHeight, metrics.fullHeight)
         let stepStride = pageWidth + HorizontalGallerySwipeController<MediaCollectionCategory>.pageGap
         let offset = swipe.effectiveOffset(current: activeCategory, in: all, pageWidth: pageWidth)
 
@@ -1294,8 +1300,6 @@ private struct ContinueWatchingCard: View, Equatable {
 
     var body: some View {
         ZStack(alignment: .bottomLeading) {
-            ContinueArtworkView(url: imageURL)
-
             LinearGradient(
                 colors: [
                     .black.opacity(0.10),
@@ -1382,6 +1386,9 @@ private struct ContinueWatchingCard: View, Equatable {
         }
         .frame(maxWidth: .infinity)
         .frame(height: 190)
+        .background {
+            ContinueArtworkView(url: imageURL)
+        }
         .clipShape(RoundedRectangle(cornerRadius: 24, style: .continuous))
         .shadow(color: .black.opacity(0.18), radius: 18, x: 0, y: 8)
     }

@@ -446,7 +446,8 @@ struct ProfileCategoryContentView: View {
     @Binding var directPlaybackMovie: MediaDto?
 
     @State private var metrics = HorizontalGalleryMetricsBox<FavoriteCategory>()
-    @State private var viewportHeight: CGFloat = max(320, UIScreen.main.bounds.height - 190)
+    @State private var viewportWidth: CGFloat = HorizontalGalleryScrollMetrics.portraitScreenWidth
+    @State private var viewportHeight: CGFloat = max(320, HorizontalGalleryScrollMetrics.portraitScreenHeight - 190)
 
     var body: some View {
         ScrollViewReader { scrollProxy in
@@ -462,6 +463,7 @@ struct ProfileCategoryContentView: View {
                     navigationTransition: navigationTransition,
                     columns: columns,
                     cardDensity: cardDensity,
+                    pageWidth: viewportWidth,
                     emptyStateHeight: max(280, viewportHeight - 24),
                     metrics: metrics,
                     swipe: metrics.swipe,
@@ -474,7 +476,10 @@ struct ProfileCategoryContentView: View {
             .onScrollGeometryChange(for: HorizontalGalleryScrollMetrics.self) { geometry in
                 HorizontalGalleryScrollMetrics.from(geometry)
             } action: { _, newMetrics in
-                metrics.apply(newMetrics)
+                guard metrics.apply(newMetrics) else { return }
+                if abs(viewportWidth - newMetrics.width) > 1 {
+                    viewportWidth = newMetrics.width
+                }
                 if abs(viewportHeight - newMetrics.viewportHeight) > 1 {
                     viewportHeight = newMetrics.viewportHeight
                 }
@@ -498,6 +503,7 @@ private struct ProfileGalleryStageView: View {
     let navigationTransition: Namespace.ID
     let columns: [GridItem]
     let cardDensity: CardDensity
+    let pageWidth: CGFloat
     let emptyStateHeight: CGFloat
     let metrics: HorizontalGalleryMetricsBox<FavoriteCategory>
     @ObservedObject var swipe: HorizontalGallerySwipeController<FavoriteCategory>
@@ -507,8 +513,8 @@ private struct ProfileGalleryStageView: View {
     var body: some View {
         let all = FavoriteCategory.allCases
         let activeCategory = selectedCategory
-        let pageWidth = max(1, metrics.width)
-        let fullPageHeight = max(UIScreen.main.bounds.height, metrics.fullHeight)
+        let pageWidth = max(1, self.pageWidth)
+        let fullPageHeight = max(HorizontalGalleryScrollMetrics.portraitScreenHeight, metrics.fullHeight)
         let stepStride = pageWidth + HorizontalGallerySwipeController<FavoriteCategory>.pageGap
         let offset = swipe.effectiveOffset(current: activeCategory, in: all, pageWidth: pageWidth)
 

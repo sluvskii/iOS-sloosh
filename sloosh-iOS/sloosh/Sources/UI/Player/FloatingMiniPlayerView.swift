@@ -209,7 +209,8 @@ final class PlayerMiniSessionManager: ObservableObject {
                         }
                     }
                 }
-            }
+            },
+            startsWithControlsHidden: startsFromMiniPlayer
         )
 
         let hc = PlayerHostingController(rootView: container)
@@ -639,7 +640,6 @@ private struct FloatingMiniPlayerOverlay: View {
         }
         .frame(width: containerSize.width, height: containerSize.height, alignment: .top)
         .onAppear {
-            MiniPlayerGenieGPUContext.shared.warmUp()
             if manager.consumeSkipAppearAnimation() {
                 appearProgress = 1.0
             } else {
@@ -651,6 +651,10 @@ private struct FloatingMiniPlayerOverlay: View {
                 withAnimation(.spring(duration: 0.34, bounce: 0.08)) {
                     showControls = true
                 }
+            }
+            Task { @MainActor in
+                try? await Task.sleep(for: .milliseconds(550))
+                MiniPlayerGenieGPUContext.shared.warmUp()
             }
         }
         .onDisappear {

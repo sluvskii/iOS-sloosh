@@ -7,10 +7,24 @@ struct PlayerContainerView: View {
     @ObservedObject var vm: PlayerViewModel
     let onDismiss: () -> Void
     var onMinimize: ((Bool) -> Void)? = nil
+    var startsWithControlsHidden: Bool = false
 
     @ObservedObject private var watchPartyRepo = WatchPartyRepository.shared
 
-    @State private var showControls = true
+    @State private var showControls: Bool
+
+    init(
+        vm: PlayerViewModel,
+        onDismiss: @escaping () -> Void,
+        onMinimize: ((Bool) -> Void)? = nil,
+        startsWithControlsHidden: Bool = false
+    ) {
+        self.vm = vm
+        self.onDismiss = onDismiss
+        self.onMinimize = onMinimize
+        self.startsWithControlsHidden = startsWithControlsHidden
+        self._showControls = State(initialValue: !startsWithControlsHidden)
+    }
     @State private var isTransitioningMinimize = false
     @State private var showLockOverlay = false
     @State private var lockHideTask: Task<Void, Never>?
@@ -54,14 +68,10 @@ struct PlayerContainerView: View {
             guard !isTransitioningMinimize else { return }
             isTransitioningMinimize = true
             hideTask?.cancel()
-            withAnimation(.easeOut(duration: 0.10)) {
+            withAnimation(.easeOut(duration: 0.08)) {
                 showControls = false
             }
-            // Короткое скрытие контролов — затем сразу единый бесшовный поворот и перелёт в мини-плеер
-            Task { @MainActor in
-                try? await Task.sleep(for: .milliseconds(70))
-                onMinimize(isZoomedToFill)
-            }
+            onMinimize(isZoomedToFill)
         }
     }
 

@@ -140,12 +140,16 @@ struct ContentView: View {
                         || miniPlayer.isExpandedPresented
                 )
                 
-                if UIDevice.current.userInterfaceIdiom == .phone && proxy.safeAreaInsets.top > 20 && selectedTab != .clips {
+                let portraitTopInset = max(
+                    contentSafeAreaInsets.top,
+                    proxy.size.height > proxy.size.width ? proxy.safeAreaInsets.top : 0
+                )
+                if UIDevice.current.userInterfaceIdiom == .phone && portraitTopInset > 20 && selectedTab != .clips && !miniPlayer.isExpandedPresented && activePlayerConfig == nil {
                     // Telegram DeviceMetrics thresholds:
                     // Dynamic Island (iPhone 14 Pro/Max, 15, 16): statusBarHeight >= 54pt
                     // Standard Notch (iPhone X, XS, 11, 12, 13, 14): statusBarHeight >= 44pt
-                    let isDynamicIsland = proxy.safeAreaInsets.top >= 54
-                    let topPadding: CGFloat = isDynamicIsland ? 11.5 : (proxy.safeAreaInsets.top >= 44 ? 5.5 : 2.0)
+                    let isDynamicIsland = portraitTopInset >= 54
+                    let topPadding: CGFloat = isDynamicIsland ? 11.5 : (portraitTopInset >= 44 ? 5.5 : 2.0)
                     let logoHeight: CGFloat = isDynamicIsland ? 11.0 : 12.0
                     let hPadding: CGFloat = isDynamicIsland ? 14.0 : 16.0
 

@@ -304,11 +304,13 @@ final class MiniPlayerMorphCoordinator {
 
             let flags = MorphTransitionFlags()
 
-            let finishMorph: @MainActor () -> Void = { [weak self] in
+            let finishMorph: @MainActor () -> Void = { [weak self, weak cardView] in
+                // Гасим тень портала синхронно с передачей под SwiftUI-карточку,
+                // чтобы не накладывались две полупрозрачные тени на эти 24мс (0 моргания тени).
+                cardView?.shadowView.isHidden = true
                 onCompleted()
                 Task { @MainActor [weak self] in
-                    // Даём SwiftUI 2 кадра для подхвата живой карточки мини-плеера под окном морфинга (0 мигания)
-                    try? await Task.sleep(for: .milliseconds(34))
+                    try? await Task.sleep(for: .milliseconds(24))
                     self?.cancelImmediately()
                 }
             }
@@ -517,12 +519,15 @@ final class MiniPlayerMorphCoordinator {
             initialRect: fromRect,
             initialCornerRadius: fromCornerRadius,
             initialBackdropAlpha: 0.0,
-            initialShadowAlpha: 1.0,
+            initialShadowAlpha: 0.0,
             hideStatusBar: false
         ) { [weak self] rootVC, backdropView, cardView in
             guard let self else { return }
 
             onPortalVisible()
+            UIView.performWithoutAnimation {
+                cardView.shadowView.alpha = 1.0
+            }
 
             let presentFullscreenCover: @MainActor () -> Void = { [weak self] in
                 onReadyForFullscreenCover()
@@ -539,6 +544,11 @@ final class MiniPlayerMorphCoordinator {
 
             let startLandscapeHandoff: @MainActor () -> Void = { [weak self, weak rootVC, weak backdropView, weak cardView] in
                 guard let self, let rootVC, let backdropView, let cardView else { return }
+
+                UIView.animate(withDuration: 0.20) {
+                    rootVC.hideStatusBar = true
+                    rootVC.setNeedsStatusBarAppearanceUpdate()
+                }
 
                 if isAlreadyLandscape || scene.interfaceOrientation.isLandscape {
                     presentFullscreenCover()
@@ -610,9 +620,6 @@ final class MiniPlayerMorphCoordinator {
                 }
             }
 
-            rootVC.hideStatusBar = true
-            rootVC.setNeedsStatusBarAppearanceUpdate()
-
             // Этап 1: Чистая 120Hz пружина прямо в портретном окне (фоновое приложение остаётся идеально статичным!)
             let timing = UISpringTimingParameters(duration: 0.44, bounce: 0.08)
             let anim = UIViewPropertyAnimator(duration: 0, timingParameters: timing)
@@ -668,8 +675,10 @@ final class MiniPlayerMorphCoordinator {
             storedWidth: storedWidth
         )
 
-        rootVC.hideStatusBar = false
-        rootVC.setNeedsStatusBarAppearanceUpdate()
+        UIView.animate(withDuration: 0.28) {
+            rootVC.hideStatusBar = false
+            rootVC.setNeedsStatusBarAppearanceUpdate()
+        }
 
         let timing = UISpringTimingParameters(duration: lifted ? 0.42 : 0.48, bounce: 0.10)
         let cardAnim = UIViewPropertyAnimator(duration: 0, timingParameters: timing)
@@ -782,7 +791,12 @@ final class MiniPlayerMorphCoordinator {
             onReadyToAnimate(rootVC, backdropView, cardView)
         }
 
-        readyObservation = cardView.videoView.playerLayer.observe(\.isReadyForDisplay, options: [.initial, .new]) { layer, _ in
+        if cardView.videoView.playerLayer.isReadyForDisplay {
+            fireReady()
+            return
+        }
+
+        readyObservation = cardView.videoView.playerLayer.observe(\.isReadyForDisplay, options: [.new]) { layer, _ in
             if layer.isReadyForDisplay {
                 Task { @MainActor in
                     fireReady()
@@ -791,7 +805,7 @@ final class MiniPlayerMorphCoordinator {
         }
 
         fallbackTask = Task { @MainActor in
-            try? await Task.sleep(for: .milliseconds(55))
+            try? await Task.sleep(for: .milliseconds(25))
             fireReady()
         }
     }

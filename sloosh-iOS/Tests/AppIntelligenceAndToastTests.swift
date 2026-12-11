@@ -295,6 +295,17 @@ struct AppIntelligenceAndToastTests {
 
         let containerSource = try String(contentsOfFile: "sloosh/Sources/UI/Player/PlayerContainerView.swift", encoding: .utf8)
         check(!containerSource.contains("onPrepareMinimize"), "PlayerContainerView launches seamless combined rotate+morph without a 280ms pre-rotation pause")
+        check(containerSource.contains("startsWithControlsHidden"), "PlayerContainerView can start cleanly without abrupt HUD flash when expanding from mini-player")
+        check(!containerSource.contains("milliseconds(70)"), "PlayerContainerView triggers minimize immediately without a 70ms startup pause")
+
+        check(morphSource.contains("cardView?.shadowView.isHidden = true"), "MiniPlayerMorphTransition suppresses portal shadow before SwiftUI handoff to eliminate shadow blink")
+
+        let gallerySource = try String(contentsOfFile: "sloosh/Sources/UI/Shared/HorizontalGallerySwipeAttachment.swift", encoding: .utf8)
+        check(gallerySource.contains("isTransientPhoneLandscape"), "HorizontalGalleryScrollMetrics ignores transient landscape geometry while fullscreen player is active")
+
+        let continueSource = try String(contentsOfFile: "sloosh/Sources/UI/Continue/ContinueView.swift", encoding: .utf8)
+        check(continueSource.contains("pageWidth: viewportWidth"), "ContinueView binds gallery width explicitly to preserved portrait viewportWidth")
+        check(continueSource.contains(".background {\n            ContinueArtworkView(") || continueSource.contains(".background {\r\n            ContinueArtworkView("), "ContinueWatchingCard places artwork inside .background so fill images cannot widen layout")
 
         let homeSource = try String(contentsOfFile: "sloosh/Sources/UI/Home/HomeView.swift", encoding: .utf8)
         check(homeSource.contains("MediaCardBadge(style: .upcoming())"), "Home cards use unified MediaCardBadge for upcoming titles")
