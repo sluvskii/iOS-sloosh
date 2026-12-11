@@ -1,13 +1,14 @@
 {
-  "apiBaseUrl": "https://api.sloosh.workers.dev",
-  "imagesBaseUrl": "https://api.sloosh.workers.dev",
+  "apiBaseUrl": "https://api.slooshapp.ru",
+  "imagesBaseUrl": "https://api.slooshapp.ru",
   "fallbackUrls": [
+    "https://api.sloosh.workers.dev",
     "https://api-sloosh.vercel.app"
   ],
   "balancerBaseUrl": "https://api.alloha.tv",
   "notice": null,
   "mediaOverrides": {},
-  "updatedAt": "2026-11-04T12:39:00Z",
+  "updatedAt": "2026-12-11T18:11:00Z",
   "campaigns": {
     "version": 1,
     "enabled": true,

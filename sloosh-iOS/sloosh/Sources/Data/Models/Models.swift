@@ -476,6 +476,10 @@ func adjustExternalImageUrl(urlStr: String, isLowQuality: Bool, isBackdrop: Bool
         result = result.replacingOccurrences(of: "https://api-sloosh.vercel.app", with: base)
             .replacingOccurrences(of: "http://api-sloosh.vercel.app", with: base)
     }
+    if result.contains("api.sloosh.workers.dev") && !base.contains("api.sloosh.workers.dev") {
+        result = result.replacingOccurrences(of: "https://api.sloosh.workers.dev", with: base)
+            .replacingOccurrences(of: "http://api.sloosh.workers.dev", with: base)
+    }
     if result.contains("image.tmdb.org/t/p/") {
         result = result.replacingOccurrences(of: "https://image.tmdb.org/t/p/", with: "\(base)/api/v1/images/tmdb/")
             .replacingOccurrences(of: "http://image.tmdb.org/t/p/", with: "\(base)/api/v1/images/tmdb/")
@@ -528,6 +532,10 @@ func adjustLogoUrl(urlStr: String, targetSize: String = "w300") -> String {
     if result.contains("api-sloosh.vercel.app") {
         result = result.replacingOccurrences(of: "https://api-sloosh.vercel.app", with: base)
             .replacingOccurrences(of: "http://api-sloosh.vercel.app", with: base)
+    }
+    if result.contains("api.sloosh.workers.dev") && !base.contains("api.sloosh.workers.dev") {
+        result = result.replacingOccurrences(of: "https://api.sloosh.workers.dev", with: base)
+            .replacingOccurrences(of: "http://api.sloosh.workers.dev", with: base)
     }
     if result.contains("image.tmdb.org/t/p/") {
         result = result.replacingOccurrences(of: "https://image.tmdb.org/t/p/", with: "\(base)/api/v1/images/tmdb/")

@@ -42,7 +42,7 @@ class MoviesApi {
     static let shared = MoviesApi()
     
     // MARK: - Dynamic Endpoint Resolution
-    private static let defaultBaseURL = "https://api.sloosh.workers.dev"
+    private static let defaultBaseURL = "https://api.slooshapp.ru"
     private static let userDefaultsKey = "sloosh_cached_api_base_url"
     private static let fallbackUrlsKey = "sloosh_cached_fallback_urls"
 
@@ -340,6 +340,7 @@ class MoviesApi {
     /// Гонка источников: берём первый ответивший, а не ждём по очереди все.
     private static func fetchRemoteConfigData() async -> Data? {
         let configURLs = [
+            "https://api.slooshapp.ru/endpoint.json",
             "https://sluvskii.github.io/iOS-sloosh/endpoint.json",
             "https://cdn.jsdelivr.net/gh/sluvskii/iOS-sloosh@main/endpoint.json",
             "https://raw.githubusercontent.com/sluvskii/iOS-sloosh/main/endpoint.json"
