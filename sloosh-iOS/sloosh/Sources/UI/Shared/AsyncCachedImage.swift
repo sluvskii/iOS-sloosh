@@ -1,6 +1,7 @@
 import SwiftUI
 import UIKit
 import ImageIO
+import Combine
 
 public final class ImageCache {
     public static let shared = ImageCache()
@@ -12,10 +13,10 @@ public final class ImageCache {
     /// но живая загрузка больших кадров не обрывается.
     public static let session: URLSession = {
         let config = URLSessionConfiguration.default
-        config.timeoutIntervalForRequest = 12
-        config.timeoutIntervalForResource = 40
+        config.timeoutIntervalForRequest = 10
+        config.timeoutIntervalForResource = 35
         config.requestCachePolicy = .useProtocolCachePolicy
-        config.httpMaximumConnectionsPerHost = 6
+        config.httpMaximumConnectionsPerHost = 8
         return URLSession(configuration: config)
     }()
     
@@ -75,6 +76,7 @@ public final class ImageCache {
     
     private let failedLock = NSLock()
     private var failures = ImageFailureBackoff()
+    private var lastNetworkErrorLogAt: Date = .distantPast
 
     public func isFailed(url: String) -> Bool {
         failedLock.lock()
@@ -86,6 +88,18 @@ public final class ImageCache {
         defer { failedLock.unlock() }
         failures.insert(url)
     }
+    public func logNetworkFailure(host: String, detail: String) {
+        let now = Date()
+        let shouldLog: Bool = failedLock.withLock {
+            if now.timeIntervalSince(lastNetworkErrorLogAt) < 10.0 {
+                return false
+            }
+            lastNetworkErrorLogAt = now
+            return true
+        }
+        guard shouldLog else { return }
+        AppDiagnostics.shared.log("[ImageCache] \(detail) host=\(host)")
+    }
     public func clear() {
         cache.removeAllObjects()
         failedLock.lock()
@@ -94,35 +108,11 @@ public final class ImageCache {
     }
 
     public static func resolveEffectiveUrl(_ targetUrl: URL?) -> URL? {
-        guard let original = targetUrl else { return nil }
-        var str = original.absoluteString
-        let base = MoviesApi.activeImagesBaseURL
-        let isLowQuality = NetworkMonitor.currentAdaptivePolicySnapshot.effectiveLowQualityPosters
-        
-        // Rewrite legacy/hardcoded vercel URLs to active base URL dynamically
-        if str.contains("api-sloosh.vercel.app") {
-            str = str.replacingOccurrences(of: "https://api-sloosh.vercel.app", with: base)
-                .replacingOccurrences(of: "http://api-sloosh.vercel.app", with: base)
-        }
-        
-        // Proxy raw TMDB images through active base URL
-        if str.contains("image.tmdb.org/t/p/") {
-            str = str.replacingOccurrences(of: "https://image.tmdb.org/t/p/", with: "\(base)/api/v1/images/tmdb/")
-                .replacingOccurrences(of: "http://image.tmdb.org/t/p/", with: "\(base)/api/v1/images/tmdb/")
-        }
-
-        // Apply quality size if URL routes through TMDB image proxy
-        if str.contains("/api/v1/images/tmdb/") {
-            let isBackdrop = str.contains("/original/") || str.contains("/w780/") || str.contains("/w1280/")
-            let targetSize = isBackdrop ? (isLowQuality ? "w780" : "original") : (isLowQuality ? "w185" : "w500")
-            let pattern = #"/api/v1/images/tmdb/(w\d+|original)/"#
-            if let regex = try? NSRegularExpression(pattern: pattern) {
-                let range = NSRange(str.startIndex..<str.endIndex, in: str)
-                str = regex.stringByReplacingMatches(in: str, options: [], range: range, withTemplate: "/api/v1/images/tmdb/\(targetSize)/")
-            }
-        }
-
-        return URL(string: str) ?? original
+        ImageProxyURLRewriter.rewrite(
+            url: targetUrl,
+            activeImagesBaseURL: MoviesApi.activeImagesBaseURL,
+            isLowQuality: NetworkMonitor.currentAdaptivePolicySnapshot.effectiveLowQualityPosters
+        )
     }
 
     public static func prefetch(urls: [URL]) {
@@ -197,6 +187,14 @@ public struct AsyncCachedImage<Placeholder: View, Content: View, Fallback: View>
             .onReceive(NotificationCenter.default.publisher(for: .posterQualityDidChange)) { _ in revision += 1 }
             .onReceive(NotificationCenter.default.publisher(for: .useLogosInCatalogDidChange)) { _ in revision += 1 }
             .onReceive(NotificationCenter.default.publisher(for: .mediaArtworkOverridesDidChange)) { _ in revision += 1 }
+            .onReceive(NotificationCenter.default.publisher(for: .imagesBaseURLDidChange)) { _ in revision += 1 }
+            .onReceive(NetworkMonitor.shared.$reconnectGeneration.dropFirst()) { _ in
+                if let key = ImageCache.resolveEffectiveUrl(url)?.absoluteString,
+                   ImageCache.shared.image(forKey: key) != nil {
+                    return
+                }
+                revision += 1
+            }
             .onReceive(NotificationCenter.default.publisher(for: UIApplication.didBecomeActiveNotification)) { _ in
                 if let key = ImageCache.resolveEffectiveUrl(url)?.absoluteString,
                    ImageCache.shared.image(forKey: key) != nil {
@@ -274,22 +272,51 @@ private struct CachedImageRequestView<Placeholder: View, Content: View, Fallback
                 image = prepared; isLoading = false
                 return
             }
-            do {
-                let (data, response) = try await ImageCache.session.data(for: request)
+            for attempt in 0..<2 {
                 guard !Task.isCancelled else { return }
-                if let http = response as? HTTPURLResponse, !(200..<300).contains(http.statusCode) {
-                    if http.statusCode == 404 {
-                        URLCache.shared.removeCachedResponse(for: request)
-                        ImageCache.shared.markFailed(url: key)
-                    }
-                    continue
+                if attempt > 0 {
+                    try? await Task.sleep(nanoseconds: 350_000_000)
+                    guard !Task.isCancelled else { return }
                 }
-                guard let prepared = await decoded(data), !Task.isCancelled else { continue }
-                ImageCache.shared.insertImage(prepared, forKey: key)
-                image = prepared; isLoading = false
-                return
-            } catch {
-                guard !Task.isCancelled else { return }
+                do {
+                    let (data, response) = try await ImageCache.session.data(for: request)
+                    guard !Task.isCancelled else { return }
+                    if let http = response as? HTTPURLResponse, !(200..<300).contains(http.statusCode) {
+                        if http.statusCode == 404 {
+                            URLCache.shared.removeCachedResponse(for: request)
+                            ImageCache.shared.markFailed(url: key)
+                            break
+                        }
+                        if (500...599).contains(http.statusCode), attempt == 0 {
+                            continue
+                        }
+                        ImageCache.shared.logNetworkFailure(
+                            host: candidate.host ?? "unknown",
+                            detail: "http_\(http.statusCode)"
+                        )
+                        break
+                    }
+                    guard let prepared = await decoded(data), !Task.isCancelled else {
+                        if attempt == 0 { continue }
+                        break
+                    }
+                    ImageCache.shared.insertImage(prepared, forKey: key)
+                    image = prepared; isLoading = false
+                    return
+                } catch let urlError as URLError {
+                    if urlError.code == .cancelled { return }
+                    guard !Task.isCancelled else { return }
+                    if attempt == 0 {
+                        continue
+                    }
+                    ImageCache.shared.logNetworkFailure(
+                        host: candidate.host ?? "unknown",
+                        detail: "url_err=\(urlError.code.rawValue)"
+                    )
+                } catch {
+                    guard !Task.isCancelled else { return }
+                    break
+                }
             }
         }
         guard !Task.isCancelled else { return }

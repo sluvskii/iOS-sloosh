@@ -277,6 +277,7 @@ struct slooshApp: App {
                         MessengerRepository.shared.stopConversationsPolling()
                     } else if newPhase == .active {
                         AppDiagnostics.shared.markRunning()
+                        MoviesApi.resetHostHealth()
                         UserPresenceService.shared.startHeartbeat()
                         PlaybackAnalyticsService.shared.sendSessionHeartbeat()
                         MessengerRepository.shared.startConversationsPolling()

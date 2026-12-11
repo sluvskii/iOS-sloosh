@@ -1,6 +1,10 @@
 import Foundation
 import SwiftUI
 
+public extension Notification.Name {
+    static let imagesBaseURLDidChange = Notification.Name("sloosh_images_base_url_did_change")
+}
+
 public struct RemoteNotice: Codable, Equatable, Identifiable {
     public let id: String
     public let title: String?
@@ -92,50 +96,64 @@ class MoviesApi {
         }
     }
 
-    // MARK: - Host Health (быстрый отказ от заблокированных хостов)
+    // MARK: - Host Health (быстрый отказ от заблокированных хостов без ложных банов основного)
 
-    // В России отдельные хосты (workers.dev, vercel.app, GitHub raw) периодически
-    // блокируются на уровне провайдера: соединение не отказывает, а «висит» до таймаута.
-    // Поэтому хост, который только что не ответил, на пару минут уходит в конец очереди,
-    // чтобы каждый следующий экран не ждал его заново.
+    // В России резервные зеркала (workers.dev, vercel.app) периодически блокируются
+    // на уровне провайдера, поэтому они имеют короткий таймаут (6 с) и длинный кулдаун (180 с).
+    // Основной хост (api.slooshapp.ru) получает 1 немедленный ретрай при единичном сбое
+    // и уходит в короткий кулдаун (20 с) только после 2 подряд провалившихся запросов.
     nonisolated(unsafe) private static let hostHealthLock = NSLock()
-    nonisolated(unsafe) private static var failingHosts: [String: Date] = [:]
-    private static let hostFailureCooldown: TimeInterval = 120
+    nonisolated(unsafe) private static var hostHealthTracker = MoviesApiHostHealthTracker()
+    nonisolated(unsafe) private static var lastNetworkErrorLogAt: Date = .distantPast
 
     static func isHostHealthy(_ base: String) -> Bool {
         hostHealthLock.lock()
         defer { hostHealthLock.unlock() }
-        guard let failedAt = failingHosts[base] else { return true }
-        guard Date().timeIntervalSince(failedAt) < hostFailureCooldown else {
-            failingHosts.removeValue(forKey: base)
-            return true
-        }
-        return false
+        return hostHealthTracker.isHealthy(base)
     }
 
-    static func markHostFailed(_ base: String) {
+    static func orderedCandidates(primary: String, fallbacks: [String]) -> [String] {
         hostHealthLock.lock()
         defer { hostHealthLock.unlock() }
-        if failingHosts.count > 20 { failingHosts.removeAll() }
-        failingHosts[base] = Date()
+        return hostHealthTracker.orderedCandidates(primary: primary, fallbacks: fallbacks)
+    }
+
+    static func markHostFailed(_ base: String, isPrimary: Bool = false) {
+        hostHealthLock.lock()
+        defer { hostHealthLock.unlock() }
+        hostHealthTracker.recordFailure(host: base, isPrimary: isPrimary)
     }
 
     static func markHostHealthy(_ base: String) {
         hostHealthLock.lock()
         defer { hostHealthLock.unlock() }
-        failingHosts.removeValue(forKey: base)
+        hostHealthTracker.recordSuccess(host: base)
     }
 
-    /// Сбрасывает отметки о недоступных хостах (например, после смены сети или VPN),
+    /// Сбрасывает отметки о недоступных хостах (например, после смены сети, возврата из фона или VPN),
     /// чтобы приложение не считало рабочий хост «мёртвым» по старой ошибке.
     static func resetHostHealth() {
         hostHealthLock.lock()
-        failingHosts.removeAll()
+        hostHealthTracker.reset()
         hostHealthLock.unlock()
 
         configLock.lock()
         lastRemoteConfigAttemptDate = nil
         configLock.unlock()
+    }
+
+    private static func logNetworkDiagnostic(host: String, endpoint: String, detail: String) {
+        let now = Date()
+        let shouldLog: Bool = hostHealthLock.withLock {
+            if now.timeIntervalSince(lastNetworkErrorLogAt) < 3.0 {
+                return false
+            }
+            lastNetworkErrorLogAt = now
+            return true
+        }
+        guard shouldLog else { return }
+        let safeHost = URL(string: host)?.host ?? host
+        AppDiagnostics.shared.log("[MoviesApi] \(detail) host=\(safeHost) endpoint=\(endpoint)")
     }
 
     // MARK: - Remote Config State
@@ -265,6 +283,9 @@ class MoviesApi {
             if !cleanImages.contains("vercel.app") && MoviesApi.activeImagesBaseURL != cleanImages {
                 print("[MoviesApi] Updated activeImagesBaseURL via remote config to: \(cleanImages)")
                 MoviesApi.activeImagesBaseURL = cleanImages
+                await MainActor.run {
+                    NotificationCenter.default.post(name: .imagesBaseURLDidChange, object: nil)
+                }
             }
         }
 
@@ -387,15 +408,17 @@ class MoviesApi {
         let isCatalogSearch = endpoint == "api/v1/search" || endpoint == "api/v2/search" || endpoint == "api/v1/search/suggestions"
         if isCatalogSearch { try Task.checkCancellation() }
         let searchTrace = String(UUID().uuidString.prefix(8))
-        let allCandidates = [MoviesApi.activeBaseURL] + MoviesApi.fallbackBaseURLs.filter { $0 != MoviesApi.activeBaseURL }
-        // Сначала пробуем хосты, которые недавно работали. Если таких нет — пробуем все.
-        let healthy = allCandidates.filter { MoviesApi.isHostHealthy($0) }
-        let baseCandidates = healthy.isEmpty ? allCandidates : healthy
+        let primaryBase = MoviesApi.activeBaseURL
+        let baseCandidates = MoviesApi.orderedCandidates(
+            primary: primaryBase,
+            fallbacks: MoviesApi.fallbackBaseURLs
+        )
         var lastError: Error = NetworkError.timeout
         var shouldTryRemoteConfigHealing = false
         var sawConnectivityFailure = false
 
         for currentBase in baseCandidates {
+            let isPrimary = (currentBase == primaryBase)
             var components = URLComponents(string: "\(currentBase)/\(endpoint)")
             if !queryItems.isEmpty {
                 components?.queryItems = queryItems
@@ -405,6 +428,7 @@ class MoviesApi {
             
             var request = URLRequest(url: url)
             request.httpMethod = method
+            request.timeoutInterval = MoviesApiHostHealthTracker.requestTimeout(isPrimary: isPrimary)
             if let body = body {
                 request.httpBody = body
                 request.setValue("application/json", forHTTPHeaderField: "Content-Type")
@@ -415,13 +439,13 @@ class MoviesApi {
                 request.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
             }
             
-            let maxRetries = baseCandidates.count > 1 ? 2 : 3
+            let maxRetries = MoviesApiHostHealthTracker.maxNetworkAttempts(isPrimary: isPrimary)
             
             for attempt in 0..<maxRetries {
                 if isCatalogSearch { try Task.checkCancellation() }
                 if attempt > 0 {
-                    // Экспоненциальная задержка: 0.4с, 0.8с
-                    let delay = UInt64(400_000_000) * UInt64(1 << (attempt - 1))
+                    // Короткая пауза перед ретраем на основном хосте (0.35с)
+                    let delay = UInt64(350_000_000) * UInt64(1 << (attempt - 1))
                     try await Task.sleep(nanoseconds: delay)
                 }
                 
@@ -461,12 +485,14 @@ class MoviesApi {
                     // 5xx — пробуем повторить
                     if !(200...299).contains(httpResponse.statusCode) {
                         lastError = NetworkError.serverError(httpResponse.statusCode)
+                        MoviesApi.logNetworkDiagnostic(host: currentBase, endpoint: endpoint, detail: "http_\(httpResponse.statusCode)")
                         continue
                     }
                     
-                    // Успешный ответ! Сохраняем рабочий хост как активный
+                    // Успешный ответ! Отмечаем хост здоровым, но не перезаписываем primaryBase
+                    // временным резервным зеркалом (его меняет только endpoint.json).
                     MoviesApi.markHostHealthy(currentBase)
-                    if currentBase != MoviesApi.activeBaseURL {
+                    if MoviesApiHostHealthTracker.shouldPersistActiveBase(succeededHost: currentBase, currentActiveBase: MoviesApi.activeBaseURL) {
                         MoviesApi.activeBaseURL = currentBase
                     }
                     let decoded = try self.decoder.decode(T.self, from: data)
@@ -487,11 +513,22 @@ class MoviesApi {
                     if urlError.code == .cancelled {
                         throw URLError(.cancelled)
                     }
-                    // Провайдер может «чёрной дырой» съедать пакеты: повторять тот же хост
-                    // бессмысленно и дорого (ещё один полный таймаут). Сразу идём к зеркалу.
-                    MoviesApi.markHostFailed(currentBase)
-                    sawConnectivityFailure = true
                     lastError = (urlError.code == .timedOut) ? NetworkError.timeout : NetworkError.noInternetConnection
+                    if attempt + 1 < maxRetries {
+                        MoviesApi.logNetworkDiagnostic(
+                            host: currentBase,
+                            endpoint: endpoint,
+                            detail: "retry_url_err=\(urlError.code.rawValue)"
+                        )
+                        continue
+                    }
+                    MoviesApi.markHostFailed(currentBase, isPrimary: isPrimary)
+                    sawConnectivityFailure = true
+                    MoviesApi.logNetworkDiagnostic(
+                        host: currentBase,
+                        endpoint: endpoint,
+                        detail: "url_err=\(urlError.code.rawValue)"
+                    )
                     break
                 } catch is CancellationError {
                     throw CancellationError()
@@ -499,6 +536,9 @@ class MoviesApi {
                     print("Decoding error: \(error)")
                     throw NetworkError.decodingError
                 }
+            }
+            if shouldTryRemoteConfigHealing {
+                break
             }
         }
         
@@ -690,53 +730,73 @@ class MoviesApi {
 
     /// Прокси-запрос каталога Alloha через sloosh-api: клиент вообще не получает и не хранит токены балансера.
     func lookupAllohaCatalog(params: [String: String], allowAuthRetry: Bool = true) async -> AllohaProxyLookupResult {
-        let allCandidates = [MoviesApi.activeBaseURL] + MoviesApi.fallbackBaseURLs.filter { $0 != MoviesApi.activeBaseURL }
-        let healthy = allCandidates.filter { MoviesApi.isHostHealthy($0) }
-        let baseCandidates = healthy.isEmpty ? allCandidates : healthy
+        let primaryBase = MoviesApi.activeBaseURL
+        let baseCandidates = MoviesApi.orderedCandidates(
+            primary: primaryBase,
+            fallbacks: MoviesApi.fallbackBaseURLs
+        )
         let queryItems = params.map { URLQueryItem(name: $0.key, value: $0.value) }
 
         var sawAuthError = false
 
         for currentBase in baseCandidates {
+            let isPrimary = (currentBase == primaryBase)
             guard var components = URLComponents(string: "\(currentBase)/api/v1/streams/alloha") else { continue }
             components.queryItems = queryItems
             guard let url = components.url else { continue }
 
             var request = URLRequest(url: url)
             request.httpMethod = "GET"
-            request.timeoutInterval = 8.0
+            request.timeoutInterval = isPrimary ? 8.0 : 5.0
             if let token = await AuthRepository.shared.ensureFreshToken(), !token.isEmpty {
                 request.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
             }
 
-            do {
-                let (data, response) = try await session.data(for: request)
-                guard let http = response as? HTTPURLResponse else { continue }
-
-                if http.statusCode == 200 {
-                    MoviesApi.markHostHealthy(currentBase)
-                    return .success(data)
+            let maxAttempts = MoviesApiHostHealthTracker.maxNetworkAttempts(isPrimary: isPrimary)
+            for attempt in 0..<maxAttempts {
+                if attempt > 0 {
+                    try? await Task.sleep(nanoseconds: 300_000_000)
                 }
-                if http.statusCode == 404 {
-                    if let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
-                       let msg = json["message"] as? String,
-                       msg.contains("Route ") {
+                do {
+                    let (data, response) = try await session.data(for: request)
+                    guard let http = response as? HTTPURLResponse else { continue }
+
+                    if http.statusCode == 200 {
+                        MoviesApi.markHostHealthy(currentBase)
+                        return .success(data)
+                    }
+                    if http.statusCode == 404 {
+                        if let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+                           let msg = json["message"] as? String,
+                           msg.contains("Route ") {
+                            return .unavailable
+                        }
+                        return .notFound
+                    }
+                    if http.statusCode == 401 || http.statusCode == 403 {
+                        sawAuthError = true
+                        break
+                    }
+                    if http.statusCode == 400 || http.statusCode == 429 {
                         return .unavailable
                     }
-                    return .notFound
-                }
-                if http.statusCode == 401 || http.statusCode == 403 {
-                    sawAuthError = true
+                } catch let urlError as URLError {
+                    if urlError.code == .cancelled { return .unavailable }
+                    if attempt + 1 < maxAttempts {
+                        continue
+                    }
+                    MoviesApi.markHostFailed(currentBase, isPrimary: isPrimary)
+                    MoviesApi.logNetworkDiagnostic(
+                        host: currentBase,
+                        endpoint: "api/v1/streams/alloha",
+                        detail: "url_err=\(urlError.code.rawValue)"
+                    )
+                } catch {
                     break
                 }
-                if http.statusCode == 400 || http.statusCode == 429 {
-                    return .unavailable
-                }
-            } catch let urlError as URLError {
-                if urlError.code == .cancelled { return .unavailable }
-                MoviesApi.markHostFailed(currentBase)
-            } catch {
-                continue
+            }
+            if sawAuthError {
+                break
             }
         }
 

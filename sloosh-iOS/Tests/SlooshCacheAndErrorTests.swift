@@ -78,6 +78,60 @@ struct SlooshCacheAndErrorTests {
         let russianError = NSError(domain: "sloosh.tiers", code: 1, userInfo: [NSLocalizedDescriptionKey: "Добавьте хотя бы один фильм."])
         check(UserFacingError.message(for: russianError, fallback: fallback) == "Добавьте хотя бы один фильм.", "Explicit Russian domain errors are preserved intact")
 
+        // 8. MoviesApiHostHealthTracker resilience (no single-blip primary eviction)
+        let primary = "https://api.slooshapp.ru"
+        let fb1 = "https://api.sloosh.workers.dev"
+        let fb2 = "https://api-sloosh.vercel.app"
+        let t0 = Date(timeIntervalSince1970: 10_000)
+        var health = MoviesApiHostHealthTracker()
+
+        // Single transient failure on primary must NOT evict primary
+        health.recordFailure(host: primary, isPrimary: true, at: t0)
+        check(health.isHealthy(primary, at: t0), "Single transient URLError must keep primary host healthy")
+        check(health.orderedCandidates(primary: primary, fallbacks: [fb1, fb2], at: t0).first == primary, "Primary stays first after 1 transient failure")
+
+        // Success resets consecutive failure streak
+        health.recordSuccess(host: primary)
+        health.recordFailure(host: primary, isPrimary: true, at: t0.addingTimeInterval(5))
+        check(health.isHealthy(primary, at: t0.addingTimeInterval(5)), "Success resets primary consecutive failure counter")
+
+        // 2 consecutive failures place primary on short 20s cooldown
+        health.recordFailure(host: primary, isPrimary: true, at: t0.addingTimeInterval(6))
+        check(!health.isHealthy(primary, at: t0.addingTimeInterval(10)), "Two consecutive failures place primary on cooldown")
+        check(health.orderedCandidates(primary: primary, fallbacks: [fb1, fb2], at: t0.addingTimeInterval(10)) == [fb1, fb2], "Fallbacks are tried while primary is on cooldown")
+
+        // Fallback fails fast (1 failure -> 180s cooldown); if all hosts fail, primary is retried first
+        health.recordFailure(host: fb1, isPrimary: false, at: t0.addingTimeInterval(11))
+        health.recordFailure(host: fb2, isPrimary: false, at: t0.addingTimeInterval(12))
+        check(!health.isHealthy(fb1, at: t0.addingTimeInterval(100)), "Blocked fallback stays cooled down for 180s")
+        check(health.orderedCandidates(primary: primary, fallbacks: [fb1, fb2], at: t0.addingTimeInterval(15)) == [primary, fb1, fb2], "When all hosts are cooled down, primary is retried first")
+
+        // Primary recovers automatically after 20s while blocked fallbacks remain cooled down
+        check(health.isHealthy(primary, at: t0.addingTimeInterval(27)), "Primary exits short 20s cooldown automatically")
+        check(health.orderedCandidates(primary: primary, fallbacks: [fb1, fb2], at: t0.addingTimeInterval(27)) == [primary], "Only recovered primary is tried while fallbacks remain cooled down")
+
+        // Timeout & persistence guarantees
+        check(MoviesApiHostHealthTracker.maxNetworkAttempts(isPrimary: true) == 2, "Primary gets 1 immediate retry")
+        check(MoviesApiHostHealthTracker.maxNetworkAttempts(isPrimary: false) == 1, "Fallback mirrors fail fast with 1 attempt")
+        check(MoviesApiHostHealthTracker.requestTimeout(isPrimary: false) < MoviesApiHostHealthTracker.requestTimeout(isPrimary: true), "Fallback mirrors use a shorter timeout than primary")
+        check(!MoviesApiHostHealthTracker.shouldPersistActiveBase(succeededHost: fb1, currentActiveBase: primary), "Transient fallback success must never overwrite activeBaseURL")
+
+        // 9. ImageProxyURLRewriter rewrites both legacy Vercel and Workers URLs to active gateway
+        let workersPoster = URL(string: "https://api.sloosh.workers.dev/api/v1/images/tmdb/w500/abc.jpg")
+        let rewrittenWorkers = ImageProxyURLRewriter.rewrite(url: workersPoster, activeImagesBaseURL: primary, isLowQuality: false)
+        check(rewrittenWorkers?.absoluteString == "https://api.slooshapp.ru/api/v1/images/tmdb/w500/abc.jpg", "Legacy workers.dev poster URL rewrites to api.slooshapp.ru")
+
+        let vercelBackdrop = URL(string: "https://api-sloosh.vercel.app/api/v1/images/tmdb/original/bg.jpg")
+        let rewrittenVercelLow = ImageProxyURLRewriter.rewrite(url: vercelBackdrop, activeImagesBaseURL: primary, isLowQuality: true)
+        check(rewrittenVercelLow?.absoluteString == "https://api.slooshapp.ru/api/v1/images/tmdb/w780/bg.jpg", "Legacy vercel backdrop URL rewrites to active gateway and respects low quality")
+
+        let rawTmdb = URL(string: "https://image.tmdb.org/t/p/w500/poster.jpg")
+        let rewrittenTmdb = ImageProxyURLRewriter.rewrite(url: rawTmdb, activeImagesBaseURL: primary, isLowQuality: true)
+        check(rewrittenTmdb?.absoluteString == "https://api.slooshapp.ru/api/v1/images/tmdb/w185/poster.jpg", "Raw TMDB poster proxies through active gateway and downsizes to w185")
+
+        let workersActive = ImageProxyURLRewriter.rewrite(url: workersPoster, activeImagesBaseURL: fb1, isLowQuality: false)
+        check(workersActive?.absoluteString == "https://api.sloosh.workers.dev/api/v1/images/tmdb/w500/abc.jpg", "Workers URL is preserved when workers is explicitly the active base")
+
         print("sloosh-cache-and-error: \(checks) checks passed")
     }
 }
