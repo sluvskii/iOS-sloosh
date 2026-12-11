@@ -16,6 +16,7 @@ final class PlayerMiniSessionManager: ObservableObject {
 
     private var skipNextAppearAnimation: Bool = false
     private var portraitRestoreTask: Task<Void, Never>?
+    private weak var expandedHostingController: PlayerHostingController<PlayerContainerView>?
 
     private init() {}
 
@@ -35,16 +36,19 @@ final class PlayerMiniSessionManager: ObservableObject {
 
     /// Сворачивает активный плеер в плавающий мини-плеер поверх интерфейса приложения.
     func minimize(vm: PlayerViewModel) {
+        dismissExpandedControllerIfNeeded(animated: true)
         prepareMiniSession(vm: vm)
         isExpandedPresented = false
         restorePortraitAfterMinimize()
     }
 
-    /// Бесшовно перетягивает единый видеослой из портретного плеера в угол мини-плеера.
+    /// Бесшовно перетягивает единый видеослой из полноэкранного плеера в угол портретного мини-плеера.
+    /// `dismissSourceModal` обязан мгновенно закрыть исходный модал (`animated: false`) и вызвать переданный `done()`
+    /// до запуска системного переворота `lockToPortrait(animated: false)`.
     func minimizeWithMorph(
         vm: PlayerViewModel,
         isZoomedToFill: Bool,
-        onHideSourceModal: @escaping @MainActor () -> Void
+        dismissSourceModal: @escaping @MainActor (@escaping @MainActor () -> Void) -> Void
     ) {
         portraitRestoreTask?.cancel()
         portraitRestoreTask = nil
@@ -58,16 +62,21 @@ final class PlayerMiniSessionManager: ObservableObject {
             isZoomedToFill: isZoomedToFill,
             cornerRaw: cornerRaw,
             storedWidth: safeW,
-            onPortalVisible: { [weak self] in
-                guard let self else { return }
+            onPortalVisible: { [weak self] proceedToRotate in
+                guard let self else {
+                    proceedToRotate()
+                    return
+                }
                 self.skipNextAppearAnimation = true
                 self.isPortalMorphHidingCard = true
                 self.prepareMiniSession(vm: vm)
-                var tx = Transaction()
-                tx.disablesAnimations = true
-                withTransaction(tx) {
-                    self.isExpandedPresented = false
-                    onHideSourceModal()
+                dismissSourceModal { [weak self] in
+                    var tx = Transaction()
+                    tx.disablesAnimations = true
+                    withTransaction(tx) {
+                        self?.isExpandedPresented = false
+                    }
+                    proceedToRotate()
                 }
             },
             onCompleted: { [weak self] in
@@ -80,6 +89,7 @@ final class PlayerMiniSessionManager: ObservableObject {
     /// Сворачивает плеер обратно в миниатюру из развёрнутого состояния.
     func collapseFromExpanded() {
         guard activeViewModel != nil else { return }
+        dismissExpandedControllerIfNeeded(animated: true)
         if isExpandedPresented {
             isExpandedPresented = false
             restorePortraitAfterMinimize()
@@ -88,13 +98,13 @@ final class PlayerMiniSessionManager: ObservableObject {
 
     /// Разворачивает мини-плеер обратно в полноэкранный режим без перебуферизации.
     func expand() {
-        guard activeViewModel != nil else { return }
+        guard let vm = activeViewModel else { return }
         portraitRestoreTask?.cancel()
         portraitRestoreTask = nil
-        isExpandedPresented = true
+        presentExpandedController(for: vm, animated: true, startsFromMiniPlayer: false)
     }
 
-    /// Бесшовно разворачивает живой мини-плеер из его текущего прямоугольника в полный экран.
+    /// Бесшовно разворачивает живой мини-плеер из его текущего прямоугольника в полноэкранный landscape.
     func expandWithMorph(fromRect: CGRect, fromCornerRadius: CGFloat) {
         guard let vm = activeViewModel, !MiniPlayerMorphCoordinator.shared.isMorphing else { return }
         portraitRestoreTask?.cancel()
@@ -112,11 +122,7 @@ final class PlayerMiniSessionManager: ObservableObject {
                     MiniPlayerMorphCoordinator.shared.finishExpandPortal()
                     return
                 }
-                var tx = Transaction()
-                tx.disablesAnimations = true
-                withTransaction(tx) {
-                    self.isExpandedPresented = true
-                }
+                self.presentExpandedController(for: vm, animated: false, startsFromMiniPlayer: true)
             }
         )
     }
@@ -135,6 +141,7 @@ final class PlayerMiniSessionManager: ObservableObject {
         skipNextAppearAnimation = false
         isPortalMorphHidingCard = false
         MiniPlayerMorphCoordinator.shared.cancelImmediately()
+        dismissExpandedControllerIfNeeded(animated: !preserveSharedServices)
 
         guard let vm = activeViewModel else {
             isExpandedPresented = false
@@ -154,6 +161,114 @@ final class PlayerMiniSessionManager: ObservableObject {
     func closeForReplacement(except incoming: PlayerViewModel) {
         guard let existing = activeViewModel, existing !== incoming else { return }
         close(preserveSharedServices: true)
+    }
+
+    private func presentExpandedController(
+        for vm: PlayerViewModel,
+        animated: Bool,
+        startsFromMiniPlayer: Bool
+    ) {
+        if let existing = expandedHostingController, existing.presentingViewController != nil {
+            isExpandedPresented = true
+            if startsFromMiniPlayer {
+                finishExpandHandoff()
+            }
+            return
+        }
+
+        guard let presenter = topmostPresentingViewController() else {
+            if startsFromMiniPlayer {
+                finishExpandHandoff()
+            }
+            return
+        }
+
+        vm.acquirePlaybackFocus()
+
+        let container = PlayerContainerView(
+            vm: vm,
+            onDismiss: { [weak self] in
+                Task { @MainActor [weak self] in
+                    guard let self else { return }
+                    self.expandedHostingController?.isDismissingOrMinimizing = true
+                    self.close(leaveWatchParty: true)
+                }
+            },
+            onMinimize: { [weak self] isZoomedToFill in
+                Task { @MainActor [weak self] in
+                    guard let self else { return }
+                    self.minimizeWithMorph(vm: vm, isZoomedToFill: isZoomedToFill) { [weak self] done in
+                        let hc = self?.expandedHostingController
+                        self?.expandedHostingController = nil
+                        if let hc {
+                            hc.dismissTopModalWithoutAnimation {
+                                done()
+                            }
+                        } else {
+                            done()
+                        }
+                    }
+                }
+            }
+        )
+
+        let hc = PlayerHostingController(rootView: container)
+        hc.startsFromMiniPlayer = startsFromMiniPlayer
+        hc.modalPresentationStyle = .fullScreen
+        hc.overrideUserInterfaceStyle = .dark
+        hc.onDismissed = { [weak self, weak hc] in
+            Task { @MainActor [weak self, weak hc] in
+                guard let self, let hc, self.expandedHostingController === hc else { return }
+                self.expandedHostingController = nil
+                self.isExpandedPresented = false
+            }
+        }
+
+        self.expandedHostingController = hc
+        var tx = Transaction()
+        tx.disablesAnimations = true
+        withTransaction(tx) {
+            self.isExpandedPresented = true
+        }
+
+        if animated {
+            presenter.present(hc, animated: true)
+        } else {
+            UIView.performWithoutAnimation {
+                presenter.present(hc, animated: false)
+            }
+        }
+    }
+
+    private func dismissExpandedControllerIfNeeded(animated: Bool) {
+        guard let hc = expandedHostingController else { return }
+        expandedHostingController = nil
+        hc.isDismissingOrMinimizing = true
+        guard let presenter = hc.presentingViewController else { return }
+        if animated {
+            presenter.dismiss(animated: true)
+        } else {
+            UIView.performWithoutAnimation {
+                presenter.dismiss(animated: false)
+            }
+        }
+    }
+
+    private func topmostPresentingViewController() -> UIViewController? {
+        let scenes = UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }
+        guard let scene = scenes.first(where: { $0.activationState == .foregroundActive }) ?? scenes.first else {
+            return nil
+        }
+        let primaryWindow = scene.windows.first(where: {
+            $0.isKeyWindow && !$0.isHidden && $0.windowLevel == .normal
+        }) ?? scene.windows.first(where: {
+            !$0.isHidden && $0.windowLevel == .normal
+        })
+        guard var top = primaryWindow?.rootViewController else { return nil }
+        while let presented = top.presentedViewController, !presented.isBeingDismissed {
+            top = presented
+        }
+        return top
     }
 
     private func prepareMiniSession(vm: PlayerViewModel) {

@@ -174,28 +174,6 @@ struct ContentView: View {
                         .ignoresSafeArea(edges: .top)
                         .allowsHitTesting(false)
                 }
-
-                // Отдельный узел для fullScreenCover развёрнутого мини-плеера (без конфликта с activePlayerConfig)
-                Color.clear
-                    .frame(width: 0, height: 0)
-                    .allowsHitTesting(false)
-                    .fullScreenCover(isPresented: $miniPlayer.isExpandedPresented) {
-                        if let vm = miniPlayer.activeViewModel {
-                            PlayerPresenter(
-                                vm: vm,
-                                onDismiss: {
-                                    miniPlayer.close(leaveWatchParty: true)
-                                },
-                                onMinimize: {
-                                    miniPlayer.collapseFromExpanded()
-                                },
-                                startsFromMiniPlayer: true
-                            )
-                            .ignoresSafeArea()
-                            .preferredColorScheme(.dark)
-                            .environment(\.colorScheme, .dark)
-                        }
-                    }
             }
             .onChange(of: proxy.safeAreaInsets, initial: true) { _, newInsets in
                 if proxy.size.height > proxy.size.width {

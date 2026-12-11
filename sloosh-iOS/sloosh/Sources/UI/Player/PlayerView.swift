@@ -41,7 +41,7 @@ struct PlayerPresenter: UIViewControllerRepresentable {
     static func dismantleUIViewController(_ uiViewController: PlayerHostingController<PlayerContainerView>, coordinator: Coordinator) {
         uiViewController.isDismissingOrMinimizing = true
         Task { @MainActor in
-            if !PlayerMiniSessionManager.shared.isExpandedPresented {
+            if !PlayerMiniSessionManager.shared.isExpandedPresented && !MiniPlayerMorphCoordinator.shared.isMorphing {
                 AppDelegate.lockToPortrait()
             }
         }
@@ -94,17 +94,29 @@ struct PlayerPresenter: UIViewControllerRepresentable {
                 PlayerMiniSessionManager.shared.minimizeWithMorph(
                     vm: self.vm,
                     isZoomedToFill: isZoomedToFill
-                ) { [weak self] in
-                    guard let self else { return }
-                    self.hostingController?.hideTopModalForMorph()
-                    var tx = Transaction()
-                    tx.disablesAnimations = true
-                    withTransaction(tx) {
-                        if let onMinimize = self.onMinimize {
-                            onMinimize()
-                        } else {
-                            self.onDismiss()
+                ) { [weak self] done in
+                    guard let self else {
+                        done()
+                        return
+                    }
+                    let syncSwiftUIBinding: @MainActor () -> Void = { [weak self] in
+                        var tx = Transaction()
+                        tx.disablesAnimations = true
+                        withTransaction(tx) {
+                            if let onMinimize = self?.onMinimize {
+                                onMinimize()
+                            } else {
+                                self?.onDismiss()
+                            }
                         }
+                        done()
+                    }
+                    if let hc = self.hostingController {
+                        hc.dismissTopModalWithoutAnimation {
+                            syncSwiftUIBinding()
+                        }
+                    } else {
+                        syncSwiftUIBinding()
                     }
                 }
             }

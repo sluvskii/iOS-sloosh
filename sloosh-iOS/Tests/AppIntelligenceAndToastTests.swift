@@ -272,9 +272,18 @@ struct AppIntelligenceAndToastTests {
         // MARK: - 8. Seamless Mini-Player Rotation Morph, Home Filter Icon & Unified Glass Badges
 
         let morphSource = try String(contentsOfFile: "sloosh/Sources/UI/Player/MiniPlayerMorphTransition.swift", encoding: .utf8)
-        check(morphSource.contains("viewWillTransition(to size: CGSize, with coordinator:"), "MiniPlayerMorphTransition synchronizes rotation and morph in a single UIKit transition")
+        check(morphSource.contains("viewWillTransition(to size: CGSize, with coordinator:"), "MiniPlayerMorphTransition hooks UIKit rotation coordinator")
+        check(morphSource.contains("counterRotationAngle"), "MiniPlayerMorphTransition counter-rotates video under opaque curtain during system orientation swap")
+        check(morphSource.contains("UISpringTimingParameters("), "MiniPlayerMorphTransition uses 120Hz GPU spring physics for corner morph")
+        check(morphSource.contains("private final class MorphCardView: UIView"), "MiniPlayerMorphTransition clips AVPlayerLayer inside a standard UIView for smooth cornerRadius animation")
         check(morphSource.contains("AppDelegate.orientationLock"), "MorphRootViewController follows AppDelegate.orientationLock without forcing premature portrait rotation")
         check(morphSource.contains("recordPortraitSafeArea"), "FloatingMiniPlayerGeometry tracks portrait safe area insets for pixel-exact handoff")
+
+        check(playerHostSource.contains("dismissTopModalWithoutAnimation"), "PlayerHostingController dismisses modal without animation under morph curtain to prevent requestGeometryUpdate rejection")
+
+        let miniViewSource = try String(contentsOfFile: "sloosh/Sources/UI/Player/FloatingMiniPlayerView.swift", encoding: .utf8)
+        check(miniViewSource.contains("presenter.present(hc, animated: false)"), "Expanded mini-player presents natively via UIKit animated: false without SwiftUI fullScreenCover slide-up conflict")
+        check(!contentViewSource.contains(".fullScreenCover(isPresented: $miniPlayer.isExpandedPresented)"), "ContentView no longer conflicts with native UIKit expanded mini-player presentation")
 
         let containerSource = try String(contentsOfFile: "sloosh/Sources/UI/Player/PlayerContainerView.swift", encoding: .utf8)
         check(!containerSource.contains("onPrepareMinimize"), "PlayerContainerView launches seamless combined rotate+morph without a 280ms pre-rotation pause")

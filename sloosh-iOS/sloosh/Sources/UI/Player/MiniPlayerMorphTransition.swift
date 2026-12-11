@@ -123,7 +123,7 @@ enum FloatingMiniPlayerGeometry {
     }
 }
 
-// MARK: - Живой AVPlayerLayer-слой как backing layer UIView (100% синхронный 120Hz морфинг без рассинхрона sublayer)
+// MARK: - Живой AVPlayerLayer-слой внутри стандартного UIView-контейнера (гладкий 120Hz cornerRadius + bounds морфинг)
 
 private final class MorphVideoView: UIView {
     override static var layerClass: AnyClass { AVPlayerLayer.self }
@@ -136,9 +136,56 @@ private final class MorphVideoView: UIView {
     }
 }
 
+/// Единая карточка портала: внешний контейнер хранит непрерывную тень, внутренний `clipView` (обычный CALayer)
+/// плавно интерполирует `cornerRadius` на 120Hz и клипует живой `AVPlayerLayer` без рывков.
+private final class MorphCardView: UIView {
+    let shadowView = UIView()
+    let clipView = UIView()
+    let videoView = MorphVideoView()
+
+    override init(frame: CGRect) {
+        super.init(frame: frame)
+        backgroundColor = .clear
+        clipsToBounds = false
+
+        shadowView.backgroundColor = .black
+        shadowView.layer.cornerCurve = .continuous
+        shadowView.layer.shadowColor = UIColor.black.cgColor
+        shadowView.layer.shadowOpacity = 0.38
+        shadowView.layer.shadowRadius = 14
+        shadowView.layer.shadowOffset = CGSize(width: 0, height: 8)
+        shadowView.autoresizingMask = [.flexibleWidth, .flexibleHeight]
+        shadowView.frame = bounds
+        addSubview(shadowView)
+
+        clipView.backgroundColor = .black
+        clipView.clipsToBounds = true
+        clipView.layer.cornerCurve = .continuous
+        clipView.autoresizingMask = [.flexibleWidth, .flexibleHeight]
+        clipView.frame = bounds
+        addSubview(clipView)
+
+        videoView.backgroundColor = .black
+        videoView.autoresizingMask = [.flexibleWidth, .flexibleHeight]
+        videoView.frame = clipView.bounds
+        videoView.playerLayer.videoGravity = .resizeAspectFill
+        clipView.addSubview(videoView)
+    }
+
+    @available(*, unavailable)
+    required init?(coder: NSCoder) {
+        fatalError("init(coder:) has not been implemented")
+    }
+
+    func setCornerRadius(_ radius: CGFloat) {
+        shadowView.layer.cornerRadius = radius
+        clipView.layer.cornerRadius = radius
+    }
+}
+
 private final class MorphRootViewController: UIViewController {
     var hideStatusBar: Bool = true
-    var onWillTransition: ((CGSize, UIViewControllerTransitionCoordinator) -> Void)?
+    var onWillTransition: (@MainActor (CGSize, UIViewControllerTransitionCoordinator) -> Void)?
 
     override var supportedInterfaceOrientations: UIInterfaceOrientationMask {
         AppDelegate.orientationLock
@@ -160,8 +207,22 @@ private final class MorphRootViewController: UIViewController {
     }
 }
 
-/// Управляет единым живым `AVPlayerLayer` поверх окон во время переходов Полный экран ↔ Мини-плеер,
-/// синхронизируя поворот экрана и морфинг в одно непрерывное движение без пауз, рывков и вспышек.
+@MainActor
+private final class MorphTransitionFlags {
+    var didStartSpring = false
+    var didHandleRotation = false
+}
+
+/// Управляет единым живым `AVPlayerLayer` поверх окон во время переходов Полный экран ↔ Мини-плеер.
+///
+/// Архитектура zero-jank (как в нативных видеоплеерах Apple / Telegram / YouTube):
+/// - Нативное `dismiss(animated: false)` / `present(animated: false)` под непрозрачной чёрной завесой
+///   исключает 350мс-конфликт SwiftUI `.fullScreenCover` с `UIWindowScene.requestGeometryUpdate`.
+/// - Смена системной ориентации всегда происходит под непрозрачной чёрной завесой с точной
+///   математической контр-ротацией `±π/2`, поэтому пользователь НИКОГДА не видит перевёрнутый
+///   или прыгающий `HomeView`/`DetailsView`/`TabBar`.
+/// - Сам перелёт и разворот видеокарточки (90° ↔ 0°, масштаб, скругление, тень, растворение фона)
+///   выполняются чистым 120Hz `UIViewPropertyAnimator` с Apple spring-физикой в стабильных портретных координатах.
 @MainActor
 final class MiniPlayerMorphCoordinator {
     static let shared = MiniPlayerMorphCoordinator()
@@ -180,27 +241,40 @@ final class MiniPlayerMorphCoordinator {
         morphWindow != nil
     }
 
-    /// Единое бесшовное перетекание из полноэкранного (landscape) плеера прямо в угол портретного мини-плеера
-    /// синхронно с поворотом экрана через `viewWillTransition(to:with:)`.
+    private static func counterRotationAngle(for orientation: UIInterfaceOrientation) -> CGFloat {
+        switch orientation {
+        case .landscapeRight:
+            return .pi / 2
+        case .landscapeLeft:
+            return -.pi / 2
+        default:
+            return 0
+        }
+    }
+
+    /// Бесшовное сворачивание: Fullscreen (landscape) → Мини-плеер (портретный угол).
     func morphFromFullscreenToMini(
         player: AVPlayer?,
         isZoomedToFill: Bool,
         cornerRaw: String,
         storedWidth: Double,
-        onPortalVisible: @escaping @MainActor () -> Void,
+        onPortalVisible: @escaping @MainActor (@escaping @MainActor () -> Void) -> Void,
         onCompleted: @escaping @MainActor () -> Void
     ) {
         cancelImmediately()
 
         guard let scene = activeWindowScene() else {
-            onPortalVisible()
-            AppDelegate.lockToPortrait()
-            onCompleted()
+            onPortalVisible {
+                AppDelegate.lockToPortrait()
+                onCompleted()
+            }
             return
         }
 
         let currentBounds = scene.coordinateSpace.bounds
         let currentInsets = primarySafeAreaInsets(in: scene)
+        let startOrientation = scene.interfaceOrientation
+        let counterAngle = Self.counterRotationAngle(for: startOrientation)
         let presentationSize = player?.currentItem?.presentationSize ?? .zero
         let startRect = FloatingMiniPlayerGeometry.videoFrame(
             in: currentBounds.size,
@@ -224,10 +298,10 @@ final class MiniPlayerMorphCoordinator {
             initialBackdropAlpha: 1.0,
             initialShadowAlpha: 0.0,
             hideStatusBar: true
-        ) { [weak self] rootVC, backdropView, shadowView, videoView in
+        ) { [weak self] rootVC, backdropView, cardView in
             guard let self else { return }
 
-            var didStartMorph = false
+            let flags = MorphTransitionFlags()
 
             let finishMorph: @MainActor () -> Void = { [weak self] in
                 onCompleted()
@@ -238,88 +312,46 @@ final class MiniPlayerMorphCoordinator {
                 }
             }
 
-            let computeTarget: @MainActor (CGSize) -> (frame: CGRect, cornerRadius: CGFloat) = { targetSize in
+            let runPortraitSpringToCorner: @MainActor (CGSize, Bool) -> Void = { [weak self, weak rootVC, weak backdropView, weak cardView] targetPortraitSize, lifted in
+                guard !flags.didStartSpring,
+                      let self,
+                      let rootVC,
+                      let backdropView,
+                      let cardView else { return }
+                flags.didStartSpring = true
+                self.transitionFallbackTask?.cancel()
+                self.transitionFallbackTask = nil
+                rootVC.onWillTransition = nil
+
                 let effectivePortrait = CGSize(
-                    width: min(targetSize.width, targetSize.height),
-                    height: max(targetSize.width, targetSize.height)
+                    width: min(targetPortraitSize.width, targetPortraitSize.height),
+                    height: max(targetPortraitSize.width, targetPortraitSize.height)
                 )
-                let insets = self.resolvedPortraitSafeArea(in: scene, currentBounds: CGRect(origin: .zero, size: effectivePortrait))
-                return FloatingMiniPlayerGeometry.restingFrame(
+                let insets = self.resolvedPortraitSafeArea(
+                    in: scene,
+                    currentBounds: CGRect(origin: .zero, size: effectivePortrait)
+                )
+                let target = FloatingMiniPlayerGeometry.restingFrame(
                     containerSize: effectivePortrait,
                     safeTop: insets.top,
                     safeBottom: insets.bottom,
                     cornerRaw: cornerRaw,
                     storedWidth: storedWidth
                 )
-            }
 
-            // Ловим системный поворот landscape → portrait и сжимаем видео прямо ВНУТРИ его анимации (1 непрерывное движение)
-            rootVC.onWillTransition = { [weak self, weak rootVC, weak backdropView, weak shadowView, weak videoView] newSize, coordinator in
-                guard !didStartMorph,
-                      let self,
-                      let rootVC,
-                      let backdropView,
-                      let shadowView,
-                      let videoView,
-                      newSize.height > newSize.width else { return }
-
-                didStartMorph = true
-                self.transitionFallbackTask?.cancel()
-                self.transitionFallbackTask = nil
-                rootVC.onWillTransition = nil
-
-                let target = computeTarget(newSize)
                 rootVC.hideStatusBar = false
                 rootVC.setNeedsStatusBarAppearanceUpdate()
 
-                coordinator.animate(alongsideTransition: { _ in
-                    backdropView.frame = CGRect(origin: .zero, size: newSize)
+                let timing = UISpringTimingParameters(duration: lifted ? 0.40 : 0.46, bounce: 0.10)
+                let anim = UIViewPropertyAnimator(duration: 0, timingParameters: timing)
+                anim.addAnimations {
+                    cardView.transform = .identity
+                    cardView.bounds = CGRect(origin: .zero, size: target.frame.size)
+                    cardView.center = CGPoint(x: target.frame.midX, y: target.frame.midY)
+                    cardView.setCornerRadius(target.cornerRadius)
+                    cardView.shadowView.alpha = 1.0
                     backdropView.alpha = 0.0
-                    shadowView.frame = target.frame
-                    shadowView.layer.cornerRadius = target.cornerRadius
-                    shadowView.alpha = 1.0
-                    videoView.frame = target.frame
-                    videoView.layer.cornerRadius = target.cornerRadius
-                }, completion: { _ in
-                    Task { @MainActor in
-                        finishMorph()
-                    }
-                })
-            }
-
-            // Портал уже на экране с живым кадром и чёрным фоном: тихо убираем fullScreenCover под ним
-            onPortalVisible()
-            AppDelegate.lockToPortrait()
-
-            // Если устройство уже было в портрете (или поворот не пришёл за 190мс) — плавный spring-перелёт без ожидания
-            let fallbackDelayMs: Int = isCurrentlyLandscape ? 190 : 0
-            self.transitionFallbackTask = Task { @MainActor [weak self, weak rootVC, weak backdropView, weak shadowView, weak videoView] in
-                if fallbackDelayMs > 0 {
-                    try? await Task.sleep(for: .milliseconds(fallbackDelayMs))
-                }
-                guard !Task.isCancelled, !didStartMorph, let self,
-                      let rootVC, let backdropView, let shadowView, let videoView else { return }
-
-                didStartMorph = true
-                rootVC.onWillTransition = nil
-                rootVC.hideStatusBar = false
-                rootVC.setNeedsStatusBarAppearanceUpdate()
-
-                let target = FloatingMiniPlayerGeometry.restingFrame(
-                    containerSize: portraitSize,
-                    safeTop: portraitInsets.top,
-                    safeBottom: portraitInsets.bottom,
-                    cornerRaw: cornerRaw,
-                    storedWidth: storedWidth
-                )
-
-                let anim = UIViewPropertyAnimator(duration: 0.42, dampingRatio: 0.88) {
-                    shadowView.frame = target.frame
-                    shadowView.layer.cornerRadius = target.cornerRadius
-                    shadowView.alpha = 1.0
-                    videoView.frame = target.frame
-                    videoView.layer.cornerRadius = target.cornerRadius
-                    backdropView.alpha = 0.0
+                    cardView.layoutIfNeeded()
                 }
                 anim.addCompletion { _ in
                     Task { @MainActor in
@@ -329,11 +361,99 @@ final class MiniPlayerMorphCoordinator {
                 self.animator = anim
                 anim.startAnimation()
             }
+
+            // 1. Ловим системный переворот landscape → portrait под непрозрачной чёрной завесой:
+            //    контр-ротация удерживает видео неподвижным на физическом стекле, пока приложение
+            //    тихо перестраивается в портрет позади чёрного фона — 0 искажений и дёрганий!
+            rootVC.onWillTransition = { [weak self, weak rootVC, weak backdropView, weak cardView] newSize, coordinator in
+                guard !flags.didHandleRotation,
+                      let self,
+                      let rootVC,
+                      let backdropView,
+                      let cardView,
+                      newSize.height > newSize.width else { return }
+
+                flags.didHandleRotation = true
+                self.transitionFallbackTask?.cancel()
+                self.transitionFallbackTask = nil
+                rootVC.onWillTransition = nil
+
+                let portraitCenter = CGPoint(x: newSize.width / 2, y: newSize.height / 2)
+
+                if !coordinator.isAnimated {
+                    // Мгновенный системный переворот без анимации: фиксируем контр-поворот и сразу летим пружиной в угол!
+                    UIView.performWithoutAnimation {
+                        backdropView.center = portraitCenter
+                        cardView.bounds = CGRect(origin: .zero, size: startRect.size)
+                        cardView.center = portraitCenter
+                        cardView.transform = CGAffineTransform(rotationAngle: counterAngle)
+                        cardView.layoutIfNeeded()
+                    }
+                    runPortraitSpringToCorner(newSize, false)
+                    return
+                }
+
+                // Если iOS всё же анимирует поворот сцены (~0.25с): держим чёрную завесу 100% непрозрачной,
+                // компенсируем поворот контр-ротацией с мягким начальным «отрывом» карточки (0мс отклика),
+                // и сразу по завершении поворота плавно запускаем 120Hz пружину в угол над уже стабильным портретным UI.
+                let liftTransform = CGAffineTransform(rotationAngle: counterAngle).scaledBy(x: 0.94, y: 0.94)
+                coordinator.animate(alongsideTransition: { _ in
+                    backdropView.center = portraitCenter
+                    backdropView.alpha = 1.0
+                    cardView.bounds = CGRect(origin: .zero, size: startRect.size)
+                    cardView.center = portraitCenter
+                    cardView.transform = liftTransform
+                    cardView.setCornerRadius(14)
+                    cardView.layoutIfNeeded()
+                }, completion: { _ in
+                    Task { @MainActor in
+                        runPortraitSpringToCorner(newSize, true)
+                    }
+                })
+            }
+
+            // 2. Портал уже на экране с живым видео на чёрном фоне:
+            //    сначала мгновенно (animated: false, 0мс) закрываем модал плеера, затем сразу переводим сцену в портрет!
+            onPortalVisible { [weak self] in
+                guard let self else { return }
+                AppDelegate.lockToPortrait(animated: false)
+
+                // Страховка, если устройство уже было в портрете или viewWillTransition не пришёл
+                let fallbackDelayMs: Int = isCurrentlyLandscape ? 260 : 0
+                self.transitionFallbackTask = Task { @MainActor [weak self, weak backdropView, weak cardView] in
+                    if fallbackDelayMs > 0 {
+                        try? await Task.sleep(for: .milliseconds(fallbackDelayMs))
+                    }
+                    guard !Task.isCancelled, !flags.didHandleRotation, !flags.didStartSpring,
+                          let self, let backdropView, let cardView else { return }
+
+                    let liveBounds = scene.coordinateSpace.bounds
+                    let effectivePortrait = CGSize(
+                        width: min(liveBounds.width, liveBounds.height),
+                        height: max(liveBounds.width, liveBounds.height)
+                    )
+                    if liveBounds.height > liveBounds.width {
+                        let center = CGPoint(x: effectivePortrait.width / 2, y: effectivePortrait.height / 2)
+                        UIView.performWithoutAnimation {
+                            backdropView.center = center
+                            if counterAngle != 0 {
+                                cardView.bounds = CGRect(origin: .zero, size: startRect.size)
+                                cardView.center = center
+                                cardView.transform = CGAffineTransform(rotationAngle: counterAngle)
+                                cardView.layoutIfNeeded()
+                            }
+                        }
+                    }
+                    runPortraitSpringToCorner(portraitSize, false)
+                }
+            }
         }
     }
 
-    /// Единое бесшовное перетекание из мини-плеера (portrait) прямо в полноэкранный landscape
-    /// синхронно с поворотом экрана, без двойного прыжка.
+    /// Бесшовное разворачивание: Мини-плеер (портрет) → Fullscreen (landscape).
+    /// Сначала 120Hz пружина разворачивает и поворачивает карточку на +90° над неподвижным портретным приложением,
+    /// затем под непрозрачным чёрным фоном сцена тихо переключается в landscape с контр-ротацией (0 рывков) и
+    /// мгновенно (`animated: false`) передаёт управление `PlayerHostingController`.
     func morphFromMiniToFullscreen(
         player: AVPlayer?,
         fromRect: CGRect,
@@ -351,10 +471,23 @@ final class MiniPlayerMorphCoordinator {
         }
 
         let currentBounds = scene.coordinateSpace.bounds
+        let portraitSize = CGSize(
+            width: min(currentBounds.width, currentBounds.height),
+            height: max(currentBounds.width, currentBounds.height)
+        )
+        let landscapeSize = CGSize(
+            width: max(currentBounds.width, currentBounds.height),
+            height: min(currentBounds.width, currentBounds.height)
+        )
         let presentationSize = player?.currentItem?.presentationSize ?? .zero
         let portraitInsets = resolvedPortraitSafeArea(in: scene, currentBounds: currentBounds)
-        let estimatedLandscapeHorizontalInset: CGFloat = portraitInsets.top >= 44 ? portraitInsets.top : 0
-        let isCurrentlyPortrait = currentBounds.height > currentBounds.width
+        let landscapeHorizontalInset: CGFloat = portraitInsets.top >= 44 ? portraitInsets.top : 0
+        let targetLandscapeRect = FloatingMiniPlayerGeometry.videoFrame(
+            in: landscapeSize,
+            safeAreaInsets: UIEdgeInsets(top: 0, left: landscapeHorizontalInset, bottom: 0, right: landscapeHorizontalInset),
+            presentationSize: presentationSize,
+            isZoomedToFill: false
+        )
 
         mountPortalWindow(
             in: scene,
@@ -365,14 +498,13 @@ final class MiniPlayerMorphCoordinator {
             initialBackdropAlpha: 0.0,
             initialShadowAlpha: 1.0,
             hideStatusBar: false
-        ) { [weak self] rootVC, backdropView, shadowView, videoView in
+        ) { [weak self] rootVC, backdropView, cardView in
             guard let self else { return }
 
-            var didStartMorph = false
+            onPortalVisible()
 
             let presentFullscreenCover: @MainActor () -> Void = { [weak self] in
                 onReadyForFullscreenCover()
-                // Страховка: если viewDidAppear не вызвал finishExpandPortal за 550мс, мягко убираем портал
                 self?.handoffFailsafeTask?.cancel()
                 self?.handoffFailsafeTask = Task { @MainActor [weak self] in
                     try? await Task.sleep(for: .milliseconds(550))
@@ -381,91 +513,105 @@ final class MiniPlayerMorphCoordinator {
                 }
             }
 
-            rootVC.onWillTransition = { [weak self, weak rootVC, weak backdropView, weak shadowView, weak videoView] newSize, coordinator in
-                guard !didStartMorph,
-                      let self,
-                      let rootVC,
-                      let backdropView,
-                      let shadowView,
-                      let videoView,
-                      newSize.width > newSize.height else { return }
+            let portraitCenter = CGPoint(x: portraitSize.width / 2, y: portraitSize.height / 2)
+            let isAlreadyLandscape = currentBounds.width > currentBounds.height
 
-                didStartMorph = true
-                self.transitionFallbackTask?.cancel()
-                self.transitionFallbackTask = nil
-                rootVC.onWillTransition = nil
+            let startLandscapeHandoff: @MainActor () -> Void = { [weak self, weak rootVC, weak backdropView, weak cardView] in
+                guard let self, let rootVC, let backdropView, let cardView else { return }
 
-                let landscapeSafe = UIEdgeInsets(
-                    top: 0,
-                    left: estimatedLandscapeHorizontalInset,
-                    bottom: 0,
-                    right: estimatedLandscapeHorizontalInset
-                )
-                let targetRect = FloatingMiniPlayerGeometry.videoFrame(
-                    in: newSize,
-                    safeAreaInsets: landscapeSafe,
-                    presentationSize: presentationSize,
-                    isZoomedToFill: false
-                )
+                if isAlreadyLandscape || scene.interfaceOrientation.isLandscape {
+                    presentFullscreenCover()
+                    return
+                }
 
-                rootVC.hideStatusBar = true
-                rootVC.setNeedsStatusBarAppearanceUpdate()
+                let flags = MorphTransitionFlags()
+                rootVC.onWillTransition = { [weak self, weak rootVC, weak backdropView, weak cardView] newSize, coordinator in
+                    guard !flags.didHandleRotation,
+                          let self,
+                          let rootVC,
+                          let backdropView,
+                          let cardView,
+                          newSize.width > newSize.height else { return }
 
-                coordinator.animate(alongsideTransition: { _ in
-                    backdropView.frame = CGRect(origin: .zero, size: newSize)
-                    backdropView.alpha = 1.0
-                    shadowView.frame = targetRect
-                    shadowView.layer.cornerRadius = 0
-                    shadowView.alpha = 0.0
-                    videoView.frame = targetRect
-                    videoView.layer.cornerRadius = 0
-                }, completion: { _ in
-                    Task { @MainActor in
+                    flags.didHandleRotation = true
+                    self.transitionFallbackTask?.cancel()
+                    self.transitionFallbackTask = nil
+                    rootVC.onWillTransition = nil
+
+                    let newCenter = CGPoint(x: newSize.width / 2, y: newSize.height / 2)
+                    let liveSafe = UIEdgeInsets(top: 0, left: landscapeHorizontalInset, bottom: 0, right: landscapeHorizontalInset)
+                    let finalLandscapeRect = FloatingMiniPlayerGeometry.videoFrame(
+                        in: newSize,
+                        safeAreaInsets: liveSafe,
+                        presentationSize: presentationSize,
+                        isZoomedToFill: false
+                    )
+
+                    if !coordinator.isAnimated {
+                        UIView.performWithoutAnimation {
+                            backdropView.center = newCenter
+                            cardView.transform = .identity
+                            cardView.bounds = CGRect(origin: .zero, size: finalLandscapeRect.size)
+                            cardView.center = CGPoint(x: finalLandscapeRect.midX, y: finalLandscapeRect.midY)
+                            cardView.layoutIfNeeded()
+                        }
                         presentFullscreenCover()
+                        return
                     }
-                })
+
+                    // Синхронно раскручиваем +90° → 0° пока окно поворачивается 0° → +90°:
+                    // видео на экране остаётся абсолютно неподвижным!
+                    coordinator.animate(alongsideTransition: { _ in
+                        backdropView.center = newCenter
+                        cardView.transform = .identity
+                        cardView.bounds = CGRect(origin: .zero, size: finalLandscapeRect.size)
+                        cardView.center = CGPoint(x: finalLandscapeRect.midX, y: finalLandscapeRect.midY)
+                        cardView.layoutIfNeeded()
+                    }, completion: { _ in
+                        Task { @MainActor in
+                            presentFullscreenCover()
+                        }
+                    })
+                }
+
+                AppDelegate.lockToLandscape(animated: false)
+
+                self.transitionFallbackTask = Task { @MainActor in
+                    try? await Task.sleep(for: .milliseconds(320))
+                    guard !Task.isCancelled, !flags.didHandleRotation else { return }
+                    flags.didHandleRotation = true
+                    presentFullscreenCover()
+                }
             }
 
-            onPortalVisible()
-            AppDelegate.lockToLandscape()
+            rootVC.hideStatusBar = true
+            rootVC.setNeedsStatusBarAppearanceUpdate()
 
-            let fallbackDelayMs: Int = isCurrentlyPortrait ? 260 : 0
-            self.transitionFallbackTask = Task { @MainActor [weak self, weak rootVC, weak backdropView, weak shadowView, weak videoView] in
-                if fallbackDelayMs > 0 {
-                    try? await Task.sleep(for: .milliseconds(fallbackDelayMs))
+            // Этап 1: Чистая 120Hz пружина прямо в портретном окне (фоновое приложение остаётся идеально статичным!)
+            let timing = UISpringTimingParameters(duration: 0.44, bounce: 0.08)
+            let anim = UIViewPropertyAnimator(duration: 0, timingParameters: timing)
+            anim.addAnimations {
+                if isAlreadyLandscape {
+                    cardView.transform = .identity
+                    cardView.bounds = CGRect(origin: .zero, size: targetLandscapeRect.size)
+                    cardView.center = CGPoint(x: targetLandscapeRect.midX, y: targetLandscapeRect.midY)
+                } else {
+                    cardView.transform = CGAffineTransform(rotationAngle: .pi / 2)
+                    cardView.bounds = CGRect(origin: .zero, size: targetLandscapeRect.size)
+                    cardView.center = portraitCenter
                 }
-                guard !Task.isCancelled, !didStartMorph, let self,
-                      let rootVC, let backdropView, let shadowView, let videoView else { return }
-
-                didStartMorph = true
-                rootVC.onWillTransition = nil
-                rootVC.hideStatusBar = true
-                rootVC.setNeedsStatusBarAppearanceUpdate()
-
-                let liveBounds = scene.coordinateSpace.bounds
-                let targetRect = FloatingMiniPlayerGeometry.videoFrame(
-                    in: liveBounds.size,
-                    safeAreaInsets: self.primarySafeAreaInsets(in: scene),
-                    presentationSize: presentationSize,
-                    isZoomedToFill: false
-                )
-
-                let anim = UIViewPropertyAnimator(duration: 0.36, dampingRatio: 0.90) {
-                    shadowView.frame = targetRect
-                    shadowView.layer.cornerRadius = 0
-                    shadowView.alpha = 0.0
-                    videoView.frame = targetRect
-                    videoView.layer.cornerRadius = 0
-                    backdropView.alpha = 1.0
-                }
-                anim.addCompletion { _ in
-                    Task { @MainActor in
-                        presentFullscreenCover()
-                    }
-                }
-                self.animator = anim
-                anim.startAnimation()
+                cardView.setCornerRadius(0)
+                cardView.shadowView.alpha = 0.0
+                backdropView.alpha = 1.0
+                cardView.layoutIfNeeded()
             }
+            anim.addCompletion { _ in
+                Task { @MainActor in
+                    startLandscapeHandoff()
+                }
+            }
+            self.animator = anim
+            anim.startAnimation()
         }
     }
 
@@ -504,38 +650,26 @@ final class MiniPlayerMorphCoordinator {
         initialBackdropAlpha: CGFloat,
         initialShadowAlpha: CGFloat,
         hideStatusBar: Bool,
-        onReadyToAnimate: @escaping @MainActor (MorphRootViewController, UIView, UIView, MorphVideoView) -> Void
+        onReadyToAnimate: @escaping @MainActor (MorphRootViewController, UIView, MorphCardView) -> Void
     ) {
         let rootVC = MorphRootViewController()
         rootVC.hideStatusBar = hideStatusBar
         let rootView = rootVC.view!
         rootView.frame = bounds
 
-        let backdropView = UIView(frame: bounds)
+        // Увеличенный квадратный чёрный фон гарантирует отсутствие просветов по углам даже в пике 45° поворота
+        let coverSide = max(bounds.width, bounds.height) * 2.0
+        let backdropView = UIView(frame: CGRect(x: 0, y: 0, width: coverSide, height: coverSide))
+        backdropView.center = CGPoint(x: bounds.midX, y: bounds.midY)
         backdropView.backgroundColor = .black
         backdropView.alpha = initialBackdropAlpha
-        backdropView.autoresizingMask = [.flexibleWidth, .flexibleHeight]
         rootView.addSubview(backdropView)
 
-        let shadowView = UIView(frame: initialRect)
-        shadowView.backgroundColor = .black
-        shadowView.layer.cornerCurve = .continuous
-        shadowView.layer.cornerRadius = initialCornerRadius
-        shadowView.layer.shadowColor = UIColor.black.cgColor
-        shadowView.layer.shadowOpacity = 0.38
-        shadowView.layer.shadowRadius = 14
-        shadowView.layer.shadowOffset = CGSize(width: 0, height: 8)
-        shadowView.alpha = initialShadowAlpha
-        rootView.addSubview(shadowView)
-
-        let videoView = MorphVideoView(frame: initialRect)
-        videoView.backgroundColor = .black
-        videoView.clipsToBounds = true
-        videoView.layer.cornerCurve = .continuous
-        videoView.layer.cornerRadius = initialCornerRadius
-        videoView.playerLayer.videoGravity = .resizeAspectFill
-        videoView.playerLayer.player = player
-        rootView.addSubview(videoView)
+        let cardView = MorphCardView(frame: initialRect)
+        cardView.setCornerRadius(initialCornerRadius)
+        cardView.shadowView.alpha = initialShadowAlpha
+        cardView.videoView.playerLayer.player = player
+        rootView.addSubview(cardView)
 
         let win = UIWindow(windowScene: scene)
         win.frame = bounds
@@ -559,10 +693,10 @@ final class MiniPlayerMorphCoordinator {
             self.readyObservation?.invalidate()
             self.readyObservation = nil
             win.alpha = 1.0
-            onReadyToAnimate(rootVC, backdropView, shadowView, videoView)
+            onReadyToAnimate(rootVC, backdropView, cardView)
         }
 
-        readyObservation = videoView.playerLayer.observe(\.isReadyForDisplay, options: [.initial, .new]) { layer, _ in
+        readyObservation = cardView.videoView.playerLayer.observe(\.isReadyForDisplay, options: [.initial, .new]) { layer, _ in
             if layer.isReadyForDisplay {
                 Task { @MainActor in
                     fireReady()
@@ -571,7 +705,7 @@ final class MiniPlayerMorphCoordinator {
         }
 
         fallbackTask = Task { @MainActor in
-            try? await Task.sleep(for: .milliseconds(65))
+            try? await Task.sleep(for: .milliseconds(55))
             fireReady()
         }
     }

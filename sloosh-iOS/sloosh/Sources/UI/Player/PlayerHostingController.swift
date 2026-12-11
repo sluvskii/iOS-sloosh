@@ -58,13 +58,25 @@ final class PlayerHostingController<Content: View>: UIHostingController<Content>
         AppDelegate.lockToLandscape()
     }
 
-    func hideTopModalForMorph() {
-        var current: UIViewController = self
-        while let parentVC = current.parent, current.presentingViewController == nil {
-            current = parentVC
+    /// Мгновенно (0мс, без UIKit slide-down анимации) закрывает верхний модал под непрозрачным порталом морфа,
+    /// чтобы `UIWindowScene.requestGeometryUpdate` не отклонялся из-за активного модального перехода.
+    func dismissTopModalWithoutAnimation(completion: @escaping @MainActor () -> Void) {
+        isDismissingOrMinimizing = true
+        var topModal: UIViewController = self
+        while let parentVC = topModal.parent, topModal.presentingViewController == nil {
+            topModal = parentVC
         }
-        if current.presentingViewController != nil {
-            current.view.isHidden = true
+        topModal.view.isHidden = true
+        guard let presenter = topModal.presentingViewController else {
+            completion()
+            return
+        }
+        UIView.performWithoutAnimation {
+            presenter.dismiss(animated: false) {
+                Task { @MainActor in
+                    completion()
+                }
+            }
         }
     }
 
@@ -87,7 +99,9 @@ final class PlayerHostingController<Content: View>: UIHostingController<Content>
         super.viewWillDisappear(animated)
         if isLeavingHierarchy {
             isDismissingOrMinimizing = true
-            AppDelegate.lockToPortrait()
+            if !MiniPlayerMorphCoordinator.shared.isMorphing {
+                AppDelegate.lockToPortrait()
+            }
         }
     }
 
@@ -95,7 +109,9 @@ final class PlayerHostingController<Content: View>: UIHostingController<Content>
         super.viewDidDisappear(animated)
         if isLeavingHierarchy {
             isDismissingOrMinimizing = true
-            AppDelegate.lockToPortrait()
+            if !MiniPlayerMorphCoordinator.shared.isMorphing {
+                AppDelegate.lockToPortrait()
+            }
             onDismissed?()
         }
     }
