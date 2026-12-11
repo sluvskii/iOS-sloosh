@@ -1140,9 +1140,14 @@ class HlsProxyServer {
             }
             tracker.finish()
         }
-        let refreshAuthHeaders: (@Sendable () async -> [String: String]?)? = isCollaps ? nil : { [weak self] in
-            guard let self else { return nil }
-            return await self.refreshAllohaHeadersFor403(isPlaylist: false)
+        let refreshAuthHeaders: (@Sendable () async -> [String: String]?)?
+        if isCollaps {
+            refreshAuthHeaders = nil
+        } else {
+            refreshAuthHeaders = { [weak self] () async -> [String: String]? in
+                guard let self else { return nil }
+                return await self.refreshAllohaHeadersFor403(isPlaylist: false)
+            }
         }
 
         let streamContext = ProxyStreamContext(
