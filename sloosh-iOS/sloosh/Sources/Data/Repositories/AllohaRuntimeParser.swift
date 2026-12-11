@@ -168,6 +168,7 @@ enum AllohaRuntimeParser {
                         "title": audioVariantTitle(from: item, index: index),
                         "url": chosenAudioURL.absoluteString,
                         "audioId": audioIdStr,
+                        "isDefault": (item["default"] as? Bool) ?? false,
                         "qualityVariants": sortedItemVariants
                     ])
                     perDubQualities.append(sortedItemVariants)

@@ -132,7 +132,7 @@ private enum AllohaTranslationRegex {
     static let languageParen = try! NSRegularExpression(
         pattern: "(?i)\\((?:Russian|Ukrainian|Kazakh|English|Uzbek|Turkish|Georgian|Japanese|Korean|Chinese|French|German|Spanish|Italian|Finnish|Polish|Portuguese)\\)"
     )
-    static let dubWord = try! NSRegularExpression(pattern: "(?i)\\bDUB\\b")
+    static let dubWord = try! NSRegularExpression(pattern: "(?i)\\b(?:Movie\\s+Dubbing|Dubbing|DUB)\\b")
     static let mvoWord = try! NSRegularExpression(pattern: "(?i)\\bMVO\\b")
     static let dvoWord = try! NSRegularExpression(pattern: "(?i)\\bDVO\\b")
     static let avoWord = try! NSRegularExpression(pattern: "(?i)\\bAVO\\b")
@@ -386,7 +386,8 @@ func isTranslationNoiseWord(_ word: String) -> Bool {
         "профессиональный", "проф", "любительский", "люб", "production", "films", "film",
         "team", "voice", "line", "перевод", "голос", "звук", "чистый", "версия", "театральная",
         "расширенная", "режиссерская", "режиссёрская", "рус", "укр", "русский", "russian",
-        "украинский", "ukrainian", "полный", "оригинал", "original", "english", "eng"
+        "украинский", "ukrainian", "полный", "оригинал", "original", "english", "eng",
+        "dub", "dubbing"
     ]
     return noise.contains(word.lowercased())
 }
@@ -441,7 +442,14 @@ private let studioAliasGroups: [(canonical: String, aliases: [String])] = [
     ("studioband", ["студийная банда", "studioband", "studio band"]),
     ("mosfilm", ["мосфильм", "mosfilm"]),
     ("lenfilm", ["ленфильм", "lenfilm"]),
-    ("ozvuchim", ["озвучим"])
+    ("ozvuchim", ["озвучим"]),
+    ("winmedia", ["winmedia", "win media", "винмедиа"]),
+    ("produblyazh", ["продубляж", "produblyazh"]),
+    ("reddiamond", ["red diamond", "ред даймонд"]),
+    ("soundfilm", ["soundfilm", "sound film"]),
+    ("dublik", ["dublik", "дублик"]),
+    ("videofilm", ["videofilm", "видеофильм"]),
+    ("linefilm", ["linefilm", "line film"])
 ]
 
 private func canonicalStudioIds(in text: String) -> Set<String> {
@@ -545,24 +553,36 @@ func allohaTranslationNamesMatch(_ lhs: String?, _ rhs: String?, exactOnly: Bool
         return true
     }
 
-    // Handle Dubbing vs Voiceover
+    // Handle Dubbing vs Voiceover:
+    // Generic studio-less dubbing ("Дублированный", "(Russian) Movie Dubbing") matches generic dubbing only;
+    // studio-branded dubs (even unlisted ones like "Дубляж WinMedia" or "Дубляж Продубляж") must NOT match
+    // generic "Дублированный" or a different studio's dub.
     let leftHasDub = left.contains("дубл")
     let rightHasDub = right.contains("дубл")
     if leftHasDub && rightHasDub {
-        if let langLeft, let langRight {
-            return langLeft == langRight
+        if let langLeft, let langRight, langLeft != langRight {
+            return false
         }
-        return true
+        let leftWords = Set(distinctiveTranslationTokens(in: left))
+        let rightWords = Set(distinctiveTranslationTokens(in: right))
+        if leftWords.isEmpty && rightWords.isEmpty {
+            return true
+        }
+        if leftWords.isEmpty != rightWords.isEmpty {
+            return false
+        }
+        return !leftWords.isDisjoint(with: rightWords)
     }
 
-    // Generic Russian track label ("Russian", "Русский", "ru", "rus") matches generic Russian dubbing only
+    // Generic Russian track label ("Russian", "Русский", "ru", "rus") matches generic studio-less Russian dubbing only
     let isGenericRussian: (String) -> Bool = { name in
         let n = name.lowercased().trimmingCharacters(in: .whitespacesAndNewlines)
         return n == "русский" || n == "russian" || n == "rus" || n == "ru" || n == "рус" || n == "русская"
     }
     let isGenericRussianDub: (String) -> Bool = { name in
         let n = name.lowercased()
-        return (n.contains("дубл") || n.contains("дуб") || n.contains("полное дублирование")) && !n.contains("укр")
+        let hasDub = (n.contains("дубл") || n.contains("дуб") || n.contains("полное дублирование")) && !n.contains("укр")
+        return hasDub && canonicalStudioIds(in: n).isEmpty && distinctiveTranslationTokens(in: n).isEmpty
     }
     if (isGenericRussian(left) && isGenericRussianDub(right)) ||
        (isGenericRussian(right) && isGenericRussianDub(left)) {
@@ -693,16 +713,27 @@ func findMatchingAudioVariant(
         }
     }
 
-    // 5. Generic language / theatrical dub match only when target does not ask for a missing studio
+    // 5. Generic language / theatrical dub match only when target does not ask for a specific (known or unlisted) studio
     let targetStudios = canonicalStudioIds(in: target)
     let targetClean = normalizedAllohaTranslationName(target).lowercased()
-    if targetStudios.isEmpty, let targetLang = detectLanguageTag(in: target) {
+    let targetHasDistinctiveStudio = !targetStudios.isEmpty || !distinctiveTranslationTokens(in: targetClean).isEmpty
+    if !targetHasDistinctiveStudio, let targetLang = detectLanguageTag(in: target) {
         if targetLang == "rus" && targetClean.contains("дубл") {
             let theatricalStudios: Set<String> = ["moviedalen", "pifagor", "nevafilm", "mosfilm", "lenfilm"]
             let dubCandidates = audioVariants.filter {
                 let title = ($0["title"] as? String) ?? ""
                 let norm = normalizedAllohaTranslationName(title).lowercased()
                 return detectLanguageTag(in: title) == "rus" && norm.contains("дубл")
+            }
+            if let genericDub = dubCandidates.first(where: {
+                let title = ($0["title"] as? String) ?? ""
+                let norm = normalizedAllohaTranslationName(title).lowercased()
+                return canonicalStudioIds(in: norm).isEmpty && distinctiveTranslationTokens(in: norm).isEmpty
+            }) {
+                return genericDub
+            }
+            if let defaultDub = dubCandidates.first(where: { ($0["isDefault"] as? Bool) == true }) {
+                return defaultDub
             }
             if let theatrical = dubCandidates.first(where: {
                 let studios = canonicalStudioIds(in: ($0["title"] as? String) ?? "")

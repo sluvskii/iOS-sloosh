@@ -940,6 +940,30 @@ struct PlaybackVoiceoverAndAdTests {
         check(parsedUpdate?.edgeHash == "edge_new_99" && parsedUpdate?.ttlSeconds == 60 && parsedUpdate?.playlistHash == nil, "parseConfigUpdate extracts edge_hash and ttl from WS config_update")
         check(AllohaEdgeSessionConfig.parseConfigUpdate(from: "{\"type\":\"ping\"}") == nil, "parseConfigUpdate ignores non-config_update WS frames")
 
+        // 16. Generic dubbing ("Дублированный" <-> "(Russian) Movie Dubbing") vs studio-branded dubs ("(Russian) DUB (WinMedia)", unlisted studios)
+        check(normalizedAllohaTranslationName("(Russian) Movie Dubbing") == "Дубляж", "Movie Dubbing normalizes to generic Дубляж")
+        check(allohaTranslationNamesMatch("(Russian) Movie Dubbing", "Дублированный", exactOnly: false), "Generic Movie Dubbing matches Дублированный")
+        check(!allohaTranslationNamesMatch("(Russian) DUB (WinMedia)", "Дублированный", exactOnly: false), "Studio-branded WinMedia dub must NOT match generic Дублированный")
+        check(!allohaTranslationNamesMatch("Дубляж НеизвестнаяСтудия", "Дублированный", exactOnly: false), "Unlisted studio dub must NOT match generic Дублированный")
+        check(!allohaTranslationNamesMatch("Дубляж СтудияАльфа", "Дубляж СтудияБета", exactOnly: false), "Two distinct unlisted studio dubs must NOT match each other")
+        check(allohaTranslationNamesMatch("(Russian) DUB (WinMedia)", "Дубляж WinMedia", exactOnly: false), "WinMedia dub matches Дубляж WinMedia")
+
+        let kp6712328Variants: [[String: Any]] = [
+            ["title": "(Russian) Movie Dubbing", "url": "https://cdn.test/movie_dub.m3u8", "audioId": "1", "isDefault": true],
+            ["title": "(Russian) DUB (WinMedia)", "url": "https://cdn.test/winmedia.m3u8", "audioId": "2", "isDefault": false],
+            ["title": "(Russian) MVO | HDrezka Studio", "url": "https://cdn.test/hdrezka_mvo.m3u8", "audioId": "3", "isDefault": false],
+            ["title": "(Russian) DUB | HDrezka Studio | 18+", "url": "https://cdn.test/hdrezka_dub.m3u8", "audioId": "5", "isDefault": false],
+            ["title": "(English) 6", "url": "https://cdn.test/eng.m3u8", "audioId": "6", "isDefault": false]
+        ]
+        let matchedGenericDub = findMatchingAudioVariant(in: kp6712328Variants, for: "Дублированный", isDedicatedIframe: true)
+        check(matchedGenericDub?["url"] as? String == "https://cdn.test/movie_dub.m3u8", "Дублированный selects (Russian) Movie Dubbing instead of WinMedia")
+        let matchedWinMedia = findMatchingAudioVariant(in: kp6712328Variants, for: "Дубляж WinMedia", isDedicatedIframe: true)
+        check(matchedWinMedia?["url"] as? String == "https://cdn.test/winmedia.m3u8", "Дубляж WinMedia selects (Russian) DUB (WinMedia)")
+        let matchedHdrezkaDub = findMatchingAudioVariant(in: kp6712328Variants, for: "Дубляж HDrezka Studio", isDedicatedIframe: true)
+        check(matchedHdrezkaDub?["url"] as? String == "https://cdn.test/hdrezka_dub.m3u8", "Дубляж HDrezka Studio selects DUB HDrezka instead of MVO")
+        let matchedMissingStudio = findMatchingAudioVariant(in: kp6712328Variants, for: "Дубляж ОтсутствующаяСтудия", isDedicatedIframe: true)
+        check(matchedMissingStudio == nil, "Missing unlisted studio dub returns nil on dedicated iframe so PlayerView re-resolves its iframe")
+
         print("PASS: \(count) playback voiceover and ad-filtering tests")
     }
 

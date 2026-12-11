@@ -291,10 +291,12 @@ final class AllohaRuntimeResolver: NSObject, WKNavigationDelegate, WKScriptMessa
                         let title = (item["title"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)
                         let qualityVariants = (item["qualityVariants"] as? [[String: Any]]) ?? []
                         let audioId = (item["audioId"] as? String) ?? ""
+                        let isDefault = (item["isDefault"] as? Bool) ?? false
                         return [
                             "title": (title?.isEmpty == false) ? title! : "Unknown",
                             "url": variantUrl,
                             "audioId": audioId,
+                            "isDefault": isDefault,
                             "qualityVariants": qualityVariants
                         ]
                     }
