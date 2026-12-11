@@ -875,18 +875,6 @@ private struct FloatingMiniPlayerOverlay: View {
 
                         HStack {
                             miniButton(
-                                icon: "arrow.up.left.and.arrow.down.right",
-                                size: topBtnSize,
-                                iconSize: topIconSize,
-                                id: "miniExpand",
-                                label: "Развернуть на весь экран"
-                            ) {
-                                expand()
-                            }
-
-                            Spacer()
-
-                            miniButton(
                                 icon: "xmark",
                                 size: topBtnSize,
                                 iconSize: topIconSize,
@@ -894,6 +882,18 @@ private struct FloatingMiniPlayerOverlay: View {
                                 label: "Закрыть мини-плеер"
                             ) {
                                 closeFromButton()
+                            }
+
+                            Spacer()
+
+                            miniButton(
+                                icon: "arrow.up.left.and.arrow.down.right",
+                                size: topBtnSize,
+                                iconSize: topIconSize,
+                                id: "miniExpand",
+                                label: "Развернуть на весь экран"
+                            ) {
+                                expand()
                             }
                         }
                         .padding(.horizontal, topEdgeInset)

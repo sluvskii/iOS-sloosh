@@ -234,6 +234,7 @@ final class MiniPlayerMorphCoordinator {
     private var transitionFallbackTask: Task<Void, Never>?
     private var handoffFailsafeTask: Task<Void, Never>?
     private var animator: UIViewPropertyAnimator?
+    private var backdropAnimator: UIViewPropertyAnimator?
 
     private init() {}
 
@@ -318,48 +319,50 @@ final class MiniPlayerMorphCoordinator {
                       let rootVC,
                       let backdropView,
                       let cardView else { return }
+
+                // Критично: UIViewPropertyAnimator нельзя стартовать внутри UIView.performWithoutAnimation
+                // (иначе UIKit мгновенно телепортирует слой за 0мс без единого кадра анимации).
+                guard UIView.areAnimationsEnabled else {
+                    DispatchQueue.main.async { [weak self, weak rootVC, weak backdropView, weak cardView] in
+                        guard !flags.didStartSpring,
+                              let self,
+                              let rootVC,
+                              let backdropView,
+                              let cardView else { return }
+                        flags.didStartSpring = true
+                        self.transitionFallbackTask?.cancel()
+                        self.transitionFallbackTask = nil
+                        rootVC.onWillTransition = nil
+                        self.startMinimizeSpring(
+                            in: scene,
+                            rootVC: rootVC,
+                            backdropView: backdropView,
+                            cardView: cardView,
+                            targetPortraitSize: targetPortraitSize,
+                            cornerRaw: cornerRaw,
+                            storedWidth: storedWidth,
+                            lifted: lifted,
+                            onFinished: finishMorph
+                        )
+                    }
+                    return
+                }
+
                 flags.didStartSpring = true
                 self.transitionFallbackTask?.cancel()
                 self.transitionFallbackTask = nil
                 rootVC.onWillTransition = nil
-
-                let effectivePortrait = CGSize(
-                    width: min(targetPortraitSize.width, targetPortraitSize.height),
-                    height: max(targetPortraitSize.width, targetPortraitSize.height)
-                )
-                let insets = self.resolvedPortraitSafeArea(
+                self.startMinimizeSpring(
                     in: scene,
-                    currentBounds: CGRect(origin: .zero, size: effectivePortrait)
-                )
-                let target = FloatingMiniPlayerGeometry.restingFrame(
-                    containerSize: effectivePortrait,
-                    safeTop: insets.top,
-                    safeBottom: insets.bottom,
+                    rootVC: rootVC,
+                    backdropView: backdropView,
+                    cardView: cardView,
+                    targetPortraitSize: targetPortraitSize,
                     cornerRaw: cornerRaw,
-                    storedWidth: storedWidth
+                    storedWidth: storedWidth,
+                    lifted: lifted,
+                    onFinished: finishMorph
                 )
-
-                rootVC.hideStatusBar = false
-                rootVC.setNeedsStatusBarAppearanceUpdate()
-
-                let timing = UISpringTimingParameters(duration: lifted ? 0.40 : 0.46, bounce: 0.10)
-                let anim = UIViewPropertyAnimator(duration: 0, timingParameters: timing)
-                anim.addAnimations {
-                    cardView.transform = .identity
-                    cardView.bounds = CGRect(origin: .zero, size: target.frame.size)
-                    cardView.center = CGPoint(x: target.frame.midX, y: target.frame.midY)
-                    cardView.setCornerRadius(target.cornerRadius)
-                    cardView.shadowView.alpha = 1.0
-                    backdropView.alpha = 0.0
-                    cardView.layoutIfNeeded()
-                }
-                anim.addCompletion { _ in
-                    Task { @MainActor in
-                        finishMorph()
-                    }
-                }
-                self.animator = anim
-                anim.startAnimation()
             }
 
             // 1. Ловим системный переворот landscape → portrait под непрозрачной чёрной завесой:
@@ -381,15 +384,27 @@ final class MiniPlayerMorphCoordinator {
                 let portraitCenter = CGPoint(x: newSize.width / 2, y: newSize.height / 2)
 
                 if !coordinator.isAnimated {
-                    // Мгновенный системный переворот без анимации: фиксируем контр-поворот и сразу летим пружиной в угол!
+                    // Мгновенный системный переворот без анимации:
+                    // 1) фиксируем стартовую контр-позу (+90°/-90°) и сбрасываем транзакцию в CoreAnimation (CATransaction.flush),
+                    //    чтобы CA гарантированно зафиксировал кадр 0 на GPU и не схлопнул 0° → ±90° → 0° в no-op;
+                    // 2) запускаем 120Hz пружину через 1 VSync (18мс), уже ПОСЛЕ выхода из UIView.performWithoutAnimation!
                     UIView.performWithoutAnimation {
+                        rootVC.view.frame = CGRect(origin: .zero, size: newSize)
                         backdropView.center = portraitCenter
+                        backdropView.alpha = 1.0
+                        cardView.transform = .identity
                         cardView.bounds = CGRect(origin: .zero, size: startRect.size)
                         cardView.center = portraitCenter
                         cardView.transform = CGAffineTransform(rotationAngle: counterAngle)
+                        cardView.setCornerRadius(0)
+                        cardView.shadowView.alpha = 0.0
+                        rootVC.view.layoutIfNeeded()
                         cardView.layoutIfNeeded()
                     }
-                    runPortraitSpringToCorner(newSize, false)
+                    CATransaction.flush()
+                    DispatchQueue.main.asyncAfter(deadline: .now() + 0.018) {
+                        runPortraitSpringToCorner(newSize, false)
+                    }
                     return
                 }
 
@@ -406,7 +421,7 @@ final class MiniPlayerMorphCoordinator {
                     cardView.setCornerRadius(14)
                     cardView.layoutIfNeeded()
                 }, completion: { _ in
-                    Task { @MainActor in
+                    DispatchQueue.main.async {
                         runPortraitSpringToCorner(newSize, true)
                     }
                 })
@@ -420,12 +435,12 @@ final class MiniPlayerMorphCoordinator {
 
                 // Страховка, если устройство уже было в портрете или viewWillTransition не пришёл
                 let fallbackDelayMs: Int = isCurrentlyLandscape ? 260 : 0
-                self.transitionFallbackTask = Task { @MainActor [weak self, weak backdropView, weak cardView] in
+                self.transitionFallbackTask = Task { @MainActor [weak self, weak rootVC, weak backdropView, weak cardView] in
                     if fallbackDelayMs > 0 {
                         try? await Task.sleep(for: .milliseconds(fallbackDelayMs))
                     }
                     guard !Task.isCancelled, !flags.didHandleRotation, !flags.didStartSpring,
-                          let self, let backdropView, let cardView else { return }
+                          let self, let rootVC, let backdropView, let cardView else { return }
 
                     let liveBounds = scene.coordinateSpace.bounds
                     let effectivePortrait = CGSize(
@@ -435,16 +450,22 @@ final class MiniPlayerMorphCoordinator {
                     if liveBounds.height > liveBounds.width {
                         let center = CGPoint(x: effectivePortrait.width / 2, y: effectivePortrait.height / 2)
                         UIView.performWithoutAnimation {
+                            rootVC.view.frame = CGRect(origin: .zero, size: effectivePortrait)
                             backdropView.center = center
                             if counterAngle != 0 {
+                                cardView.transform = .identity
                                 cardView.bounds = CGRect(origin: .zero, size: startRect.size)
                                 cardView.center = center
                                 cardView.transform = CGAffineTransform(rotationAngle: counterAngle)
+                                rootVC.view.layoutIfNeeded()
                                 cardView.layoutIfNeeded()
                             }
                         }
+                        CATransaction.flush()
                     }
-                    runPortraitSpringToCorner(portraitSize, false)
+                    DispatchQueue.main.asyncAfter(deadline: .now() + 0.018) {
+                        runPortraitSpringToCorner(portraitSize, false)
+                    }
                 }
             }
         }
@@ -549,13 +570,18 @@ final class MiniPlayerMorphCoordinator {
 
                     if !coordinator.isAnimated {
                         UIView.performWithoutAnimation {
+                            rootVC.view.frame = CGRect(origin: .zero, size: newSize)
                             backdropView.center = newCenter
                             cardView.transform = .identity
                             cardView.bounds = CGRect(origin: .zero, size: finalLandscapeRect.size)
                             cardView.center = CGPoint(x: finalLandscapeRect.midX, y: finalLandscapeRect.midY)
+                            rootVC.view.layoutIfNeeded()
                             cardView.layoutIfNeeded()
                         }
-                        presentFullscreenCover()
+                        CATransaction.flush()
+                        DispatchQueue.main.async {
+                            presentFullscreenCover()
+                        }
                         return
                     }
 
@@ -615,6 +641,64 @@ final class MiniPlayerMorphCoordinator {
         }
     }
 
+    private func startMinimizeSpring(
+        in scene: UIWindowScene,
+        rootVC: MorphRootViewController,
+        backdropView: UIView,
+        cardView: MorphCardView,
+        targetPortraitSize: CGSize,
+        cornerRaw: String,
+        storedWidth: Double,
+        lifted: Bool,
+        onFinished: @escaping @MainActor () -> Void
+    ) {
+        let effectivePortrait = CGSize(
+            width: min(targetPortraitSize.width, targetPortraitSize.height),
+            height: max(targetPortraitSize.width, targetPortraitSize.height)
+        )
+        let insets = resolvedPortraitSafeArea(
+            in: scene,
+            currentBounds: CGRect(origin: .zero, size: effectivePortrait)
+        )
+        let target = FloatingMiniPlayerGeometry.restingFrame(
+            containerSize: effectivePortrait,
+            safeTop: insets.top,
+            safeBottom: insets.bottom,
+            cornerRaw: cornerRaw,
+            storedWidth: storedWidth
+        )
+
+        rootVC.hideStatusBar = false
+        rootVC.setNeedsStatusBarAppearanceUpdate()
+
+        let timing = UISpringTimingParameters(duration: lifted ? 0.42 : 0.48, bounce: 0.10)
+        let cardAnim = UIViewPropertyAnimator(duration: 0, timingParameters: timing)
+        cardAnim.addAnimations {
+            cardView.transform = .identity
+            cardView.bounds = CGRect(origin: .zero, size: target.frame.size)
+            cardView.center = CGPoint(x: target.frame.midX, y: target.frame.midY)
+            cardView.setCornerRadius(target.cornerRadius)
+            cardView.shadowView.alpha = 1.0
+            cardView.layoutIfNeeded()
+        }
+        cardAnim.addCompletion { _ in
+            Task { @MainActor in
+                onFinished()
+            }
+        }
+
+        // Чёрный фон мягко растворяется чуть быстрее посадки карточки (как в системном PiP),
+        // сразу открывая идеально неподвижный портретный интерфейс приложения.
+        let fadeAnim = UIViewPropertyAnimator(duration: lifted ? 0.28 : 0.34, curve: .easeOut) {
+            backdropView.alpha = 0.0
+        }
+
+        self.animator = cardAnim
+        self.backdropAnimator = fadeAnim
+        cardAnim.startAnimation()
+        fadeAnim.startAnimation()
+    }
+
     func finishExpandPortal() {
         cancelImmediately()
     }
@@ -632,6 +716,8 @@ final class MiniPlayerMorphCoordinator {
         morphRootVC = nil
         animator?.stopAnimation(true)
         animator = nil
+        backdropAnimator?.stopAnimation(true)
+        backdropAnimator = nil
         if let win = morphWindow {
             win.isHidden = true
             win.rootViewController = nil
