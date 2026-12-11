@@ -105,6 +105,7 @@ class HlsProxyServer {
     private var blackoutTimeWindows: [BlackoutTimeWindow] = []
     private var lastBannerDetectedAt: Date? = nil
     private var allohaEdgeSession: AllohaEdgeSessionManager? = nil
+    private var sessionGeneration: Int = 0
     private let transferActivityLock = NSLock()
     private var lastSegmentTransferAt: Date = .distantPast
 
@@ -276,6 +277,7 @@ class HlsProxyServer {
             self.lastSegmentTransferAt = .distantPast
         }
         let isAlreadyRunning = stateLock.withLock {
+            self.sessionGeneration += 1
             self.headers = headers
             self.voices = voices
             self.subtitles = subtitles
@@ -317,6 +319,7 @@ class HlsProxyServer {
             return existing
         }
         edgeSessionToStop?.stop()
+        sessionDelegate.cancelAllActiveStreams()
 
         if isAlreadyRunning { return }
 
@@ -439,8 +442,21 @@ class HlsProxyServer {
         }
     }
 
+    func cancelActiveSegmentStreams() {
+        stateLock.withLock {
+            self.sessionGeneration += 1
+            self.activeVideoInspections.values.forEach { $0.finish() }
+            self.activeVideoInspections.removeAll()
+        }
+        sessionDelegate.cancelAllActiveStreams()
+    }
+
     func startAllohaEdgeSession(config: AllohaEdgeSessionConfig, initialTime: Double = 0) {
         let manager: AllohaEdgeSessionManager = stateLock.withLock {
+            if self.headers[AllohaStreamHeaderPolicy.playlistControlKey]?.isEmpty != false,
+               let firstPnc = config.playlistControls.first, !firstPnc.isEmpty {
+                self.headers[AllohaStreamHeaderPolicy.playlistControlKey] = firstPnc
+            }
             if let existing = self.allohaEdgeSession, existing.activeSessionIdentity == config.sessionIdentity {
                 return existing
             }
@@ -453,12 +469,13 @@ class HlsProxyServer {
             return created
         }
 
-        manager.start(config: config, initialTime: initialTime) { [weak self] edgeHash, playlistHash in
+        manager.start(config: config, initialTime: initialTime) { [weak self, weak manager] edgeHash, playlistHash in
             self?.stateLock.withLock {
-                self?.headers[AllohaStreamHeaderPolicy.segmentControlKey] = edgeHash
-                self?.headers["accepts-controls"] = edgeHash
+                guard let self, let manager, self.allohaEdgeSession === manager else { return }
+                self.headers[AllohaStreamHeaderPolicy.segmentControlKey] = edgeHash
+                self.headers["accepts-controls"] = edgeHash
                 if let playlistHash, !playlistHash.isEmpty {
-                    self?.headers[AllohaStreamHeaderPolicy.playlistControlKey] = playlistHash
+                    self.headers[AllohaStreamHeaderPolicy.playlistControlKey] = playlistHash
                 }
             }
         }
@@ -488,12 +505,21 @@ class HlsProxyServer {
         manager?.nudge(forceReconnect: forceReconnect)
     }
 
-    private func refreshAllohaHeadersFor403(isPlaylist: Bool, rejectedHash: String? = nil) async -> [String: String]? {
-        let manager = stateLock.withLock { self.allohaEdgeSession }
-        guard let manager else { return nil }
-        guard await manager.requestFreshEdgeHash(rejectedHash: rejectedHash, timeout: 3.0) != nil else { return nil }
-        let updatedHeaders = stateLock.withLock { self.headers }
-        return AllohaStreamHeaderPolicy.effectiveHeaders(from: updatedHeaders, isPlaylist: isPlaylist)
+    private func refreshAllohaHeadersFor403(
+        isPlaylist: Bool,
+        rejectedHash: String? = nil,
+        expectedGeneration: Int
+    ) async -> [String: String]? {
+        let snapshot: (manager: AllohaEdgeSessionManager?, matchesGen: Bool) = stateLock.withLock {
+            (self.allohaEdgeSession, self.sessionGeneration == expectedGeneration)
+        }
+        guard snapshot.matchesGen, let manager = snapshot.manager else { return nil }
+        guard await manager.requestFreshEdgeHash(isPlaylist: isPlaylist, rejectedHash: rejectedHash, timeout: 3.0) != nil else { return nil }
+        let updated: (headers: [String: String], matchesGen: Bool) = stateLock.withLock {
+            (self.headers, self.sessionGeneration == expectedGeneration)
+        }
+        guard updated.matchesGen else { return nil }
+        return AllohaStreamHeaderPolicy.effectiveHeaders(from: updated.headers, isPlaylist: isPlaylist)
     }
     
     func stop() {
@@ -503,6 +529,7 @@ class HlsProxyServer {
             self.lastSegmentTransferAt = .distantPast
         }
         let listenerToCancel: NWListener? = stateLock.withLock {
+            self.sessionGeneration += 1
             let existing = listener
             listener = nil
             isListenerAlive = false
@@ -533,6 +560,8 @@ class HlsProxyServer {
             return existing
         }
         listenerToCancel?.cancel()
+        sessionDelegate.cancelAllActiveStreams()
+        session.configuration.urlCache?.removeAllCachedResponses()
         playlistCacheLock.withLock {
             self.playlistCache.removeAll()
         }
@@ -744,8 +773,8 @@ class HlsProxyServer {
     }
     
     private func fetchAndServe(realUrl: URL, isPlaylist: Bool, targetQuality: String? = nil, incomingHeaders: [String: String], connection: NWConnection) async {
-        let (currentHeaders, currentVoices, currentSubtitles, currentMediaId, currentPreferredVoice, currentIsCollaps, currentFailoverHosts, currentDeclaredMaxFps) = stateLock.withLock {
-            (self.headers, self.voices, self.subtitles, self.mediaId, self.preferredVoiceName, self.isCollapsStream, self.failoverHosts, self.streamDeclaredMaxFps)
+        let (requestGeneration, currentHeaders, currentVoices, currentSubtitles, currentMediaId, currentPreferredVoice, currentIsCollaps, currentFailoverHosts, currentDeclaredMaxFps) = stateLock.withLock {
+            (self.sessionGeneration, self.headers, self.voices, self.subtitles, self.mediaId, self.preferredVoiceName, self.isCollapsStream, self.failoverHosts, self.streamDeclaredMaxFps)
         }
 
         var request = URLRequest(url: realUrl)
@@ -842,15 +871,18 @@ class HlsProxyServer {
                 }
                 if let firstHttp = response as? HTTPURLResponse,
                    firstHttp.statusCode == 403,
-                   !currentIsCollaps,
-                   let refreshedHeaders = await self.refreshAllohaHeadersFor403(
-                       isPlaylist: true,
-                       rejectedHash: request.value(forHTTPHeaderField: "Accepts-Controls")
-                   ) {
-                    let retryRequest = buildPlaylistRetryRequest(from: refreshedHeaders)
-                    if let retried = try? await self.failoverSession.data(for: retryRequest) {
-                        data = retried.0
-                        response = retried.1
+                   !currentIsCollaps {
+                    AppDiagnostics.shared.log("HlsProxyServer: playlist HTTP 403 on \(realUrl.host ?? "") (\(realUrl.lastPathComponent)), refreshing playlist/edge token...")
+                    if let refreshedHeaders = await self.refreshAllohaHeadersFor403(
+                        isPlaylist: true,
+                        rejectedHash: request.value(forHTTPHeaderField: "Accepts-Controls"),
+                        expectedGeneration: requestGeneration
+                    ) {
+                        let retryRequest = buildPlaylistRetryRequest(from: refreshedHeaders)
+                        if let retried = try? await self.failoverSession.data(for: retryRequest) {
+                            data = retried.0
+                            response = retried.1
+                        }
                     }
                 }
                 guard !Task.isCancelled else { return }
@@ -1006,6 +1038,7 @@ class HlsProxyServer {
                         isCollaps: currentIsCollaps,
                         failoverHosts: currentFailoverHosts,
                         declaredMaxFps: currentDeclaredMaxFps,
+                        requestGeneration: requestGeneration,
                         connection: connection
                     )
                 }
@@ -1084,6 +1117,7 @@ class HlsProxyServer {
         isCollaps: Bool,
         failoverHosts: [String],
         declaredMaxFps: Double?,
+        requestGeneration: Int,
         connection: NWConnection
     ) async {
         let isVideoInspect = HlsSegmentShield.isInspectableVideoSegment(
@@ -1235,7 +1269,11 @@ class HlsProxyServer {
         } else {
             refreshAuthHeaders = { [weak self] (rejectedHash: String?) async -> [String: String]? in
                 guard let self else { return nil }
-                return await self.refreshAllohaHeadersFor403(isPlaylist: false, rejectedHash: rejectedHash)
+                return await self.refreshAllohaHeadersFor403(
+                    isPlaylist: false,
+                    rejectedHash: rejectedHash,
+                    expectedGeneration: requestGeneration
+                )
             }
             latestSegmentHeadersProvider = { [weak self] () -> [String: String] in
                 guard let self else { return [:] }
@@ -3222,6 +3260,18 @@ final class ProxyTrustAllSessionDelegate: NSObject, @preconcurrency URLSessionDe
         let key = ObjectIdentifier(task)
         contextsLock.withLock {
             _ = streamContexts.removeValue(forKey: key)
+        }
+    }
+
+    func cancelAllActiveStreams() {
+        let active: [ProxyStreamContext] = contextsLock.withLock {
+            let values = Array(streamContexts.values)
+            streamContexts.removeAll()
+            return values
+        }
+        for context in active {
+            context.cancel()
+            context.connection.cancel()
         }
     }
 

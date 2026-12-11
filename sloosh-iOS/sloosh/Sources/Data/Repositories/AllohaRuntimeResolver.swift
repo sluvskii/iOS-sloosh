@@ -218,23 +218,24 @@ final class AllohaRuntimeResolver: NSObject, WKNavigationDelegate, WKScriptMessa
         if payload.contains("hlsSource") {
             bestHlsSourcePayload = payload
             // Ждём полную пару заголовков (WS edge_hash для сегментов + playlist_hash/Authorizations для .m3u8).
-            // Как только оба придут, resolveBestPayloadIfReady() завершит резолв мгновенно;
-            // иначе даём WS и xhrSetup до 4.5с на подключение вместо обрыва через 0.45с.
+            // Как только оба придут, resolveBestPayloadIfReady() завершит резолв мгновенно.
+            // ВАЖНО: статичный pnc[0] из /bnsi/ JSON НЕ сокращает окно ожидания до 2.6с —
+            // сокращаем только когда реально доехал хотя бы один live-заголовок (WS edge_hash или Bearer Authorizations).
             if hasFullAllohaAuthHeaders {
                 scheduleFallbackResolve(for: payload, delay: 0.15)
                 resolveBestAvailablePayload(fallback: payload)
-            } else if hasAllohaPlaybackHeaders {
+            } else if hasLiveAllohaRuntimeAuth {
                 hasScheduledPartialAuthWindow = true
                 scheduleFallbackResolve(for: payload, delay: 2.6)
             } else {
-                scheduleFallbackResolve(for: payload, delay: 4.5)
+                scheduleFallbackResolve(for: payload, delay: 5.0)
             }
             return
         }
 
         if isPlayablePayload(payload) {
             bestDirectPayload = payload
-            let delay: TimeInterval = hasFullAllohaAuthHeaders ? 0.35 : (hasAllohaPlaybackHeaders ? 2.2 : 3.5)
+            let delay: TimeInterval = hasFullAllohaAuthHeaders ? 0.35 : (hasLiveAllohaRuntimeAuth ? 2.2 : 4.0)
             scheduleFallbackResolve(for: payload, delay: delay)
         }
     }
@@ -245,10 +246,10 @@ final class AllohaRuntimeResolver: NSObject, WKNavigationDelegate, WKScriptMessa
             resolveBestAvailablePayload(fallback: bestHlsSourcePayload ?? bestMasterPayload ?? "")
         } else if hasFullAllohaAuthHeaders && bestDirectPayload != nil {
             resolveBestAvailablePayload(fallback: bestDirectPayload ?? "")
-        } else if hasAllohaPlaybackHeaders && !hasScheduledPartialAuthWindow,
+        } else if hasLiveAllohaRuntimeAuth && !hasScheduledPartialAuthWindow,
                   let best = bestHlsSourcePayload ?? bestMasterPayload {
-            // Получили одну половину заголовков (например, Authorizations с master.m3u8) —
-            // даём 2.6с, чтобы доехал WS edge_hash для сегментов.
+            // Получили одну половину live-заголовков (например, Authorizations с master.m3u8 или WS edge_hash) —
+            // даём 2.6с, чтобы доехала вторая половина.
             hasScheduledPartialAuthWindow = true
             scheduleFallbackResolve(for: best, delay: 2.6)
         }
@@ -387,12 +388,8 @@ final class AllohaRuntimeResolver: NSObject, WKNavigationDelegate, WKScriptMessa
         AllohaStreamHeaderPolicy.authReadiness(for: headers).hasFullAuth
     }
 
-    private var hasAllohaPlaybackHeaders: Bool {
-        let r = AllohaStreamHeaderPolicy.authReadiness(for: headers)
-        return r.hasSegmentControl
-            || r.hasPlaylistControl
-            || r.hasBearerAuth
-            || headers["accepts-controls"]?.isEmpty == false
+    private var hasLiveAllohaRuntimeAuth: Bool {
+        AllohaStreamHeaderPolicy.hasLiveRuntimeAuth(for: headers)
     }
 
     private func isLikelyURL(_ payload: String) -> Bool {
@@ -435,7 +432,9 @@ final class AllohaRuntimeResolver: NSObject, WKNavigationDelegate, WKScriptMessa
             "[AllohaRuntimeResolver] Resolved host=\(host) in \(elapsedMs)ms (edge=\(readiness.hasSegmentControl), plCtrl=\(hasPlCtrl), auth=\(hasAuth), variants=\(variantsCount))"
         )
 
-        if let originalUrl = baseURL?.absoluteString {
+        let hasEdgeSession = result["edgeSession"] != nil
+        if let originalUrl = baseURL?.absoluteString,
+           AllohaStreamHeaderPolicy.shouldCacheResolvedHeaders(headers, hasEdgeSession: hasEdgeSession) {
             Self.iframeCache[originalUrl] = (result: result, expiresAt: Date().addingTimeInterval(Self.cacheTtl))
         }
 
@@ -502,7 +501,8 @@ final class AllohaRuntimeResolver: NSObject, WKNavigationDelegate, WKScriptMessa
       var lastDiag = '';
       var lastBnsiStatus = 0;
       var sawHlsSourceAt = 0;
-      var playNudged = false;
+      var playNudgeCount = 0;
+      var lastPlayNudgeAt = 0;
 
       function post(type, payload) {
         try {
@@ -604,8 +604,10 @@ final class AllohaRuntimeResolver: NSObject, WKNavigationDelegate, WKScriptMessa
             } catch(e) {}
           }
           var needsAuth = !capturedHeaders['x-sloosh-segment-control'] || (!capturedHeaders['authorizations'] && !capturedHeaders['authorization']);
-          if (sawHlsSourceAt > 0 && !playNudged && needsAuth && (Date.now() - sawHlsSourceAt) >= 650) {
-            playNudged = true;
+          var nowMs = Date.now();
+          if (sawHlsSourceAt > 0 && needsAuth && playNudgeCount < 3 && (nowMs - sawHlsSourceAt) >= 650 && (lastPlayNudgeAt === 0 || (nowMs - lastPlayNudgeAt) >= 1000)) {
+            playNudgeCount += 1;
+            lastPlayNudgeAt = nowMs;
             var playBtn = win.document.querySelector('.allplay__control--overlaid, [data-allplay="play"], .plyr__control--overlaid');
             if (playBtn && typeof playBtn.click === 'function') {
               try { playBtn.click(); } catch(e) {}

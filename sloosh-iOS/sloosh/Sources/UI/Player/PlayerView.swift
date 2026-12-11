@@ -2362,16 +2362,14 @@ class PlayerViewModel: ObservableObject {
             if let newIframe = targetTranslation?.iframeUrl, !newIframe.isEmpty {
                 self.currentIframeUrl = newIframe
             }
+            self.failedMirrorUrls.removeAll()
+            self.playbackRetryCount = 0
+            self.hasAutoFullReResolved = false
+            self.error = nil
             _currentTranslationName = matchedTitle
             targetVoiceover = matchedTitle
             persistVoiceoverSelection(matchedTitle, recordAffinity: true)
             HlsProxyServer.shared.updatePreferredVoice(matchedTitle)
-            let fastAudioId = (fastVariant["audioId"] as? String) ?? ""
-            HlsProxyServer.shared.updateAllohaEdgePlaybackContext(
-                resolution: self.currentQualityKey,
-                trackId: fastAudioId.isEmpty ? nil : fastAudioId,
-                currentTime: savedTime
-            )
             saveCurrentProgress()
 
             self.masterStreamURL = nil
@@ -2384,6 +2382,12 @@ class PlayerViewModel: ObservableObject {
             )
 
             let (targetPlaybackUrl, activeBitrate) = self.selectPreservedPlaybackTarget(fallbackUrl: variantUrl)
+            let fastAudioId = (fastVariant["audioId"] as? String) ?? ""
+            HlsProxyServer.shared.updateAllohaEdgePlaybackContext(
+                resolution: self.currentQualityKey,
+                trackId: fastAudioId.isEmpty ? nil : fastAudioId,
+                currentTime: savedTime
+            )
             self.reloadPlayback(to: targetPlaybackUrl, preferredPeakBitRate: activeBitrate, qualityKey: self.currentQualityKey)
             NotificationCenter.default.post(name: NSNotification.Name("QualitiesUpdated"), object: nil)
             return
@@ -2420,13 +2424,16 @@ class PlayerViewModel: ObservableObject {
 
             // 3b. Резолвим iframeUrl для выбранной озвучки, если это отдельный видеофайл (другой id_file)
             let iframeUrl = translation.iframeUrl
-            if !iframeUrl.isEmpty && iframeUrl != self.currentIframeUrl {
+            if !iframeUrl.isEmpty && (iframeUrl != self.currentIframeUrl || self.error != nil) {
+                let previousIframeUrl = self.currentIframeUrl
                 self.currentIframeUrl = iframeUrl
                 AllohaRuntimeResolver.invalidateCache(for: iframeUrl)
                 resolveTask?.cancel()
                 resolver?.cancel()
+                cancelStallRecovery()
 
                 isLoading = true
+                error = nil
                 let resolver = AllohaRuntimeResolver()
                 self.resolver = resolver
 
@@ -2438,6 +2445,9 @@ class PlayerViewModel: ObservableObject {
                         var resolvedUrlString = (resolved["url"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
                         let audioVariants = (resolved["audioVariants"] as? [[String: Any]]) ?? []
                         self.resolvedAudioVariants = audioVariants
+                        self.failedMirrorUrls.removeAll()
+                        self.playbackRetryCount = 0
+                        self.hasAutoFullReResolved = false
                         self.applyResolvedFileGroupsAndMirrors(from: resolved)
 
                         let matchedVariant = findMatchingAudioVariant(in: audioVariants, for: translation.name, isDedicatedIframe: true)
@@ -2451,6 +2461,7 @@ class PlayerViewModel: ObservableObject {
                         }
 
                         guard let resolvedUrl = URL(string: resolvedUrlString) else {
+                            self.currentIframeUrl = previousIframeUrl
                             self.error = "Не удалось извлечь ссылку на видео"
                             self.isLoading = false
                             return
@@ -2497,12 +2508,43 @@ class PlayerViewModel: ObservableObject {
                             preferredAudioVariant: matchedVariant
                         )
 
-                        self.currentTime = savedTime
+                        let livePos = self.player?.currentTime().seconds ?? 0
+                        let resumeTime = (livePos.isFinite && !livePos.isNaN && livePos > savedTime && !self.isInitialSeekPending && !self.isUserSeeking)
+                            ? livePos
+                            : savedTime
+                        self.currentTime = resumeTime
+
                         let (targetPlaybackUrl, activeBitrate) = self.selectPreservedPlaybackTarget(fallbackUrl: resolvedUrl)
+                        let mediaId = self.currentMediaId ?? (self.currentKpId.map { "kp_\($0)" } ?? "unknown")
+                        let resolvedVoices = self.resolvedVoiceovers(from: resolved)
+                        let proxyVoices = self.proxyVoiceList().isEmpty ? resolvedVoices : self.proxyVoiceList()
+
+                        // КРИТИЧНО: пересинхронизируем заголовки прокси (новый User-Agent / Authorizations / pnc)
+                        // и перезапускаем WebSocket edge-сессию под новый sid ДО перезагрузки AVPlayerItem,
+                        // иначе сегменты новой озвучки пойдут со старым edge_hash и получат бесконечный HTTP 403.
+                        HlsProxyServer.shared.start(
+                            headers: headers,
+                            voices: proxyVoices,
+                            subtitles: resolvedSubs,
+                            mediaId: mediaId,
+                            preferredVoiceName: matchedCanonical,
+                            isCollaps: self.isCollapsStream
+                        )
+                        self.syncAllohaEdgeSession(
+                            from: resolved,
+                            headers: headers,
+                            matchedVariant: matchedVariant,
+                            audioVariants: audioVariants,
+                            initialTime: resumeTime
+                        )
+
                         self.reloadPlayback(to: targetPlaybackUrl, preferredPeakBitRate: activeBitrate, qualityKey: self.currentQualityKey)
                         NotificationCenter.default.post(name: NSNotification.Name("QualitiesUpdated"), object: nil)
+                    } catch is CancellationError {
+                        return
                     } catch {
                         guard let self, !Task.isCancelled else { return }
+                        self.currentIframeUrl = previousIframeUrl
                         self.error = "Не удалось переключить озвучку"
                         self.isLoading = false
                     }
@@ -2517,9 +2559,14 @@ class PlayerViewModel: ObservableObject {
                let variantUrlString = (variant["url"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines),
                let variantUrl = URL(string: variantUrlString) {
                 logDebug("switchVoiceover: fast switching to audioVariant '\(canonicalName)' -> \(variantUrlString)")
+                self.failedMirrorUrls.removeAll()
+                self.playbackRetryCount = 0
+                self.hasAutoFullReResolved = false
+                self.error = nil
                 _currentTranslationName = canonicalName
                 targetVoiceover = canonicalName
                 persistVoiceoverSelection(canonicalName, recordAffinity: true)
+                HlsProxyServer.shared.updatePreferredVoice(canonicalName)
                 saveCurrentProgress()
                 
                 self.masterStreamURL = nil
@@ -2532,6 +2579,12 @@ class PlayerViewModel: ObservableObject {
                 )
                 
                 let (targetPlaybackUrl, activeBitrate) = self.selectPreservedPlaybackTarget(fallbackUrl: variantUrl)
+                let variantAudioId = (variant["audioId"] as? String) ?? ""
+                HlsProxyServer.shared.updateAllohaEdgePlaybackContext(
+                    resolution: self.currentQualityKey,
+                    trackId: variantAudioId.isEmpty ? nil : variantAudioId,
+                    currentTime: savedTime
+                )
                 self.reloadPlayback(to: targetPlaybackUrl, preferredPeakBitRate: activeBitrate, qualityKey: self.currentQualityKey)
                 NotificationCenter.default.post(name: NSNotification.Name("QualitiesUpdated"), object: nil)
                 return
@@ -2604,7 +2657,12 @@ class PlayerViewModel: ObservableObject {
             return
         }
         self.currentQualityKey = key
-        HlsProxyServer.shared.updateAllohaEdgePlaybackContext(resolution: key, currentTime: self.currentTime)
+        self.failedMirrorUrls.removeAll()
+        self.playbackRetryCount = 0
+        self.hasAutoFullReResolved = false
+        let livePos = self.player?.currentTime().seconds ?? 0
+        let effectivePos = (livePos.isFinite && !livePos.isNaN && livePos > 0) ? livePos : self.currentTime
+        HlsProxyServer.shared.updateAllohaEdgePlaybackContext(resolution: key, currentTime: effectivePos)
         
         if let newPreference = VideoQualityPreference(rawValue: key) {
             self.targetQualityPreference = newPreference
@@ -2694,6 +2752,9 @@ class PlayerViewModel: ObservableObject {
 
         self.isLoading = true
 
+        if !isLocalAsset {
+            HlsProxyServer.shared.cancelActiveSegmentStreams()
+        }
         self.player?.replaceCurrentItem(with: playerItem)
         setupPlayerItemObservers(for: playerItem)
 
@@ -2906,7 +2967,15 @@ class PlayerViewModel: ObservableObject {
     }
     
     
-    private func playVideo(url: URL, headers: [String: String], voices: [String] = [], subtitles: [PlaybackSubtitle] = []) {
+    private func playVideo(
+        url: URL,
+        headers: [String: String],
+        voices: [String] = [],
+        subtitles: [PlaybackSubtitle] = [],
+        allohaEdgeConfig: AllohaEdgeSessionConfig? = nil,
+        shouldResetAllohaEdgeSession: Bool = false,
+        edgeInitialTime: Double = 0
+    ) {
         guard !isPreparedForDismiss, !isCleaningUp else { return }
         acquirePlaybackFocus()
         logDebug("playVideo: starting playback, url=\(url.absoluteString)")
@@ -2985,6 +3054,11 @@ class PlayerViewModel: ObservableObject {
                 preferredVoiceName: targetVoiceover ?? _currentTranslationName,
                 isCollaps: isCollapsStream
             )
+            if let edgeConfig = allohaEdgeConfig {
+                HlsProxyServer.shared.startAllohaEdgeSession(config: edgeConfig, initialTime: edgeInitialTime)
+            } else if shouldResetAllohaEdgeSession {
+                HlsProxyServer.shared.stopAllohaEdgeSession()
+            }
             // currentPlaybackSourceURL — прокси URL (127.0.0.1); для перезапуска используем originalStreamURL
             currentPlaybackSourceURL = proxyUrl
             asset = AVURLAsset(url: proxyUrl)
@@ -3326,6 +3400,22 @@ class PlayerViewModel: ObservableObject {
                         self.isLoading = false
                         self.isBuffering = false
                         self.error = "Не удалось открыть загруженное видео. Удалите загрузку и скачайте заново."
+                        return
+                    }
+
+                    let isPermissionDenied403 = (nsError?.domain == NSURLErrorDomain && nsError?.code == -1102)
+                    if isPermissionDenied403,
+                       AllohaPlaybackResiliencePolicy.shouldEscalate403ToFullReResolve(
+                           isCollaps: self.isCollapsStream,
+                           hasIframeUrl: self.currentIframeUrl?.isEmpty == false,
+                           hasAutoFullReResolved: self.hasAutoFullReResolved,
+                           failedMirrorsCount: self.failedMirrorUrls.count,
+                           hasUntriedMirror: self.hasUntriedMirrorAvailable
+                       ) {
+                        self.hasAutoFullReResolved = true
+                        self.playbackRetryCount = 0
+                        self.logDebug("setupPlayerItemObservers: HTTP 403 (-1102) persisted after mirror/token check, escalating immediately to full fresh re-resolve")
+                        self.retryPlayback(resetFullReResolveBudget: false)
                         return
                     }
 
@@ -4133,6 +4223,7 @@ class PlayerViewModel: ObservableObject {
         let qualityVariants = (resolved["qualityVariants"] as? [[String: Any]]) ?? []
         let matchedInitialVariant = findMatchingAudioVariant(in: audioVariants, for: targetVoiceover ?? _currentTranslationName, isDedicatedIframe: treatAsDedicated)
 
+        self.failedMirrorUrls.removeAll()
         self.masterStreamURL = nil
         availableQualities = makeResolvedQualityOptions(
             resolvedUrl: resolvedUrl,
@@ -4141,21 +4232,22 @@ class PlayerViewModel: ObservableObject {
             preferredAudioVariant: matchedInitialVariant
         )
         let (initialPlaybackUrl, initialBitrate) = selectPreservedPlaybackTarget(fallbackUrl: resolvedUrl)
-        playVideo(url: initialPlaybackUrl, headers: headers, voices: proxyVoiceList().isEmpty ? voices : proxyVoiceList(), subtitles: resolvedSubtitles)
-        if let edgeSessionDict = resolved["edgeSession"] as? [String: Any] {
-            let activeAudioId = (matchedInitialVariant?["audioId"] as? String)
-                ?? (audioVariants.first?["audioId"] as? String)
-                ?? ""
-            if let edgeConfig = AllohaEdgeSessionConfig(
-                dictionary: edgeSessionDict,
-                headers: headers,
-                resolution: self.currentQualityKey ?? self.targetQualityPreference?.rawValue,
-                trackId: activeAudioId
-            ) {
-                let startSec = self.pendingSeekPosition ?? self.currentTime
-                HlsProxyServer.shared.startAllohaEdgeSession(config: edgeConfig, initialTime: startSec)
-            }
-        }
+        let initialEdgeConfig = makeAllohaEdgeSessionConfig(
+            from: resolved,
+            headers: headers,
+            matchedVariant: matchedInitialVariant,
+            audioVariants: audioVariants
+        )
+        let startSec = self.pendingSeekPosition ?? self.currentTime
+        playVideo(
+            url: initialPlaybackUrl,
+            headers: headers,
+            voices: proxyVoiceList().isEmpty ? voices : proxyVoiceList(),
+            subtitles: resolvedSubtitles,
+            allohaEdgeConfig: initialEdgeConfig,
+            shouldResetAllohaEdgeSession: true,
+            edgeInitialTime: startSec
+        )
         if let initialBitrate, initialBitrate > 0 {
             player?.currentItem?.preferredPeakBitRate = initialBitrate
         }
@@ -4170,6 +4262,45 @@ class PlayerViewModel: ObservableObject {
             Task { [weak self] in
                 await self?.fetchAndUpdateQualitiesFromMaster(url: capturedUrl, headers: capturedHeaders)
             }
+        }
+    }
+
+    private func makeAllohaEdgeSessionConfig(
+        from resolved: [String: Any],
+        headers: [String: String],
+        matchedVariant: [String: Any]?,
+        audioVariants: [[String: Any]]
+    ) -> AllohaEdgeSessionConfig? {
+        guard let edgeSessionDict = resolved["edgeSession"] as? [String: Any] else {
+            return nil
+        }
+        let activeAudioId = (matchedVariant?["audioId"] as? String)
+            ?? (audioVariants.first?["audioId"] as? String)
+            ?? ""
+        return AllohaEdgeSessionConfig(
+            dictionary: edgeSessionDict,
+            headers: headers,
+            resolution: self.currentQualityKey ?? self.targetQualityPreference?.rawValue,
+            trackId: activeAudioId
+        )
+    }
+
+    private func syncAllohaEdgeSession(
+        from resolved: [String: Any],
+        headers: [String: String],
+        matchedVariant: [String: Any]?,
+        audioVariants: [[String: Any]],
+        initialTime: Double
+    ) {
+        if let edgeConfig = makeAllohaEdgeSessionConfig(
+            from: resolved,
+            headers: headers,
+            matchedVariant: matchedVariant,
+            audioVariants: audioVariants
+        ) {
+            HlsProxyServer.shared.startAllohaEdgeSession(config: edgeConfig, initialTime: initialTime)
+        } else {
+            HlsProxyServer.shared.stopAllohaEdgeSession()
         }
     }
 

@@ -33,6 +33,8 @@ final class AllohaEdgeSessionManager: NSObject, @unchecked Sendable, URLSessionW
     private var tokensReceivedCount: Int = 0
     private var playlistControlIndex: Int = 0
     private var latestEdgeHash: String?
+    private var latestPlaylistHash: String?
+    private var lastRejectedPlaylistHash: String?
 
     private var refreshWaiters: [(id: UUID, continuation: CheckedContinuation<String?, Never>)] = []
 
@@ -56,7 +58,8 @@ final class AllohaEdgeSessionManager: NSObject, @unchecked Sendable, URLSessionW
                     self.currentTrackId = config.trackId
                 }
                 if changedTrack {
-                    return true
+                    self.latestEdgeHash = nil
+                    self.latestPlaylistHash = nil
                 }
                 return true
             }
@@ -96,6 +99,8 @@ final class AllohaEdgeSessionManager: NSObject, @unchecked Sendable, URLSessionW
             self.tokensReceivedCount = 0
             self.playlistControlIndex = 0
             self.latestEdgeHash = nil
+            self.latestPlaylistHash = config.playlistControls.first
+            self.lastRejectedPlaylistHash = nil
             return self.generation
         }
 
@@ -107,8 +112,8 @@ final class AllohaEdgeSessionManager: NSObject, @unchecked Sendable, URLSessionW
     }
 
     func updatePlaybackContext(resolution: String? = nil, trackId: String? = nil, currentTime: Double? = nil) {
-        let shouldSendStart: Bool = lock.withLock {
-            guard isActive else { return false }
+        let changeSummary: (resolution: String, trackId: String)? = lock.withLock {
+            guard isActive else { return nil }
             if let currentTime, currentTime.isFinite, currentTime >= 0 {
                 self.currentTimeSeconds = currentTime
             }
@@ -124,30 +129,44 @@ final class AllohaEdgeSessionManager: NSObject, @unchecked Sendable, URLSessionW
                 self.currentTrackId = trackId
                 changed = true
             }
-            return changed
+            if changed {
+                // Invalidate cached recency for the previous resolution/track without touching
+                // `lastTokenReceivedAt` (which drives the heartbeat watchdog).
+                self.latestEdgeHash = nil
+                self.latestPlaylistHash = nil
+                return (self.currentResolution, self.currentTrackId)
+            }
+            return nil
         }
 
-        if shouldSendStart {
+        if let summary = changeSummary {
+            AppDiagnostics.shared.log(
+                "[AllohaEdgeWS] Context updated (res=\(summary.resolution), track=\(summary.trackId.isEmpty ? "-" : summary.trackId))"
+            )
             sendPlaybackMessage(type: "playback_start")
         }
     }
 
     /// On-demand recovery for unexpected HTTP 403 on a segment or playlist (e.g. after a long
-    /// pause or Wi-Fi/cellular transition). Triggers `playback_start` or an immediate reconnect
-    /// and awaits the next `config_update` token up to `timeout` seconds.
-    func requestFreshEdgeHash(rejectedHash: String? = nil, timeout: TimeInterval = 3.0) async -> String? {
+    /// pause, quality/mirror switch, or Wi-Fi/cellular transition). Triggers `playback_start`
+    /// or an immediate reconnect and awaits the next `config_update` token up to `timeout` seconds.
+    func requestFreshEdgeHash(isPlaylist: Bool = false, rejectedHash: String? = nil, timeout: TimeInterval = 3.0) async -> String? {
         let state: (active: Bool, open: Bool, gen: Int, recentlyUpdatedHash: String?, hasInFlightConnect: Bool, connectAge: TimeInterval) = lock.withLock {
             guard isActive else { return (false, false, 0, nil, false, .infinity) }
             let now = Date()
             let tokenAge = now.timeIntervalSince(lastTokenReceivedAt)
-            // If another concurrent request already refreshed the token within the last 1.5s,
+            let relevantLatestHash = isPlaylist ? latestPlaylistHash : latestEdgeHash
+            if isPlaylist, let rejectedHash, !rejectedHash.isEmpty {
+                self.lastRejectedPlaylistHash = rejectedHash
+            }
+            // If another concurrent request already refreshed the relevant token within the last 1.5s,
             // reuse it immediately unless that exact hash was rejected with HTTP 403.
             if AllohaPlaybackResiliencePolicy.shouldReuseCachedEdgeHash(
-                latestHash: latestEdgeHash,
+                latestHash: relevantLatestHash,
                 tokensReceivedCount: tokensReceivedCount,
                 tokenAgeSeconds: tokenAge,
                 rejectedHash: rejectedHash
-            ), let hash = latestEdgeHash {
+            ), let hash = relevantLatestHash {
                 return (true, isSocketOpen, generation, hash, false, .infinity)
             }
             let hasInFlight = (socketTask != nil)
@@ -529,13 +548,27 @@ final class AllohaEdgeSessionManager: NSObject, @unchecked Sendable, URLSessionW
 
             let effectivePlaylistHash: String? = {
                 if let explicit = update.playlistHash {
+                    latestPlaylistHash = explicit
+                    lastRejectedPlaylistHash = nil
                     return explicit
                 }
                 guard let pnc = config?.playlistControls, !pnc.isEmpty else { return nil }
-                if tokensReceivedCount > 1 {
-                    playlistControlIndex = (playlistControlIndex + 1) % pnc.count
+                if tokensReceivedCount > 1 || lastRejectedPlaylistHash != nil {
+                    if let next = AllohaPlaybackResiliencePolicy.nextPlaylistControl(
+                        in: pnc,
+                        currentIndex: playlistControlIndex,
+                        rejectedControl: lastRejectedPlaylistHash
+                    ) {
+                        playlistControlIndex = next.nextIndex
+                        latestPlaylistHash = next.token
+                        lastRejectedPlaylistHash = nil
+                        return next.token
+                    }
                 }
-                return pnc[playlistControlIndex]
+                if latestPlaylistHash == nil {
+                    latestPlaylistHash = pnc[playlistControlIndex]
+                }
+                return nil
             }()
 
             let waiters = refreshWaiters

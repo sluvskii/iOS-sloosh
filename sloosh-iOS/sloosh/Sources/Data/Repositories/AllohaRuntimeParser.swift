@@ -851,6 +851,25 @@ enum AllohaStreamHeaderPolicy {
         return (hasSegment, hasPlaylistCtrl, hasBearer, hasPlaylist, hasFull)
     }
 
+    /// Returns `true` only once live player runtime auth has arrived (WS `edge_hash` or
+    /// `xhrSetup` `Authorizations` Bearer). Static `pnc[0]` parsed synchronously from `/bnsi/`
+    /// JSON alone does NOT count as live runtime auth and must not cut short the resolver wait.
+    static func hasLiveRuntimeAuth(for headers: [String: String]) -> Bool {
+        let r = authReadiness(for: headers)
+        return r.hasSegmentControl || r.hasBearerAuth
+    }
+
+    /// Returns `true` when resolved playback headers are complete enough to cache across calls.
+    /// Streams carrying an `edgeSession` require full auth (`edge_hash` + `playlist_hash` +
+    /// `Authorizations`) so a timed-out partial resolve is never re-served from cache on retry.
+    static func shouldCacheResolvedHeaders(_ headers: [String: String], hasEdgeSession: Bool) -> Bool {
+        let r = authReadiness(for: headers)
+        if hasEdgeSession {
+            return r.hasFullAuth
+        }
+        return r.hasFullAuth || r.hasSegmentControl || r.hasBearerAuth || r.hasPlaylistControl
+    }
+
     /// Computes upstream-safe HTTP headers for a playlist (`.m3u8`) or media segment request.
     /// Routes `x-sloosh-playlist-control` to `Accepts-Controls` on playlists and
     /// `x-sloosh-segment-control` on segments, and strips all internal `x-sloosh-*` / `x-neo-*` keys.
@@ -984,7 +1003,7 @@ struct AllohaEdgeSessionConfig: Equatable, Sendable {
     }
 
     var sessionIdentity: String {
-        "\(wsURL)|\(sid)"
+        "\(wsURL)|\(sid)|\(origin)|\(userAgent)"
     }
 
     func websocketURL(nowMs: Int64 = Int64(Date().timeIntervalSince1970 * 1000)) -> URL? {
@@ -1128,6 +1147,46 @@ enum AllohaPlaybackResiliencePolicy {
             return false
         }
         return true
+    }
+
+    /// Picks the next rotating `pnc` playlist control token, advancing past `rejectedControl`
+    /// whenever more than one token is available so a playlist HTTP 403 never retries with
+    /// the exact same rejected `Accepts-Controls` header.
+    static func nextPlaylistControl(
+        in controls: [String],
+        currentIndex: Int,
+        rejectedControl: String?
+    ) -> (token: String, nextIndex: Int)? {
+        guard !controls.isEmpty else { return nil }
+        let safeCurrent = ((currentIndex % controls.count) + controls.count) % controls.count
+        if controls.count == 1 {
+            return (controls[0], 0)
+        }
+        let rejectedTrimmed = rejectedControl?.trimmingCharacters(in: .whitespacesAndNewlines)
+        for step in 1...controls.count {
+            let candidateIndex = (safeCurrent + step) % controls.count
+            let candidate = controls[candidateIndex]
+            if let rejectedTrimmed, !rejectedTrimmed.isEmpty, candidate == rejectedTrimmed {
+                continue
+            }
+            return (candidate, candidateIndex)
+        }
+        let fallbackIndex = (safeCurrent + 1) % controls.count
+        return (controls[fallbackIndex], fallbackIndex)
+    }
+
+    /// Decides whether an `NSURLErrorDomain -1102` (HTTP 403) failure on Primary playback should
+    /// immediately escalate to a full fresh iframe re-resolve instead of repeating identical
+    /// reloads with already-rejected session headers/URLs.
+    static func shouldEscalate403ToFullReResolve(
+        isCollaps: Bool,
+        hasIframeUrl: Bool,
+        hasAutoFullReResolved: Bool,
+        failedMirrorsCount: Int,
+        hasUntriedMirror: Bool
+    ) -> Bool {
+        guard !isCollaps, hasIframeUrl, !hasAutoFullReResolved else { return false }
+        return failedMirrorsCount >= 1 || !hasUntriedMirror
     }
 
     static func stallDecision(

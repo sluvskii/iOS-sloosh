@@ -1160,6 +1160,159 @@ struct PlaybackVoiceoverAndAdTests {
             "Backup stream skips Primary WS reconnect and mirror switch, falling straight to fullReload"
         )
 
+        // 18. Voiceover switch session identity, live runtime auth readiness, pnc rotation, and 403 escalation
+        let staticPncOnlyHeaders = [
+            "referer": "https://player.example/",
+            AllohaStreamHeaderPolicy.playlistControlKey: "pnc_static_0"
+        ]
+        check(
+            !AllohaStreamHeaderPolicy.hasLiveRuntimeAuth(for: staticPncOnlyHeaders),
+            "Static pnc[0] from /bnsi/ JSON alone must NOT count as live runtime auth"
+        )
+        check(
+            AllohaStreamHeaderPolicy.hasLiveRuntimeAuth(for: partialHeaders),
+            "Captured Authorizations Bearer counts as live runtime auth"
+        )
+        check(
+            AllohaStreamHeaderPolicy.hasLiveRuntimeAuth(for: missingBearerHeaders),
+            "Captured WS edge_hash counts as live runtime auth"
+        )
+        check(
+            !AllohaStreamHeaderPolicy.shouldCacheResolvedHeaders(staticPncOnlyHeaders, hasEdgeSession: true),
+            "Partial edge-session resolve without edge_hash/Authorizations must never be cached in iframeCache"
+        )
+        check(
+            AllohaStreamHeaderPolicy.shouldCacheResolvedHeaders(fullHeaders, hasEdgeSession: true),
+            "Full edge-session resolve (edge + plCtrl + Bearer) is cacheable"
+        )
+        check(
+            AllohaStreamHeaderPolicy.shouldCacheResolvedHeaders(staticPncOnlyHeaders, hasEdgeSession: false),
+            "Non-edge stream with playlist control headers remains cacheable"
+        )
+
+        let cfgUa1 = AllohaEdgeSessionConfig(
+            wsURL: "wss://player.example/ws/",
+            sid: "sid_same",
+            refreshSeconds: 90,
+            playlistControls: ["pnc_0", "pnc_1", "pnc_2"],
+            origin: "https://player.example",
+            userAgent: "Safari/17.0",
+            resolution: "1080p",
+            trackId: "7"
+        )
+        let cfgUa2 = AllohaEdgeSessionConfig(
+            wsURL: "wss://player.example/ws/",
+            sid: "sid_same",
+            refreshSeconds: 90,
+            playlistControls: ["pnc_0", "pnc_1", "pnc_2"],
+            origin: "https://player.example",
+            userAgent: "Chrome/133.0",
+            resolution: "1080p",
+            trackId: "4"
+        )
+        let cfgSid2 = AllohaEdgeSessionConfig(
+            wsURL: "wss://player.example/ws/",
+            sid: "sid_voiceover_2",
+            refreshSeconds: 90,
+            playlistControls: ["pnc_a", "pnc_b"],
+            origin: "https://player.example",
+            userAgent: "Safari/17.0",
+            resolution: "1080p",
+            trackId: "4"
+        )
+        check(
+            cfgUa1.sessionIdentity != cfgUa2.sessionIdentity,
+            "sessionIdentity must distinguish rotated User-Agent across resolves so WS reconnects with matching UA"
+        )
+        check(
+            cfgUa1.sessionIdentity != cfgSid2.sessionIdentity,
+            "sessionIdentity must distinguish fresh voiceover iframe sid so WS restarts cleanly"
+        )
+
+        let pncPool = ["pnc_0", "pnc_1", "pnc_2"]
+        let rotatedAfterReject = AllohaPlaybackResiliencePolicy.nextPlaylistControl(
+            in: pncPool,
+            currentIndex: 0,
+            rejectedControl: "pnc_1"
+        )
+        check(
+            rotatedAfterReject?.token == "pnc_2" && rotatedAfterReject?.nextIndex == 2,
+            "nextPlaylistControl skips exact rejectedControl and advances to next unused pnc token"
+        )
+        let rotatedWrap = AllohaPlaybackResiliencePolicy.nextPlaylistControl(
+            in: pncPool,
+            currentIndex: 2,
+            rejectedControl: "pnc_2"
+        )
+        check(
+            rotatedWrap?.token == "pnc_0" && rotatedWrap?.nextIndex == 0,
+            "nextPlaylistControl wraps cleanly to index 0 when advancing past last pnc entry"
+        )
+        let singlePnc = AllohaPlaybackResiliencePolicy.nextPlaylistControl(
+            in: ["only_token"],
+            currentIndex: 0,
+            rejectedControl: "only_token"
+        )
+        check(
+            singlePnc?.token == "only_token" && singlePnc?.nextIndex == 0,
+            "nextPlaylistControl degrades safely on single-token pnc list"
+        )
+        check(
+            AllohaPlaybackResiliencePolicy.nextPlaylistControl(in: [], currentIndex: 0, rejectedControl: nil) == nil,
+            "nextPlaylistControl returns nil for empty pnc list"
+        )
+
+        check(
+            !AllohaPlaybackResiliencePolicy.shouldEscalate403ToFullReResolve(
+                isCollaps: false,
+                hasIframeUrl: true,
+                hasAutoFullReResolved: false,
+                failedMirrorsCount: 0,
+                hasUntriedMirror: true
+            ),
+            "First HTTP 403 tries an untried CDN mirror before full iframe re-resolve"
+        )
+        check(
+            AllohaPlaybackResiliencePolicy.shouldEscalate403ToFullReResolve(
+                isCollaps: false,
+                hasIframeUrl: true,
+                hasAutoFullReResolved: false,
+                failedMirrorsCount: 1,
+                hasUntriedMirror: true
+            ),
+            "Second HTTP 403 after mirror failure escalates immediately to full fresh iframe re-resolve"
+        )
+        check(
+            AllohaPlaybackResiliencePolicy.shouldEscalate403ToFullReResolve(
+                isCollaps: false,
+                hasIframeUrl: true,
+                hasAutoFullReResolved: false,
+                failedMirrorsCount: 0,
+                hasUntriedMirror: false
+            ),
+            "HTTP 403 with no mirrors available escalates immediately to full fresh iframe re-resolve"
+        )
+        check(
+            !AllohaPlaybackResiliencePolicy.shouldEscalate403ToFullReResolve(
+                isCollaps: true,
+                hasIframeUrl: true,
+                hasAutoFullReResolved: false,
+                failedMirrorsCount: 1,
+                hasUntriedMirror: false
+            ),
+            "Backup stream never triggers Primary iframe 403 escalation"
+        )
+        check(
+            !AllohaPlaybackResiliencePolicy.shouldEscalate403ToFullReResolve(
+                isCollaps: false,
+                hasIframeUrl: true,
+                hasAutoFullReResolved: true,
+                failedMirrorsCount: 1,
+                hasUntriedMirror: false
+            ),
+            "403 escalation respects one-time hasAutoFullReResolved budget to avoid infinite loops"
+        )
+
         print("PASS: \(count) playback voiceover and ad-filtering tests")
     }
 
