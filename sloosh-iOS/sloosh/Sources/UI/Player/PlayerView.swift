@@ -702,6 +702,8 @@ class PlayerViewModel: ObservableObject {
     private let maxPlaybackRetries = 3
     private var networkCancellable: AnyCancellable?
     private var networkWasLost = false
+    private var stallRecoveryTask: Task<Void, Never>?
+    private var lastObservedNetworkProfile: NetworkProfile = NetworkMonitor.shared.profile
 
     var displayLogoUrl: URL? {
         if let logo = logoUrl, let url = URL(string: logo) {
@@ -771,6 +773,8 @@ class PlayerViewModel: ObservableObject {
         error = nil
         isLoading = true
         playbackRetryCount = 0
+        failedMirrorUrls.removeAll()
+        cancelStallRecovery()
         if resetFullReResolveBudget {
             hasAutoFullReResolved = false
         }
@@ -1554,6 +1558,8 @@ class PlayerViewModel: ObservableObject {
         subtitleFetchTask = nil
         nextEpisodePrewarmTask?.cancel()
         nextEpisodePrewarmTask = nil
+        stallRecoveryTask?.cancel()
+        stallRecoveryTask = nil
         sourceToastDismissTask?.cancel()
         sourceToastDismissTask = nil
         activeSubtitleCues.removeAll()
@@ -1752,6 +1758,7 @@ class PlayerViewModel: ObservableObject {
         let effectivePos = (rawPos.isFinite && !rawPos.isNaN && rawPos >= 0) ? rawPos : currentTime
         let isEffectivelyPlaying = isPlaying || player.rate > 0 || player.timeControlStatus == .playing || (isBuffering && !isPausedByUser)
         if isEffectivelyPlaying {
+            cancelStallRecovery()
             player.pause()
             isPlaying = false
             isBuffering = false
@@ -1820,6 +1827,7 @@ class PlayerViewModel: ObservableObject {
         let seekToken = activeSeekSequence
         isUserSeeking = true
         lastSeekTimestamp = Date()
+        cancelStallRecovery()
         currentTime = effectiveSeconds
         updateSubtitleCue(at: effectiveSeconds)
         player.seek(to: time, toleranceBefore: tolerance, toleranceAfter: tolerance) { [weak self] finished in
@@ -2622,6 +2630,7 @@ class PlayerViewModel: ObservableObject {
 
     private func reloadPlayback(to sourceURL: URL, preferredPeakBitRate: Double?, preferredMaximumResolution: CGSize = .zero, qualityKey: String? = nil) {
         logDebug("reloadPlayback: called with sourceURL=\(sourceURL.absoluteString), preferredPeakBitRate=\(preferredPeakBitRate ?? -1), qualityKey=\(qualityKey ?? "none")")
+        cancelStallRecovery()
         let savedTime: Double = {
             if self.isInitialSeekPending, let pending = self.pendingSeekPosition, pending > 2 {
                 return pending
@@ -2680,7 +2689,8 @@ class PlayerViewModel: ObservableObject {
         playerItem.audioTimePitchAlgorithm = .timeDomain
         playerItem.preferredPeakBitRate = max(0, preferredPeakBitRate ?? 0)
         playerItem.preferredMaximumResolution = preferredMaximumResolution
-        playerItem.preferredForwardBufferDuration = 0.0
+        let isLocalAsset = sourceURL.isFileURL || sourceURL.absoluteString.contains("/local/")
+        applyAdaptiveForwardBuffer(to: playerItem, isLocal: isLocalAsset)
 
         self.isLoading = true
 
@@ -2900,6 +2910,7 @@ class PlayerViewModel: ObservableObject {
         guard !isPreparedForDismiss, !isCleaningUp else { return }
         acquirePlaybackFocus()
         logDebug("playVideo: starting playback, url=\(url.absoluteString)")
+        cancelStallRecovery()
         try? AVAudioSession.sharedInstance().setCategory(.playback, mode: .moviePlayback)
         try? AVAudioSession.sharedInstance().setActive(true)
         // Запрещаем автоблокировку экрана во время воспроизведения:
@@ -2981,7 +2992,7 @@ class PlayerViewModel: ObservableObject {
 
         let playerItem = AVPlayerItem(asset: asset)
         playerItem.audioTimePitchAlgorithm = .timeDomain
-        playerItem.preferredForwardBufferDuration = 0.0
+        applyAdaptiveForwardBuffer(to: playerItem, isLocal: isLocalFile)
         if let currentKey = currentQualityKey, currentKey != "Авто" {
             let res = targetResolution(for: currentKey)
             if res != .zero {
@@ -3079,6 +3090,18 @@ class PlayerViewModel: ObservableObject {
                 let status = player.timeControlStatus
                 self.isPlaying = (status == .playing)
                 self.isBuffering = (status == .waitingToPlayAtSpecifiedRate)
+
+                if status == .playing || (status == .paused && self.isPausedByUser) {
+                    self.cancelStallRecovery()
+                } else if status == .waitingToPlayAtSpecifiedRate,
+                          !self.isLoading,
+                          !self.isInitialSeekPending,
+                          !self.isUserSeeking,
+                          !self.isPausedByUser,
+                          !self.isLocalPlayback,
+                          let item = player.currentItem {
+                    self.scheduleStallRecoveryIfNeeded(for: item)
+                }
 
                 // Управляем блокировкой экрана: включена во время воспроизведения/буферизации,
                 // выключена при паузе (разрешаем экрану гаснуть когда пользователь поставил на паузу)
@@ -3203,26 +3226,7 @@ class PlayerViewModel: ObservableObject {
                 guard playerItem === self.player?.currentItem else { return }
                 self.logDebug("setupPlayerItemObservers: playback stalled, marking buffering")
                 self.isBuffering = true
-                Task { @MainActor [weak self] in
-                    try? await Task.sleep(nanoseconds: 12_000_000_000)
-                    guard let self, !self.isPreparedForDismiss, !self.isCleaningUp else { return }
-                    if self.player?.timeControlStatus == .waitingToPlayAtSpecifiedRate,
-                       !self.isUserSeeking,
-                       !self.isInitialSeekPending,
-                       !self.isPausedByUser,
-                       Date().timeIntervalSince(self.lastSeekTimestamp) >= 10.0,
-                       NetworkMonitor.shared.isConnected,
-                       self.player?.currentItem === playerItem {
-                        self.logDebug("setupPlayerItemObservers: stall persisted > 12s while connected, attempting play before reload")
-                        self.playAtCurrentRate()
-                        try? await Task.sleep(nanoseconds: 2_000_000_000)
-                        if self.player?.timeControlStatus == .waitingToPlayAtSpecifiedRate,
-                           self.player?.currentItem === playerItem {
-                            self.logDebug("setupPlayerItemObservers: still stalled after 14s, auto-recovering stream via retryPlayback()")
-                            self.retryPlayback()
-                        }
-                    }
-                }
+                self.scheduleStallRecoveryIfNeeded(for: playerItem)
             }
         }
 
@@ -3737,30 +3741,45 @@ class PlayerViewModel: ObservableObject {
             }
         }
 
-        // 5. Авто-восстановление воспроизведения при смене сети (Wi-Fi/LTE/VPN)
+        // 5. Авто-восстановление воспроизведения при смене сети (Wi-Fi/LTE/VPN) и режиме экономии
         networkWasLost = false
+        lastObservedNetworkProfile = NetworkMonitor.shared.profile
         networkCancellable?.cancel()
-        networkCancellable = NetworkMonitor.shared.$isConnected
+        networkCancellable = Publishers.CombineLatest(
+            NetworkMonitor.shared.$profile,
+            NetworkMonitor.shared.$isLowPowerMode
+        )
             .dropFirst()
-            .removeDuplicates()
+            .removeDuplicates { $0.0 == $1.0 && $0.1 == $1.1 }
             .receive(on: DispatchQueue.main)
-            .sink { [weak self] isConnected in
+            .sink { [weak self] profile, _ in
                 guard let self else { return }
-                if isConnected {
-                    if self.networkWasLost {
-                        self.networkWasLost = false
-                        if self.error != nil || self.player?.currentItem?.status == .failed {
-                            self.logDebug("Network restored: auto-recovering playback...")
-                            self.error = nil
-                            self.playbackRetryCount = 0
-                            self.retryPlayback()
-                        }
-                    }
-                } else {
+                let previousProfile = self.lastObservedNetworkProfile
+                self.lastObservedNetworkProfile = profile
+                self.applyAdaptiveForwardBuffer(to: self.player?.currentItem, isLocal: self.isLocalPlayback)
+
+                if profile == .offline {
                     self.networkWasLost = true
                     let status = self.player?.timeControlStatus
                     if status == .playing || status == .waitingToPlayAtSpecifiedRate {
                         self.isBuffering = true
+                    }
+                    return
+                }
+
+                if previousProfile != profile && !self.isLocalPlayback {
+                    HlsProxyServer.shared.handleNetworkPathChanged()
+                }
+
+                if self.networkWasLost {
+                    self.networkWasLost = false
+                    if self.error != nil || self.player?.currentItem?.status == .failed {
+                        self.logDebug("Network restored: auto-recovering playback...")
+                        self.error = nil
+                        self.playbackRetryCount = 0
+                        self.retryPlayback()
+                    } else if self.player?.timeControlStatus == .waitingToPlayAtSpecifiedRate && !self.isPausedByUser {
+                        self.playAtCurrentRate()
                     }
                 }
             }
@@ -4582,6 +4601,140 @@ class PlayerViewModel: ObservableObject {
         }
     }
 
+    private func resilienceNetworkTier(for profile: NetworkProfile) -> AllohaPlaybackResiliencePolicy.NetworkTier {
+        switch profile {
+        case .offline: return .offline
+        case .constrained: return .constrained
+        case .cellular: return .cellular
+        case .wifi: return .wifi
+        }
+    }
+
+    private func applyAdaptiveForwardBuffer(to item: AVPlayerItem?, isLocal: Bool) {
+        guard let item else { return }
+        let tier = resilienceNetworkTier(for: NetworkMonitor.shared.profile)
+        item.preferredForwardBufferDuration = AllohaPlaybackResiliencePolicy.preferredForwardBufferDuration(
+            tier: tier,
+            isLowPowerMode: NetworkMonitor.shared.isLowPowerMode,
+            isLocal: isLocal
+        )
+    }
+
+    private func currentForwardBufferEnd(for item: AVPlayerItem) -> Double {
+        let playerSeconds = player?.currentTime().seconds
+        let playhead = (playerSeconds.map { $0.isFinite && !$0.isNaN && $0 >= 0 ? $0 : currentTime }) ?? currentTime
+        return item.loadedTimeRanges
+            .map { $0.timeRangeValue }
+            .filter { $0.start.seconds <= playhead + 1.0 }
+            .map { $0.start.seconds + $0.duration.seconds }
+            .max() ?? 0.0
+    }
+
+    private var hasUntriedMirrorAvailable: Bool {
+        guard !isCollapsStream,
+              let currentUrl = originalStreamURL?.absoluteString,
+              let mirrors = mirrorUrlsByPrimaryUrl[currentUrl] else {
+            return false
+        }
+        return mirrors.contains { $0 != currentUrl && !failedMirrorUrls.contains($0) }
+    }
+
+    private func cancelStallRecovery() {
+        stallRecoveryTask?.cancel()
+        stallRecoveryTask = nil
+    }
+
+    private func scheduleStallRecoveryIfNeeded(for playerItem: AVPlayerItem) {
+        guard !isLocalPlayback,
+              !isPreparedForDismiss,
+              !isCleaningUp,
+              !isSwitchingSource,
+              !isPausedByUser,
+              stallRecoveryTask == nil,
+              player?.currentItem === playerItem else {
+            return
+        }
+
+        stallRecoveryTask = Task { @MainActor [weak self] in
+            var stallStartedAt = Date()
+            var baselineBufferEnd = self?.currentForwardBufferEnd(for: playerItem) ?? 0.0
+            var stage1Sent = false
+            var stage2Sent = false
+
+            while !Task.isCancelled {
+                try? await Task.sleep(nanoseconds: 2_000_000_000)
+                guard !Task.isCancelled else { return }
+                guard let vm = self,
+                      !vm.isPreparedForDismiss,
+                      !vm.isCleaningUp,
+                      !vm.isSwitchingSource,
+                      !vm.isPausedByUser,
+                      vm.player?.currentItem === playerItem,
+                      vm.player?.timeControlStatus == .waitingToPlayAtSpecifiedRate else {
+                    if !Task.isCancelled {
+                        self?.stallRecoveryTask = nil
+                    }
+                    return
+                }
+
+                if vm.isUserSeeking || vm.isInitialSeekPending || Date().timeIntervalSince(vm.lastSeekTimestamp) < 4.0 {
+                    stallStartedAt = Date()
+                    baselineBufferEnd = vm.currentForwardBufferEnd(for: playerItem)
+                    continue
+                }
+
+                let currentBufferEnd = vm.currentForwardBufferEnd(for: playerItem)
+                let bufferGrew = currentBufferEnd > baselineBufferEnd + 0.5
+                if bufferGrew {
+                    baselineBufferEnd = currentBufferEnd
+                    stallStartedAt = Date()
+                }
+
+                let elapsed = Date().timeIntervalSince(stallStartedAt)
+                let secsSinceProxy = HlsProxyServer.shared.secondsSinceLastSegmentTransfer
+                let decision = AllohaPlaybackResiliencePolicy.stallDecision(
+                    stallElapsed: elapsed,
+                    secondsSinceLastProxyTransfer: secsSinceProxy,
+                    bufferGrew: bufferGrew,
+                    isConnected: NetworkMonitor.shared.isConnected,
+                    stage1Sent: stage1Sent,
+                    stage2Sent: stage2Sent,
+                    hasMirrorAvailable: vm.hasUntriedMirrorAvailable,
+                    isCollaps: vm.isCollapsStream
+                )
+
+                switch decision {
+                case .wait:
+                    break
+                case .nudgeEdgeAndPlay:
+                    stage1Sent = true
+                    vm.logDebug("stallRecovery: stage 1 nudge (elapsed=\(Int(elapsed))s, proxyIdle=\(Int(secsSinceProxy))s)")
+                    if !vm.isCollapsStream {
+                        HlsProxyServer.shared.nudgeAllohaEdgeSession(forceReconnect: false)
+                    }
+                    vm.playAtCurrentRate()
+                case .forceReconnectEdgeAndPlay:
+                    stage2Sent = true
+                    vm.logDebug("stallRecovery: stage 2 WS force-reconnect (elapsed=\(Int(elapsed))s, proxyIdle=\(Int(secsSinceProxy))s)")
+                    HlsProxyServer.shared.nudgeAllohaEdgeSession(forceReconnect: true)
+                    vm.playAtCurrentRate()
+                case .switchMirror:
+                    vm.stallRecoveryTask = nil
+                    vm.logDebug("stallRecovery: stage 3 switching CDN mirror (elapsed=\(Int(elapsed))s, proxyIdle=\(Int(secsSinceProxy))s)")
+                    if !vm.tryNextMirrorIfAvailable() {
+                        vm.retryPlayback()
+                    }
+                    return
+                case .fullReload:
+                    vm.stallRecoveryTask = nil
+                    vm.logDebug("stallRecovery: stage 3 full reload via retryPlayback() (elapsed=\(Int(elapsed))s, proxyIdle=\(Int(secsSinceProxy))s)")
+                    vm.retryPlayback()
+                    return
+                }
+            }
+        }
+    }
+
     private func tryNextMirrorIfAvailable() -> Bool {
         guard !isCollapsStream,
               let currentUrl = originalStreamURL?.absoluteString,
@@ -4661,6 +4814,7 @@ class PlayerViewModel: ObservableObject {
         isLoading = true
         error = nil
         hasAutoFullReResolved = false
+        cancelStallRecovery()
         resolveTask?.cancel()
         resolver?.cancel()
         nextEpisodePrewarmTask?.cancel()

@@ -27,6 +27,8 @@ final class AllohaEdgeSessionManager: NSObject, @unchecked Sendable, URLSessionW
     private var lastTokenReceivedAt: Date = .distantPast
     private var lastHeartbeatSentAt: Date = .distantPast
     private var lastPlaybackStartSentAt: Date = .distantPast
+    private var connectStartedAt: Date = .distantPast
+    private var lastNetworkReconnectAt: Date = .distantPast
     private var currentTtlSeconds: Int = 60
     private var tokensReceivedCount: Int = 0
     private var playlistControlIndex: Int = 0
@@ -88,6 +90,8 @@ final class AllohaEdgeSessionManager: NSObject, @unchecked Sendable, URLSessionW
             self.lastTokenReceivedAt = Date()
             self.lastHeartbeatSentAt = Date()
             self.lastPlaybackStartSentAt = .distantPast
+            self.connectStartedAt = .distantPast
+            self.lastNetworkReconnectAt = .distantPast
             self.currentTtlSeconds = config.refreshSeconds > 0 ? config.refreshSeconds : 60
             self.tokensReceivedCount = 0
             self.playlistControlIndex = 0
@@ -131,16 +135,24 @@ final class AllohaEdgeSessionManager: NSObject, @unchecked Sendable, URLSessionW
     /// On-demand recovery for unexpected HTTP 403 on a segment or playlist (e.g. after a long
     /// pause or Wi-Fi/cellular transition). Triggers `playback_start` or an immediate reconnect
     /// and awaits the next `config_update` token up to `timeout` seconds.
-    func requestFreshEdgeHash(timeout: TimeInterval = 3.0) async -> String? {
-        let state: (active: Bool, open: Bool, gen: Int, recentlyUpdatedHash: String?) = lock.withLock {
-            guard isActive else { return (false, false, 0, nil) }
-            // If another concurrent request already refreshed the token within the last 1.5s, reuse it immediately.
-            if let hash = latestEdgeHash,
-               tokensReceivedCount > 0,
-               Date().timeIntervalSince(lastTokenReceivedAt) < 1.5 {
-                return (true, isSocketOpen, generation, hash)
+    func requestFreshEdgeHash(rejectedHash: String? = nil, timeout: TimeInterval = 3.0) async -> String? {
+        let state: (active: Bool, open: Bool, gen: Int, recentlyUpdatedHash: String?, hasInFlightConnect: Bool, connectAge: TimeInterval) = lock.withLock {
+            guard isActive else { return (false, false, 0, nil, false, .infinity) }
+            let now = Date()
+            let tokenAge = now.timeIntervalSince(lastTokenReceivedAt)
+            // If another concurrent request already refreshed the token within the last 1.5s,
+            // reuse it immediately unless that exact hash was rejected with HTTP 403.
+            if AllohaPlaybackResiliencePolicy.shouldReuseCachedEdgeHash(
+                latestHash: latestEdgeHash,
+                tokensReceivedCount: tokensReceivedCount,
+                tokenAgeSeconds: tokenAge,
+                rejectedHash: rejectedHash
+            ), let hash = latestEdgeHash {
+                return (true, isSocketOpen, generation, hash, false, .infinity)
             }
-            return (true, isSocketOpen, generation, nil)
+            let hasInFlight = (socketTask != nil)
+            let connectAge = (connectStartedAt == .distantPast) ? .infinity : now.timeIntervalSince(connectStartedAt)
+            return (true, isSocketOpen, generation, nil, hasInFlight, connectAge)
         }
 
         guard state.active else { return nil }
@@ -163,7 +175,11 @@ final class AllohaEdgeSessionManager: NSObject, @unchecked Sendable, URLSessionW
             if needsTrigger {
                 if state.open {
                     sendPlaybackMessage(type: "playback_start")
-                } else {
+                } else if AllohaPlaybackResiliencePolicy.shouldForceReconnectOnRefreshRequest(
+                    isSocketOpen: false,
+                    hasInFlightConnect: state.hasInFlightConnect,
+                    connectAgeSeconds: state.connectAge
+                ) {
                     forceReconnect(expectedGeneration: state.gen)
                 }
             }
@@ -171,6 +187,66 @@ final class AllohaEdgeSessionManager: NSObject, @unchecked Sendable, URLSessionW
             queue.asyncAfter(deadline: .now() + timeout) { [weak self] in
                 self?.resolveWaiterOnTimeout(waiterId: waiterId)
             }
+        }
+    }
+
+    func handleForegroundResume() {
+        let snapshot: (gen: Int, isOpen: Bool, hasTask: Bool, tokenAge: TimeInterval)? = lock.withLock {
+            guard isActive else { return nil }
+            return (
+                generation,
+                isSocketOpen,
+                socketTask != nil,
+                Date().timeIntervalSince(lastTokenReceivedAt)
+            )
+        }
+        guard let snapshot else { return }
+
+        if !snapshot.isOpen || !snapshot.hasTask {
+            forceReconnect(expectedGeneration: snapshot.gen)
+        } else {
+            sendProtocolPing(expectedGeneration: snapshot.gen)
+            if snapshot.tokenAge >= 20.0 {
+                sendPlaybackMessage(type: "playback_start")
+            }
+        }
+    }
+
+    func handleNetworkPathChanged() {
+        let gen: Int? = lock.withLock {
+            guard isActive else { return nil }
+            let now = Date()
+            guard now.timeIntervalSince(lastNetworkReconnectAt) >= 1.0 else { return nil }
+            lastNetworkReconnectAt = now
+            reconnectAttempt = 0
+            return generation
+        }
+        guard let gen else { return }
+        AppDiagnostics.shared.log("[AllohaEdgeWS] Network path changed, reconnecting socket")
+        forceReconnect(expectedGeneration: gen)
+    }
+
+    func nudge(forceReconnect shouldForce: Bool) {
+        let snapshot: (gen: Int, isOpen: Bool, hasTask: Bool, connectAge: TimeInterval)? = lock.withLock {
+            guard isActive else { return nil }
+            let age = (connectStartedAt == .distantPast) ? .infinity : Date().timeIntervalSince(connectStartedAt)
+            return (generation, isSocketOpen, socketTask != nil, age)
+        }
+        guard let snapshot else { return }
+
+        if shouldForce {
+            forceReconnect(expectedGeneration: snapshot.gen)
+        } else if !snapshot.isOpen {
+            if AllohaPlaybackResiliencePolicy.shouldForceReconnectOnRefreshRequest(
+                isSocketOpen: false,
+                hasInFlightConnect: snapshot.hasTask,
+                connectAgeSeconds: snapshot.connectAge
+            ) {
+                forceReconnect(expectedGeneration: snapshot.gen)
+            }
+        } else {
+            sendProtocolPing(expectedGeneration: snapshot.gen)
+            sendPlaybackMessage(type: "playback_start")
         }
     }
 
@@ -189,6 +265,8 @@ final class AllohaEdgeSessionManager: NSObject, @unchecked Sendable, URLSessionW
             session = nil
             heartbeatTimer = nil
             reconnectWorkItem = nil
+            connectStartedAt = .distantPast
+            lastNetworkReconnectAt = .distantPast
             refreshWaiters.removeAll()
             config = nil
             onTokenUpdate = nil
@@ -235,6 +313,7 @@ final class AllohaEdgeSessionManager: NSObject, @unchecked Sendable, URLSessionW
             let task = sess.webSocketTask(with: request)
             socketTask = task
             isSocketOpen = false
+            connectStartedAt = Date()
             task.resume()
             return previous
         }
@@ -252,6 +331,7 @@ final class AllohaEdgeSessionManager: NSObject, @unchecked Sendable, URLSessionW
             reconnectWorkItem?.cancel()
             reconnectWorkItem = nil
             isSocketOpen = false
+            connectStartedAt = .distantPast
             let existing = socketTask
             socketTask = nil
             return existing
@@ -264,6 +344,7 @@ final class AllohaEdgeSessionManager: NSObject, @unchecked Sendable, URLSessionW
         let delay: TimeInterval? = lock.withLock {
             guard isActive, generation == expectedGeneration else { return nil }
             isSocketOpen = false
+            connectStartedAt = .distantPast
             socketTask = nil
             guard reconnectAttempt < 30 else {
                 AppDiagnostics.shared.log("[AllohaEdgeWS] Max reconnect attempts reached (\(reason))")
@@ -288,7 +369,7 @@ final class AllohaEdgeSessionManager: NSObject, @unchecked Sendable, URLSessionW
 
     private func startHeartbeatTimer(for expectedGeneration: Int) {
         let timer = DispatchSource.makeTimerSource(queue: queue)
-        timer.schedule(deadline: .now() + 15, repeating: 10)
+        timer.schedule(deadline: .now() + 10, repeating: 6)
         timer.setEventHandler { [weak self] in
             self?.handleHeartbeatTick(expectedGeneration: expectedGeneration)
         }
@@ -317,6 +398,9 @@ final class AllohaEdgeSessionManager: NSObject, @unchecked Sendable, URLSessionW
                 if reconnectWorkItem == nil && socketTask == nil {
                     return .forceReconnect
                 }
+                if socketTask != nil && connectStartedAt != .distantPast && now.timeIntervalSince(connectStartedAt) >= 12.0 {
+                    return .forceReconnect
+                }
                 return .none
             }
 
@@ -337,7 +421,7 @@ final class AllohaEdgeSessionManager: NSObject, @unchecked Sendable, URLSessionW
             break
         case .sendPlaying:
             sendPlaybackMessage(type: "playing")
-            sendProtocolPing()
+            sendProtocolPing(expectedGeneration: expectedGeneration)
         case .sendRefreshStart:
             sendPlaybackMessage(type: "playback_start")
         case .forceReconnect:
@@ -345,13 +429,26 @@ final class AllohaEdgeSessionManager: NSObject, @unchecked Sendable, URLSessionW
         }
     }
 
-    private func sendProtocolPing() {
-        let task: URLSessionWebSocketTask? = lock.withLock { isActive && isSocketOpen ? socketTask : nil }
-        task?.sendPing { _ in }
+    private func sendProtocolPing(expectedGeneration: Int) {
+        let task: URLSessionWebSocketTask? = lock.withLock {
+            guard isActive, generation == expectedGeneration, isSocketOpen else { return nil }
+            return socketTask
+        }
+        guard let task else { return }
+        task.sendPing { [weak self] error in
+            guard let self, let error else { return }
+            let shouldReconnect: Bool = self.lock.withLock {
+                self.isActive && self.generation == expectedGeneration && self.socketTask === task
+            }
+            if shouldReconnect {
+                AppDiagnostics.shared.log("[AllohaEdgeWS] Ping failed (\(error.localizedDescription)), reconnecting")
+                self.forceReconnect(expectedGeneration: expectedGeneration)
+            }
+        }
     }
 
     private func sendPlaybackMessage(type: String) {
-        let snapshot: (URLSessionWebSocketTask, String)? = lock.withLock {
+        let snapshot: (URLSessionWebSocketTask, String, Int)? = lock.withLock {
             guard isActive, isSocketOpen, let task = socketTask else { return nil }
             guard let json = AllohaEdgeSessionConfig.makePlaybackMessageJSON(
                 type: type,
@@ -367,11 +464,20 @@ final class AllohaEdgeSessionManager: NSObject, @unchecked Sendable, URLSessionW
             } else if type == "playback_start" {
                 lastPlaybackStartSentAt = now
             }
-            return (task, json)
+            return (task, json, generation)
         }
 
-        guard let (task, json) = snapshot else { return }
-        task.send(.string(json)) { _ in }
+        guard let (task, json, expectedGeneration) = snapshot else { return }
+        task.send(.string(json)) { [weak self] error in
+            guard let self, let error else { return }
+            let shouldReconnect: Bool = self.lock.withLock {
+                self.isActive && self.generation == expectedGeneration && self.socketTask === task
+            }
+            if shouldReconnect {
+                AppDiagnostics.shared.log("[AllohaEdgeWS] Send '\(type)' failed (\(error.localizedDescription)), reconnecting")
+                self.forceReconnect(expectedGeneration: expectedGeneration)
+            }
+        }
     }
 
     private func receiveNextMessage(expectedGeneration: Int) {
@@ -465,6 +571,7 @@ final class AllohaEdgeSessionManager: NSObject, @unchecked Sendable, URLSessionW
         let opened: Bool = lock.withLock {
             guard isActive, socketTask === webSocketTask else { return false }
             isSocketOpen = true
+            connectStartedAt = .distantPast
             reconnectAttempt = 0
             return true
         }

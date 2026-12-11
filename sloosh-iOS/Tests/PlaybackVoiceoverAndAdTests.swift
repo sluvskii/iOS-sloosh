@@ -924,8 +924,8 @@ struct PlaybackVoiceoverAndAdTests {
         check(edgeCfg?.resolution == "1080" && edgeCfg?.trackId == "2", "AllohaEdgeSessionConfig normalizes resolution digits and keeps trackId")
         let wsUrlStr = edgeCfg?.websocketURL(nowMs: 1_700_000_000_000)?.absoluteString ?? ""
         check(wsUrlStr.contains("wss://player.example/ws/?") && wsUrlStr.contains("v=2.1") && wsUrlStr.contains("t=1700000000000"), "websocketURL constructs v=2.1 query with sid and timestamp")
-        check(edgeCfg?.nextRefreshDelaySeconds(ttlSeconds: 60) == 45, "nextRefreshDelaySeconds schedules refresh 15s before 60s TTL expiry")
-        check(edgeCfg?.nextRefreshDelaySeconds(ttlSeconds: 120) == 75, "nextRefreshDelaySeconds respects pnw (90s) bound when smaller than TTL")
+        check(edgeCfg?.nextRefreshDelaySeconds(ttlSeconds: 60) == 42, "nextRefreshDelaySeconds schedules refresh 18s before 60s TTL expiry")
+        check(edgeCfg?.nextRefreshDelaySeconds(ttlSeconds: 120) == 72, "nextRefreshDelaySeconds respects pnw (90s) bound when smaller than TTL")
 
         let startMsg = AllohaEdgeSessionConfig.makePlaybackMessageJSON(
             type: "playback_start",
@@ -963,6 +963,202 @@ struct PlaybackVoiceoverAndAdTests {
         check(matchedHdrezkaDub?["url"] as? String == "https://cdn.test/hdrezka_dub.m3u8", "Дубляж HDrezka Studio selects DUB HDrezka instead of MVO")
         let matchedMissingStudio = findMatchingAudioVariant(in: kp6712328Variants, for: "Дубляж ОтсутствующаяСтудия", isDedicatedIframe: true)
         check(matchedMissingStudio == nil, "Missing unlisted studio dub returns nil on dedicated iframe so PlayerView re-resolves its iframe")
+
+        // 17. Alloha playback resilience policy (adaptive buffer, HTTP retries, WS guards, stall ladder)
+        check(
+            AllohaPlaybackResiliencePolicy.preferredForwardBufferDuration(tier: .wifi, isLowPowerMode: false, isLocal: false) == 35.0,
+            "Wi-Fi adaptive forward buffer targets 35s"
+        )
+        check(
+            AllohaPlaybackResiliencePolicy.preferredForwardBufferDuration(tier: .cellular, isLowPowerMode: false, isLocal: false) == 25.0,
+            "Cellular adaptive forward buffer targets 25s"
+        )
+        check(
+            AllohaPlaybackResiliencePolicy.preferredForwardBufferDuration(tier: .constrained, isLowPowerMode: false, isLocal: false) == 12.0,
+            "Constrained network forward buffer caps at 12s"
+        )
+        check(
+            AllohaPlaybackResiliencePolicy.preferredForwardBufferDuration(tier: .wifi, isLowPowerMode: true, isLocal: false) == 12.0,
+            "Low Power Mode caps forward buffer at 12s"
+        )
+        check(
+            AllohaPlaybackResiliencePolicy.preferredForwardBufferDuration(tier: .offline, isLowPowerMode: false, isLocal: false) == 0.0,
+            "Offline state uses 0s forward buffer"
+        )
+        check(
+            AllohaPlaybackResiliencePolicy.preferredForwardBufferDuration(tier: .wifi, isLowPowerMode: false, isLocal: true) == 0.0,
+            "Local playback uses 0s forward buffer"
+        )
+
+        for code in [408, 429, 500, 502, 503, 504] {
+            check(AllohaPlaybackResiliencePolicy.isRetryableHTTPStatus(code), "HTTP \(code) is retryable on failover socket")
+        }
+        for code in [200, 400, 403, 404, 410] {
+            check(!AllohaPlaybackResiliencePolicy.isRetryableHTTPStatus(code), "HTTP \(code) is not blindly retried as transient")
+        }
+
+        check(
+            !AllohaPlaybackResiliencePolicy.shouldReuseCachedEdgeHash(
+                latestHash: "hash_bad",
+                tokensReceivedCount: 2,
+                tokenAgeSeconds: 0.3,
+                rejectedHash: "hash_bad"
+            ),
+            "shouldReuseCachedEdgeHash rejects exact hash that just failed with 403"
+        )
+        check(
+            AllohaPlaybackResiliencePolicy.shouldReuseCachedEdgeHash(
+                latestHash: "hash_new",
+                tokensReceivedCount: 2,
+                tokenAgeSeconds: 0.4,
+                rejectedHash: "hash_bad"
+            ),
+            "shouldReuseCachedEdgeHash reuses distinct fresh hash within 1.5s"
+        )
+        check(
+            !AllohaPlaybackResiliencePolicy.shouldReuseCachedEdgeHash(
+                latestHash: "hash_old",
+                tokensReceivedCount: 2,
+                tokenAgeSeconds: 1.6,
+                rejectedHash: "hash_bad"
+            ),
+            "shouldReuseCachedEdgeHash does not reuse hashes older than 1.5s"
+        )
+
+        check(
+            !AllohaPlaybackResiliencePolicy.shouldForceReconnectOnRefreshRequest(isSocketOpen: true, hasInFlightConnect: false, connectAgeSeconds: 0),
+            "Open WS sends playback_start without force reconnect"
+        )
+        check(
+            !AllohaPlaybackResiliencePolicy.shouldForceReconnectOnRefreshRequest(isSocketOpen: false, hasInFlightConnect: true, connectAgeSeconds: 1.2),
+            "Fresh in-flight WS handshake (<4s) is not killed by forceReconnect"
+        )
+        check(
+            AllohaPlaybackResiliencePolicy.shouldForceReconnectOnRefreshRequest(isSocketOpen: false, hasInFlightConnect: true, connectAgeSeconds: 4.5),
+            "Hung WS handshake (>=4s) triggers forceReconnect"
+        )
+        check(
+            AllohaPlaybackResiliencePolicy.shouldForceReconnectOnRefreshRequest(isSocketOpen: false, hasInFlightConnect: false, connectAgeSeconds: .infinity),
+            "Missing WS task triggers forceReconnect"
+        )
+
+        check(
+            AllohaPlaybackResiliencePolicy.stallDecision(
+                stallElapsed: 20.0,
+                secondsSinceLastProxyTransfer: 20.0,
+                bufferGrew: false,
+                isConnected: false,
+                stage1Sent: false,
+                stage2Sent: false,
+                hasMirrorAvailable: true,
+                isCollaps: false
+            ) == .wait,
+            "Offline stall waits instead of thrashing reloads"
+        )
+        check(
+            AllohaPlaybackResiliencePolicy.stallDecision(
+                stallElapsed: 20.0,
+                secondsSinceLastProxyTransfer: 2.0,
+                bufferGrew: true,
+                isConnected: true,
+                stage1Sent: false,
+                stage2Sent: false,
+                hasMirrorAvailable: true,
+                isCollaps: false
+            ) == .wait,
+            "Stall waits smoothly while AVPlayer buffer is growing"
+        )
+        check(
+            AllohaPlaybackResiliencePolicy.stallDecision(
+                stallElapsed: 16.0,
+                secondsSinceLastProxyTransfer: 2.0,
+                bufferGrew: false,
+                isConnected: true,
+                stage1Sent: false,
+                stage2Sent: false,
+                hasMirrorAvailable: true,
+                isCollaps: false
+            ) == .wait,
+            "Slow-network active proxy transfer (<6s) prevents premature reload at 16s"
+        )
+        check(
+            AllohaPlaybackResiliencePolicy.stallDecision(
+                stallElapsed: 5.5,
+                secondsSinceLastProxyTransfer: 8.0,
+                bufferGrew: false,
+                isConnected: true,
+                stage1Sent: false,
+                stage2Sent: false,
+                hasMirrorAvailable: true,
+                isCollaps: false
+            ) == .nudgeEdgeAndPlay,
+            "Stall >=5s with idle proxy triggers stage 1 WS nudge + play"
+        )
+        check(
+            AllohaPlaybackResiliencePolicy.stallDecision(
+                stallElapsed: 12.5,
+                secondsSinceLastProxyTransfer: 12.5,
+                bufferGrew: false,
+                isConnected: true,
+                stage1Sent: true,
+                stage2Sent: false,
+                hasMirrorAvailable: true,
+                isCollaps: false
+            ) == .forceReconnectEdgeAndPlay,
+            "Stall >=12s on Primary with idle proxy triggers stage 2 WS force-reconnect"
+        )
+        check(
+            AllohaPlaybackResiliencePolicy.stallDecision(
+                stallElapsed: 18.5,
+                secondsSinceLastProxyTransfer: 12.0,
+                bufferGrew: false,
+                isConnected: true,
+                stage1Sent: true,
+                stage2Sent: true,
+                hasMirrorAvailable: true,
+                isCollaps: false
+            ) == .switchMirror,
+            "Dead proxy >=18s on Primary tries CDN mirror before full WebView reload"
+        )
+        check(
+            AllohaPlaybackResiliencePolicy.stallDecision(
+                stallElapsed: 18.5,
+                secondsSinceLastProxyTransfer: 12.0,
+                bufferGrew: false,
+                isConnected: true,
+                stage1Sent: true,
+                stage2Sent: true,
+                hasMirrorAvailable: false,
+                isCollaps: false
+            ) == .fullReload,
+            "Dead proxy >=18s without mirror falls back to fullReload"
+        )
+        check(
+            AllohaPlaybackResiliencePolicy.stallDecision(
+                stallElapsed: 36.0,
+                secondsSinceLastProxyTransfer: 2.0,
+                bufferGrew: false,
+                isConnected: true,
+                stage1Sent: true,
+                stage2Sent: true,
+                hasMirrorAvailable: true,
+                isCollaps: false
+            ) == .switchMirror,
+            "Hard 35s stall ceiling with zero buffer growth recovers even if proxy trickled"
+        )
+        check(
+            AllohaPlaybackResiliencePolicy.stallDecision(
+                stallElapsed: 18.5,
+                secondsSinceLastProxyTransfer: 12.0,
+                bufferGrew: false,
+                isConnected: true,
+                stage1Sent: true,
+                stage2Sent: false,
+                hasMirrorAvailable: true,
+                isCollaps: true
+            ) == .fullReload,
+            "Backup stream skips Primary WS reconnect and mirror switch, falling straight to fullReload"
+        )
 
         print("PASS: \(count) playback voiceover and ad-filtering tests")
     }

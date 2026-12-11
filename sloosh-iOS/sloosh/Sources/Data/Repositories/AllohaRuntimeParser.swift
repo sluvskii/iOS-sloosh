@@ -1003,7 +1003,7 @@ struct AllohaEdgeSessionConfig: Equatable, Sendable {
     func nextRefreshDelaySeconds(ttlSeconds: Int) -> TimeInterval {
         let effectiveTtl = ttlSeconds > 0 ? ttlSeconds : (refreshSeconds > 0 ? refreshSeconds : 60)
         let bounded = refreshSeconds > 0 ? min(effectiveTtl, refreshSeconds) : effectiveTtl
-        return TimeInterval(max(20, bounded - 15))
+        return TimeInterval(max(18, bounded - 18))
     }
 
     static func normalizedResolution(from qualityLabel: String?) -> String {
@@ -1062,5 +1062,102 @@ struct AllohaEdgeSessionConfig: Equatable, Sendable {
             playlistHash: (playlistHash?.isEmpty == false) ? playlistHash : nil,
             ttlSeconds: ttl
         )
+    }
+}
+
+/// Pure-Foundation playback buffering, HTTP segment retry, WebSocket guard, and
+/// non-destructive stall recovery policy for Primary (Alloha) streaming.
+enum AllohaPlaybackResiliencePolicy {
+    enum NetworkTier: Equatable, Sendable {
+        case offline
+        case constrained
+        case cellular
+        case wifi
+    }
+
+    enum StallRecoveryAction: Equatable, Sendable {
+        case wait
+        case nudgeEdgeAndPlay
+        case forceReconnectEdgeAndPlay
+        case switchMirror
+        case fullReload
+    }
+
+    static func preferredForwardBufferDuration(
+        tier: NetworkTier,
+        isLowPowerMode: Bool,
+        isLocal: Bool
+    ) -> TimeInterval {
+        if isLocal || tier == .offline { return 0.0 }
+        if isLowPowerMode || tier == .constrained { return 12.0 }
+        switch tier {
+        case .wifi: return 35.0
+        case .cellular: return 25.0
+        case .constrained, .offline: return 0.0
+        }
+    }
+
+    static func isRetryableHTTPStatus(_ statusCode: Int) -> Bool {
+        statusCode == 408 || statusCode == 429 || (500...599).contains(statusCode)
+    }
+
+    static func shouldReuseCachedEdgeHash(
+        latestHash: String?,
+        tokensReceivedCount: Int,
+        tokenAgeSeconds: TimeInterval,
+        rejectedHash: String?
+    ) -> Bool {
+        guard let hash = latestHash, !hash.isEmpty,
+              tokensReceivedCount > 0,
+              tokenAgeSeconds >= 0, tokenAgeSeconds < 1.5 else {
+            return false
+        }
+        if let rejectedHash, !rejectedHash.isEmpty, hash == rejectedHash {
+            return false
+        }
+        return true
+    }
+
+    static func shouldForceReconnectOnRefreshRequest(
+        isSocketOpen: Bool,
+        hasInFlightConnect: Bool,
+        connectAgeSeconds: TimeInterval
+    ) -> Bool {
+        if isSocketOpen { return false }
+        if hasInFlightConnect && connectAgeSeconds >= 0 && connectAgeSeconds < 4.0 {
+            return false
+        }
+        return true
+    }
+
+    static func stallDecision(
+        stallElapsed: TimeInterval,
+        secondsSinceLastProxyTransfer: TimeInterval,
+        bufferGrew: Bool,
+        isConnected: Bool,
+        stage1Sent: Bool,
+        stage2Sent: Bool,
+        hasMirrorAvailable: Bool,
+        isCollaps: Bool
+    ) -> StallRecoveryAction {
+        guard isConnected, !bufferGrew else { return .wait }
+        let proxyActivelyStreaming = secondsSinceLastProxyTransfer < 6.0
+
+        if stallElapsed >= 5.0 && !stage1Sent && !proxyActivelyStreaming {
+            return .nudgeEdgeAndPlay
+        }
+        if !isCollaps && stallElapsed >= 12.0 && !stage2Sent && !proxyActivelyStreaming {
+            return .forceReconnectEdgeAndPlay
+        }
+
+        let proxyAppearsDead = stallElapsed >= 18.0 && secondsSinceLastProxyTransfer >= 10.0
+        let hardCeilingReached = stallElapsed >= 35.0
+        if proxyAppearsDead || hardCeilingReached {
+            if !isCollaps && hasMirrorAvailable {
+                return .switchMirror
+            }
+            return .fullReload
+        }
+        return .wait
     }
 }
