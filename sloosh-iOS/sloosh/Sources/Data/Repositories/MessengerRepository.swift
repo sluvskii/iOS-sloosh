@@ -233,6 +233,10 @@ public final class MessengerRepository: ObservableObject {
     private func handleRealtimeChatEvent(_ event: SlooshRealtimeChatEvent) {
         guard let currentUserId = AuthRepository.shared.currentUser?.id, !currentUserId.isEmpty else { return }
         let chatId = event.chatId
+        guard SlooshRealtimeURLPolicy.isValidDirectChatId(chatId, uidA: event.senderUid, uidB: event.peerUid),
+              event.senderUid == currentUserId || event.peerUid == currentUserId else {
+            return
+        }
         var list = loadMessagesFromDisk(chatId: chatId)
 
         switch event.action {
@@ -240,11 +244,13 @@ public final class MessengerRepository: ObservableObject {
             if let dict = event.messageDict,
                let data = try? JSONSerialization.data(withJSONObject: dict),
                var decoded = try? JSONDecoder().decode(ChatMessage.self, from: data),
+               decoded.senderId == event.senderUid,
                !isMessageDeletedLocally(decoded.id) {
                 if decoded.deliveryStatus == nil {
                     decoded.deliveryStatus = .sent
                 }
                 updateMonotonicBaseline(with: decoded.timestampMs)
+                let wasAlreadyPresent = list.contains(where: { $0.id == decoded.id })
                 if let idx = list.firstIndex(where: { $0.id == decoded.id }) {
                     list[idx] = decoded
                 } else {
@@ -264,9 +270,19 @@ public final class MessengerRepository: ObservableObject {
                 if let idx = convs.firstIndex(where: { $0.chatId == chatId }) {
                     let old = convs[idx]
                     let isNewerOrCurrent = decoded.timestampMs >= old.updatedAtMs
-                    let nextUnread = (isFromOther && chatId != activeChatId && event.action == "message")
+                    let nextUnread = (isFromOther && chatId != activeChatId && event.action == "message" && !wasAlreadyPresent)
                         ? max(1, old.unreadCount + 1)
                         : old.unreadCount
+                    if !hasSeededChatNotificationBaseline {
+                        for conv in convs {
+                            if conv.chatId == chatId {
+                                knownNotifiedChatTimestamps[conv.chatId] = max(knownNotifiedChatTimestamps[conv.chatId] ?? 0, min(old.updatedAtMs, max(0, decoded.timestampMs - 1)))
+                            } else {
+                                knownNotifiedChatTimestamps[conv.chatId] = max(knownNotifiedChatTimestamps[conv.chatId] ?? 0, conv.updatedAtMs)
+                            }
+                        }
+                        hasSeededChatNotificationBaseline = true
+                    }
                     convs[idx] = ChatConversation(
                         chatId: old.chatId,
                         peerUser: old.peerUser,
@@ -277,7 +293,7 @@ public final class MessengerRepository: ObservableObject {
                     convs.sort { $0.updatedAtMs > $1.updatedAtMs }
                     self.conversations = convs
                     saveConversationsToDisk(convs)
-                    if isFromOther && event.action == "message" && decoded.type != .watchParty {
+                    if isFromOther && event.action == "message" && !wasAlreadyPresent && decoded.type != .watchParty {
                         evaluateIncomingChatNotifications(conversations: convs, skipChatIds: [])
                     }
                 } else if event.action == "message" {
@@ -292,6 +308,21 @@ public final class MessengerRepository: ObservableObject {
                 markMessageAsDeletedLocally(messageId)
                 list.removeAll { $0.id == messageId }
                 saveMessagesToDisk(list, chatId: chatId)
+                if let preview = event.conversationPreview {
+                    var convs = self.conversations
+                    if let idx = convs.firstIndex(where: { $0.chatId == chatId }) {
+                        let old = convs[idx]
+                        convs[idx] = ChatConversation(
+                            chatId: old.chatId,
+                            peerUser: old.peerUser,
+                            lastMessageText: preview,
+                            unreadCount: old.unreadCount,
+                            updatedAtMs: list.last?.timestampMs ?? old.updatedAtMs
+                        )
+                        self.conversations = convs
+                        saveConversationsToDisk(convs)
+                    }
+                }
             }
 
         case "reaction":
@@ -1373,7 +1404,7 @@ public final class MessengerRepository: ObservableObject {
                             let senderName = item.peerUser.displayTitle
                             let targetChatId = item.chatId
                             ToastManager.shared.showMessengerNotification(
-                                dedupeKey: "watch_party_\(targetChatId)_\(item.updatedAtMs)",
+                                dedupeKey: "watch_party_\(party.id)",
                                 senderName: senderName,
                                 preview: "Приглашает к совместному просмотру",
                                 badgeText: "Вместе",
@@ -1800,7 +1831,8 @@ public final class MessengerRepository: ObservableObject {
     public func postMessageToFirebase(
         chatId: String,
         message: ChatMessage,
-        peerUser: SlooshUser? = nil
+        peerUser: SlooshUser? = nil,
+        emitRealtimeEvent: Bool = true
     ) async -> Bool {
         guard let currentUser = AuthRepository.shared.currentUser, !currentUser.isAnonymous else { return false }
         let token = await AuthRepository.shared.ensureFreshToken()
@@ -1900,7 +1932,7 @@ public final class MessengerRepository: ObservableObject {
                 return false
             }
 
-            if let peer = peerUser {
+            if emitRealtimeEvent, let peer = peerUser {
                 let preview: String = {
                     if let media = message.media { return "🎬 \(media.title)" }
                     if let party = message.watchParty { return "🍿 Смотреть вместе: \(party.title)" }
@@ -1950,7 +1982,7 @@ public final class MessengerRepository: ObservableObject {
                 saveConversationsToDisk(convs)
             }
         }
-        let saved = await postMessageToFirebase(chatId: chatId, message: message, peerUser: isLatest ? peerUser : nil)
+        let saved = await postMessageToFirebase(chatId: chatId, message: message, peerUser: isLatest ? peerUser : nil, emitRealtimeEvent: false)
         if saved {
             SlooshRealtimeClient.shared.sendChatEvent(
                 chatId: chatId,
@@ -2632,7 +2664,7 @@ public final class MessengerRepository: ObservableObject {
                     source: peer.avatarUrl,
                     fallbackText: peer.displayTitle,
                     isChannel: false,
-                    isOnline: peer.isCurrentlyOnline
+                    isOnline: UserPresenceService.shared.getCachedPresence(userId: peer.id)?.isOnline ?? peer.isCurrentlyOnline
                 ),
                 priority: .high,
                 duration: 5.0,
@@ -3127,13 +3159,15 @@ public final class MessengerRepository: ObservableObject {
 
         Task {
             let token = await AuthRepository.shared.ensureFreshToken()
+            let primaryPath = "channel_posts/\(channelId)/\(postId)"
             let paths = [
-                "channel_posts/\(channelId)/\(postId)",
+                primaryPath,
                 "channels/\(channelId)/posts/\(postId)",
                 "public_channels/\(channelId)/posts/\(postId)",
                 "users/\(currentUserId)/channel_posts/\(channelId)/\(postId)"
             ]
-            await withTaskGroup(of: Void.self) { group in
+            var primarySaved = false
+            await withTaskGroup(of: (String, Bool).self) { group in
                 for path in paths {
                     if let url = makeURL(path: path, token: token) {
                         group.addTask {
@@ -3141,18 +3175,30 @@ public final class MessengerRepository: ObservableObject {
                             req.httpMethod = "PUT"
                             req.setValue("application/json", forHTTPHeaderField: "Content-Type")
                             req.httpBody = postData
-                            _ = try? await URLSession.shared.data(for: req)
+                            if let (_, resp) = try? await URLSession.shared.data(for: req),
+                               let http = resp as? HTTPURLResponse,
+                               (200...299).contains(http.statusCode) {
+                                return (path, true)
+                            }
+                            return (path, false)
                         }
                     }
                 }
+                for await (path, ok) in group {
+                    if path == primaryPath && ok {
+                        primarySaved = true
+                    }
+                }
             }
-            await MainActor.run {
-                SlooshRealtimeClient.shared.sendChannelEvent(
-                    channelId: channelId,
-                    postId: postId,
-                    action: "post",
-                    post: post
-                )
+            if primarySaved {
+                await MainActor.run {
+                    SlooshRealtimeClient.shared.sendChannelEvent(
+                        channelId: channelId,
+                        postId: postId,
+                        action: "post",
+                        post: post
+                    )
+                }
             }
         }
 
@@ -3204,20 +3250,27 @@ public final class MessengerRepository: ObservableObject {
         let updatedPost = currentPosts[idx]
 
         Task {
+            var primarySaved = false
             if let postUrl = await makeURL(path: "channel_posts/\(channelId)/\(postId)") {
                 var req = URLRequest(url: postUrl)
                 req.httpMethod = "PUT"
                 req.setValue("application/json", forHTTPHeaderField: "Content-Type")
                 req.httpBody = try? JSONEncoder().encode(updatedPost)
-                _ = try? await URLSession.shared.data(for: req)
+                if let (_, resp) = try? await URLSession.shared.data(for: req),
+                   let http = resp as? HTTPURLResponse,
+                   (200...299).contains(http.statusCode) {
+                    primarySaved = true
+                }
             }
-            await MainActor.run {
-                SlooshRealtimeClient.shared.sendChannelEvent(
-                    channelId: channelId,
-                    postId: postId,
-                    action: "edit",
-                    post: updatedPost
-                )
+            if primarySaved {
+                await MainActor.run {
+                    SlooshRealtimeClient.shared.sendChannelEvent(
+                        channelId: channelId,
+                        postId: postId,
+                        action: "edit",
+                        post: updatedPost
+                    )
+                }
             }
         }
 
@@ -3263,10 +3316,15 @@ public final class MessengerRepository: ObservableObject {
         }
 
         Task {
+            var primaryDeleted = false
             if let postUrl = await makeURL(path: "channel_posts/\(channelId)/\(postId)") {
                 var req = URLRequest(url: postUrl)
                 req.httpMethod = "DELETE"
-                _ = try? await URLSession.shared.data(for: req)
+                if let (_, resp) = try? await URLSession.shared.data(for: req),
+                   let http = resp as? HTTPURLResponse,
+                   (200...299).contains(http.statusCode) {
+                    primaryDeleted = true
+                }
             }
 
             if wasPinned {
@@ -3300,12 +3358,14 @@ public final class MessengerRepository: ObservableObject {
                 }
                 _ = try? await URLSession.shared.data(for: req)
             }
-            await MainActor.run {
-                SlooshRealtimeClient.shared.sendChannelEvent(
-                    channelId: channelId,
-                    postId: postId,
-                    action: "delete"
-                )
+            if primaryDeleted {
+                await MainActor.run {
+                    SlooshRealtimeClient.shared.sendChannelEvent(
+                        channelId: channelId,
+                        postId: postId,
+                        action: "delete"
+                    )
+                }
             }
         }
 
@@ -3340,12 +3400,17 @@ public final class MessengerRepository: ObservableObject {
         }
 
         Task {
+            var pinPrimarySaved = false
             if let postPinUrl = await makeURL(path: "channel_posts/\(channelId)/\(postId)/isPinned") {
                 var req = URLRequest(url: postPinUrl)
                 req.httpMethod = "PUT"
                 req.setValue("application/json", forHTTPHeaderField: "Content-Type")
                 req.httpBody = (isPinned ? "true" : "false").data(using: .utf8)
-                _ = try? await URLSession.shared.data(for: req)
+                if let (_, resp) = try? await URLSession.shared.data(for: req),
+                   let http = resp as? HTTPURLResponse,
+                   (200...299).contains(http.statusCode) {
+                    pinPrimarySaved = true
+                }
             }
 
             if let channelPinUrl = await makeURL(path: "channels/\(channelId)/pinnedPostId") {
@@ -3359,12 +3424,14 @@ public final class MessengerRepository: ObservableObject {
                 }
                 _ = try? await URLSession.shared.data(for: req)
             }
-            await MainActor.run {
-                SlooshRealtimeClient.shared.sendChannelEvent(
-                    channelId: channelId,
-                    postId: postId,
-                    action: "pin"
-                )
+            if pinPrimarySaved {
+                await MainActor.run {
+                    SlooshRealtimeClient.shared.sendChannelEvent(
+                        channelId: channelId,
+                        postId: postId,
+                        action: "pin"
+                    )
+                }
             }
         }
 
@@ -3436,13 +3503,15 @@ public final class MessengerRepository: ObservableObject {
 
         let token = await AuthRepository.shared.ensureFreshToken()
         let encodedEmoji = isRemoving ? nil : (try? JSONEncoder().encode(emoji))
+        let primaryPath = "channel_posts/\(channelId)/\(postId)/reactions/\(currentUser.id)"
         let paths = [
-            "channel_posts/\(channelId)/\(postId)/reactions/\(currentUser.id)",
+            primaryPath,
             "channels/\(channelId)/posts/\(postId)/reactions/\(currentUser.id)",
             "public_channels/\(channelId)/posts/\(postId)/reactions/\(currentUser.id)"
         ]
 
-        await withTaskGroup(of: Void.self) { group in
+        var primarySaved = false
+        await withTaskGroup(of: (String, Bool).self) { group in
             for p in paths {
                 if let reactionUrl = makeURL(path: p, token: token) {
                     let removeFlag = isRemoving
@@ -3455,18 +3524,30 @@ public final class MessengerRepository: ObservableObject {
                             req.setValue("application/json", forHTTPHeaderField: "Content-Type")
                             req.httpBody = encodedEmoji
                         }
-                        _ = try? await URLSession.shared.data(for: req)
+                        if let (_, resp) = try? await URLSession.shared.data(for: req),
+                           let http = resp as? HTTPURLResponse,
+                           (200...299).contains(http.statusCode) {
+                            return (p, true)
+                        }
+                        return (p, false)
                     }
+                }
+            }
+            for await (path, ok) in group {
+                if path == primaryPath && ok {
+                    primarySaved = true
                 }
             }
         }
 
-        SlooshRealtimeClient.shared.sendChannelEvent(
-            channelId: channelId,
-            postId: postId,
-            action: "reaction",
-            emoji: isRemoving ? "" : emoji
-        )
+        if primarySaved {
+            SlooshRealtimeClient.shared.sendChannelEvent(
+                channelId: channelId,
+                postId: postId,
+                action: "reaction",
+                emoji: isRemoving ? "" : emoji
+            )
+        }
 
         return true
     }

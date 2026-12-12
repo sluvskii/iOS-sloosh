@@ -348,6 +348,7 @@ public struct WatchPartySwipeSession: Codable, Sendable, Equatable, Hashable {
     public var deck: [WatchPartySwipeCard]
     public var votes: [String: [String: Bool]]
     public var matchedMedia: WatchPartySwipeCard?
+    public var launchedPartyId: String?
 
     public init(
         partyId: String,
@@ -357,7 +358,8 @@ public struct WatchPartySwipeSession: Codable, Sendable, Equatable, Hashable {
         status: String,
         deck: [WatchPartySwipeCard],
         votes: [String: [String: Bool]],
-        matchedMedia: WatchPartySwipeCard? = nil
+        matchedMedia: WatchPartySwipeCard? = nil,
+        launchedPartyId: String? = nil
     ) {
         self.partyId = partyId
         self.hostUid = hostUid
@@ -367,6 +369,7 @@ public struct WatchPartySwipeSession: Codable, Sendable, Equatable, Hashable {
         self.deck = deck
         self.votes = votes
         self.matchedMedia = matchedMedia
+        self.launchedPartyId = launchedPartyId
     }
 
     public var isMatched: Bool {

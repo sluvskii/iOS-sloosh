@@ -259,6 +259,9 @@ public struct ChatDetailView: View {
         .task {
             let chatId = currentChatId
             UserPresenceService.shared.subscribe(uids: [peerUser.id])
+            if let cachedPresence = UserPresenceService.shared.getCachedPresence(userId: peerUser.id) {
+                self.livePresence = cachedPresence
+            }
             let cached = repo.loadMessagesFromDisk(chatId: chatId)
             if !cached.isEmpty {
                 self.messages = cached
@@ -266,8 +269,8 @@ public struct ChatDetailView: View {
             await loadMessages()
             startPolling()
 
-            let (online, lastSeen) = await UserPresenceService.shared.fetchUserPresence(userId: peerUser.id)
-            self.livePresence = (online, lastSeen)
+            let fetched = await UserPresenceService.shared.fetchUserPresence(userId: peerUser.id)
+            self.livePresence = UserPresenceService.shared.getCachedPresence(userId: peerUser.id) ?? fetched
         }
         .onChange(of: messageText) { _, newVal in
             let chatId = currentChatId

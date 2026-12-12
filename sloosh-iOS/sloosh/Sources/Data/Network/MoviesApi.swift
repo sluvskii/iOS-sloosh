@@ -3,6 +3,7 @@ import SwiftUI
 
 public extension Notification.Name {
     static let imagesBaseURLDidChange = Notification.Name("sloosh_images_base_url_did_change")
+    static let apiBaseURLDidChange = Notification.Name("sloosh_api_base_url_did_change")
 }
 
 public struct RemoteNotice: Codable, Equatable, Identifiable {
@@ -284,6 +285,9 @@ class MoviesApi {
                 if previousEffectiveBase != cleanBase {
                     print("[MoviesApi] Updated activeBaseURL via remote config to: \(cleanBase)")
                     MoviesApi.resetHostHealth()
+                    await MainActor.run {
+                        NotificationCenter.default.post(name: .apiBaseURLDidChange, object: nil)
+                    }
                 }
             }
         }

@@ -13,6 +13,8 @@ struct WatchPartySwipeRoomSheet: View {
     @State private var locallyVotedIds = Set<String>()
     @State private var isStartingPlayback = false
     @State private var didStartOrJoin = false
+    @State private var committingCardId: String? = nil
+    @State private var swipeEpoch = 0
 
     init(presentation: WatchPartySwipePresentation) {
         self.presentation = presentation
@@ -20,7 +22,11 @@ struct WatchPartySwipeRoomSheet: View {
     }
 
     private var session: WatchPartySwipeSession? {
-        watchPartyRepo.activeSwipeSession
+        guard let current = watchPartyRepo.activeSwipeSession else { return nil }
+        if let targetPartyId = presentation.partyId, !targetPartyId.isEmpty {
+            return current.partyId == targetPartyId ? current : nil
+        }
+        return current
     }
 
     private var remainingCards: [WatchPartySwipeCard] {
@@ -35,8 +41,6 @@ struct WatchPartySwipeRoomSheet: View {
     var body: some View {
         NavigationStack {
             ZStack {
-                Color.black.ignoresSafeArea()
-
                 if let matched = session?.matchedMedia, session?.isMatched == true {
                     matchedView(card: matched)
                         .transition(.opacity.combined(with: .scale(scale: 0.96)))
@@ -80,17 +84,47 @@ struct WatchPartySwipeRoomSheet: View {
         }
         .presentationDetents([.large])
         .presentationDragIndicator(.visible)
-        .presentationBackground { Color.black.opacity(0.92).glassEffect(in: .rect) }
+        .presentationBackground { Color.clear.glassEffect(in: .rect) }
         .environment(\.colorScheme, .dark)
         .preferredColorScheme(.dark)
         .task {
+            syncLocalStateFromSession(session)
             startOrJoinIfNeeded()
         }
+        .onChange(of: session) { _, updated in
+            syncLocalStateFromSession(updated)
+        }
         .onChange(of: realtimeClient.isConnected) { _, connected in
-            if connected && session == nil {
-                didStartOrJoin = false
-                startOrJoinIfNeeded()
+            if connected,
+               session == nil,
+               let partyId = presentation.partyId,
+               !partyId.isEmpty,
+               watchPartyRepo.swipeRoomClosedMessage == nil {
+                watchPartyRepo.joinSwipeRoom(partyId: partyId)
             }
+        }
+        .onDisappear {
+            if !watchPartyRepo.isLaunchingMatchedSwipeParty {
+                watchPartyRepo.clearSwipeRoomState(partyId: presentation.partyId ?? session?.partyId)
+            }
+        }
+    }
+
+    private func syncLocalStateFromSession(_ s: WatchPartySwipeSession?) {
+        guard let s else { return }
+        if let cat = WatchPartySwipeCategory(rawValue: s.category), cat != selectedCategory {
+            selectedCategory = cat
+        }
+        guard let myUid = AuthRepository.shared.currentUser?.id, !myUid.isEmpty else { return }
+        let votedByMe = s.votes.compactMap { (mediaId, voters) in
+            voters[myUid] != nil ? mediaId : nil
+        }
+        if votedByMe.isEmpty {
+            if s.votes.isEmpty && !locallyVotedIds.isEmpty {
+                locallyVotedIds.removeAll()
+            }
+        } else {
+            locallyVotedIds.formUnion(votedByMe)
         }
     }
 
@@ -158,6 +192,9 @@ struct WatchPartySwipeRoomSheet: View {
                         guard selectedCategory != cat else { return }
                         SlooshHaptics.selection()
                         selectedCategory = cat
+                        swipeEpoch += 1
+                        committingCardId = nil
+                        dragOffset = .zero
                         locallyVotedIds.removeAll()
                         watchPartyRepo.resetSwipeRoom(partyId: session.partyId, category: cat)
                     } label: {
@@ -358,6 +395,8 @@ struct WatchPartySwipeRoomSheet: View {
     }
 
     private func commitVote(card: WatchPartySwipeCard, partyId: String, liked: Bool) {
+        guard committingCardId == nil, !locallyVotedIds.contains(card.id) else { return }
+        committingCardId = card.id
         if liked {
             SlooshHaptics.like()
         } else {
@@ -367,10 +406,13 @@ struct WatchPartySwipeRoomSheet: View {
         withAnimation(.spring(response: 0.28, dampingFraction: 0.8)) {
             dragOffset = CGSize(width: targetX, height: 24)
         }
+        let epoch = swipeEpoch
         Task { @MainActor in
             try? await Task.sleep(nanoseconds: 170_000_000)
-            locallyVotedIds.insert(card.id)
             dragOffset = .zero
+            committingCardId = nil
+            guard swipeEpoch == epoch else { return }
+            locallyVotedIds.insert(card.id)
             watchPartyRepo.voteSwipeCard(partyId: partyId, mediaId: card.id, liked: liked)
         }
     }
@@ -394,25 +436,25 @@ struct WatchPartySwipeRoomSheet: View {
             swipeCardView(card: card, isInteractive: false)
                 .frame(width: 240, height: 340)
 
+            let busy = isStartingPlayback || watchPartyRepo.isLaunchingMatchedSwipeParty
             Button {
-                guard !isStartingPlayback else { return }
+                guard !busy else { return }
                 SlooshHaptics.action()
                 isStartingPlayback = true
                 Task { @MainActor in
                     await watchPartyRepo.launchMatchedWatchParty(card: card, peer: presentation.peerUser)
                     isStartingPlayback = false
-                    dismiss()
                 }
             } label: {
                 HStack(spacing: 10) {
-                    if isStartingPlayback {
+                    if busy {
                         ProgressView()
                             .tint(.black)
                     } else {
                         Image(systemName: "play.fill")
                             .font(.system(size: 15, weight: .bold))
                     }
-                    Text(isStartingPlayback ? "Запуск просмотра..." : "Включить вместе")
+                    Text(busy ? "Запуск просмотра..." : "Включить вместе")
                         .font(.system(size: 16, weight: .bold))
                 }
                 .foregroundStyle(.black)
@@ -421,11 +463,14 @@ struct WatchPartySwipeRoomSheet: View {
                 .background(Capsule().fill(Color.white))
             }
             .buttonStyle(.glassPress)
-            .disabled(isStartingPlayback)
+            .disabled(busy)
 
             if let partyId = session?.partyId {
                 Button("Выбрать ещё") {
                     SlooshHaptics.selection()
+                    swipeEpoch += 1
+                    committingCardId = nil
+                    dragOffset = .zero
                     locallyVotedIds.removeAll()
                     watchPartyRepo.resetSwipeRoom(partyId: partyId, category: selectedCategory)
                 }
@@ -441,11 +486,14 @@ struct WatchPartySwipeRoomSheet: View {
     private func exhaustedDeckView(partyId: String) -> some View {
         AppEmptyStateView(
             icon: "film.stack",
-            title: "Подборка просмотрена",
-            description: "Совпадений пока нет — обновите подборку или смените категорию.",
+            title: "Список просмотрен",
+            description: "Совпадений пока нет — обновите список или смените категорию.",
             style: .compact,
-            action: .init(label: "Обновить подборку", handler: {
+            action: .init(label: "Обновить список", handler: {
                 SlooshHaptics.action()
+                swipeEpoch += 1
+                committingCardId = nil
+                dragOffset = .zero
                 locallyVotedIds.removeAll()
                 watchPartyRepo.resetSwipeRoom(partyId: partyId, category: selectedCategory)
             })
@@ -454,11 +502,22 @@ struct WatchPartySwipeRoomSheet: View {
 
     private var loadingOrOfflineView: some View {
         VStack(spacing: 16) {
-            if !NetworkMonitor.shared.isConnected || !realtimeClient.isConnected {
+            if let closedMsg = watchPartyRepo.swipeRoomClosedMessage {
+                AppEmptyStateView(
+                    icon: "door.left.hand.closed",
+                    title: "Комната закрыта",
+                    description: closedMsg,
+                    style: .compact,
+                    action: .init(label: "Закрыть", handler: {
+                        SlooshHaptics.selection()
+                        dismiss()
+                    })
+                )
+            } else if !NetworkMonitor.shared.isConnected || !realtimeClient.isConnected {
                 AppEmptyStateView(
                     icon: "wifi.exclamationmark",
                     title: "Подключение к комнате",
-                    description: "Для совместного подбора нужен стабильный канал с сервером.",
+                    description: "Для совместного выбора нужен стабильный канал с сервером.",
                     style: .compact,
                     action: .init(label: "Повторить", handler: {
                         SlooshHaptics.action()
@@ -471,7 +530,7 @@ struct WatchPartySwipeRoomSheet: View {
                 ProgressView()
                     .tint(.white)
                     .scaleEffect(1.15)
-                Text("Готовим подборку...")
+                Text("Загружаем фильмы...")
                     .font(.system(size: 15, weight: .medium))
                     .foregroundStyle(.white.opacity(0.75))
             }

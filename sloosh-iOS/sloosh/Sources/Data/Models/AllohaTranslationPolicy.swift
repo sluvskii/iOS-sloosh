@@ -883,21 +883,6 @@ func bestTranslation(
         return match
     }
 
-    let defaults = affinityDefaults ?? UserDefaults.standard
-    for globalKey in ["sloosh_last_voiceover_global", "alloha_last_translation_name", "collaps_last_translation_name"] {
-        if let global = defaults.string(forKey: globalKey),
-           !isOriginalOrEnglishTranslation(global),
-           !isPlaceholderAudioTrackName(global) {
-            // Если на сервере уже есть популярный выбор сообщества, старый обезличенный "Дубляж" не должен его перекрывать
-            if isGenericDubbingName(global) && !communityPopularVoices.isEmpty {
-                continue
-            }
-            if let match = bestMatch(for: global) {
-                return match
-            }
-        }
-    }
-
     // Пользовательская адаптация: любимая студия из прошлых просмотров (порог >= 1.2 баллов)
     if let favoriteByAffinity = pool
         .filter({ isRussianTranslation($0.name) })
@@ -913,6 +898,21 @@ func bestTranslation(
     for communityVoice in communityPopularVoices {
         if let communityMatch = bestMatch(for: communityVoice) {
             return communityMatch
+        }
+    }
+
+    let defaults = affinityDefaults ?? UserDefaults.standard
+    for globalKey in ["sloosh_last_voiceover_global", "alloha_last_translation_name", "collaps_last_translation_name"] {
+        if let global = defaults.string(forKey: globalKey),
+           !isOriginalOrEnglishTranslation(global),
+           !isPlaceholderAudioTrackName(global) {
+            // Если на сервере уже есть популярный выбор сообщества, старый обезличенный "Дубляж" не должен его перекрывать
+            if isGenericDubbingName(global) && !communityPopularVoices.isEmpty {
+                continue
+            }
+            if let match = bestMatch(for: global) {
+                return match
+            }
         }
     }
 

@@ -21,6 +21,8 @@ struct ContentView: View {
     @State private var loadedAvatarImage: UIImage? = resolveInitialAvatar(for: AuthRepository.shared.currentUser)
     @State private var avatarVersion: Int = 0
     @State private var activePlayerConfig: PlayerConfig? = nil
+    @State private var presentedSwipeRoom: WatchPartySwipePresentation? = nil
+    @State private var swipePresentationTask: Task<Void, Never>? = nil
     @State private var contentSafeAreaInsets: EdgeInsets = EdgeInsets()
     @Environment(\.colorScheme) private var colorScheme
     private static let renderedTabAvatarCache: NSCache<NSString, UIImage> = {
@@ -190,8 +192,42 @@ struct ContentView: View {
                 }
             }
             .withToasts()
-            .sheet(item: $watchPartyRepo.pendingSwipeRoomPresentation) { presentation in
+            .sheet(item: $presentedSwipeRoom, onDismiss: {
+                let dismissedId = presentedSwipeRoom?.id
+                if watchPartyRepo.pendingSwipeRoomPresentation?.id == dismissedId || dismissedId == nil {
+                    watchPartyRepo.pendingSwipeRoomPresentation = nil
+                }
+            }) { presentation in
                 WatchPartySwipeRoomSheet(presentation: presentation)
+            }
+            .onReceive(watchPartyRepo.$pendingSwipeRoomPresentation) { next in
+                swipePresentationTask?.cancel()
+                swipePresentationTask = nil
+                guard let next else {
+                    presentedSwipeRoom = nil
+                    return
+                }
+                if presentedSwipeRoom?.id == next.id {
+                    return
+                }
+                let hasCoverActive = (activePlayerConfig != nil || miniPlayer.isExpandedPresented)
+                if hasCoverActive {
+                    if miniPlayer.isExpandedPresented {
+                        miniPlayer.collapseFromExpanded()
+                    }
+                    if activePlayerConfig != nil {
+                        activePlayerConfig = nil
+                    }
+                    swipePresentationTask = Task { @MainActor in
+                        try? await Task.sleep(nanoseconds: 380_000_000)
+                        guard !Task.isCancelled else { return }
+                        if watchPartyRepo.pendingSwipeRoomPresentation?.id == next.id {
+                            presentedSwipeRoom = next
+                        }
+                    }
+                } else {
+                    presentedSwipeRoom = next
+                }
             }
             .fullScreenCover(item: $activePlayerConfig, onDismiss: {
                 activePlayerConfig = nil

@@ -440,22 +440,26 @@ public final class PlaybackAnalyticsService: ObservableObject {
 
         Task {
             // 1. Primary server-side normalized ranking vote (instant Redis aggregation + RTDB sync)
+            var serverVoteSucceeded = false
             if let response = try? await MoviesApi.shared.submitVoiceoverVote(
                 mediaKey: mediaKey,
                 voiceName: cleanTrans,
                 explicit: explicit
             ), let dto = response.data {
                 self.applyServerVoiceoverStats(dto)
+                serverVoteSucceeded = true
             }
 
-            // 2. Fallback / dashboard RTDB counters
-            let mediaPatch: [String: Any] = [
+            // 2. Metadata & fallback RTDB counters (skip translations/global_stats if backend already recorded canonical vote)
+            var mediaPatch: [String: Any] = [
                 "title": title,
                 "posterUrl": posterUrl as Any,
-                "totalPlays": [".sv": ["increment": 1]],
-                "lastPlayedMs": [".sv": "timestamp"],
-                "translations/\(safeVoiceKey)": [".sv": ["increment": 1]]
+                "lastPlayedMs": [".sv": "timestamp"]
             ]
+            if !serverVoteSucceeded {
+                mediaPatch["totalPlays"] = [".sv": ["increment": 1]]
+                mediaPatch["translations/\(safeVoiceKey)"] = [".sv": ["increment": 1]]
+            }
             if let url = await makeURL(path: "media_stats/\(mediaKey)"),
                let data = try? JSONSerialization.data(withJSONObject: mediaPatch) {
                 var req = URLRequest(url: url)
@@ -465,17 +469,19 @@ public final class PlaybackAnalyticsService: ObservableObject {
                 _ = try? await URLSession.shared.data(for: req)
             }
 
-            // 3. Atomic increment in /global_stats/translations
-            let globalPatch: [String: Any] = [
-                safeVoiceKey: [".sv": ["increment": 1]]
-            ]
-            if let url2 = await makeURL(path: "global_stats/translations"),
-               let data2 = try? JSONSerialization.data(withJSONObject: globalPatch) {
-                var req = URLRequest(url: url2)
-                req.httpMethod = "PATCH"
-                req.setValue("application/json", forHTTPHeaderField: "Content-Type")
-                req.httpBody = data2
-                _ = try? await URLSession.shared.data(for: req)
+            if !serverVoteSucceeded {
+                // 3. Atomic fallback increment in /global_stats/translations
+                let globalPatch: [String: Any] = [
+                    safeVoiceKey: [".sv": ["increment": 1]]
+                ]
+                if let url2 = await makeURL(path: "global_stats/translations"),
+                   let data2 = try? JSONSerialization.data(withJSONObject: globalPatch) {
+                    var req = URLRequest(url: url2)
+                    req.httpMethod = "PATCH"
+                    req.setValue("application/json", forHTTPHeaderField: "Content-Type")
+                    req.httpBody = data2
+                    _ = try? await URLSession.shared.data(for: req)
+                }
             }
         }
     }
@@ -487,7 +493,7 @@ public final class PlaybackAnalyticsService: ObservableObject {
             return MediaTranslationVote(translation: item.voice, count: item.votes, percentage: pct)
         }
         let rankedVoices = dto.ranking
-            .filter { $0.explicitVotes >= 1 || $0.votes >= 2 }
+            .filter { $0.isTop || $0.explicitVotes >= 1 || $0.votes >= 3 }
             .map(\.voice)
         communityPopularVoicesByKey[dto.mediaKey] = rankedVoices
         mediaStatsFetchedAt[dto.mediaKey] = Date()

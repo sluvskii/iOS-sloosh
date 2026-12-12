@@ -246,6 +246,10 @@ struct WatchPartySyncTests {
         let decodedLegacy = try! decoder.decode(WatchPartyInvitePayload.self, from: legacyInviteJson)
         check(!decodedLegacy.isSwipeMode && decodedLegacy.mode == nil, "Legacy WatchPartyInvitePayload decodes without mode field")
 
+        var zeroOffsetClock = ServerClockOffsetEstimator()
+        zeroOffsetClock.recordSample(clientSendMs: 1000, serverNowMs: 1020, clientReceiveMs: 1040)
+        check(zeroOffsetClock.sampleCount > 0 && zeroOffsetClock.offsetMs == 0, "Calibrated clock with 0ms offset still marks sampleCount > 0")
+
         let swipeSession = WatchPartySwipeSession(
             partyId: "wps_1",
             hostUid: "alice",
@@ -254,11 +258,12 @@ struct WatchPartySyncTests {
             status: "matched",
             deck: [WatchPartySwipeCard(id: "kp_10", mediaType: "movie", title: "Начало", year: 2010, rating: 8.7)],
             votes: ["kp_10": ["alice": true, "bob": true]],
-            matchedMedia: WatchPartySwipeCard(id: "kp_10", mediaType: "movie", title: "Начало", year: 2010, rating: 8.7)
+            matchedMedia: WatchPartySwipeCard(id: "kp_10", mediaType: "movie", title: "Начало", year: 2010, rating: 8.7),
+            launchedPartyId: "wp_launch_9"
         )
         let encodedSwipe = try! encoder.encode(swipeSession)
         let decodedSwipe = try! decoder.decode(WatchPartySwipeSession.self, from: encodedSwipe)
-        check(decodedSwipe.isMatched && decodedSwipe.matchedMedia?.title == "Начало", "Swipe match session survives Codable roundtrip")
+        check(decodedSwipe.isMatched && decodedSwipe.matchedMedia?.title == "Начало" && decodedSwipe.launchedPartyId == "wp_launch_9", "Swipe match session and launchedPartyId survive Codable roundtrip")
         check(SlooshRealtimeBackoff.delaySeconds(attempt: 10) == 15.0, "WS reconnect backoff caps at 15s")
 
         print("PASS: \(count) watch party sync & model test cases")

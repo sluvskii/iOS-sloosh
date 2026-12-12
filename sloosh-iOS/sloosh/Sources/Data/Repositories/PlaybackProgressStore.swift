@@ -1192,16 +1192,14 @@ public final class PlaybackProgressStore: ObservableObject {
             } else {
                 context.insert(LastPlayedVoiceoverModel(userId: activeUserId, key: crossKey, source: "preferred", voiceover: v))
             }
-            if !isOriginalOrEnglishTranslation(v) {
+            if recordAffinity && !isOriginalOrEnglishTranslation(v) && !isGenericDubbingName(v) {
                 UserDefaults.standard.set(v, forKey: "sloosh_last_voiceover_global")
                 if normalizedSource == "alloha" {
                     UserDefaults.standard.set(v, forKey: "alloha_last_translation_name")
                 } else if normalizedSource == "collaps" {
                     UserDefaults.standard.set(v, forKey: "collaps_last_translation_name")
                 }
-                if recordAffinity {
-                    VoiceoverAffinityStore.recordSelection(v)
-                }
+                VoiceoverAffinityStore.recordSelection(v)
             }
 
             // Keep existing ProgressRecordModel & memory cache in sync with latest selection

@@ -104,11 +104,19 @@ public final class SlooshRealtimeClient: ObservableObject {
     public let watchPartyReactionPublisher = PassthroughSubject<WatchPartyLiveReaction, Never>()
     public let watchPartyParticipantPublisher = PassthroughSubject<SlooshRealtimeWatchPartyParticipant, Never>()
     public let watchPartyClosedPublisher = PassthroughSubject<String, Never>()
+    public let watchPartyNotFoundPublisher = PassthroughSubject<String, Never>()
     public let watchPartySwipeStatePublisher = PassthroughSubject<WatchPartySwipeSession, Never>()
     public let watchPartySwipeProgressPublisher = PassthroughSubject<SlooshRealtimeSwipeProgress, Never>()
     public let watchPartySwipeMatchPublisher = PassthroughSubject<(partyId: String, media: WatchPartySwipeCard), Never>()
+    public let watchPartySwipeLaunchedPublisher = PassthroughSubject<(swipePartyId: String, watchPartyId: String, launchedByUid: String), Never>()
+
+    private struct PendingOutboundFrame {
+        let dict: [String: Any]
+        let enqueuedAt: Date
+    }
 
     private var webSocketTask: URLSessionWebSocketTask?
+    private var activeSocketURL: URL?
     private let session: URLSession
     private var receiveTask: Task<Void, Never>?
     private var pingTask: Task<Void, Never>?
@@ -120,10 +128,17 @@ public final class SlooshRealtimeClient: ObservableObject {
     private var reconnectAttempt = 0
     private var forceTokenRefreshOnNextConnect = false
     private var connectSentAtMs: Int64 = 0
+    private var lastInboundFrameAt: Date = Date()
 
     private var subscribedPresenceUids: [String] = []
     private var subscribedChannelIds: [String] = []
+    private var pendingOutboundFrames: [PendingOutboundFrame] = []
     private var networkCancellable: AnyCancellable?
+    private var apiBaseObserver: NSObjectProtocol?
+
+    public var hasCalibratedClock: Bool {
+        clockEstimator.sampleCount > 0
+    }
 
     public var calibratedNowMs: Int64 {
         clockEstimator.calibratedNowMs()
@@ -145,6 +160,16 @@ public final class SlooshRealtimeClient: ObservableObject {
                     self.scheduleReconnect(immediate: true)
                 }
             }
+
+        self.apiBaseObserver = NotificationCenter.default.addObserver(
+            forName: .apiBaseURLDidChange,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            Task { @MainActor [weak self] in
+                self?.handleApiBaseURLChanged()
+            }
+        }
     }
 
     public func connectIfNeeded() {
@@ -172,6 +197,9 @@ public final class SlooshRealtimeClient: ObservableObject {
             shouldStayConnected = false
             subscribedPresenceUids = []
             subscribedChannelIds = []
+            pendingOutboundFrames.removeAll()
+            clockEstimator.reset()
+            serverClockOffsetMs = 0
         }
         reconnectTask?.cancel()
         reconnectTask = nil
@@ -180,6 +208,7 @@ public final class SlooshRealtimeClient: ObservableObject {
         receiveTask?.cancel()
         receiveTask = nil
         isConnecting = false
+        activeSocketURL = nil
 
         if let task = webSocketTask {
             task.cancel(with: .normalClosure, reason: nil)
@@ -188,6 +217,20 @@ public final class SlooshRealtimeClient: ObservableObject {
         if isConnected {
             isConnected = false
         }
+    }
+
+    private func handleApiBaseURLChanged() {
+        guard shouldStayConnected else { return }
+        guard let nextURL = SlooshRealtimeURLPolicy.webSocketURL(fromApiBaseString: MoviesApi.activeBaseURL) else {
+            disconnect(permanent: false)
+            return
+        }
+        if activeSocketURL == nextURL && (isConnected || isConnecting) {
+            return
+        }
+        disconnect(permanent: false)
+        reconnectAttempt = 0
+        connectIfNeeded()
     }
 
     private func openConnection() async {
@@ -219,7 +262,9 @@ public final class SlooshRealtimeClient: ObservableObject {
 
         let task = session.webSocketTask(with: request)
         self.webSocketTask = task
+        self.activeSocketURL = wsUrl
         self.connectSentAtMs = Int64(Date().timeIntervalSince1970 * 1000)
+        self.lastInboundFrameAt = Date()
         task.resume()
 
         receiveTask = Task { [weak self] in
@@ -255,13 +300,18 @@ public final class SlooshRealtimeClient: ObservableObject {
         if let httpResponse = (task.response as? HTTPURLResponse),
            httpResponse.statusCode == 401 || httpResponse.statusCode == 403 {
             forceTokenRefreshOnNextConnect = true
-        } else if (error as NSError).code == 401 {
+        } else if (error as? URLError)?.code == .badServerResponse
+            || (error as NSError).code == 401
+            || reconnectAttempt >= 2 {
             forceTokenRefreshOnNextConnect = true
         }
 
         pingTask?.cancel()
         pingTask = nil
+        receiveTask?.cancel()
+        receiveTask = nil
         webSocketTask = nil
+        activeSocketURL = nil
         if isConnected {
             isConnected = false
         }
@@ -294,10 +344,17 @@ public final class SlooshRealtimeClient: ObservableObject {
     private func startPingLoop(for task: URLSessionWebSocketTask, intervalMs: Int) {
         pingTask?.cancel()
         let intervalSec = max(10.0, Double(intervalMs) / 1000.0)
+        let staleTimeoutSec = max(50.0, intervalSec * 2.5)
+        lastInboundFrameAt = Date()
         pingTask = Task { [weak self] in
             while !Task.isCancelled {
                 try? await Task.sleep(nanoseconds: UInt64(intervalSec * 1_000_000_000))
                 guard !Task.isCancelled, let self, self.webSocketTask === task else { break }
+                if Date().timeIntervalSince(self.lastInboundFrameAt) > staleTimeoutSec {
+                    task.cancel(with: .goingAway, reason: nil)
+                    self.handleSocketFailure(task: task, error: URLError(.timedOut))
+                    break
+                }
                 let nowMs = Int64(Date().timeIntervalSince1970 * 1000)
                 self.sendDictionary(["type": "ping", "clientTsMs": nowMs])
             }
@@ -310,6 +367,7 @@ public final class SlooshRealtimeClient: ObservableObject {
               let type = json["type"] as? String else {
             return
         }
+        lastInboundFrameAt = Date()
 
         switch type {
         case "hello":
@@ -333,6 +391,7 @@ public final class SlooshRealtimeClient: ObservableObject {
             if !subscribedChannelIds.isEmpty {
                 sendDictionary(["type": "channel:subscribe", "channelIds": subscribedChannelIds])
             }
+            flushPendingOutboundFrames()
             connectedPublisher.send(())
 
         case "pong":
@@ -494,6 +553,11 @@ public final class SlooshRealtimeClient: ObservableObject {
                 watchPartyClosedPublisher.send(partyId)
             }
 
+        case "wp:not_found":
+            if let partyId = json["partyId"] as? String {
+                watchPartyNotFoundPublisher.send(partyId)
+            }
+
         case "wp:swipe:state":
             if let session = decodeSwipeSession(from: json) {
                 watchPartySwipeStatePublisher.send(session)
@@ -522,6 +586,17 @@ public final class SlooshRealtimeClient: ObservableObject {
                 watchPartySwipeMatchPublisher.send((partyId: partyId, media: card))
             }
 
+        case "wp:swipe:launched":
+            if let swipePartyId = json["swipePartyId"] as? String,
+               let watchPartyId = json["watchPartyId"] as? String {
+                let launchedByUid = (json["launchedByUid"] as? String) ?? ""
+                watchPartySwipeLaunchedPublisher.send((
+                    swipePartyId: swipePartyId,
+                    watchPartyId: watchPartyId,
+                    launchedByUid: launchedByUid
+                ))
+            }
+
         default:
             break
         }
@@ -545,23 +620,63 @@ public final class SlooshRealtimeClient: ObservableObject {
         return session
     }
 
-    private func sendDictionary(_ dict: [String: Any]) {
-        guard isConnected, let task = webSocketTask else { return }
+    private func flushPendingOutboundFrames() {
+        guard isConnected, !pendingOutboundFrames.isEmpty else { return }
+        let cutoff = Date().addingTimeInterval(-10)
+        let queued = pendingOutboundFrames.filter { $0.enqueuedAt >= cutoff }
+        pendingOutboundFrames.removeAll()
+        for item in queued {
+            sendDictionary(item.dict, queueIfDisconnected: false)
+        }
+    }
+
+    private func sendDictionary(_ dict: [String: Any], queueIfDisconnected: Bool = false) {
+        guard isConnected, let task = webSocketTask else {
+            if queueIfDisconnected && shouldStayConnected {
+                let cutoff = Date().addingTimeInterval(-10)
+                pendingOutboundFrames.removeAll { $0.enqueuedAt < cutoff }
+                if pendingOutboundFrames.count >= 16 {
+                    pendingOutboundFrames.removeFirst(pendingOutboundFrames.count - 15)
+                }
+                pendingOutboundFrames.append(PendingOutboundFrame(dict: dict, enqueuedAt: Date()))
+                connectIfNeeded()
+            }
+            return
+        }
         guard let data = try? JSONSerialization.data(withJSONObject: dict),
               let text = String(data: data, encoding: .utf8) else {
             return
         }
-        task.send(.string(text)) { _ in }
+        task.send(.string(text)) { [weak self, weak task] error in
+            guard let error else { return }
+            Task { @MainActor [weak self] in
+                guard let self, let task, self.webSocketTask === task else { return }
+                if (error as? URLError)?.code != .cancelled {
+                    self.handleSocketFailure(task: task, error: error)
+                }
+            }
+        }
     }
 
     // MARK: - Presence & Messenger Outbound Helpers
 
     public func subscribePresence(uids: [String]) {
-        let normalized = Array(Set(uids.filter { !$0.isEmpty })).sorted()
-        guard normalized != subscribedPresenceUids else { return }
-        subscribedPresenceUids = normalized
-        guard !normalized.isEmpty else { return }
-        sendDictionary(["type": "presence:subscribe", "uids": normalized])
+        let incoming = uids.filter { !$0.isEmpty }
+        guard !incoming.isEmpty else { return }
+        var seen = Set(subscribedPresenceUids)
+        var added = false
+        var merged = subscribedPresenceUids
+        for uid in incoming where !seen.contains(uid) {
+            seen.insert(uid)
+            merged.append(uid)
+            added = true
+        }
+        guard added else { return }
+        if merged.count > 100 {
+            merged = Array(merged.suffix(100))
+        }
+        subscribedPresenceUids = merged
+        sendDictionary(["type": "presence:subscribe", "uids": merged])
     }
 
     public func queryPresence(uids: [String]) {
@@ -571,11 +686,22 @@ public final class SlooshRealtimeClient: ObservableObject {
     }
 
     public func subscribeChannels(ids: [String]) {
-        let normalized = Array(Set(ids.filter { !$0.isEmpty })).sorted()
-        guard normalized != subscribedChannelIds else { return }
-        subscribedChannelIds = normalized
-        guard !normalized.isEmpty else { return }
-        sendDictionary(["type": "channel:subscribe", "channelIds": normalized])
+        let incoming = ids.filter { !$0.isEmpty }
+        guard !incoming.isEmpty else { return }
+        var seen = Set(subscribedChannelIds)
+        var added = false
+        var merged = subscribedChannelIds
+        for chId in incoming where !seen.contains(chId) {
+            seen.insert(chId)
+            merged.append(chId)
+            added = true
+        }
+        guard added else { return }
+        if merged.count > 60 {
+            merged = Array(merged.suffix(60))
+        }
+        subscribedChannelIds = merged
+        sendDictionary(["type": "channel:subscribe", "channelIds": merged])
     }
 
     public func sendTyping(chatId: String, peerUid: String, isTyping: Bool) {
@@ -614,7 +740,7 @@ public final class SlooshRealtimeClient: ObservableObject {
         if let emoji { payload["emoji"] = emoji }
         if let readUpToMs { payload["readUpToMs"] = readUpToMs }
         if let conversationPreview { payload["conversationPreview"] = conversationPreview }
-        sendDictionary(payload)
+        sendDictionary(payload, queueIfDisconnected: true)
     }
 
     public func sendChannelEvent(
@@ -636,12 +762,16 @@ public final class SlooshRealtimeClient: ObservableObject {
             payload["post"] = dict
         }
         if let emoji { payload["emoji"] = emoji }
-        sendDictionary(payload)
+        sendDictionary(payload, queueIfDisconnected: true)
     }
 
     // MARK: - Watch Party 2.0 Outbound Helpers
 
-    public func createWatchPartyRoom(_ session: WatchPartySession) {
+    public func createWatchPartyRoom(
+        _ session: WatchPartySession,
+        invitedGuestUid: String? = nil,
+        swipePartyId: String? = nil
+    ) {
         var payload: [String: Any] = [
             "type": "wp:create",
             "partyId": session.id,
@@ -653,13 +783,18 @@ public final class SlooshRealtimeClient: ObservableObject {
             "isPlaying": session.playback.isPlaying,
             "playbackRate": session.playback.speed
         ]
-        if let guestUid = session.guestUid { payload["guestUid"] = guestUid }
+        if let guestUid = invitedGuestUid ?? session.guestUid, !guestUid.isEmpty {
+            payload["guestUid"] = guestUid
+        }
+        if let swipePartyId, !swipePartyId.isEmpty {
+            payload["swipePartyId"] = swipePartyId
+        }
         if let posterUrl = session.posterUrl { payload["posterUrl"] = posterUrl }
         if let season = session.season { payload["season"] = season }
         if let episode = session.episode { payload["episode"] = episode }
         if let translationName = session.translationName { payload["translationName"] = translationName }
         if let streamSource = session.streamSource { payload["streamSource"] = streamSource }
-        sendDictionary(payload)
+        sendDictionary(payload, queueIfDisconnected: true)
     }
 
     public func joinWatchPartyRoom(partyId: String, displayName: String) {
@@ -667,7 +802,7 @@ public final class SlooshRealtimeClient: ObservableObject {
             "type": "wp:join",
             "partyId": partyId,
             "displayName": displayName
-        ])
+        ], queueIfDisconnected: true)
     }
 
     public func syncWatchPartyRoom(
@@ -697,7 +832,7 @@ public final class SlooshRealtimeClient: ObservableObject {
         if let translationName { payload["translationName"] = translationName }
         if let streamSource { payload["streamSource"] = streamSource }
         if let actorName { payload["actorName"] = actorName }
-        sendDictionary(payload)
+        sendDictionary(payload, queueIfDisconnected: actionType != "heartbeat")
     }
 
     public func sendWatchPartyReaction(partyId: String, emoji: String, senderName: String) {
@@ -714,7 +849,7 @@ public final class SlooshRealtimeClient: ObservableObject {
             "type": "wp:leave",
             "partyId": partyId,
             "closeParty": closeParty
-        ])
+        ], queueIfDisconnected: true)
     }
 
     // MARK: - Watch Party Swipe Room Outbound Helpers
@@ -738,14 +873,14 @@ public final class SlooshRealtimeClient: ObservableObject {
            let arr = try? JSONSerialization.jsonObject(with: encoded) as? [[String: Any]] {
             payload["deck"] = arr
         }
-        sendDictionary(payload)
+        sendDictionary(payload, queueIfDisconnected: true)
     }
 
     public func joinSwipeRoom(partyId: String) {
         sendDictionary([
             "type": "wp:swipe:join",
             "partyId": partyId
-        ])
+        ], queueIfDisconnected: true)
     }
 
     public func voteSwipeCard(partyId: String, mediaId: String, liked: Bool) {
@@ -754,7 +889,7 @@ public final class SlooshRealtimeClient: ObservableObject {
             "partyId": partyId,
             "mediaId": mediaId,
             "liked": liked
-        ])
+        ], queueIfDisconnected: true)
     }
 
     public func resetSwipeRoom(partyId: String, category: WatchPartySwipeCategory) {
@@ -762,6 +897,6 @@ public final class SlooshRealtimeClient: ObservableObject {
             "type": "wp:swipe:reset",
             "partyId": partyId,
             "category": category.rawValue
-        ])
+        ], queueIfDisconnected: true)
     }
 }

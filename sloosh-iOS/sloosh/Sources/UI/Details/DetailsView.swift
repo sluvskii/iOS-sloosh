@@ -1100,7 +1100,6 @@ struct DetailsView: View {
                         
                         pendingPlayerLaunch = true
                         showSourceSheet = false
-                        viewModel.saveAllohaTranslation(translation.name)
                     } else {
                         if let details = viewModel.details {
                             let directUrl = (source == .source2) ? ((translation.streamUrl?.isEmpty == false) ? translation.streamUrl : nil) : nil

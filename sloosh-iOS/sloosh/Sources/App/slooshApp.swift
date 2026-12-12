@@ -212,6 +212,9 @@ struct slooshApp: App {
                 await Self.warmupAuthenticatedServices()
             }
             await configLoad
+            if AuthRepository.shared.isAuthenticated {
+                SlooshRealtimeClient.shared.connectIfNeeded()
+            }
             await ClipsRepository.shared.fetchFeed()
         }
     }

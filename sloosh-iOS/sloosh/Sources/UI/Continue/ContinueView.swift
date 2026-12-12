@@ -665,6 +665,7 @@ private struct ContinueWatchingItem: Identifiable {
         if let v = record.voiceover, !v.isEmpty { return v }
         if let v = PlaybackProgressStore.shared.loadLastVoiceover(mediaKey: record.rootMediaKey), !v.isEmpty { return v }
         if record.kpId > 0, let v = PlaybackProgressStore.shared.loadLastVoiceover(kpId: record.kpId, source: "alloha"), !v.isEmpty { return v }
+        if let c = PlaybackAnalyticsService.shared.cachedCommunityPopularVoices(for: record.rootMediaKey).first(where: { !$0.isEmpty && !isPlaceholderAudioTrackName($0) }) { return c }
         if let g = UserDefaults.standard.string(forKey: "alloha_last_translation_name"), !isOriginalOrEnglishTranslation(g) { return g }
         return nil
     }
@@ -1011,19 +1012,27 @@ private final class ContinueViewModel: ObservableObject {
         let preferredSourceSetting = UserDefaults.standard.string(forKey: "preferredStreamSource") ?? MediaStreamSource.source1.rawValue
         let initialSource: MediaStreamSource = lastSource ?? (preferredSourceSetting == MediaStreamSource.source2.rawValue ? .source2 : .source1)
 
+        let sourceKey = initialSource == .source2 ? "collaps" : "alloha"
+        let hasSavedVoiceover = store.loadLastVoiceover(mediaKey: item.rootMediaKey, source: sourceKey) != nil
+            || (item.kpId > 0 && store.loadLastVoiceover(kpId: item.kpId, source: sourceKey) != nil)
+            || (item.record.voiceover?.isEmpty == false)
+        let statsPreloadTask: Task<Void, Never>? = hasSavedVoiceover ? nil : Task {
+            _ = await PlaybackAnalyticsService.shared.fetchMediaStats(mediaKey: item.rootMediaKey)
+        }
+
         var route: ContinuePlaybackRoute? = nil
 
         if initialSource == .source2 {
             // Try Backup (Collaps) first, fall back to Primary (Alloha)
-            route = await resolveCollaps(for: item)
+            route = await resolveCollaps(for: item, statsPreloadTask: statsPreloadTask)
             if route == nil {
-                route = await resolveAlloha(for: item)
+                route = await resolveAlloha(for: item, statsPreloadTask: statsPreloadTask)
             }
         } else {
             // Try Primary (Alloha) first, fall back to Backup (Collaps)
-            route = await resolveAlloha(for: item)
+            route = await resolveAlloha(for: item, statsPreloadTask: statsPreloadTask)
             if route == nil {
-                route = await resolveCollaps(for: item)
+                route = await resolveCollaps(for: item, statsPreloadTask: statsPreloadTask)
             }
         }
 
@@ -1037,7 +1046,7 @@ private final class ContinueViewModel: ObservableObject {
         activePresentation = ContinuePresentation(id: presId, isReady: true, title: item.title, route: finalRoute)
     }
 
-    private func resolveAlloha(for item: ContinueWatchingItem) async -> ContinuePlaybackRoute? {
+    private func resolveAlloha(for item: ContinueWatchingItem, statsPreloadTask: Task<Void, Never>? = nil) async -> ContinuePlaybackRoute? {
         do {
             let isTv = (item.record.season != nil && item.record.season! > 0) || (item.record.episode != nil && item.record.episode! > 0) || (item.metadata?.type?.lowercased() == "tv") || (item.metadata?.type?.lowercased() == "serial") || (item.metadata?.type?.lowercased() == "series")
             let result = try await AllohaRepository.shared.fetchMedia(
@@ -1046,6 +1055,7 @@ private final class ContinueViewModel: ObservableObject {
                 title: item.title,
                 isTv: isTv
             )
+            await statsPreloadTask?.value
             return makePlaybackRoute(
                 for: item,
                 result: result,
@@ -1059,7 +1069,7 @@ private final class ContinueViewModel: ObservableObject {
         }
     }
 
-    private func resolveCollaps(for item: ContinueWatchingItem) async -> ContinuePlaybackRoute? {
+    private func resolveCollaps(for item: ContinueWatchingItem, statsPreloadTask: Task<Void, Never>? = nil) async -> ContinuePlaybackRoute? {
         do {
             let isTv = (item.record.season != nil && item.record.season! > 0) || (item.record.episode != nil && item.record.episode! > 0) || (item.metadata?.type?.lowercased() == "tv") || (item.metadata?.type?.lowercased() == "serial") || (item.metadata?.type?.lowercased() == "series")
             guard let parseResult = try await CollapsRepository.shared.fetchMedia(
@@ -1070,6 +1080,7 @@ private final class ContinueViewModel: ObservableObject {
             ) else {
                 return nil
             }
+            await statsPreloadTask?.value
             return makePlaybackRoute(
                 for: item,
                 result: parseResult.apiResult,
@@ -1095,7 +1106,7 @@ private final class ContinueViewModel: ObservableObject {
         let sourceKey = source == .source2 ? "collaps" : "alloha"
         let savedVoiceover = store.loadLastVoiceover(mediaKey: item.rootMediaKey, source: sourceKey)
             ?? (item.kpId > 0 ? store.loadLastVoiceover(kpId: item.kpId, source: sourceKey) : nil)
-            ?? item.voiceover
+            ?? item.record.voiceover
 
         if result.isSerial {
             let targetSeason = item.record.season
@@ -1159,11 +1170,11 @@ private final class ContinueViewModel: ObservableObject {
             guard let translation else { return nil }
 
             store.saveLastPlayed(mediaKey: item.rootMediaKey, season: finalSeason.season, episode: finalEpisode.episode)
-            store.saveLastVoiceover(mediaKey: item.rootMediaKey, source: sourceKey, voiceover: translation.name)
+            store.saveLastVoiceover(mediaKey: item.rootMediaKey, source: sourceKey, voiceover: translation.name, recordAffinity: false)
             store.saveLastStreamSource(mediaKey: item.rootMediaKey, source: source)
             if item.kpId > 0 {
                 store.saveLastPlayed(kpId: item.kpId, season: finalSeason.season, episode: finalEpisode.episode)
-                store.saveLastVoiceover(kpId: item.kpId, source: sourceKey, voiceover: translation.name)
+                store.saveLastVoiceover(kpId: item.kpId, source: sourceKey, voiceover: translation.name, recordAffinity: false)
                 store.saveLastStreamSource(mediaKey: "kp_\(item.kpId)", source: source)
             }
 
@@ -1202,11 +1213,11 @@ private final class ContinueViewModel: ObservableObject {
         }
 
         store.saveLastPlayed(mediaKey: item.rootMediaKey, season: nil, episode: nil)
-        store.saveLastVoiceover(mediaKey: item.rootMediaKey, source: sourceKey, voiceover: translation.name)
+        store.saveLastVoiceover(mediaKey: item.rootMediaKey, source: sourceKey, voiceover: translation.name, recordAffinity: false)
         store.saveLastStreamSource(mediaKey: item.rootMediaKey, source: source)
         if item.kpId > 0 {
             store.saveLastPlayed(kpId: item.kpId, season: nil, episode: nil)
-            store.saveLastVoiceover(kpId: item.kpId, source: sourceKey, voiceover: translation.name)
+            store.saveLastVoiceover(kpId: item.kpId, source: sourceKey, voiceover: translation.name, recordAffinity: false)
             store.saveLastStreamSource(mediaKey: "kp_\(item.kpId)", source: source)
         }
 

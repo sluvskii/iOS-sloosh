@@ -32,6 +32,8 @@ public final class WatchPartyRepository: ObservableObject {
     @Published public private(set) var liveReactions: [WatchPartyLiveReaction] = []
     @Published public private(set) var activeSwipeSession: WatchPartySwipeSession? = nil
     @Published public private(set) var swipePeerVotedCount: Int = 0
+    @Published public private(set) var swipeRoomClosedMessage: String? = nil
+    @Published public private(set) var isLaunchingMatchedSwipeParty: Bool = false
     @Published public var incomingInvite: WatchPartyInvitePayload? = nil
     @Published var activePartyPlayerConfig: PlayerConfig? = nil
     @Published public var pendingSwipeRoomPresentation: WatchPartySwipePresentation? = nil
@@ -55,6 +57,9 @@ public final class WatchPartyRepository: ObservableObject {
     private var wsCancellables = Set<AnyCancellable>()
     private var isApplyingRemoteAction: Bool = false
     private var lastProcessedPlaybackUpdatedAtMs: Int64 = 0
+    private var lastProcessedWsPlaybackSeq: Int = 0
+    private var swipeRoomLaunching: Bool = false
+    private var activeSwipeContextPartyId: String? = nil
     private var lastHardSeekTime: Date = .distantPast
     private var lastDriftEvaluationTime: Date = .distantPast
     private var smoothedDrift: Double = 0.0
@@ -98,7 +103,7 @@ public final class WatchPartyRepository: ObservableObject {
 
     public var calibratedNowMs: Int64 {
         let rt = SlooshRealtimeClient.shared
-        if rt.isConnected && rt.serverClockOffsetMs != 0 {
+        if rt.isConnected && rt.hasCalibratedClock {
             return rt.calibratedNowMs
         }
         let localMs = Int64(Date().timeIntervalSince1970 * 1000)
@@ -116,7 +121,14 @@ public final class WatchPartyRepository: ObservableObject {
             .sink { [weak self] _ in
                 guard let self else { return }
                 if let session = self.activeSession, self.isConnected {
-                    rt.joinWatchPartyRoom(partyId: session.id, displayName: self.currentUserName)
+                    if self.isHost {
+                        rt.createWatchPartyRoom(
+                            session,
+                            invitedGuestUid: self.peerUser?.id ?? session.guestUid
+                        )
+                    } else {
+                        rt.joinWatchPartyRoom(partyId: session.id, displayName: self.currentUserName)
+                    }
                 }
                 if let swipe = self.activeSwipeSession {
                     rt.joinSwipeRoom(partyId: swipe.partyId)
@@ -168,8 +180,30 @@ public final class WatchPartyRepository: ObservableObject {
                     self.showToast("Совместный просмотр завершён")
                     self.leaveSession()
                 }
-                if self.activeSwipeSession?.partyId == closedPartyId {
+                if self.activeSwipeSession?.partyId == closedPartyId
+                    || self.activeSwipeContextPartyId == closedPartyId
+                    || self.pendingSwipeRoomPresentation?.partyId == closedPartyId {
                     self.activeSwipeSession = nil
+                    self.swipeRoomClosedMessage = "Комната выбора закрыта"
+                }
+            }
+            .store(in: &wsCancellables)
+
+        rt.watchPartyNotFoundPublisher
+            .sink { [weak self] missingPartyId in
+                guard let self else { return }
+                if let session = self.activeSession, session.id == missingPartyId, self.isHost {
+                    rt.createWatchPartyRoom(
+                        session,
+                        invitedGuestUid: self.peerUser?.id ?? session.guestUid
+                    )
+                    return
+                }
+                if self.activeSwipeSession?.partyId == missingPartyId
+                    || self.activeSwipeContextPartyId == missingPartyId
+                    || self.pendingSwipeRoomPresentation?.partyId == missingPartyId {
+                    self.activeSwipeSession = nil
+                    self.swipeRoomClosedMessage = "Комната выбора больше не активна"
                 }
             }
             .store(in: &wsCancellables)
@@ -182,7 +216,20 @@ public final class WatchPartyRepository: ObservableObject {
 
         rt.watchPartySwipeStatePublisher
             .sink { [weak self] swipeSession in
-                self?.activeSwipeSession = swipeSession
+                guard let self else { return }
+                if let expected = self.activeSwipeContextPartyId, expected != swipeSession.partyId {
+                    return
+                }
+                self.swipeRoomClosedMessage = nil
+                self.activeSwipeSession = swipeSession
+                if let launchedId = swipeSession.launchedPartyId, !launchedId.isEmpty,
+                   self.activeSession == nil,
+                   !self.swipeRoomLaunching,
+                   !self.isJoiningParty {
+                    Task { @MainActor [weak self] in
+                        await self?.joinLaunchedSwipeWatchParty(watchPartyId: launchedId, peerUid: swipeSession.hostUid)
+                    }
+                }
             }
             .store(in: &wsCancellables)
 
@@ -202,6 +249,22 @@ public final class WatchPartyRepository: ObservableObject {
                 current.matchedMedia = match.media
                 self.activeSwipeSession = current
                 SlooshHaptics.success()
+            }
+            .store(in: &wsCancellables)
+
+        rt.watchPartySwipeLaunchedPublisher
+            .sink { [weak self] evt in
+                guard let self else { return }
+                guard evt.launchedByUid != self.currentUserId else { return }
+                guard self.activeSwipeSession?.partyId == evt.swipePartyId
+                    || self.activeSwipeContextPartyId == evt.swipePartyId
+                    || self.pendingSwipeRoomPresentation?.partyId == evt.swipePartyId else {
+                    return
+                }
+                guard self.activeSession == nil, !self.swipeRoomLaunching, !self.isJoiningParty else { return }
+                Task { @MainActor [weak self] in
+                    await self?.joinLaunchedSwipeWatchParty(watchPartyId: evt.watchPartyId, peerUid: evt.launchedByUid)
+                }
             }
             .store(in: &wsCancellables)
     }
@@ -247,6 +310,12 @@ public final class WatchPartyRepository: ObservableObject {
         let updatedByUid = (p["updatedByUid"] as? String) ?? ""
         if updatedByUid == currentUserId { return }
 
+        let wsSeq = (p["seq"] as? NSNumber)?.intValue ?? 0
+        if wsSeq > 0 {
+            if wsSeq <= lastProcessedWsPlaybackSeq { return }
+            lastProcessedWsPlaybackSeq = wsSeq
+        }
+
         let newPlayback = WatchPartyPlayback(
             isPlaying: (p["isPlaying"] as? Bool) ?? current.playback.isPlaying,
             positionSec: (p["positionSec"] as? NSNumber)?.doubleValue ?? current.playback.positionSec,
@@ -269,7 +338,7 @@ public final class WatchPartyRepository: ObservableObject {
         if let poster = evt.posterUrl { current.posterUrl = poster }
         current.playback = newPlayback
         current.updatedAtMs = newPlayback.updatedAtMs
-        processRemoteSessionUpdate(current)
+        processRemoteSessionUpdate(current, wsSeq: wsSeq > 0 ? wsSeq : nil)
     }
 
     private func handleWsIncomingInvite(_ invite: SlooshRealtimeWatchPartyInvite) {
@@ -294,6 +363,7 @@ public final class WatchPartyRepository: ObservableObject {
                 duration: 9.0,
                 actionLabel: "Открыть",
                 action: { [weak self] in
+                    self?.swipeRoomClosedMessage = nil
                     self?.pendingSwipeRoomPresentation = WatchPartySwipePresentation(
                         partyId: invite.partyId,
                         peerUser: senderPeer
@@ -303,11 +373,12 @@ public final class WatchPartyRepository: ObservableObject {
         } else {
             let notificationKey = "sloosh_watch_party_notified_\(myId)"
             var notified = UserDefaults.standard.dictionary(forKey: notificationKey) ?? [:]
-            notified[chatId] = NSNumber(value: invite.serverNowMs)
+            let bumpTs = max(invite.serverNowMs, Int64(Date().timeIntervalSince1970 * 1000) + serverClockOffsetMs)
+            notified[chatId] = NSNumber(value: bumpTs)
             UserDefaults.standard.set(notified, forKey: notificationKey)
 
             ToastManager.shared.showMessengerNotification(
-                dedupeKey: "watch_party_\(chatId)_\(invite.partyId)",
+                dedupeKey: "watch_party_\(invite.partyId)",
                 senderName: invite.fromName,
                 preview: "Приглашает смотреть «\(invite.title)»",
                 badgeText: "Вместе",
@@ -366,12 +437,19 @@ public final class WatchPartyRepository: ObservableObject {
     // MARK: - Watch Party Swipe Room (Quick-Pick Together)
 
     public func openNewSwipeRoom(with peer: SlooshUser, category: WatchPartySwipeCategory = .all) {
+        activeSwipeSession = nil
+        activeSwipeContextPartyId = nil
+        swipeRoomClosedMessage = nil
+        swipePeerVotedCount = 0
         pendingSwipeRoomPresentation = WatchPartySwipePresentation(partyId: nil, peerUser: peer, category: category)
     }
 
     public func startSwipeRoom(with peer: SlooshUser, category: WatchPartySwipeCategory = .all) {
         guard let user = AuthRepository.shared.currentUser else { return }
         let partyId = "wps_\(UUID().uuidString.prefix(10).lowercased())"
+        activeSwipeSession = nil
+        activeSwipeContextPartyId = partyId
+        swipeRoomClosedMessage = nil
         swipePeerVotedCount = 0
         SlooshRealtimeClient.shared.connectIfNeeded()
         SlooshRealtimeClient.shared.createSwipeRoom(
@@ -406,9 +484,24 @@ public final class WatchPartyRepository: ObservableObject {
     }
 
     public func joinSwipeRoom(partyId: String) {
+        if activeSwipeSession?.partyId != partyId {
+            activeSwipeSession = nil
+        }
+        activeSwipeContextPartyId = partyId
+        swipeRoomClosedMessage = nil
         swipePeerVotedCount = 0
         SlooshRealtimeClient.shared.connectIfNeeded()
         SlooshRealtimeClient.shared.joinSwipeRoom(partyId: partyId)
+    }
+
+    public func clearSwipeRoomState(partyId: String? = nil) {
+        if let partyId, let current = activeSwipeSession?.partyId, current != partyId {
+            return
+        }
+        activeSwipeSession = nil
+        activeSwipeContextPartyId = nil
+        swipeRoomClosedMessage = nil
+        swipePeerVotedCount = 0
     }
 
     public func voteSwipeCard(partyId: String, mediaId: String, liked: Bool) {
@@ -427,9 +520,15 @@ public final class WatchPartyRepository: ObservableObject {
     }
 
     public func launchMatchedWatchParty(card: WatchPartySwipeCard, peer: SlooshUser?) async {
-        guard !isJoiningParty else { return }
+        guard !swipeRoomLaunching, !isJoiningParty else { return }
+        swipeRoomLaunching = true
+        isLaunchingMatchedSwipeParty = true
         isJoiningParty = true
-        defer { isJoiningParty = false }
+        defer {
+            swipeRoomLaunching = false
+            isLaunchingMatchedSwipeParty = false
+            isJoiningParty = false
+        }
 
         let targetPeer = peer ?? peerUser ?? {
             if let swipe = activeSwipeSession,
@@ -440,28 +539,85 @@ public final class WatchPartyRepository: ObservableObject {
             return nil
         }()
 
-        if let targetPeer {
-            if let created = await createSession(
-                mediaId: card.id,
-                mediaType: card.mediaType,
-                title: card.title,
-                posterUrl: card.posterUrl,
-                season: card.mediaType == "tv" ? 1 : nil,
-                episode: card.mediaType == "tv" ? 1 : nil,
-                translationId: nil,
-                translationName: nil,
-                streamSource: "source1",
-                currentPosition: 0,
-                isPlaying: true,
-                invitee: targetPeer
-            ) {
-                if let config = await WatchPartyPlayerResolver.resolveConfig(for: created) {
-                    self.activeSwipeSession = nil
-                    self.pendingSwipeRoomPresentation = nil
-                    self.activePartyPlayerConfig = config
-                }
+        // If peer already launched the Watch Party for this match, join it cleanly instead of creating a second one.
+        if let existingLaunchedId = activeSwipeSession?.launchedPartyId, !existingLaunchedId.isEmpty {
+            let cid = targetPeer.map { MessengerRepository.shared.getOrCreateChatId(peerUserId: $0.id) }
+            if let joined = await joinSession(chatId: cid, partyId: existingLaunchedId),
+               let config = await WatchPartyPlayerResolver.resolveConfig(for: joined) {
+                await presentLaunchedWatchPartyConfig(config)
+                return
             }
         }
+
+        guard let targetPeer else {
+            showToast("Не удалось определить собеседника для совместного просмотра")
+            return
+        }
+
+        let sourceSwipePartyId = activeSwipeSession?.partyId
+        guard let created = await createSession(
+            mediaId: card.id,
+            mediaType: card.mediaType,
+            title: card.title,
+            posterUrl: card.posterUrl,
+            season: card.mediaType == "tv" ? 1 : nil,
+            episode: card.mediaType == "tv" ? 1 : nil,
+            translationId: nil,
+            translationName: nil,
+            streamSource: "source1",
+            currentPosition: 0,
+            isPlaying: true,
+            invitee: targetPeer,
+            swipePartyId: sourceSwipePartyId
+        ) else {
+            showToast("Не удалось запустить совместный просмотр")
+            return
+        }
+
+        guard let config = await WatchPartyPlayerResolver.resolveConfig(for: created) else {
+            leaveSession()
+            showToast("Не удалось подобрать видеопоток для «\(card.title)»")
+            return
+        }
+
+        await presentLaunchedWatchPartyConfig(config)
+    }
+
+    private func joinLaunchedSwipeWatchParty(watchPartyId: String, peerUid: String) async {
+        guard !swipeRoomLaunching, !isJoiningParty, activeSession == nil else { return }
+        swipeRoomLaunching = true
+        isLaunchingMatchedSwipeParty = true
+        isJoiningParty = true
+        defer {
+            swipeRoomLaunching = false
+            isLaunchingMatchedSwipeParty = false
+            isJoiningParty = false
+        }
+
+        let cid = !peerUid.isEmpty ? MessengerRepository.shared.getOrCreateChatId(peerUserId: peerUid) : nil
+        for attempt in 0..<2 {
+            if let joined = await joinSession(chatId: cid, partyId: watchPartyId),
+               let config = await WatchPartyPlayerResolver.resolveConfig(for: joined) {
+                await presentLaunchedWatchPartyConfig(config)
+                return
+            }
+            if attempt == 0 {
+                try? await Task.sleep(nanoseconds: 500_000_000)
+            }
+        }
+    }
+
+    private func presentLaunchedWatchPartyConfig(_ config: PlayerConfig) async {
+        let hadSheetPresented = (pendingSwipeRoomPresentation != nil)
+        self.activeSwipeSession = nil
+        self.activeSwipeContextPartyId = nil
+        self.swipeRoomClosedMessage = nil
+        self.pendingSwipeRoomPresentation = nil
+        if hadSheetPresented {
+            // Allow UIKit sheet dismissal transition to settle so fullScreenCover presentation is never dropped
+            try? await Task.sleep(nanoseconds: 420_000_000)
+        }
+        self.activePartyPlayerConfig = config
     }
 
     // MARK: - Helpers
@@ -525,7 +681,8 @@ public final class WatchPartyRepository: ObservableObject {
         streamSource: String? = nil,
         currentPosition: Double,
         isPlaying: Bool,
-        invitee: SlooshUser
+        invitee: SlooshUser,
+        swipePartyId: String? = nil
     ) async -> WatchPartySession? {
         guard let user = AuthRepository.shared.currentUser else { return nil }
 
@@ -594,7 +751,12 @@ public final class WatchPartyRepository: ObservableObject {
         }
 
         // 2. Send WS room creation immediately + invite into friend's private chat
-        SlooshRealtimeClient.shared.createWatchPartyRoom(session)
+        self.lastProcessedWsPlaybackSeq = 0
+        SlooshRealtimeClient.shared.createWatchPartyRoom(
+            session,
+            invitedGuestUid: invitee.id,
+            swipePartyId: swipePartyId
+        )
         _ = await MessengerRepository.shared.sendWatchPartyInvite(toPeerUser: invitee, party: session)
 
         // 3. Set local state & start listening
@@ -691,6 +853,7 @@ public final class WatchPartyRepository: ObservableObject {
         self.isConnected = true
         self.liveReactions = []
         self.lastProcessedPlaybackUpdatedAtMs = session.playback.updatedAtMs
+        self.lastProcessedWsPlaybackSeq = 0
         self.smoothedDrift = 0.0
         self.currentAppliedRate = 1.0
         self.lastDriftEvaluationTime = .distantPast
@@ -803,6 +966,7 @@ public final class WatchPartyRepository: ObservableObject {
         self.peerClockOffsetMs = 0
         self.smoothedDrift = 0.0
         self.lastProcessedPlaybackUpdatedAtMs = 0
+        self.lastProcessedWsPlaybackSeq = 0
         self.lastDriftEvaluationTime = .distantPast
         self.lastRateChangeTime = .distantPast
         onSessionEnded?()
@@ -1284,7 +1448,7 @@ public final class WatchPartyRepository: ObservableObject {
         }
     }
 
-    private func processRemoteSessionUpdate(_ remote: WatchPartySession) {
+    private func processRemoteSessionUpdate(_ remote: WatchPartySession, wsSeq: Int? = nil) {
         // 1. Check if session was terminated
         if remote.status == .closed {
             let friendName = peerUser?.displayTitle ?? "Друг"
@@ -1295,6 +1459,7 @@ public final class WatchPartyRepository: ObservableObject {
             self.activeSession = nil
             self.peerUser = nil
             self.isConnected = false
+            self.lastProcessedWsPlaybackSeq = 0
             realtimeStreamTask?.cancel()
             realtimeStreamTask = nil
             pollingTask?.cancel()
@@ -1319,9 +1484,12 @@ public final class WatchPartyRepository: ObservableObject {
         let action = remote.playback
 
         // Peer Clock Calibration:
-        // Host device is the gold time authority (isHost => peerClockOffsetMs == 0).
-        // The guest continuously phase-locks its clock to the host.
-        if !isHost && action.lastActionByUid != currentUserId && action.updatedAtMs > 0 {
+        // When WS NTP clock calibration is active, serverNowMs is authoritative and peerClockOffsetMs stays 0.
+        // In HTTP fallback mode, the guest continuously phase-locks its clock to the host.
+        let rt = SlooshRealtimeClient.shared
+        if rt.isConnected && rt.hasCalibratedClock {
+            peerClockOffsetMs = 0
+        } else if !isHost && action.lastActionByUid != currentUserId && action.updatedAtMs > 0 {
             let localNow = Int64(Date().timeIntervalSince1970 * 1000)
             let estimatedTransitMs: Int64 = 45
             let sampleOffset = (action.updatedAtMs + estimatedTransitMs) - localNow
@@ -1350,7 +1518,7 @@ public final class WatchPartyRepository: ObservableObject {
             if seasonChanged || episodeChanged {
                 activeSession?.season = newSeason
                 activeSession?.episode = newEpisode
-                lastProcessedPlaybackUpdatedAtMs = action.updatedAtMs
+                lastProcessedPlaybackUpdatedAtMs = max(lastProcessedPlaybackUpdatedAtMs, action.updatedAtMs)
                 showToast("\(action.lastActionByName) переключил(а) на \(newEpisode) серию")
                 AppDiagnostics.shared.log("[WatchParty] Remote episode changed to S\(newSeason)E\(newEpisode)")
                 onRemoteEpisodeChange?(newSeason, newEpisode)
@@ -1384,12 +1552,13 @@ public final class WatchPartyRepository: ObservableObject {
         }
 
         // 6. Check if this playback action was ALREADY processed!
-        // Prevents endless re-triggering of seek/play on every 1-second polling tick.
-        guard action.updatedAtMs > lastProcessedPlaybackUpdatedAtMs else {
+        // Prevents endless re-triggering of seek/play on every polling tick while preserving distinct WS seq events.
+        let isNewerWsSeq = (wsSeq ?? 0) > 0
+        guard isNewerWsSeq || action.updatedAtMs > lastProcessedPlaybackUpdatedAtMs else {
             self.activeSession = remote
             return
         }
-        lastProcessedPlaybackUpdatedAtMs = action.updatedAtMs
+        lastProcessedPlaybackUpdatedAtMs = max(lastProcessedPlaybackUpdatedAtMs, action.updatedAtMs)
 
         // 7. Handle Play / Pause / Seek events with buffer protection
         let nowMs = calibratedNowMs

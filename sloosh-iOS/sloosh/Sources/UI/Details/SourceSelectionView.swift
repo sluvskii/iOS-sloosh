@@ -685,7 +685,16 @@ struct PreparedSourceCatalog {
             return "kp_\(validKp)"
         }
         if let detailsId = details?.id, !detailsId.isEmpty {
-            return detailsId.hasPrefix("kp_") || detailsId.hasPrefix("tmdb_") ? detailsId : "tmdb_\(detailsId)"
+            if detailsId.hasPrefix("kp_") || detailsId.hasPrefix("tmdb_") {
+                return detailsId
+            }
+            if detailsId.hasPrefix("movie_") {
+                return "tmdb_" + String(detailsId.dropFirst(6))
+            }
+            if detailsId.hasPrefix("tv_") {
+                return "tmdb_" + String(detailsId.dropFirst(3))
+            }
+            return "tmdb_\(detailsId)"
         }
         if let tmdb = details?.externalIds?.tmdb ?? details?.ids?.tmdb, tmdb > 0 {
             return "tmdb_\(tmdb)"
@@ -936,13 +945,6 @@ struct SingleSourceContentView: View {
         if savedVoiceover == nil, let kpId, kpId > 0 {
             savedVoiceover = PlaybackProgressStore.shared.loadLastVoiceover(kpId: kpId, source: sourceKey)
         }
-        // Не подставляем обезличенный глобальный "Дубляж", если уже есть рейтинг сообщества
-        if savedVoiceover == nil && sourceKey == "alloha",
-           let globalVoiceover = UserDefaults.standard.string(forKey: "alloha_last_translation_name"),
-           !isOriginalOrEnglishTranslation(globalVoiceover),
-           !(isGenericDubbingName(globalVoiceover) && !community.isEmpty) {
-            savedVoiceover = globalVoiceover
-        }
 
         if index.isSerial {
             var initialSeason = requestedSeason ?? result.seasons.first?.season
@@ -1026,10 +1028,24 @@ struct SingleSourceContentView: View {
 
             if mode == .play {
                 PlaybackProgressStore.shared.saveLastPlayed(mediaKey: currentKey, season: s, episode: e)
-                PlaybackProgressStore.shared.saveLastVoiceover(mediaKey: currentKey, source: sourceKey, voiceover: translation.name, recordAffinity: true)
+                PlaybackProgressStore.shared.saveLastVoiceover(
+                    mediaKey: currentKey,
+                    source: sourceKey,
+                    voiceover: translation.name,
+                    recordAffinity: hasUserTouchedTranslation
+                )
                 if let kpId = kpId, kpId > 0 {
                     PlaybackProgressStore.shared.saveLastPlayed(kpId: kpId, season: s, episode: e)
                     PlaybackProgressStore.shared.saveLastVoiceover(kpId: kpId, source: sourceKey, voiceover: translation.name, recordAffinity: false)
+                }
+                if hasUserTouchedTranslation {
+                    PlaybackAnalyticsService.shared.recordTranslationPick(
+                        mediaKey: currentKey,
+                        title: details?.title ?? details?.name ?? "",
+                        translation: translation.name,
+                        posterUrl: details?.posterUrl,
+                        explicit: true
+                    )
                 }
             }
 
@@ -1045,10 +1061,24 @@ struct SingleSourceContentView: View {
 
             if mode == .play {
                 PlaybackProgressStore.shared.saveLastPlayed(mediaKey: currentKey, season: nil, episode: nil)
-                PlaybackProgressStore.shared.saveLastVoiceover(mediaKey: currentKey, source: sourceKey, voiceover: translation.name, recordAffinity: true)
+                PlaybackProgressStore.shared.saveLastVoiceover(
+                    mediaKey: currentKey,
+                    source: sourceKey,
+                    voiceover: translation.name,
+                    recordAffinity: hasUserTouchedTranslation
+                )
                 if let kpId = kpId, kpId > 0 {
                     PlaybackProgressStore.shared.saveLastPlayed(kpId: kpId, season: nil, episode: nil)
                     PlaybackProgressStore.shared.saveLastVoiceover(kpId: kpId, source: sourceKey, voiceover: translation.name, recordAffinity: false)
+                }
+                if hasUserTouchedTranslation {
+                    PlaybackAnalyticsService.shared.recordTranslationPick(
+                        mediaKey: currentKey,
+                        title: details?.title ?? details?.name ?? "",
+                        translation: translation.name,
+                        posterUrl: details?.posterUrl,
+                        explicit: true
+                    )
                 }
             }
 

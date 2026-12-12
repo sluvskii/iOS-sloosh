@@ -113,6 +113,40 @@ public final class UserPresenceService: ObservableObject {
                 }
             }
             .store(in: &wsCancellables)
+
+        client.$isConnected
+            .dropFirst()
+            .sink { [weak self] connected in
+                guard let self else { return }
+                if !connected {
+                    self.wsAuthoritativeUids.removeAll()
+                    self.clearTypingCache()
+                }
+                if self.heartbeatTimer != nil {
+                    self.scheduleHeartbeatTimer(connected: connected)
+                }
+            }
+            .store(in: &wsCancellables)
+
+        AuthRepository.shared.$currentUser
+            .sink { [weak self] user in
+                guard let self else { return }
+                if user == nil || user?.isAnonymous == true {
+                    self.wsAuthoritativeUids.removeAll()
+                    self.clearTypingCache()
+                    self.presenceLastFetchedAt.removeAll()
+                    self.presenceCache.removeAll()
+                }
+            }
+            .store(in: &wsCancellables)
+    }
+
+    private func clearTypingCache() {
+        for (_, task) in wsTypingExpiryTasks {
+            task.cancel()
+        }
+        wsTypingExpiryTasks.removeAll()
+        wsTypingState.removeAll()
     }
 
     public func subscribe(uids: [String]) {
@@ -156,9 +190,13 @@ public final class UserPresenceService: ObservableObject {
         }
         stopHeartbeat()
         setOnline()
+        scheduleHeartbeatTimer(connected: SlooshRealtimeClient.shared.isConnected)
+    }
 
+    private func scheduleHeartbeatTimer(connected: Bool) {
+        stopHeartbeat()
         // Если WebSocket активен, RTDB пинг нужен лишь изредка (60с) для резервных клиентов
-        let interval = SlooshRealtimeClient.shared.isConnected ? 60.0 : 30.0
+        let interval = connected ? 60.0 : 30.0
         heartbeatTimer = Timer.scheduledTimer(withTimeInterval: interval, repeats: true) { [weak self] _ in
             Task { @MainActor [weak self] in
                 self?.sendHeartbeat(isOnline: true)
@@ -177,6 +215,7 @@ public final class UserPresenceService: ObservableObject {
 
     public func setOffline() {
         stopHeartbeat()
+        clearTypingCache()
         sendHeartbeat(isOnline: false)
     }
 
@@ -253,6 +292,12 @@ public final class UserPresenceService: ObservableObject {
             let isOnline = (dict["isOnline"] as? Bool) ?? (dict["presence"] as? [String: Any])?["isOnline"] as? Bool ?? false
             let lastSeen = parseTimestamp(dict["lastSeenMs"]) ?? parseTimestamp((dict["presence"] as? [String: Any])?["lastSeenMs"])
 
+            if SlooshRealtimeClient.shared.isConnected,
+               wsAuthoritativeUids.contains(userId),
+               let wsCached = presenceCache[userId] {
+                return (wsCached.isOnline, wsCached.lastSeenMs)
+            }
+
             let trulyOnline = PresenceFormatter.isOnline(isOnlineFlag: isOnline, lastSeenMs: lastSeen)
             updateCache(userId: userId, isOnline: trulyOnline, lastSeenMs: lastSeen)
             return (trulyOnline, lastSeen)
@@ -267,6 +312,12 @@ public final class UserPresenceService: ObservableObject {
 
             let isOnline = dict["isOnline"] as? Bool ?? false
             let lastSeen = parseTimestamp(dict["lastSeenMs"])
+
+            if SlooshRealtimeClient.shared.isConnected,
+               wsAuthoritativeUids.contains(userId),
+               let wsCached = presenceCache[userId] {
+                return (wsCached.isOnline, wsCached.lastSeenMs)
+            }
 
             let trulyOnline = PresenceFormatter.isOnline(isOnlineFlag: isOnline, lastSeenMs: lastSeen)
             updateCache(userId: userId, isOnline: trulyOnline, lastSeenMs: lastSeen)

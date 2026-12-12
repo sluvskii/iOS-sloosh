@@ -730,6 +730,7 @@ struct PlaybackVoiceoverAndAdTests {
         let communityPool = [
             AllohaTranslation(id: "dub", name: "Дубляж", iframeUrl: "https://ex/d", streamUrl: nil),
             AllohaTranslation(id: "rhs", name: "RHS", iframeUrl: "https://ex/r", streamUrl: nil),
+            AllohaTranslation(id: "cf", name: "ColdFilm", iframeUrl: "https://ex/c", streamUrl: nil),
             AllohaTranslation(id: "hd", name: "HDRezka Studio", iframeUrl: "https://ex/h", streamUrl: nil)
         ]
         check(
@@ -742,6 +743,28 @@ struct PlaybackVoiceoverAndAdTests {
             )?.id == "rhs",
             "Community voiceover consensus picks normalized alias (Red Head Sound -> RHS) over passive generic dubbing"
         )
+        neutralDefaults.set("ColdFilm", forKey: "alloha_last_translation_name")
+        check(
+            bestTranslation(
+                in: communityPool,
+                preferredName: nil,
+                crossSourcePreferredName: nil,
+                affinityDefaults: neutralDefaults,
+                communityPopularVoices: ["Red Head Sound"]
+            )?.id == "rhs",
+            "Community consensus outranks stale global named studio when personal affinity is below threshold"
+        )
+        check(
+            bestTranslation(
+                in: communityPool,
+                preferredName: nil,
+                crossSourcePreferredName: nil,
+                affinityDefaults: neutralDefaults,
+                communityPopularVoices: []
+            )?.id == "cf",
+            "Global last studio remains a valid fallback when neither strong affinity nor community consensus exists"
+        )
+        testDefaults.set("ColdFilm", forKey: "alloha_last_translation_name")
         check(
             bestTranslation(
                 in: affinityPool,
@@ -750,7 +773,7 @@ struct PlaybackVoiceoverAndAdTests {
                 affinityDefaults: testDefaults,
                 communityPopularVoices: ["Дубляж"]
             )?.id == "lf",
-            "Learned personal studio affinity (>= 1.2) still outranks community consensus when available"
+            "Learned personal studio affinity (>= 1.2) still outranks community consensus and global key"
         )
 
         // 11. AllohaRuntimeParser per-dub qualities, mirrors, AV1 (>1080p) filtering, subtitles and id_file groups
