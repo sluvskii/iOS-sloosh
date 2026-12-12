@@ -832,9 +832,27 @@ enum VoiceoverAffinityStore {
 
 /// Проверяет, является ли название общей обезличенной меткой дубляжа (без конкретной студии).
 func isGenericDubbingName(_ name: String) -> Bool {
-    let lower = name.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-    if lower.isEmpty { return false }
-    if lower == "дубляж" || lower == "полное дублирование" || lower == "русский дубляж" || lower == "официальный дубляж" {
+    let norm = normalizedAllohaTranslationName(name)
+        .trimmingCharacters(in: .whitespacesAndNewlines)
+        .lowercased()
+        .replacingOccurrences(of: "ё", with: "е")
+    if norm.isEmpty { return false }
+    if !canonicalStudioIds(in: norm).isEmpty { return false }
+    if norm == "дубляж"
+        || norm == "полное дублирование"
+        || norm == "русский дубляж"
+        || norm == "официальный дубляж"
+        || norm == "официальное дублирование"
+        || norm == "русское дублирование"
+        || norm == "дублированный"
+        || norm == "дублирование"
+        || norm == "полный дубляж"
+        || norm == "russian dubbing"
+        || norm == "russian movie dubbing"
+        || norm == "movie dubbing"
+        || norm == "dubbing"
+        || norm == "dub"
+    {
         return true
     }
     return false

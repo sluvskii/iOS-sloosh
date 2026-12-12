@@ -665,7 +665,13 @@ private struct ContinueWatchingItem: Identifiable {
         if let v = record.voiceover, !v.isEmpty { return v }
         if let v = PlaybackProgressStore.shared.loadLastVoiceover(mediaKey: record.rootMediaKey), !v.isEmpty { return v }
         if record.kpId > 0, let v = PlaybackProgressStore.shared.loadLastVoiceover(kpId: record.kpId, source: "alloha"), !v.isEmpty { return v }
-        if let c = PlaybackAnalyticsService.shared.cachedCommunityPopularVoices(for: record.rootMediaKey).first(where: { !$0.isEmpty && !isPlaceholderAudioTrackName($0) }) { return c }
+        let statsKey = record.kpId > 0 ? "kp_\(record.kpId)" : record.rootMediaKey
+        let communityVoices = PlaybackAnalyticsService.shared.cachedCommunityPopularVoices(for: statsKey)
+        if let c = communityVoices.first(where: { !$0.isEmpty && !isPlaceholderAudioTrackName($0) }) { return c }
+        if statsKey != record.rootMediaKey,
+           let c = PlaybackAnalyticsService.shared.cachedCommunityPopularVoices(for: record.rootMediaKey).first(where: { !$0.isEmpty && !isPlaceholderAudioTrackName($0) }) {
+            return c
+        }
         if let g = UserDefaults.standard.string(forKey: "alloha_last_translation_name"), !isOriginalOrEnglishTranslation(g) { return g }
         return nil
     }
@@ -1016,8 +1022,9 @@ private final class ContinueViewModel: ObservableObject {
         let hasSavedVoiceover = store.loadLastVoiceover(mediaKey: item.rootMediaKey, source: sourceKey) != nil
             || (item.kpId > 0 && store.loadLastVoiceover(kpId: item.kpId, source: sourceKey) != nil)
             || (item.record.voiceover?.isEmpty == false)
+        let statsKey = item.kpId > 0 ? "kp_\(item.kpId)" : item.rootMediaKey
         let statsPreloadTask: Task<Void, Never>? = hasSavedVoiceover ? nil : Task {
-            _ = await PlaybackAnalyticsService.shared.fetchMediaStats(mediaKey: item.rootMediaKey)
+            _ = await PlaybackAnalyticsService.shared.fetchMediaStats(mediaKey: statsKey)
         }
 
         var route: ContinuePlaybackRoute? = nil
@@ -1161,10 +1168,12 @@ private final class ContinueViewModel: ObservableObject {
 
             guard let finalEpisode else { return nil }
 
+            let statsKey = item.kpId > 0 ? "kp_\(item.kpId)" : item.rootMediaKey
             let translation = preferredTranslation(
                 in: finalEpisode.translations,
                 preferredVoiceover: savedVoiceover,
-                mediaKey: item.rootMediaKey
+                mediaKey: statsKey,
+                fallbackMediaKey: item.rootMediaKey
             )
 
             guard let translation else { return nil }
@@ -1203,11 +1212,13 @@ private final class ContinueViewModel: ObservableObject {
             )
         }
 
+        let statsKey = item.kpId > 0 ? "kp_\(item.kpId)" : item.rootMediaKey
         guard let movie = result.movie else { return nil }
         guard let translation = preferredTranslation(
             in: movie.translations,
             preferredVoiceover: savedVoiceover,
-            mediaKey: item.rootMediaKey
+            mediaKey: statsKey,
+            fallbackMediaKey: item.rootMediaKey
         ) else {
             return nil
         }
@@ -1265,8 +1276,11 @@ private final class ContinueViewModel: ObservableObject {
         Task { await reload() }
     }
 
-    private func preferredTranslation(in translations: [AllohaTranslation], preferredVoiceover: String?, mediaKey: String? = nil) -> AllohaTranslation? {
-        let community = PlaybackAnalyticsService.shared.cachedCommunityPopularVoices(for: mediaKey)
+    private func preferredTranslation(in translations: [AllohaTranslation], preferredVoiceover: String?, mediaKey: String? = nil, fallbackMediaKey: String? = nil) -> AllohaTranslation? {
+        var community = PlaybackAnalyticsService.shared.cachedCommunityPopularVoices(for: mediaKey)
+        if community.isEmpty, let fallbackMediaKey, fallbackMediaKey != mediaKey {
+            community = PlaybackAnalyticsService.shared.cachedCommunityPopularVoices(for: fallbackMediaKey)
+        }
         return bestTranslation(in: translations, preferredName: preferredVoiceover, communityPopularVoices: community)
     }
 

@@ -775,6 +775,31 @@ struct PlaybackVoiceoverAndAdTests {
             )?.id == "lf",
             "Learned personal studio affinity (>= 1.2) still outranks community consensus and global key"
         )
+        check(
+            isGenericDubbingName("Дубляж")
+                && isGenericDubbingName("Дублированный")
+                && isGenericDubbingName("(Russian) Movie Dubbing")
+                && isGenericDubbingName("Movie Dubbing")
+                && isGenericDubbingName("Dubbing"),
+            "Generic dubbing labels including Дублированный and Movie Dubbing are recognized as generic"
+        )
+        check(
+            !isGenericDubbingName("Дубляж RHS")
+                && !isGenericDubbingName("Дубляж Пифагор")
+                && !isGenericDubbingName("Red Head Sound"),
+            "Studio-attributed dubbing names are never treated as generic dubbing"
+        )
+        neutralDefaults.set("(Russian) Movie Dubbing", forKey: "alloha_last_translation_name")
+        check(
+            bestTranslation(
+                in: communityPool,
+                preferredName: nil,
+                crossSourcePreferredName: nil,
+                affinityDefaults: neutralDefaults,
+                communityPopularVoices: ["Red Head Sound"]
+            )?.id == "rhs",
+            "Generic global (Russian) Movie Dubbing does not override community consensus"
+        )
 
         // 11. AllohaRuntimeParser per-dub qualities, mirrors, AV1 (>1080p) filtering, subtitles and id_file groups
         let allohaPayload: [String: Any] = [

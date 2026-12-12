@@ -121,14 +121,7 @@ public final class WatchPartyRepository: ObservableObject {
             .sink { [weak self] _ in
                 guard let self else { return }
                 if let session = self.activeSession, self.isConnected {
-                    if self.isHost {
-                        rt.createWatchPartyRoom(
-                            session,
-                            invitedGuestUid: self.peerUser?.id ?? session.guestUid
-                        )
-                    } else {
-                        rt.joinWatchPartyRoom(partyId: session.id, displayName: self.currentUserName)
-                    }
+                    rt.joinWatchPartyRoom(partyId: session.id, displayName: self.currentUserName)
                 }
                 if let swipe = self.activeSwipeSession {
                     rt.joinSwipeRoom(partyId: swipe.partyId)
@@ -158,7 +151,20 @@ public final class WatchPartyRepository: ObservableObject {
 
         rt.watchPartyParticipantPublisher
             .sink { [weak self] evt in
-                guard let self, let current = self.activeSession, current.id == evt.partyId else { return }
+                guard let self else { return }
+                if var swipe = self.activeSwipeSession, swipe.partyId == evt.partyId {
+                    if evt.action == "joined" {
+                        if !swipe.participantUids.contains(evt.uid) {
+                            swipe.participantUids.append(evt.uid)
+                        }
+                        self.activeSwipeSession = swipe
+                    } else if evt.action == "left" {
+                        swipe.participantUids.removeAll { $0 == evt.uid }
+                        self.activeSwipeSession = swipe
+                    }
+                    return
+                }
+                guard let current = self.activeSession, current.id == evt.partyId else { return }
                 if evt.action == "joined" && evt.uid != self.currentUserId {
                     if self.isHost && current.guestUid == nil {
                         let gName = evt.displayName ?? self.peerUser?.displayTitle ?? "Друг"
@@ -221,6 +227,9 @@ public final class WatchPartyRepository: ObservableObject {
                     return
                 }
                 self.swipeRoomClosedMessage = nil
+                if swipeSession.votes.isEmpty {
+                    self.swipePeerVotedCount = 0
+                }
                 self.activeSwipeSession = swipeSession
                 if let launchedId = swipeSession.launchedPartyId, !launchedId.isEmpty,
                    self.activeSession == nil,
@@ -255,12 +264,16 @@ public final class WatchPartyRepository: ObservableObject {
         rt.watchPartySwipeLaunchedPublisher
             .sink { [weak self] evt in
                 guard let self else { return }
-                guard evt.launchedByUid != self.currentUserId else { return }
                 guard self.activeSwipeSession?.partyId == evt.swipePartyId
                     || self.activeSwipeContextPartyId == evt.swipePartyId
                     || self.pendingSwipeRoomPresentation?.partyId == evt.swipePartyId else {
                     return
                 }
+                if var swipe = self.activeSwipeSession, swipe.partyId == evt.swipePartyId {
+                    swipe.launchedPartyId = evt.watchPartyId
+                    self.activeSwipeSession = swipe
+                }
+                guard evt.launchedByUid != self.currentUserId else { return }
                 guard self.activeSession == nil, !self.swipeRoomLaunching, !self.isJoiningParty else { return }
                 Task { @MainActor [weak self] in
                     await self?.joinLaunchedSwipeWatchParty(watchPartyId: evt.watchPartyId, peerUid: evt.launchedByUid)
@@ -371,6 +384,11 @@ public final class WatchPartyRepository: ObservableObject {
                 }
             )
         } else {
+            if activeSession?.id == invite.partyId
+                || activeSwipeSession?.launchedPartyId == invite.partyId
+                || isLaunchingMatchedSwipeParty {
+                return
+            }
             let notificationKey = "sloosh_watch_party_notified_\(myId)"
             var notified = UserDefaults.standard.dictionary(forKey: notificationKey) ?? [:]
             let bumpTs = max(invite.serverNowMs, Int64(Date().timeIntervalSince1970 * 1000) + serverClockOffsetMs)
@@ -554,17 +572,57 @@ public final class WatchPartyRepository: ObservableObject {
             return
         }
 
-        let sourceSwipePartyId = activeSwipeSession?.partyId
-        guard let created = await createSession(
+        let preferredSourceRaw = UserDefaults.standard.string(forKey: "preferredStreamSource") ?? MediaStreamSource.source1.rawValue
+        let draftPlayback = WatchPartyPlayback(
+            isPlaying: false,
+            positionSec: 0,
+            updatedAtMs: calibratedNowMs,
+            lastActionByUid: currentUserId,
+            lastActionByName: currentUserName,
+            actionType: .pause,
+            actionTargetTime: 0
+        )
+        let draftSession = WatchPartySession(
+            id: "draft",
+            hostUid: currentUserId,
+            hostName: currentUserName,
             mediaId: card.id,
             mediaType: card.mediaType,
             title: card.title,
             posterUrl: card.posterUrl,
             season: card.mediaType == "tv" ? 1 : nil,
             episode: card.mediaType == "tv" ? 1 : nil,
+            streamSource: preferredSourceRaw,
+            playback: draftPlayback
+        )
+
+        guard let preResolved = await WatchPartyPlayerResolver.resolveConfig(for: draftSession) else {
+            showToast("Не удалось подобрать видеопоток для «\(card.title)»")
+            return
+        }
+
+        // Re-check after async resolution in case peer launched the party concurrently.
+        if let existingLaunchedId = activeSwipeSession?.launchedPartyId, !existingLaunchedId.isEmpty {
+            let cid = MessengerRepository.shared.getOrCreateChatId(peerUserId: targetPeer.id)
+            if let joined = await joinSession(chatId: cid, partyId: existingLaunchedId),
+               let joinedConfig = await WatchPartyPlayerResolver.resolveConfig(for: joined) {
+                await presentLaunchedWatchPartyConfig(joinedConfig)
+                return
+            }
+        }
+
+        let sourceSwipePartyId = activeSwipeSession?.partyId
+        let resolvedSourceRaw = preResolved.source == .source2 ? "source2" : "source1"
+        guard let created = await createSession(
+            mediaId: card.id,
+            mediaType: card.mediaType,
+            title: card.title,
+            posterUrl: card.posterUrl,
+            season: preResolved.season,
+            episode: preResolved.episode,
             translationId: nil,
-            translationName: nil,
-            streamSource: "source1",
+            translationName: preResolved.voiceover,
+            streamSource: resolvedSourceRaw,
             currentPosition: 0,
             isPlaying: true,
             invitee: targetPeer,
@@ -574,13 +632,21 @@ public final class WatchPartyRepository: ObservableObject {
             return
         }
 
-        guard let config = await WatchPartyPlayerResolver.resolveConfig(for: created) else {
+        // If backend redirected our swipePartyId launch onto peer's already-created Watch Party, follow it cleanly.
+        if let redirectedId = activeSwipeSession?.launchedPartyId,
+           !redirectedId.isEmpty,
+           redirectedId != created.id {
             leaveSession()
-            showToast("Не удалось подобрать видеопоток для «\(card.title)»")
-            return
+            let cid = MessengerRepository.shared.getOrCreateChatId(peerUserId: targetPeer.id)
+            if let joined = await joinSession(chatId: cid, partyId: redirectedId),
+               let joinedConfig = await WatchPartyPlayerResolver.resolveConfig(for: joined) {
+                await presentLaunchedWatchPartyConfig(joinedConfig)
+                return
+            }
         }
 
-        await presentLaunchedWatchPartyConfig(config)
+        let finalConfig = WatchPartyPlayerResolver.applyingPlayback(from: created, to: preResolved)
+        await presentLaunchedWatchPartyConfig(finalConfig)
     }
 
     private func joinLaunchedSwipeWatchParty(watchPartyId: String, peerUid: String) async {

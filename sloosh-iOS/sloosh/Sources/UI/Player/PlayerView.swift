@@ -5193,7 +5193,10 @@ class PlayerViewModel: ObservableObject {
             season: currentSeason,
             episode: currentEpisode,
             translation: validName,
-            explicit: recordAffinity
+            explicit: recordAffinity,
+            fallbackMediaKey: rootMediaKey,
+            fallbackTitle: fallbackTitle,
+            fallbackPosterUrl: posterUrl
         )
     }
 

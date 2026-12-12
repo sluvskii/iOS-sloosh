@@ -127,6 +127,8 @@ public final class SlooshRealtimeClient: ObservableObject {
     private var isConnecting = false
     private var reconnectAttempt = 0
     private var forceTokenRefreshOnNextConnect = false
+    private var connectionGeneration: UInt64 = 0
+    private var lastTokenRefreshAt: Date = Date()
     private var connectSentAtMs: Int64 = 0
     private var lastInboundFrameAt: Date = Date()
 
@@ -184,15 +186,18 @@ public final class SlooshRealtimeClient: ObservableObject {
         }
 
         isConnecting = true
+        connectionGeneration &+= 1
+        let gen = connectionGeneration
         reconnectTask?.cancel()
         reconnectTask = nil
 
         Task { [weak self] in
-            await self?.openConnection()
+            await self?.openConnection(generation: gen)
         }
     }
 
     public func disconnect(permanent: Bool = false) {
+        connectionGeneration &+= 1
         if permanent {
             shouldStayConnected = false
             subscribedPresenceUids = []
@@ -233,10 +238,14 @@ public final class SlooshRealtimeClient: ObservableObject {
         connectIfNeeded()
     }
 
-    private func openConnection() async {
-        defer { isConnecting = false }
+    private func openConnection(generation: UInt64) async {
+        defer {
+            if self.connectionGeneration == generation {
+                self.isConnecting = false
+            }
+        }
 
-        guard shouldStayConnected, NetworkMonitor.shared.isConnected else { return }
+        guard generation == connectionGeneration, shouldStayConnected, NetworkMonitor.shared.isConnected else { return }
         guard let user = AuthRepository.shared.currentUser, !user.isAnonymous, !user.id.isEmpty else {
             return
         }
@@ -246,10 +255,12 @@ public final class SlooshRealtimeClient: ObservableObject {
 
         let token = await AuthRepository.shared.ensureFreshToken(force: forceTokenRefreshOnNextConnect)
         forceTokenRefreshOnNextConnect = false
-        guard let token, !token.isEmpty, shouldStayConnected else {
+        guard generation == connectionGeneration, shouldStayConnected else { return }
+        guard let token, !token.isEmpty else {
             scheduleReconnect(immediate: false)
             return
         }
+        lastTokenRefreshAt = Date()
 
         var request = URLRequest(url: wsUrl)
         request.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
@@ -357,6 +368,16 @@ public final class SlooshRealtimeClient: ObservableObject {
                 }
                 let nowMs = Int64(Date().timeIntervalSince1970 * 1000)
                 self.sendDictionary(["type": "ping", "clientTsMs": nowMs])
+                if Date().timeIntervalSince(self.lastTokenRefreshAt) >= 45 * 60 {
+                    self.lastTokenRefreshAt = Date()
+                    if let freshToken = await AuthRepository.shared.ensureFreshToken(force: true),
+                       !freshToken.isEmpty,
+                       !Task.isCancelled,
+                       self.webSocketTask === task,
+                       self.isConnected {
+                        self.sendDictionary(["type": "auth:refresh", "token": freshToken])
+                    }
+                }
             }
         }
     }
@@ -393,6 +414,9 @@ public final class SlooshRealtimeClient: ObservableObject {
             }
             flushPendingOutboundFrames()
             connectedPublisher.send(())
+
+        case "auth:refreshed":
+            lastTokenRefreshAt = Date()
 
         case "pong":
             let receiveMs = Int64(Date().timeIntervalSince1970 * 1000)

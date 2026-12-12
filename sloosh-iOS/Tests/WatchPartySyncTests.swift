@@ -266,6 +266,14 @@ struct WatchPartySyncTests {
         check(decodedSwipe.isMatched && decodedSwipe.matchedMedia?.title == "Начало" && decodedSwipe.launchedPartyId == "wp_launch_9", "Swipe match session and launchedPartyId survive Codable roundtrip")
         check(SlooshRealtimeBackoff.delaySeconds(attempt: 10) == 15.0, "WS reconnect backoff caps at 15s")
 
+        var resetSwipe = decodedSwipe
+        resetSwipe.status = "voting"
+        resetSwipe.category = "tv"
+        resetSwipe.votes = [:]
+        resetSwipe.matchedMedia = nil
+        resetSwipe.launchedPartyId = nil
+        check(resetSwipe.votes.isEmpty && !resetSwipe.isMatched && resetSwipe.launchedPartyId == nil, "Swipe room reset clears votes, match state, and launchedPartyId cleanly")
+
         print("PASS: \(count) watch party sync & model test cases")
     }
 }

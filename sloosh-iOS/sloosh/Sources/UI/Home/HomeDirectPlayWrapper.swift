@@ -100,7 +100,7 @@ struct HomeDirectPlayWrapper: View {
             let wrapper = viewModel.sourceResultWrapper
             let tmdb = viewModel.details?.externalIds?.tmdb ?? viewModel.details?.ids?.tmdb ?? Int(viewModel.details?.id ?? "")
             let kp = (wrapper?.kpId ?? 0) > 0 ? wrapper!.kpId! : (viewModel.details?.ids?.kp ?? 0)
-            let resolvedKey = kp > 0 ? "kp_\(kp)" : (viewModel.details?.id ?? "tmdb_\(tmdb ?? 0)")
+            let resolvedKey = PreparedSourceCatalog.resolveMediaKey(kpId: kp, details: viewModel.details)
             
             let activeSeriesResult = source == .source2 ? wrapper?.collapsResult?.apiResult : wrapper?.allohaResult
             let voices = activeSeriesResult?.allTranslationNames ?? []

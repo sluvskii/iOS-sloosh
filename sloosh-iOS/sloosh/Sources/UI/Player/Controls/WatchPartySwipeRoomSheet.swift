@@ -7,6 +7,7 @@ struct WatchPartySwipeRoomSheet: View {
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @ObservedObject private var watchPartyRepo = WatchPartyRepository.shared
     @ObservedObject private var realtimeClient = SlooshRealtimeClient.shared
+    @ObservedObject private var presenceService = UserPresenceService.shared
 
     @State private var selectedCategory: WatchPartySwipeCategory
     @State private var dragOffset: CGSize = .zero
@@ -74,11 +75,16 @@ struct WatchPartySwipeRoomSheet: View {
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) {
-                    Button("Закрыть") {
+                    Button {
                         SlooshHaptics.selection()
                         dismiss()
+                    } label: {
+                        Image(systemName: "xmark")
+                            .foregroundStyle(.primary)
+                            .glassForeground()
                     }
-                    .foregroundStyle(.white.opacity(0.85))
+                    .tint(.primary)
+                    .accessibilityLabel("Закрыть")
                 }
             }
         }
@@ -88,6 +94,9 @@ struct WatchPartySwipeRoomSheet: View {
         .environment(\.colorScheme, .dark)
         .preferredColorScheme(.dark)
         .task {
+            if let peerId = presentation.peerUser?.id, !peerId.isEmpty {
+                presenceService.subscribe(uids: [peerId])
+            }
             syncLocalStateFromSession(session)
             startOrJoinIfNeeded()
         }
@@ -120,7 +129,10 @@ struct WatchPartySwipeRoomSheet: View {
             voters[myUid] != nil ? mediaId : nil
         }
         if votedByMe.isEmpty {
-            if s.votes.isEmpty && !locallyVotedIds.isEmpty {
+            if s.votes.isEmpty && (!locallyVotedIds.isEmpty || committingCardId != nil || dragOffset != .zero) {
+                swipeEpoch += 1
+                committingCardId = nil
+                dragOffset = .zero
                 locallyVotedIds.removeAll()
             }
         } else {
@@ -143,7 +155,16 @@ struct WatchPartySwipeRoomSheet: View {
     private func headerRow(session: WatchPartySwipeSession) -> some View {
         HStack(spacing: 10) {
             if let peer = presentation.peerUser {
-                SlooshAvatarView(user: peer, size: 32, showOnline: true)
+                let peerOnline = presenceService.getCachedPresence(userId: peer.id)?.isOnline ?? peer.isCurrentlyOnline
+                SlooshAvatarView(
+                    avatarSource: peer.avatarUrl,
+                    fallbackText: peerTitle,
+                    size: 32,
+                    accentColor: .primary,
+                    isChannel: false,
+                    showOnline: true,
+                    isOnline: peerOnline
+                )
             } else {
                 Image(systemName: "person.2.fill")
                     .font(.system(size: 14, weight: .semibold))
@@ -409,9 +430,9 @@ struct WatchPartySwipeRoomSheet: View {
         let epoch = swipeEpoch
         Task { @MainActor in
             try? await Task.sleep(nanoseconds: 170_000_000)
+            guard swipeEpoch == epoch else { return }
             dragOffset = .zero
             committingCardId = nil
-            guard swipeEpoch == epoch else { return }
             locallyVotedIds.insert(card.id)
             watchPartyRepo.voteSwipeCard(partyId: partyId, mediaId: card.id, liked: liked)
         }

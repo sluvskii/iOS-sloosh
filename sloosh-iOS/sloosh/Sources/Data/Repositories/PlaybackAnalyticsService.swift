@@ -159,6 +159,7 @@ public final class PlaybackAnalyticsService: ObservableObject {
     private var watchingPingTimer: Timer?
     private var currentWatchingMedia: LiveWatchingMedia?
     private var recordedVotesThisSession = Set<String>()
+    private var recordedPlayCountersThisSession = Set<String>()
     private var lastSessionHeartbeatAt: Date = .distantPast
     private var lastSessionHeartbeatUserId: String?
     private let sessionHeartbeatMinInterval: TimeInterval = 20.0
@@ -330,8 +331,27 @@ public final class PlaybackAnalyticsService: ObservableObject {
         }
     }
 
-    public func updateWatching(season: Int?, episode: Int?, translation: String, explicit: Bool = false) {
-        guard var current = currentWatchingMedia else { return }
+    public func updateWatching(
+        season: Int?,
+        episode: Int?,
+        translation: String,
+        explicit: Bool = false,
+        fallbackMediaKey: String? = nil,
+        fallbackTitle: String? = nil,
+        fallbackPosterUrl: String? = nil
+    ) {
+        guard var current = currentWatchingMedia else {
+            if explicit, let fallbackMediaKey, !fallbackMediaKey.isEmpty {
+                recordTranslationPick(
+                    mediaKey: fallbackMediaKey,
+                    title: fallbackTitle ?? "",
+                    translation: translation,
+                    posterUrl: fallbackPosterUrl,
+                    explicit: true
+                )
+            }
+            return
+        }
         let nowMs = Int64(Date().timeIntervalSince1970 * 1000)
         let updated = LiveWatchingMedia(
             mediaKey: current.mediaKey,
@@ -436,6 +456,9 @@ public final class PlaybackAnalyticsService: ObservableObject {
         }
         recordedVotesThisSession.insert(voteKey)
 
+        let playCounterKey = "\(currentSessionId)_\(mediaKey)"
+        let isNewPlayCounter = recordedPlayCountersThisSession.insert(playCounterKey).inserted
+
         let safeVoiceKey = Self.sanitizeKey(cleanTrans)
 
         Task {
@@ -450,14 +473,18 @@ public final class PlaybackAnalyticsService: ObservableObject {
                 serverVoteSucceeded = true
             }
 
-            // 2. Metadata & fallback RTDB counters (skip translations/global_stats if backend already recorded canonical vote)
+            // 2. Metadata & RTDB counters:
+            // - translations/<voice> is skipped when backend already synced canonical count via syncVoteCountToRtdb.
+            // - totalPlays & global_stats/translations remain updated for Admin Dashboard visibility.
             var mediaPatch: [String: Any] = [
                 "title": title,
                 "posterUrl": posterUrl as Any,
                 "lastPlayedMs": [".sv": "timestamp"]
             ]
-            if !serverVoteSucceeded {
+            if !serverVoteSucceeded || isNewPlayCounter {
                 mediaPatch["totalPlays"] = [".sv": ["increment": 1]]
+            }
+            if !serverVoteSucceeded {
                 mediaPatch["translations/\(safeVoiceKey)"] = [".sv": ["increment": 1]]
             }
             if let url = await makeURL(path: "media_stats/\(mediaKey)"),
@@ -469,8 +496,8 @@ public final class PlaybackAnalyticsService: ObservableObject {
                 _ = try? await URLSession.shared.data(for: req)
             }
 
-            if !serverVoteSucceeded {
-                // 3. Atomic fallback increment in /global_stats/translations
+            if !serverVoteSucceeded || isNewPlayCounter || explicit {
+                // 3. Atomic increment in /global_stats/translations
                 let globalPatch: [String: Any] = [
                     safeVoiceKey: [".sv": ["increment": 1]]
                 ]

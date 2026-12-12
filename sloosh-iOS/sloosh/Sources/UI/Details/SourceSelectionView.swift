@@ -1020,11 +1020,12 @@ struct SingleSourceContentView: View {
 
         if isSerial {
             guard let s = selectedSeason, let e = selectedEpisode, let tName = selectedTranslationName else { return }
+            let communityVoices = PlaybackAnalyticsService.shared.cachedCommunityPopularVoices(for: currentKey)
             guard let epObj = catalog.index.episode(season: s, episode: e),
                   let translation = epObj.translations.first(where: { $0.name == tName })
                       ?? epObj.translations.first(where: { allohaTranslationNamesMatch($0.name, tName, exactOnly: true) })
                       ?? epObj.translations.first(where: { allohaTranslationNamesMatch($0.name, tName, exactOnly: false) })
-                      ?? bestTranslation(in: epObj.translations, preferredName: tName) else { return }
+                      ?? bestTranslation(in: epObj.translations, preferredName: tName, communityPopularVoices: communityVoices) else { return }
 
             if mode == .play {
                 PlaybackProgressStore.shared.saveLastPlayed(mediaKey: currentKey, season: s, episode: e)
@@ -1053,11 +1054,12 @@ struct SingleSourceContentView: View {
             onCommit(translation, s, e, subs, customHeaders)
         } else {
             let availableTranslations = result.movie?.translations ?? result.seasons.first?.episodes.first?.translations ?? []
+            let communityVoices = PlaybackAnalyticsService.shared.cachedCommunityPopularVoices(for: currentKey)
             guard let tName = selectedTranslationName,
                   let translation = availableTranslations.first(where: { $0.name == tName })
                       ?? availableTranslations.first(where: { allohaTranslationNamesMatch($0.name, tName, exactOnly: true) })
                       ?? availableTranslations.first(where: { allohaTranslationNamesMatch($0.name, tName, exactOnly: false) })
-                      ?? bestTranslation(in: availableTranslations, preferredName: tName) else { return }
+                      ?? bestTranslation(in: availableTranslations, preferredName: tName, communityPopularVoices: communityVoices) else { return }
 
             if mode == .play {
                 PlaybackProgressStore.shared.saveLastPlayed(mediaKey: currentKey, season: nil, episode: nil)

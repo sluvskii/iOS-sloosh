@@ -48,9 +48,28 @@ enum WatchPartyPlayerResolver {
         }
 
         let isSource2 = (session.streamSource == "source2")
-        let activeSeriesResult = isSource2
-            ? (wrapper.collapsResult?.apiResult ?? wrapper.allohaResult)
-            : (wrapper.allohaResult ?? wrapper.collapsResult?.apiResult)
+        let effectiveSource: MediaStreamSource
+        let activeSeriesResult: AllohaApiResult?
+        if isSource2 {
+            if let col = wrapper.collapsResult {
+                effectiveSource = .source2
+                activeSeriesResult = col.apiResult
+            } else {
+                effectiveSource = .source1
+                activeSeriesResult = wrapper.allohaResult
+            }
+        } else {
+            if let alo = wrapper.allohaResult {
+                effectiveSource = .source1
+                activeSeriesResult = alo
+            } else if let col = wrapper.collapsResult {
+                effectiveSource = .source2
+                activeSeriesResult = col.apiResult
+            } else {
+                effectiveSource = .source1
+                activeSeriesResult = nil
+            }
+        }
 
         guard let result = activeSeriesResult else {
             ToastManager.shared.show(
@@ -68,11 +87,13 @@ enum WatchPartyPlayerResolver {
         let chosenTranslation: AllohaTranslation?
         let targetSeason = session.season
         let targetEpisode = session.episode
+        let matchedSeasonObj = isSerial ? (result.seasons.first(where: { $0.season == (targetSeason ?? 1) }) ?? result.seasons.first) : nil
+        let matchedEpisodeObj = isSerial ? (matchedSeasonObj?.episodes.first(where: { $0.episode == (targetEpisode ?? 1) }) ?? matchedSeasonObj?.episodes.first) : nil
+        let finalSeason = isSerial ? (matchedSeasonObj?.season ?? targetSeason) : nil
+        let finalEpisode = isSerial ? (matchedEpisodeObj?.episode ?? targetEpisode) : nil
 
-        if isSerial, let s = targetSeason, let e = targetEpisode {
-            let epObj = result.seasons.first(where: { $0.season == s })?.episodes.first(where: { $0.episode == e })
-                ?? result.seasons.first?.episodes.first
-            let translations = epObj?.translations ?? []
+        if isSerial {
+            let translations = matchedEpisodeObj?.translations ?? []
             chosenTranslation = translations.first(where: { t in
                 if let tId = session.translationId, t.id == String(tId) { return true }
                 guard let targetVoice else { return false }
@@ -105,12 +126,11 @@ enum WatchPartyPlayerResolver {
 
         let tmdb = vm.details?.externalIds?.tmdb ?? vm.details?.ids?.tmdb ?? Int(vm.details?.id ?? "")
         let kp = (wrapper.kpId ?? 0) > 0 ? wrapper.kpId! : (vm.details?.ids?.kp ?? 0)
-        let resolvedKey = kp > 0 ? "kp_\(kp)" : (vm.details?.id ?? "tmdb_\(tmdb ?? 0)")
+        let resolvedKey = PreparedSourceCatalog.resolveMediaKey(kpId: kp, details: vm.details)
         let voices = result.allTranslationNames
-        let effectiveSource: MediaStreamSource = (isSource2 && wrapper.collapsResult != nil) ? .source2 : .source1
         let customHeaders = effectiveSource == .source2 ? CollapsRepository.streamHeaders : nil
         let subs: [PlaybackSubtitle] = effectiveSource == .source2
-            ? (targetSeason != nil && targetEpisode != nil ? (wrapper.collapsResult?.episodeSubtitles[EpisodeKey(season: targetSeason!, episode: targetEpisode!)] ?? []) : (wrapper.collapsResult?.movieSubtitles ?? []))
+            ? (finalSeason != nil && finalEpisode != nil ? (wrapper.collapsResult?.episodeSubtitles[EpisodeKey(season: finalSeason!, episode: finalEpisode!)] ?? []) : (wrapper.collapsResult?.movieSubtitles ?? []))
             : []
 
         let nowMs = WatchPartyRepository.shared.calibratedNowMs
@@ -120,8 +140,8 @@ enum WatchPartyPlayerResolver {
             iframeUrl: translation.iframeUrl.isEmpty ? nil : translation.iframeUrl,
             title: vm.details?.title ?? fallbackTitle,
             kpId: wrapper.kpId,
-            season: targetSeason,
-            episode: targetEpisode,
+            season: finalSeason,
+            episode: finalEpisode,
             voiceover: translation.name,
             streamUrl: (effectiveSource == .source2 && translation.streamUrl?.isEmpty == false) ? translation.streamUrl : nil,
             voices: voices,
@@ -138,6 +158,35 @@ enum WatchPartyPlayerResolver {
             episodeSubtitles: effectiveSource == .source2 ? (wrapper.collapsResult?.episodeSubtitles ?? [:]) : [:],
             initialPlaybackTime: syncTime,
             isInitiallyPaused: !session.playback.isPlaying
+        )
+    }
+
+    static func applyingPlayback(from session: WatchPartySession, to config: PlayerConfig) -> PlayerConfig {
+        let nowMs = WatchPartyRepository.shared.calibratedNowMs
+        return PlayerConfig(
+            iframeUrl: config.iframeUrl,
+            title: config.title,
+            kpId: config.kpId,
+            season: config.season,
+            episode: config.episode,
+            voiceover: config.voiceover,
+            streamUrl: config.streamUrl,
+            voices: config.voices,
+            subtitles: config.subtitles,
+            quality: config.quality,
+            seriesResult: config.seriesResult,
+            customHeaders: config.customHeaders,
+            mediaKey: config.mediaKey,
+            tmdbId: config.tmdbId,
+            posterUrl: config.posterUrl,
+            backdropUrl: config.backdropUrl,
+            logoUrl: config.logoUrl,
+            source: config.source,
+            episodeSubtitles: config.episodeSubtitles,
+            initialPlaybackTime: session.playback.targetPosition(at: nowMs),
+            isInitiallyPaused: !session.playback.isPlaying,
+            backupAllohaResult: config.backupAllohaResult,
+            backupCollapsResult: config.backupCollapsResult
         )
     }
 }
