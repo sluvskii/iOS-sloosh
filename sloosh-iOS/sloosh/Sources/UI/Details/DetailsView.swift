@@ -2826,13 +2826,14 @@ struct EpisodeDetailsSheet: View {
             )
             
             let preferredQuality = VideoQualityPreference(rawValue: UserDefaults.standard.string(forKey: "preferredVideoQuality") ?? "Спрашивать каждый раз") ?? .ask
+            let mediaKey = kpId > 0 ? "kp_\(kpId)" : (tmdbId.map { "tmdb_\($0)" } ?? "")
+            let communityVoices = PlaybackAnalyticsService.shared.cachedCommunityPopularVoices(for: mediaKey)
             let savedVoiceover = PlaybackProgressStore.shared.loadLastVoiceover(kpId: kpId, source: "alloha")
-            let globalVoiceover = UserDefaults.standard.string(forKey: "alloha_last_translation_name")
             
             if let result = vm.sourceResultWrapper?.allohaResult,
                let seasonObj = result.seasons.first(where: { $0.season == item.season }),
                let epObj = seasonObj.episodes.first(where: { $0.episode == item.episode }),
-               let translation = bestTranslation(in: epObj.translations, preferredName: savedVoiceover ?? globalVoiceover) {
+               let translation = bestTranslation(in: epObj.translations, preferredName: savedVoiceover, communityPopularVoices: communityVoices) {
                 DownloadManager.shared.startDownload(
                     details: details,
                     season: item.season,
@@ -2847,7 +2848,7 @@ struct EpisodeDetailsSheet: View {
             if let collaps = vm.sourceResultWrapper?.collapsResult,
                let seasonObj = collaps.apiResult.seasons.first(where: { $0.season == item.season }),
                let epObj = seasonObj.episodes.first(where: { $0.episode == item.episode }),
-               let translation = bestTranslation(in: epObj.translations, preferredName: savedVoiceover ?? globalVoiceover) {
+               let translation = bestTranslation(in: epObj.translations, preferredName: savedVoiceover, communityPopularVoices: communityVoices) {
                 let directUrl = (translation.streamUrl?.isEmpty == false) ? translation.streamUrl : nil
                 DownloadManager.shared.startDownload(
                     details: details,
@@ -3680,6 +3681,7 @@ class DetailsViewModel: ObservableObject {
         let baseKey = kpId > 0 ? "kp_\(kpId)" : (effectiveTmdbId.map { "tmdb_\($0)" } ?? "")
         let typeSuffix = isTvResolved ? "_tv" : "_movie"
         let cacheKey = baseKey.isEmpty ? "" : (baseKey + typeSuffix)
+        PlaybackAnalyticsService.shared.preloadVoiceoverStats(mediaKey: baseKey)
 
         if !cacheKey.isEmpty, let cached = sourcesCache[cacheKey], cached.expiresAt > Date() {
             sourceResultWrapper = cached.wrapper
@@ -3980,6 +3982,7 @@ class DetailsViewModel: ObservableObject {
         let baseKey = kpId > 0 ? "kp_\(kpId)" : (effectiveTmdbId.map { "tmdb_\($0)" } ?? "")
         let typeSuffix = isTvResolved ? "_tv" : "_movie"
         let cacheKey = baseKey.isEmpty ? "" : (baseKey + typeSuffix)
+        PlaybackAnalyticsService.shared.preloadVoiceoverStats(mediaKey: baseKey)
 
         sourceFetchGeneration += 1
         let generation = sourceFetchGeneration
@@ -4103,8 +4106,18 @@ class DetailsViewModel: ObservableObject {
     }
 
     private func preferredAllohaTranslation(from movie: AllohaMovie) -> AllohaTranslation? {
-        let savedName = UserDefaults.standard.string(forKey: allohaTranslationPreferenceKey)
-        return bestTranslation(in: movie.translations, preferredName: savedName)
+        let kpId = details?.ids?.kp ?? details?.externalIds?.kp ?? 0
+        let tmdbId = details?.externalIds?.tmdb ?? details?.ids?.tmdb
+        let mediaKey = kpId > 0 ? "kp_\(kpId)" : (tmdbId.map { "tmdb_\($0)" } ?? "")
+        let savedTitleName = !mediaKey.isEmpty
+            ? PlaybackProgressStore.shared.loadLastVoiceover(mediaKey: mediaKey, source: "alloha")
+            : nil
+        let community = PlaybackAnalyticsService.shared.cachedCommunityPopularVoices(for: mediaKey)
+        return bestTranslation(
+            in: movie.translations,
+            preferredName: savedTitleName,
+            communityPopularVoices: community
+        )
     }
 }
 

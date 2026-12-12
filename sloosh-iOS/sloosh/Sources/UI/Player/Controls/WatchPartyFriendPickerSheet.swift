@@ -5,6 +5,7 @@ import SwiftUI
 struct WatchPartyFriendPickerSheet: View {
     @Environment(\.dismiss) private var dismiss
     @StateObject private var messengerRepo = MessengerRepository.shared
+    @ObservedObject private var presenceService = UserPresenceService.shared
     @State private var searchText = ""
     let onSelectFriend: (SlooshUser) -> Void
 
@@ -77,8 +78,16 @@ struct WatchPartyFriendPickerSheet: View {
             onSelectFriend(conv.peerUser)
         } label: {
             HStack(spacing: 12) {
-                // Unified avatar with online status badge
-                SlooshAvatarView(user: conv.peerUser, size: 44, showOnline: true)
+                // Unified avatar with live WebSocket online status badge
+                let isLiveOnline = presenceService.getCachedPresence(userId: conv.peerUser.id)?.isOnline ?? conv.peerUser.isCurrentlyOnline
+                SlooshAvatarView(
+                    avatarSource: conv.peerUser.avatarUrl,
+                    fallbackText: conv.peerUser.displayTitle,
+                    size: 44,
+                    isChannel: false,
+                    showOnline: true,
+                    isOnline: isLiveOnline
+                )
 
                 // Name & status
                 VStack(alignment: .leading, spacing: 3) {

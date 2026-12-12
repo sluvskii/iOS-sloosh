@@ -33,7 +33,11 @@ struct WatchPartyInviteCardView: View {
                     .font(.system(size: 13, weight: .bold))
                     .foregroundColor(isPartyActive ? Color.green : Color.secondary)
 
-                Text(isPartyActive ? "Совместный просмотр" : "Просмотр завершён")
+                Text(
+                    payload.isSwipeMode
+                        ? (isPartyActive ? "Выбор фильма вдвоём" : "Подбор завершён")
+                        : (isPartyActive ? "Совместный просмотр" : "Просмотр завершён")
+                )
                     .font(.system(size: 12, weight: .semibold))
                     .foregroundColor(isPartyActive ? (colorScheme == .dark ? .white : .primary) : .secondary)
 
@@ -90,9 +94,9 @@ struct WatchPartyInviteCardView: View {
                     onJoin(payload)
                 } label: {
                     HStack(spacing: 6) {
-                        Image(systemName: "play.fill")
+                        Image(systemName: payload.isSwipeMode ? "sparkles.tv" : "play.fill")
                             .font(.system(size: 12, weight: .bold))
-                        Text("Присоединиться")
+                        Text(payload.isSwipeMode ? "Выбирать" : "Присоединиться")
                             .font(.system(size: 14, weight: .semibold))
                     }
                     .foregroundStyle(.primary)

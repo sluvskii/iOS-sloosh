@@ -19,6 +19,8 @@ public enum WatchPartyActionType: String, Codable, Sendable, Equatable, Hashable
     case seek = "seek"
     case changeEpisode = "change_episode"
     case changeSpeed = "change_speed"
+    case changeVoiceover = "change_voiceover"
+    case switchMedia = "switch_media"
     case leave = "leave"
 }
 
@@ -222,6 +224,11 @@ public struct WatchPartyInvitePayload: Identifiable, Codable, Sendable, Equatabl
     public let episode: Int?
     public let translationName: String?
     public var status: WatchPartyStatus
+    public var mode: String?
+
+    public var isSwipeMode: Bool {
+        mode == "swipe"
+    }
 
     public init(
         partyId: String,
@@ -233,7 +240,8 @@ public struct WatchPartyInvitePayload: Identifiable, Codable, Sendable, Equatabl
         season: Int? = nil,
         episode: Int? = nil,
         translationName: String? = nil,
-        status: WatchPartyStatus = .active
+        status: WatchPartyStatus = .active,
+        mode: String? = nil
     ) {
         self.partyId = partyId
         self.chatId = chatId
@@ -245,5 +253,103 @@ public struct WatchPartyInvitePayload: Identifiable, Codable, Sendable, Equatabl
         self.episode = episode
         self.translationName = translationName
         self.status = status
+        self.mode = mode
+    }
+}
+
+// MARK: - Watch Party 2.0 Live Reactions & Swipe Match Models
+
+public struct WatchPartyLiveReaction: Identifiable, Codable, Sendable, Equatable, Hashable {
+    public let id: String
+    public let partyId: String
+    public let emoji: String
+    public let senderUid: String
+    public let senderName: String
+    public let serverNowMs: Int64
+
+    public init(
+        id: String = UUID().uuidString,
+        partyId: String,
+        emoji: String,
+        senderUid: String,
+        senderName: String,
+        serverNowMs: Int64 = Int64(Date().timeIntervalSince1970 * 1000)
+    ) {
+        self.id = id
+        self.partyId = partyId
+        self.emoji = emoji
+        self.senderUid = senderUid
+        self.senderName = senderName
+        self.serverNowMs = serverNowMs
+    }
+}
+
+public struct WatchPartySwipeCard: Identifiable, Codable, Sendable, Equatable, Hashable {
+    public let id: String
+    public let mediaType: String
+    public let title: String
+    public let originalTitle: String?
+    public let posterUrl: String?
+    public let backdropUrl: String?
+    public let year: Int?
+    public let rating: Double?
+    public let genres: [String]?
+    public let overview: String?
+
+    public init(
+        id: String,
+        mediaType: String = "movie",
+        title: String,
+        originalTitle: String? = nil,
+        posterUrl: String? = nil,
+        backdropUrl: String? = nil,
+        year: Int? = nil,
+        rating: Double? = nil,
+        genres: [String]? = nil,
+        overview: String? = nil
+    ) {
+        self.id = id
+        self.mediaType = mediaType
+        self.title = title
+        self.originalTitle = originalTitle
+        self.posterUrl = posterUrl
+        self.backdropUrl = backdropUrl
+        self.year = year
+        self.rating = rating
+        self.genres = genres
+        self.overview = overview
+    }
+}
+
+public enum WatchPartySwipeCategory: String, CaseIterable, Codable, Sendable, Identifiable {
+    case all = "all"
+    case movie = "movie"
+    case tv = "tv"
+    case anime = "anime"
+
+    public var id: String { rawValue }
+
+    public var russianTitle: String {
+        switch self {
+        case .all: return "Все"
+        case .movie: return "Фильмы"
+        case .tv: return "Сериалы"
+        case .anime: return "Аниме"
+        }
+    }
+}
+
+public struct WatchPartySwipeSession: Codable, Sendable, Equatable, Hashable {
+    public let partyId: String
+    public let hostUid: String
+    public var participantUids: [String]
+    public var category: String
+    public var status: String // "voting" | "matched"
+    public var deck: [WatchPartySwipeCard]
+    public var votes: [String: [String: Bool]]
+    public var matchedMedia: WatchPartySwipeCard?
+
+    public var isMatched: Bool {
+        status == "matched" && matchedMedia != nil
     }
 }

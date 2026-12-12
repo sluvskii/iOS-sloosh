@@ -162,8 +162,35 @@ public final class PlaybackAnalyticsService: ObservableObject {
     private var lastSessionHeartbeatAt: Date = .distantPast
     private var lastSessionHeartbeatUserId: String?
     private let sessionHeartbeatMinInterval: TimeInterval = 20.0
+    private var mediaStatsFetchedAt: [String: Date] = [:]
+    private var inFlightMediaStats: [String: Task<MediaAnalyticsStats?, Never>] = [:]
+    private var communityPopularVoicesByKey: [String: [String]] = [:]
 
     @Published public private(set) var activeMediaStatsCache: [String: MediaAnalyticsStats] = [:]
+
+    /// Fast synchronous lookup of server-ranked community voiceovers for smart auto-selection.
+    public func cachedCommunityPopularVoices(for mediaKey: String?) -> [String] {
+        guard let mediaKey = mediaKey?.trimmingCharacters(in: .whitespacesAndNewlines),
+              !mediaKey.isEmpty else {
+            return []
+        }
+        return communityPopularVoicesByKey[mediaKey] ?? []
+    }
+
+    public func preloadVoiceoverStats(mediaKey: String?) {
+        guard let mediaKey = mediaKey?.trimmingCharacters(in: .whitespacesAndNewlines),
+              !mediaKey.isEmpty,
+              mediaKey != "unknown" else {
+            return
+        }
+        if let fetchedAt = mediaStatsFetchedAt[mediaKey],
+           Date().timeIntervalSince(fetchedAt) < 120 {
+            return
+        }
+        Task { [weak self] in
+            _ = await self?.fetchMediaStats(mediaKey: mediaKey)
+        }
+    }
 
     private init() {}
 
@@ -303,7 +330,7 @@ public final class PlaybackAnalyticsService: ObservableObject {
         }
     }
 
-    public func updateWatching(season: Int?, episode: Int?, translation: String) {
+    public func updateWatching(season: Int?, episode: Int?, translation: String, explicit: Bool = false) {
         guard var current = currentWatchingMedia else { return }
         let nowMs = Int64(Date().timeIntervalSince1970 * 1000)
         let updated = LiveWatchingMedia(
@@ -323,7 +350,8 @@ public final class PlaybackAnalyticsService: ObservableObject {
             mediaKey: current.mediaKey,
             title: current.title,
             translation: translation,
-            posterUrl: current.posterUrl
+            posterUrl: current.posterUrl,
+            explicit: explicit
         )
     }
 
@@ -394,13 +422,15 @@ public final class PlaybackAnalyticsService: ObservableObject {
         mediaKey: String,
         title: String,
         translation: String,
-        posterUrl: String? = nil
+        posterUrl: String? = nil,
+        explicit: Bool = false
     ) {
         let cleanTrans = translation.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !cleanTrans.isEmpty, !mediaKey.isEmpty else { return }
+        guard !cleanTrans.isEmpty, !mediaKey.isEmpty, !isPlaceholderAudioTrackName(cleanTrans) else { return }
 
-        // Deduplicate per app session so seeking or replay doesn't flood counts
-        let voteKey = "\(currentSessionId)_\(mediaKey)_\(cleanTrans)"
+        // Deduplicate per app session+strength so seeking doesn't flood counts,
+        // while still allowing an explicit manual switch to override an initial auto ping.
+        let voteKey = "\(currentSessionId)_\(mediaKey)_\(cleanTrans)_\(explicit ? "ex" : "au")"
         if recordedVotesThisSession.contains(voteKey) {
             return
         }
@@ -409,7 +439,16 @@ public final class PlaybackAnalyticsService: ObservableObject {
         let safeVoiceKey = Self.sanitizeKey(cleanTrans)
 
         Task {
-            // 1. Atomic increment in /media_stats/{mediaKey}
+            // 1. Primary server-side normalized ranking vote (instant Redis aggregation + RTDB sync)
+            if let response = try? await MoviesApi.shared.submitVoiceoverVote(
+                mediaKey: mediaKey,
+                voiceName: cleanTrans,
+                explicit: explicit
+            ), let dto = response.data {
+                self.applyServerVoiceoverStats(dto)
+            }
+
+            // 2. Fallback / dashboard RTDB counters
             let mediaPatch: [String: Any] = [
                 "title": title,
                 "posterUrl": posterUrl as Any,
@@ -426,7 +465,7 @@ public final class PlaybackAnalyticsService: ObservableObject {
                 _ = try? await URLSession.shared.data(for: req)
             }
 
-            // 2. Atomic increment in /global_stats/translations
+            // 3. Atomic increment in /global_stats/translations
             let globalPatch: [String: Any] = [
                 safeVoiceKey: [".sv": ["increment": 1]]
             ]
@@ -439,6 +478,30 @@ public final class PlaybackAnalyticsService: ObservableObject {
                 _ = try? await URLSession.shared.data(for: req)
             }
         }
+    }
+
+    private func applyServerVoiceoverStats(_ dto: VoiceoverStatsDto) {
+        let totalVotes = max(dto.totalVotes, dto.ranking.reduce(0) { $0 + $1.votes })
+        let votes: [MediaTranslationVote] = dto.ranking.map { item in
+            let pct = totalVotes > 0 ? (Double(item.votes) / Double(totalVotes)) * 100.0 : 0.0
+            return MediaTranslationVote(translation: item.voice, count: item.votes, percentage: pct)
+        }
+        let rankedVoices = dto.ranking
+            .filter { $0.explicitVotes >= 1 || $0.votes >= 2 }
+            .map(\.voice)
+        communityPopularVoicesByKey[dto.mediaKey] = rankedVoices
+        mediaStatsFetchedAt[dto.mediaKey] = Date()
+
+        let existing = activeMediaStatsCache[dto.mediaKey]
+        let stats = MediaAnalyticsStats(
+            mediaKey: dto.mediaKey,
+            title: existing?.title ?? "",
+            posterUrl: existing?.posterUrl,
+            totalPlays: max(existing?.totalPlays ?? 0, totalVotes),
+            lastPlayedMs: dto.updatedAtMs ?? existing?.lastPlayedMs,
+            translations: votes
+        )
+        activeMediaStatsCache[dto.mediaKey] = stats
     }
 
     // MARK: - Queries for Admin Dashboard & Client Views
@@ -551,49 +614,76 @@ public final class PlaybackAnalyticsService: ObservableObject {
         return (onlineItems, watchingItems, guestCount)
     }
 
-    /// Fetches translation votes and percentages for a single media item
+    /// Fetches translation votes and percentages for a single media item (server-first with RTDB fallback)
     public func fetchMediaStats(mediaKey: String) async -> MediaAnalyticsStats? {
-        if let cached = activeMediaStatsCache[mediaKey] {
+        if let fetchedAt = mediaStatsFetchedAt[mediaKey],
+           Date().timeIntervalSince(fetchedAt) < 120,
+           let cached = activeMediaStatsCache[mediaKey] {
             return cached
         }
 
-        guard let url = await makeURL(path: "media_stats/\(mediaKey)"),
-              let (data, response) = try? await URLSession.shared.data(from: url),
-              let http = response as? HTTPURLResponse, (200...299).contains(http.statusCode),
-              !data.isEmpty, String(data: data, encoding: .utf8) != "null",
-              let dict = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any] else {
-            return nil
+        if let existingTask = inFlightMediaStats[mediaKey] {
+            return await existingTask.value
         }
 
-        let title = (dict["title"] as? String) ?? ""
-        let poster = dict["posterUrl"] as? String
-        let totalPlays = (dict["totalPlays"] as? NSNumber)?.intValue ?? 0
-        let lastPlayed = (dict["lastPlayedMs"] as? NSNumber)?.int64Value
-
-        var votes: [MediaTranslationVote] = []
-        if let rawTrans = dict["translations"] as? [String: Any] {
-            let totalVotes = rawTrans.values.compactMap { ($0 as? NSNumber)?.intValue }.reduce(0, +)
-            for (safeKey, countVal) in rawTrans {
-                guard let count = (countVal as? NSNumber)?.intValue, count > 0 else { continue }
-                let realName = Self.desanitizeKey(safeKey)
-                let pct = totalVotes > 0 ? (Double(count) / Double(totalVotes)) * 100.0 : 0.0
-                votes.append(MediaTranslationVote(translation: realName, count: count, percentage: pct))
+        let task = Task<MediaAnalyticsStats?, Never> { [weak self] in
+            guard let self else { return nil }
+            // 1. Try fast server-side Redis-cached community ranking
+            if let env = try? await MoviesApi.shared.fetchVoiceoverStats(mediaKey: mediaKey),
+               let dto = env.data {
+                self.applyServerVoiceoverStats(dto)
+                if !dto.ranking.isEmpty {
+                    return self.activeMediaStatsCache[mediaKey]
+                }
             }
+
+            // 2. Fallback to Firebase RTDB
+            guard let url = await makeURL(path: "media_stats/\(mediaKey)"),
+                  let (data, response) = try? await URLSession.shared.data(from: url),
+                  let http = response as? HTTPURLResponse, (200...299).contains(http.statusCode),
+                  !data.isEmpty, String(data: data, encoding: .utf8) != "null",
+                  let dict = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any] else {
+                self.mediaStatsFetchedAt[mediaKey] = Date()
+                return self.activeMediaStatsCache[mediaKey]
+            }
+
+            let title = (dict["title"] as? String) ?? ""
+            let poster = dict["posterUrl"] as? String
+            let totalPlays = (dict["totalPlays"] as? NSNumber)?.intValue ?? 0
+            let lastPlayed = (dict["lastPlayedMs"] as? NSNumber)?.int64Value
+
+            var votes: [MediaTranslationVote] = []
+            if let rawTrans = dict["translations"] as? [String: Any] {
+                let totalVotes = rawTrans.values.compactMap { ($0 as? NSNumber)?.intValue }.reduce(0, +)
+                for (safeKey, countVal) in rawTrans {
+                    guard let count = (countVal as? NSNumber)?.intValue, count > 0 else { continue }
+                    let realName = Self.desanitizeKey(safeKey)
+                    let pct = totalVotes > 0 ? (Double(count) / Double(totalVotes)) * 100.0 : 0.0
+                    votes.append(MediaTranslationVote(translation: realName, count: count, percentage: pct))
+                }
+            }
+
+            votes.sort { $0.count > $1.count }
+
+            let stats = MediaAnalyticsStats(
+                mediaKey: mediaKey,
+                title: title,
+                posterUrl: poster,
+                totalPlays: totalPlays,
+                lastPlayedMs: lastPlayed,
+                translations: votes
+            )
+
+            self.activeMediaStatsCache[mediaKey] = stats
+            self.communityPopularVoicesByKey[mediaKey] = votes.filter { $0.count >= 2 }.map(\.translation)
+            self.mediaStatsFetchedAt[mediaKey] = Date()
+            return stats
         }
 
-        votes.sort { $0.count > $1.count }
-
-        let stats = MediaAnalyticsStats(
-            mediaKey: mediaKey,
-            title: title,
-            posterUrl: poster,
-            totalPlays: totalPlays,
-            lastPlayedMs: lastPlayed,
-            translations: votes
-        )
-
-        activeMediaStatsCache[mediaKey] = stats
-        return stats
+        inFlightMediaStats[mediaKey] = task
+        let result = await task.value
+        inFlightMediaStats.removeValue(forKey: mediaKey)
+        return result
     }
 
     /// Fetches top media statistics for Admin Panel

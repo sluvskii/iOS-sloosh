@@ -30,6 +30,8 @@ public final class MessengerRepository: ObservableObject {
     private var markedReadMessageIdsByChat: [String: Set<String>] = [:]
     private let diskPersistenceQueue = DispatchQueue(label: "sloosh.messenger.disk", qos: .utility)
     public let messageDeliveryPublisher = PassthroughSubject<(chatId: String, messageId: String, status: MessageDeliveryStatus), Never>()
+    public let realtimeChatEventPublisher = PassthroughSubject<SlooshRealtimeChatEvent, Never>()
+    public let realtimeChannelEventPublisher = PassthroughSubject<SlooshRealtimeChannelEvent, Never>()
     private var knownUserFetchedAt: [String: Date] = [:]
     private let userProfileFreshTTL: TimeInterval = 5 * 60
     private var lastProfileSyncAt: Date = .distantPast
@@ -198,6 +200,181 @@ public final class MessengerRepository: ObservableObject {
                 self?.handleUserChanged(newUser: newUser)
             }
             .store(in: &cancellables)
+
+        // Real-time WebSocket Messenger events (instant delivery, fallback polling remains intact)
+        let rtClient = SlooshRealtimeClient.shared
+        rtClient.chatEventPublisher
+            .sink { [weak self] event in
+                self?.handleRealtimeChatEvent(event)
+            }
+            .store(in: &cancellables)
+
+        rtClient.channelEventPublisher
+            .sink { [weak self] event in
+                self?.handleRealtimeChannelEvent(event)
+            }
+            .store(in: &cancellables)
+
+        rtClient.connectedPublisher
+            .sink { [weak self] _ in
+                guard let self else { return }
+                let peerIds = self.conversations.map(\.peerUser.id)
+                let chIds = self.subscribedChannels.map(\.id)
+                if !peerIds.isEmpty { SlooshRealtimeClient.shared.subscribePresence(uids: peerIds) }
+                if !chIds.isEmpty { SlooshRealtimeClient.shared.subscribeChannels(ids: chIds) }
+                Task { [weak self] in
+                    await self?.fetchConversations()
+                    _ = await self?.fetchSubscribedChannels()
+                }
+            }
+            .store(in: &cancellables)
+    }
+
+    private func handleRealtimeChatEvent(_ event: SlooshRealtimeChatEvent) {
+        guard let currentUserId = AuthRepository.shared.currentUser?.id, !currentUserId.isEmpty else { return }
+        let chatId = event.chatId
+        var list = loadMessagesFromDisk(chatId: chatId)
+
+        switch event.action {
+        case "message", "edit":
+            if let dict = event.messageDict,
+               let data = try? JSONSerialization.data(withJSONObject: dict),
+               var decoded = try? JSONDecoder().decode(ChatMessage.self, from: data),
+               !isMessageDeletedLocally(decoded.id) {
+                if decoded.deliveryStatus == nil {
+                    decoded.deliveryStatus = .sent
+                }
+                updateMonotonicBaseline(with: decoded.timestampMs)
+                if let idx = list.firstIndex(where: { $0.id == decoded.id }) {
+                    list[idx] = decoded
+                } else {
+                    list.append(decoded)
+                    list.sort { $0.timestampMs < $1.timestampMs || ($0.timestampMs == $1.timestampMs && $0.id < $1.id) }
+                }
+                saveMessagesToDisk(list, chatId: chatId)
+
+                let isFromOther = decoded.senderId != currentUserId
+                let previewText = event.conversationPreview ?? {
+                    if let media = decoded.media { return "🎬 \(media.title)" }
+                    if let party = decoded.watchParty { return "🍿 Смотреть вместе: \(party.title)" }
+                    return decoded.text ?? ""
+                }()
+
+                var convs = self.conversations
+                if let idx = convs.firstIndex(where: { $0.chatId == chatId }) {
+                    let old = convs[idx]
+                    let isNewerOrCurrent = decoded.timestampMs >= old.updatedAtMs
+                    let nextUnread = (isFromOther && chatId != activeChatId && event.action == "message")
+                        ? max(1, old.unreadCount + 1)
+                        : old.unreadCount
+                    convs[idx] = ChatConversation(
+                        chatId: old.chatId,
+                        peerUser: old.peerUser,
+                        lastMessageText: isNewerOrCurrent ? previewText : old.lastMessageText,
+                        unreadCount: nextUnread,
+                        updatedAtMs: max(old.updatedAtMs, decoded.timestampMs)
+                    )
+                    convs.sort { $0.updatedAtMs > $1.updatedAtMs }
+                    self.conversations = convs
+                    saveConversationsToDisk(convs)
+                    if isFromOther && event.action == "message" && decoded.type != .watchParty {
+                        evaluateIncomingChatNotifications(conversations: convs, skipChatIds: [])
+                    }
+                } else if event.action == "message" {
+                    Task { [weak self] in
+                        await self?.fetchConversations()
+                    }
+                }
+            }
+
+        case "delete":
+            if let messageId = event.messageId {
+                markMessageAsDeletedLocally(messageId)
+                list.removeAll { $0.id == messageId }
+                saveMessagesToDisk(list, chatId: chatId)
+            }
+
+        case "reaction":
+            if let messageId = event.messageId,
+               let idx = list.firstIndex(where: { $0.id == messageId }) {
+                var reactions = list[idx].reactions ?? [:]
+                if let emoji = event.emoji, !emoji.isEmpty {
+                    reactions[event.senderUid] = emoji
+                } else {
+                    reactions.removeValue(forKey: event.senderUid)
+                }
+                list[idx].reactions = reactions.isEmpty ? nil : reactions
+                saveMessagesToDisk(list, chatId: chatId)
+            }
+
+        case "read":
+            if event.senderUid != currentUserId {
+                var changed = false
+                let cutoff = event.readUpToMs ?? Int64.max
+                for idx in list.indices {
+                    if list[idx].senderId == currentUserId && list[idx].timestampMs <= cutoff && list[idx].isRead != true {
+                        list[idx].isRead = true
+                        changed = true
+                    }
+                }
+                if changed {
+                    saveMessagesToDisk(list, chatId: chatId)
+                }
+            }
+
+        default:
+            break
+        }
+
+        realtimeChatEventPublisher.send(event)
+    }
+
+    private func handleRealtimeChannelEvent(_ event: SlooshRealtimeChannelEvent) {
+        let channelId = event.channelId
+        var posts = loadChannelPostsFromDisk(channelId: channelId)
+
+        switch event.action {
+        case "post", "edit":
+            if let dict = event.postDict,
+               let data = try? JSONSerialization.data(withJSONObject: dict),
+               let post = try? JSONDecoder().decode(ChannelPost.self, from: data) {
+                if let idx = posts.firstIndex(where: { $0.id == post.id }) {
+                    posts[idx] = post
+                } else {
+                    posts.append(post)
+                    posts.sort { $0.timestampMs < $1.timestampMs }
+                }
+                saveChannelPostsToDisk(posts, channelId: channelId)
+            }
+        case "delete":
+            posts.removeAll { $0.id == event.postId }
+            saveChannelPostsToDisk(posts, channelId: channelId)
+        case "reaction":
+            if let idx = posts.firstIndex(where: { $0.id == event.postId }) {
+                var reactions = posts[idx].reactions ?? [:]
+                if let emoji = event.emoji, !emoji.isEmpty {
+                    reactions[event.actorUid] = emoji
+                } else {
+                    reactions.removeValue(forKey: event.actorUid)
+                }
+                posts[idx].reactions = reactions.isEmpty ? nil : reactions
+                saveChannelPostsToDisk(posts, channelId: channelId)
+            }
+        case "pin":
+            for i in posts.indices {
+                posts[i].isPinned = (posts[i].id == event.postId) ? true : false
+            }
+            saveChannelPostsToDisk(posts, channelId: channelId)
+        default:
+            break
+        }
+
+        realtimeChannelEventPublisher.send(event)
+        if activeChannelId != channelId {
+            Task { [weak self] in
+                _ = await self?.fetchSubscribedChannels()
+            }
+        }
     }
 
     public func handleUserChanged(newUser: UserProfile?) {
@@ -1060,7 +1237,10 @@ public final class MessengerRepository: ObservableObject {
         conversationsPollingTask = Task { [weak self] in
             while !Task.isCancelled {
                 let policy = NetworkMonitor.shared.adaptivePolicy
-                let sleepNs = UInt64(max(2.5, policy.messengerPollIntervalSeconds) * 1_000_000_000)
+                let baseInterval = SlooshRealtimeClient.shared.isConnected
+                    ? max(25.0, policy.messengerPollIntervalSeconds * 6.0)
+                    : max(2.5, policy.messengerPollIntervalSeconds)
+                let sleepNs = UInt64(baseInterval * 1_000_000_000)
                 try? await Task.sleep(nanoseconds: sleepNs)
                 if Task.isCancelled { break }
                 guard NetworkMonitor.shared.isConnected else { continue }
@@ -1238,6 +1418,7 @@ public final class MessengerRepository: ObservableObject {
                         lastSeenMs: item.peerUser.lastSeenMs
                     )
                 }
+                SlooshRealtimeClient.shared.subscribePresence(uids: list.map(\.peerUser.id))
             } catch {
                 AppDiagnostics.shared.log("MessengerRepository fetchConversations error: \(error.localizedDescription)")
             }
@@ -1376,6 +1557,14 @@ public final class MessengerRepository: ObservableObject {
 
             _ = await (patchTask, unreadTask)
         }
+
+        let maxReadTs = unreadIncoming.map(\.timestampMs).max() ?? Int64(Date().timeIntervalSince1970 * 1000)
+        SlooshRealtimeClient.shared.sendChatEvent(
+            chatId: chatId,
+            peerUid: peerUserId,
+            action: "read",
+            readUpToMs: maxReadTs
+        )
     }
 
     public func sendMessage(
@@ -1479,7 +1668,8 @@ public final class MessengerRepository: ObservableObject {
 
     public func sendWatchPartyInvite(
         toPeerUser peerUser: SlooshUser,
-        party: WatchPartySession
+        party: WatchPartySession,
+        mode: String? = nil
     ) async -> Bool {
         guard let currentUser = AuthRepository.shared.currentUser, !currentUser.isAnonymous else { return false }
         let chatId = party.chatId ?? getOrCreateChatId(peerUserId: peerUser.id)
@@ -1497,15 +1687,20 @@ public final class MessengerRepository: ObservableObject {
             season: party.season,
             episode: party.episode,
             translationName: party.translationName,
-            status: party.status
+            status: party.status,
+            mode: mode
         )
+
+        let messageText = (mode == "swipe")
+            ? "Подобрать фильм вдвоём"
+            : "Приглашение к совместному просмотру"
 
         let message = ChatMessage(
             id: msgId,
             senderId: currentUser.id,
             receiverId: peerUser.id,
             type: .watchParty,
-            text: "Приглашение к совместному просмотру",
+            text: messageText,
             media: nil,
             watchParty: payload,
             timestampMs: monotonicTs,
@@ -1704,6 +1899,24 @@ public final class MessengerRepository: ObservableObject {
             guard let httpResp = response as? HTTPURLResponse, (200...299).contains(httpResp.statusCode) else {
                 return false
             }
+
+            if let peer = peerUser {
+                let preview: String = {
+                    if let media = message.media { return "🎬 \(media.title)" }
+                    if let party = message.watchParty { return "🍿 Смотреть вместе: \(party.title)" }
+                    return message.text ?? ""
+                }()
+                var deliveredCopy = message
+                deliveredCopy.deliveryStatus = .sent
+                SlooshRealtimeClient.shared.sendChatEvent(
+                    chatId: chatId,
+                    peerUid: peer.id,
+                    action: "message",
+                    messageId: message.id,
+                    message: deliveredCopy,
+                    conversationPreview: preview
+                )
+            }
             return true
         } catch {
             AppDiagnostics.shared.log("MessengerRepository postMessageToFirebase error: \(error.localizedDescription)")
@@ -1737,7 +1950,18 @@ public final class MessengerRepository: ObservableObject {
                 saveConversationsToDisk(convs)
             }
         }
-        return await postMessageToFirebase(chatId: chatId, message: message, peerUser: isLatest ? peerUser : nil)
+        let saved = await postMessageToFirebase(chatId: chatId, message: message, peerUser: isLatest ? peerUser : nil)
+        if saved {
+            SlooshRealtimeClient.shared.sendChatEvent(
+                chatId: chatId,
+                peerUid: peerUser.id,
+                action: "edit",
+                messageId: message.id,
+                message: message,
+                conversationPreview: isLatest ? message.text : nil
+            )
+        }
+        return saved
     }
 
     @discardableResult
@@ -1872,7 +2096,29 @@ public final class MessengerRepository: ObservableObject {
             _ = try? await URLSession.shared.data(for: req)
         }
 
+        if let peerUid = inferPeerUidForReaction(chatId: chatId, selfUid: currentUser.id) {
+            SlooshRealtimeClient.shared.sendChatEvent(
+                chatId: chatId,
+                peerUid: peerUid,
+                action: "reaction",
+                messageId: messageId,
+                emoji: isRemoving ? "" : emoji
+            )
+        }
+
         return true
+    }
+
+    private func inferPeerUidForReaction(chatId: String, selfUid: String) -> String? {
+        if chatId.hasPrefix("\(selfUid)_") {
+            let r = String(chatId.dropFirst(selfUid.count + 1))
+            return r.isEmpty ? nil : r
+        }
+        if chatId.hasSuffix("_\(selfUid)") {
+            let r = String(chatId.dropLast(selfUid.count + 1))
+            return r.isEmpty ? nil : r
+        }
+        return nil
     }
 
     // MARK: - Message Deletion
@@ -2004,6 +2250,14 @@ public final class MessengerRepository: ObservableObject {
                 }
             }
         }
+
+        SlooshRealtimeClient.shared.sendChatEvent(
+            chatId: chatId,
+            peerUid: peerUser.id,
+            action: "delete",
+            messageId: messageId,
+            conversationPreview: previewText
+        )
     }
 
     // MARK: - Channel Creation & Management
@@ -2892,6 +3146,14 @@ public final class MessengerRepository: ObservableObject {
                     }
                 }
             }
+            await MainActor.run {
+                SlooshRealtimeClient.shared.sendChannelEvent(
+                    channelId: channelId,
+                    postId: postId,
+                    action: "post",
+                    post: post
+                )
+            }
         }
 
         return post
@@ -2948,6 +3210,14 @@ public final class MessengerRepository: ObservableObject {
                 req.setValue("application/json", forHTTPHeaderField: "Content-Type")
                 req.httpBody = try? JSONEncoder().encode(updatedPost)
                 _ = try? await URLSession.shared.data(for: req)
+            }
+            await MainActor.run {
+                SlooshRealtimeClient.shared.sendChannelEvent(
+                    channelId: channelId,
+                    postId: postId,
+                    action: "edit",
+                    post: updatedPost
+                )
             }
         }
 
@@ -3030,6 +3300,13 @@ public final class MessengerRepository: ObservableObject {
                 }
                 _ = try? await URLSession.shared.data(for: req)
             }
+            await MainActor.run {
+                SlooshRealtimeClient.shared.sendChannelEvent(
+                    channelId: channelId,
+                    postId: postId,
+                    action: "delete"
+                )
+            }
         }
 
         return true
@@ -3081,6 +3358,13 @@ public final class MessengerRepository: ObservableObject {
                     req.httpMethod = "DELETE"
                 }
                 _ = try? await URLSession.shared.data(for: req)
+            }
+            await MainActor.run {
+                SlooshRealtimeClient.shared.sendChannelEvent(
+                    channelId: channelId,
+                    postId: postId,
+                    action: "pin"
+                )
             }
         }
 
@@ -3176,6 +3460,13 @@ public final class MessengerRepository: ObservableObject {
                 }
             }
         }
+
+        SlooshRealtimeClient.shared.sendChannelEvent(
+            channelId: channelId,
+            postId: postId,
+            action: "reaction",
+            emoji: isRemoving ? "" : emoji
+        )
 
         return true
     }

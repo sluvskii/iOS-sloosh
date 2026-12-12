@@ -722,6 +722,37 @@ struct PlaybackVoiceoverAndAdTests {
             "Explicit title preference always overrides learned studio affinity"
         )
 
+        // 10b. Smart community voiceover consensus auto-selection
+        let neutralDefaults = UserDefaults(suiteName: "sloosh.community.vo.test")!
+        neutralDefaults.removePersistentDomain(forName: "sloosh.community.vo.test")
+        neutralDefaults.set("Дубляж", forKey: "alloha_last_translation_name") // Old generic sticky must not block community studio pick
+
+        let communityPool = [
+            AllohaTranslation(id: "dub", name: "Дубляж", iframeUrl: "https://ex/d", streamUrl: nil),
+            AllohaTranslation(id: "rhs", name: "RHS", iframeUrl: "https://ex/r", streamUrl: nil),
+            AllohaTranslation(id: "hd", name: "HDRezka Studio", iframeUrl: "https://ex/h", streamUrl: nil)
+        ]
+        check(
+            bestTranslation(
+                in: communityPool,
+                preferredName: nil,
+                crossSourcePreferredName: nil,
+                affinityDefaults: neutralDefaults,
+                communityPopularVoices: ["Red Head Sound"]
+            )?.id == "rhs",
+            "Community voiceover consensus picks normalized alias (Red Head Sound -> RHS) over passive generic dubbing"
+        )
+        check(
+            bestTranslation(
+                in: affinityPool,
+                preferredName: nil,
+                crossSourcePreferredName: nil,
+                affinityDefaults: testDefaults,
+                communityPopularVoices: ["Дубляж"]
+            )?.id == "lf",
+            "Learned personal studio affinity (>= 1.2) still outranks community consensus when available"
+        )
+
         // 11. AllohaRuntimeParser per-dub qualities, mirrors, AV1 (>1080p) filtering, subtitles and id_file groups
         let allohaPayload: [String: Any] = [
             "hlsSource": [

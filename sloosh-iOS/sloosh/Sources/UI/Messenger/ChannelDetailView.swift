@@ -282,12 +282,25 @@ public struct ChannelDetailView: View {
             Button("Отмена", role: .cancel) {}
         }
         .task {
+            SlooshRealtimeClient.shared.subscribeChannels(ids: [currentChannel.id])
             let cached = repo.loadChannelPostsFromDisk(channelId: currentChannel.id)
             if !cached.isEmpty {
                 self.posts = cached
             }
             await loadPosts()
             startPolling()
+        }
+        .onReceive(repo.realtimeChannelEventPublisher) { event in
+            guard event.channelId == currentChannel.id else { return }
+            let cached = repo.loadChannelPostsFromDisk(channelId: currentChannel.id)
+            if !cached.isEmpty || event.action == "delete" {
+                syncPosts(remoteList: cached)
+            }
+            if event.action == "post" || event.action == "edit" {
+                Task {
+                    await loadPosts()
+                }
+            }
         }
         .onAppear {
             repo.setActiveChannel(currentChannel.id)
@@ -627,7 +640,10 @@ public struct ChannelDetailView: View {
         pollTask?.cancel()
         pollTask = Task {
             while !Task.isCancelled {
-                try? await Task.sleep(nanoseconds: 2_500_000_000)
+                let intervalNs: UInt64 = SlooshRealtimeClient.shared.isConnected
+                    ? 20_000_000_000
+                    : 2_500_000_000
+                try? await Task.sleep(nanoseconds: intervalNs)
                 if Task.isCancelled { break }
                 guard NetworkMonitor.shared.isConnected else { continue }
                 let list = await repo.fetchChannelPosts(channelId: currentChannel.id)

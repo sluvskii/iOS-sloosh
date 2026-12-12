@@ -219,6 +219,7 @@ struct slooshApp: App {
     /// Прогрев сервисов, требующих авторизации: пул стрим-токенов, скрейперы, кураторские overrides
     @MainActor
     private static func warmupAuthenticatedServices() async {
+        SlooshRealtimeClient.shared.connectIfNeeded()
         await AllohaRepository.shared.warmup()
         await ScraperEngine.shared.warmup()
         await MediaOverridesRepository.shared.fetchOverrides()
@@ -268,15 +269,28 @@ struct slooshApp: App {
                 .onOpenURL { url in
                     DeepLinkManager.shared.handleURL(url)
                 }
+                .onChange(of: authRepo.isAuthenticated) { _, isAuth in
+                    if isAuth {
+                        SlooshRealtimeClient.shared.connectIfNeeded()
+                        UserPresenceService.shared.startHeartbeat()
+                        Task { await Self.warmupAuthenticatedServices() }
+                    } else {
+                        SlooshRealtimeClient.shared.disconnect(permanent: true)
+                    }
+                }
                 .onChange(of: scenePhase) { _, newPhase in
                     if newPhase == .background {
                         AppDiagnostics.shared.markGracefulExit()
+                        SlooshRealtimeClient.shared.disconnect()
                         UserPresenceService.shared.setOffline()
                         PlaybackProgressStore.shared.scheduleCloudProgressPush(force: true)
                         MessengerRepository.shared.stopConversationsPolling()
                     } else if newPhase == .active {
                         AppDiagnostics.shared.markRunning()
                         MoviesApi.resetHostHealth()
+                        if AuthRepository.shared.isAuthenticated {
+                            SlooshRealtimeClient.shared.connectIfNeeded()
+                        }
                         UserPresenceService.shared.startHeartbeat()
                         PlaybackAnalyticsService.shared.sendSessionHeartbeat()
                         MessengerRepository.shared.startConversationsPolling()

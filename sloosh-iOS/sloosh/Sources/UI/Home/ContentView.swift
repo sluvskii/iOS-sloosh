@@ -190,6 +190,9 @@ struct ContentView: View {
                 }
             }
             .withToasts()
+            .sheet(item: $watchPartyRepo.pendingSwipeRoomPresentation) { presentation in
+                WatchPartySwipeRoomSheet(presentation: presentation)
+            }
             .fullScreenCover(item: $activePlayerConfig, onDismiss: {
                 activePlayerConfig = nil
             }) { config in

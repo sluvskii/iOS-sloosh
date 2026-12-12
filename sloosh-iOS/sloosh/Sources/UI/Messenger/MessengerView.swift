@@ -273,10 +273,21 @@ public struct MessengerView: View {
 
 private struct MessengerConversationRow: View {
     let chat: ChatConversation
+    @ObservedObject private var presenceService = UserPresenceService.shared
 
     var body: some View {
+        let isLiveOnline = presenceService.getCachedPresence(userId: chat.peerUser.id)?.isOnline ?? chat.peerUser.isCurrentlyOnline
+        let liveTyping = presenceService.liveTypingState(chatId: chat.chatId, peerUserId: chat.peerUser.id) == true
+
         HStack(spacing: 14) {
-            SlooshAvatarView(user: chat.peerUser, size: 56, showOnline: true)
+            SlooshAvatarView(
+                avatarSource: chat.peerUser.avatarUrl,
+                fallbackText: chat.peerUser.displayTitle,
+                size: 56,
+                isChannel: false,
+                showOnline: true,
+                isOnline: isLiveOnline
+            )
 
             // Content
             VStack(alignment: .leading, spacing: 5) {
@@ -295,9 +306,9 @@ private struct MessengerConversationRow: View {
 
                 HStack(alignment: .bottom) {
                     HStack(spacing: 4) {
-                        Text(chat.lastMessageText)
+                        Text(liveTyping ? "печатает…" : chat.lastMessageText)
                             .font(.system(size: 15))
-                            .foregroundColor(.secondary)
+                            .foregroundColor(liveTyping ? .primary : .secondary)
                             .lineLimit(1)
                     }
 

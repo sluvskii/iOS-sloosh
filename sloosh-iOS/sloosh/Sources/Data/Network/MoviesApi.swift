@@ -908,6 +908,59 @@ class MoviesApi {
             method: "DELETE"
         )
     }
+
+    // MARK: - Smart Voiceover Stats & Community Ranking
+
+    func fetchVoiceoverStats(mediaKey: String) async throws -> ApiEnvelope<VoiceoverStatsDto> {
+        let cleanKey = mediaKey.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !cleanKey.isEmpty else { throw NetworkError.invalidURL }
+        return try await performRequest(endpoint: "api/v1/voiceovers/stats/\(cleanKey)")
+    }
+
+    func fetchVoiceoverStatsBatch(keys: [String]) async throws -> ApiEnvelope<[String: VoiceoverStatsDto]> {
+        let joined = Array(Set(keys.map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }.filter { !$0.isEmpty }))
+            .prefix(15)
+            .joined(separator: ",")
+        guard !joined.isEmpty else { throw NetworkError.invalidURL }
+        return try await performRequest(
+            endpoint: "api/v1/voiceovers/stats/batch",
+            queryItems: [URLQueryItem(name: "keys", value: joined)]
+        )
+    }
+
+    func submitVoiceoverVote(
+        mediaKey: String,
+        voiceName: String,
+        explicit: Bool
+    ) async throws -> ApiEnvelope<VoiceoverStatsDto> {
+        let payload: [String: Any] = [
+            "mediaKey": mediaKey,
+            "voiceName": voiceName,
+            "mode": explicit ? "explicit" : "auto"
+        ]
+        let body = try JSONSerialization.data(withJSONObject: payload)
+        return try await performRequest(
+            endpoint: "api/v1/voiceovers/vote",
+            method: "POST",
+            body: body
+        )
+    }
+}
+
+struct VoiceoverRankItemDto: Codable, Sendable, Equatable {
+    let voice: String
+    let votes: Int
+    let explicitVotes: Int
+    let score: Double
+    let isTop: Bool
+}
+
+struct VoiceoverStatsDto: Codable, Sendable, Equatable {
+    let mediaKey: String
+    let totalVotes: Int
+    let topVoice: String?
+    let ranking: [VoiceoverRankItemDto]
+    let updatedAtMs: Int64?
 }
 
 struct StreamConfigDto: Codable {

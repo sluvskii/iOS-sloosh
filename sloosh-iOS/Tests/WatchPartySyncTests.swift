@@ -221,6 +221,46 @@ struct WatchPartySyncTests {
         check(WatchPartyInviteNotificationPolicy.isFresh(timestampMs: inviteNow + 5_000, nowMs: inviteNow), "Small clock skew is tolerated")
         check(!WatchPartyInviteNotificationPolicy.isFresh(timestampMs: inviteNow + 5_001, nowMs: inviteNow), "Future-dated invite stays silent")
 
+        // Test 9: WebSocket URL routing policy & DM chatId checks
+        check(SlooshRealtimeURLPolicy.webSocketURL(fromApiBaseString: "https://api.slooshapp.ru")?.absoluteString == "wss://api.slooshapp.ru/ws", "VPS HTTPS maps to wss:///ws")
+        check(SlooshRealtimeURLPolicy.webSocketURL(fromApiBaseString: "http://127.0.0.1:3000/")?.absoluteString == "ws://127.0.0.1:3000/ws", "Local HTTP maps to ws:///ws")
+        check(SlooshRealtimeURLPolicy.webSocketURL(fromApiBaseString: "https://api.sloosh.workers.dev") == nil, "Serverless Cloudflare Worker skips WebSocket")
+        check(SlooshRealtimeURLPolicy.webSocketURL(fromApiBaseString: "https://api-sloosh.vercel.app") == nil, "Serverless Vercel skips WebSocket")
+        check(SlooshRealtimeURLPolicy.isValidDirectChatId("alice_bob", uidA: "bob", uidB: "alice"), "Valid sorted DM chat ID matches")
+        check(!SlooshRealtimeURLPolicy.isValidDirectChatId("alice_charlie", uidA: "alice", uidB: "bob"), "Mismatched DM chat ID rejected")
+
+        // Test 10: NTP Server Clock Offset Estimator + spike rejection
+        var clock = ServerClockOffsetEstimator()
+        // Client clock is 500ms behind server, RTT is 40ms
+        clock.recordSample(clientSendMs: 1000, serverNowMs: 1520, clientReceiveMs: 1040)
+        check(abs(clock.offsetMs - 500) <= 5, "Initial low-RTT NTP sample calibrates 500ms offset")
+        // Sudden bad asymmetric LTE spike (RTT 900ms) must NOT jump offset far away from 500ms
+        clock.recordSample(clientSendMs: 2000, serverNowMs: 2050, clientReceiveMs: 2900)
+        check(abs(clock.offsetMs - 500) <= 5, "Asymmetric RTT spike sample is ignored once calibrated")
+        check(abs(clock.calibratedNowMs(localNowMs: 10_000) - 10_500) <= 5, "Calibrated clock compensates local time accurately")
+
+        // Test 11: Backwards compatibility for legacy WatchPartyInvitePayload + Swipe models
+        let legacyJson = """
+        {"partyId":"wp_leg","mediaId":"kp_1","mediaType":"movie","title":"Матрица","status":"active"}
+        """.data(using: .utf8)!
+        let decodedLegacy = try! decoder.decode(WatchPartyInvitePayload.self, from: legacyJson)
+        check(!decodedLegacy.isSwipeMode && decodedLegacy.mode == nil, "Legacy WatchPartyInvitePayload decodes without mode field")
+
+        let swipeSession = WatchPartySwipeSession(
+            partyId: "wps_1",
+            hostUid: "alice",
+            participantUids: ["alice", "bob"],
+            category: "movie",
+            status: "matched",
+            deck: [WatchPartySwipeCard(id: "kp_10", mediaType: "movie", title: "Начало", year: 2010, rating: 8.7)],
+            votes: ["kp_10": ["alice": true, "bob": true]],
+            matchedMedia: WatchPartySwipeCard(id: "kp_10", mediaType: "movie", title: "Начало", year: 2010, rating: 8.7)
+        )
+        let encodedSwipe = try! encoder.encode(swipeSession)
+        let decodedSwipe = try! decoder.decode(WatchPartySwipeSession.self, from: encodedSwipe)
+        check(decodedSwipe.isMatched && decodedSwipe.matchedMedia?.title == "Начало", "Swipe match session survives Codable roundtrip")
+        check(SlooshRealtimeBackoff.delaySeconds(attempt: 10) == 15.0, "WS reconnect backoff caps at 15s")
+
         print("PASS: \(count) watch party sync & model test cases")
     }
 }

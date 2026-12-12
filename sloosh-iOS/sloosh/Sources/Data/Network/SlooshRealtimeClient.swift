@@ -1,0 +1,767 @@
+import Foundation
+import Combine
+
+public struct SlooshRealtimePresenceUpdate: Sendable, Equatable {
+    public let uid: String
+    public let isOnline: Bool
+    public let lastSeenMs: Int64
+}
+
+public struct SlooshRealtimeTypingEvent: Sendable, Equatable {
+    public let chatId: String
+    public let senderUid: String
+    public let isTyping: Bool
+    public let serverNowMs: Int64
+}
+
+public struct SlooshRealtimeChatEvent {
+    public let chatId: String
+    public let senderUid: String
+    public let peerUid: String
+    public let action: String // "message" | "edit" | "delete" | "reaction" | "read"
+    public let messageId: String?
+    public let messageDict: [String: Any]?
+    public let reactions: [String: String]?
+    public let emoji: String?
+    public let readUpToMs: Int64?
+    public let conversationPreview: String?
+    public let serverNowMs: Int64
+}
+
+public struct SlooshRealtimeChannelEvent {
+    public let channelId: String
+    public let postId: String
+    public let action: String // "post" | "edit" | "delete" | "pin" | "reaction"
+    public let actorUid: String
+    public let postDict: [String: Any]?
+    public let emoji: String?
+    public let serverNowMs: Int64
+}
+
+public struct SlooshRealtimeWatchPartyInvite: Sendable, Equatable {
+    public let partyId: String
+    public let fromUid: String
+    public let fromName: String
+    public let mode: String // "watch" | "swipe"
+    public let mediaId: String
+    public let mediaType: String
+    public let title: String
+    public let posterUrl: String?
+    public let season: Int?
+    public let episode: Int?
+    public let translationName: String?
+    public let streamSource: String?
+    public let serverNowMs: Int64
+}
+
+public struct SlooshRealtimeWatchPartySync {
+    public let partyId: String
+    public let roomDict: [String: Any]?
+    public let playbackDict: [String: Any]
+    public let mediaId: String?
+    public let mediaType: String?
+    public let title: String?
+    public let posterUrl: String?
+    public let season: Int?
+    public let episode: Int?
+    public let translationName: String?
+    public let streamSource: String?
+    public let serverNowMs: Int64
+}
+
+public struct SlooshRealtimeWatchPartyParticipant: Sendable, Equatable {
+    public let partyId: String
+    public let uid: String
+    public let displayName: String?
+    public let action: String
+    public let participantUids: [String]
+}
+
+public struct SlooshRealtimeSwipeProgress: Sendable, Equatable {
+    public let partyId: String
+    public let voterUid: String
+    public let mediaId: String
+    public let votedCount: Int
+    public let totalDeck: Int
+}
+
+@MainActor
+public final class SlooshRealtimeClient: ObservableObject {
+    public static let shared = SlooshRealtimeClient()
+
+    @Published public private(set) var isConnected: Bool = false
+    @Published public private(set) var serverClockOffsetMs: Int64 = 0
+
+    // Publishers consumed by Repositories & UI
+    public let connectedPublisher = PassthroughSubject<Void, Never>()
+    public let presenceUpdatePublisher = PassthroughSubject<SlooshRealtimePresenceUpdate, Never>()
+    public let typingPublisher = PassthroughSubject<SlooshRealtimeTypingEvent, Never>()
+    public let chatEventPublisher = PassthroughSubject<SlooshRealtimeChatEvent, Never>()
+    public let channelEventPublisher = PassthroughSubject<SlooshRealtimeChannelEvent, Never>()
+    public let watchPartyInvitePublisher = PassthroughSubject<SlooshRealtimeWatchPartyInvite, Never>()
+    public let watchPartyStatePublisher = PassthroughSubject<[String: Any], Never>()
+    public let watchPartySyncPublisher = PassthroughSubject<SlooshRealtimeWatchPartySync, Never>()
+    public let watchPartyReactionPublisher = PassthroughSubject<WatchPartyLiveReaction, Never>()
+    public let watchPartyParticipantPublisher = PassthroughSubject<SlooshRealtimeWatchPartyParticipant, Never>()
+    public let watchPartyClosedPublisher = PassthroughSubject<String, Never>()
+    public let watchPartySwipeStatePublisher = PassthroughSubject<WatchPartySwipeSession, Never>()
+    public let watchPartySwipeProgressPublisher = PassthroughSubject<SlooshRealtimeSwipeProgress, Never>()
+    public let watchPartySwipeMatchPublisher = PassthroughSubject<(partyId: String, media: WatchPartySwipeCard), Never>()
+
+    private var webSocketTask: URLSessionWebSocketTask?
+    private let session: URLSession
+    private var receiveTask: Task<Void, Never>?
+    private var pingTask: Task<Void, Never>?
+    private var reconnectTask: Task<Void, Never>?
+    private var clockEstimator = ServerClockOffsetEstimator()
+
+    private var shouldStayConnected = false
+    private var isConnecting = false
+    private var reconnectAttempt = 0
+    private var forceTokenRefreshOnNextConnect = false
+    private var connectSentAtMs: Int64 = 0
+
+    private var subscribedPresenceUids: [String] = []
+    private var subscribedChannelIds: [String] = []
+    private var networkCancellable: AnyCancellable?
+
+    public var calibratedNowMs: Int64 {
+        clockEstimator.calibratedNowMs()
+    }
+
+    private init() {
+        let cfg = URLSessionConfiguration.default
+        cfg.waitsForConnectivity = false
+        cfg.timeoutIntervalForRequest = 15
+        self.session = URLSession(configuration: cfg)
+
+        self.networkCancellable = NetworkMonitor.shared.$reconnectGeneration
+            .dropFirst()
+            .receive(on: RunLoop.main)
+            .sink { [weak self] _ in
+                guard let self, self.shouldStayConnected else { return }
+                self.reconnectAttempt = 0
+                if !self.isConnected {
+                    self.scheduleReconnect(immediate: true)
+                }
+            }
+    }
+
+    public func connectIfNeeded() {
+        shouldStayConnected = true
+        guard !isConnected, !isConnecting else { return }
+        guard NetworkMonitor.shared.isConnected else { return }
+        guard let user = AuthRepository.shared.currentUser, !user.isAnonymous, !user.id.isEmpty else {
+            return
+        }
+        guard SlooshRealtimeURLPolicy.webSocketURL(fromApiBaseString: MoviesApi.activeBaseURL) != nil else {
+            return
+        }
+
+        isConnecting = true
+        reconnectTask?.cancel()
+        reconnectTask = nil
+
+        Task { [weak self] in
+            await self?.openConnection()
+        }
+    }
+
+    public func disconnect(permanent: Bool = false) {
+        if permanent {
+            shouldStayConnected = false
+            subscribedPresenceUids = []
+            subscribedChannelIds = []
+        }
+        reconnectTask?.cancel()
+        reconnectTask = nil
+        pingTask?.cancel()
+        pingTask = nil
+        receiveTask?.cancel()
+        receiveTask = nil
+        isConnecting = false
+
+        if let task = webSocketTask {
+            task.cancel(with: .normalClosure, reason: nil)
+            webSocketTask = nil
+        }
+        if isConnected {
+            isConnected = false
+        }
+    }
+
+    private func openConnection() async {
+        defer { isConnecting = false }
+
+        guard shouldStayConnected, NetworkMonitor.shared.isConnected else { return }
+        guard let user = AuthRepository.shared.currentUser, !user.isAnonymous, !user.id.isEmpty else {
+            return
+        }
+        guard let wsUrl = SlooshRealtimeURLPolicy.webSocketURL(fromApiBaseString: MoviesApi.activeBaseURL) else {
+            return
+        }
+
+        let token = await AuthRepository.shared.ensureFreshToken(force: forceTokenRefreshOnNextConnect)
+        forceTokenRefreshOnNextConnect = false
+        guard let token, !token.isEmpty, shouldStayConnected else {
+            scheduleReconnect(immediate: false)
+            return
+        }
+
+        var request = URLRequest(url: wsUrl)
+        request.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
+        request.timeoutInterval = 12
+
+        // Ensure previous socket is torn down before starting a fresh task
+        pingTask?.cancel()
+        receiveTask?.cancel()
+        webSocketTask?.cancel(with: .normalClosure, reason: nil)
+
+        let task = session.webSocketTask(with: request)
+        self.webSocketTask = task
+        self.connectSentAtMs = Int64(Date().timeIntervalSince1970 * 1000)
+        task.resume()
+
+        receiveTask = Task { [weak self] in
+            await self?.receiveLoop(for: task)
+        }
+    }
+
+    private func receiveLoop(for task: URLSessionWebSocketTask) async {
+        while !Task.isCancelled, self.webSocketTask === task {
+            do {
+                let message = try await task.receive()
+                let text: String?
+                switch message {
+                case .string(let s):
+                    text = s
+                case .data(let d):
+                    text = String(data: d, encoding: .utf8)
+                @unknown default:
+                    text = nil
+                }
+                if let text {
+                    handleInboundText(text)
+                }
+            } catch {
+                guard self.webSocketTask === task else { return }
+                handleSocketFailure(task: task, error: error)
+                return
+            }
+        }
+    }
+
+    private func handleSocketFailure(task: URLSessionWebSocketTask, error: Error) {
+        if let httpResponse = (task.response as? HTTPURLResponse),
+           httpResponse.statusCode == 401 || httpResponse.statusCode == 403 {
+            forceTokenRefreshOnNextConnect = true
+        } else if (error as NSError).code == 401 {
+            forceTokenRefreshOnNextConnect = true
+        }
+
+        pingTask?.cancel()
+        pingTask = nil
+        webSocketTask = nil
+        if isConnected {
+            isConnected = false
+        }
+
+        if shouldStayConnected {
+            scheduleReconnect(immediate: false)
+        }
+    }
+
+    private func scheduleReconnect(immediate: Bool) {
+        reconnectTask?.cancel()
+        guard shouldStayConnected, NetworkMonitor.shared.isConnected else { return }
+
+        let delay: Double
+        if immediate {
+            delay = 0.25
+        } else {
+            delay = SlooshRealtimeBackoff.delaySeconds(attempt: reconnectAttempt)
+            reconnectAttempt += 1
+        }
+
+        reconnectTask = Task { [weak self] in
+            let ns = UInt64(delay * 1_000_000_000)
+            try? await Task.sleep(nanoseconds: ns)
+            guard !Task.isCancelled else { return }
+            self?.connectIfNeeded()
+        }
+    }
+
+    private func startPingLoop(for task: URLSessionWebSocketTask, intervalMs: Int) {
+        pingTask?.cancel()
+        let intervalSec = max(10.0, Double(intervalMs) / 1000.0)
+        pingTask = Task { [weak self] in
+            while !Task.isCancelled {
+                try? await Task.sleep(nanoseconds: UInt64(intervalSec * 1_000_000_000))
+                guard !Task.isCancelled, let self, self.webSocketTask === task else { break }
+                let nowMs = Int64(Date().timeIntervalSince1970 * 1000)
+                self.sendDictionary(["type": "ping", "clientTsMs": nowMs])
+            }
+        }
+    }
+
+    private func handleInboundText(_ raw: String) {
+        guard let data = raw.data(using: .utf8),
+              let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+              let type = json["type"] as? String else {
+            return
+        }
+
+        switch type {
+        case "hello":
+            let receiveMs = Int64(Date().timeIntervalSince1970 * 1000)
+            if let serverNow = (json["serverNowMs"] as? NSNumber)?.int64Value, connectSentAtMs > 0 {
+                clockEstimator.recordSample(clientSendMs: connectSentAtMs, serverNowMs: serverNow, clientReceiveMs: receiveMs)
+                serverClockOffsetMs = clockEstimator.offsetMs
+            }
+            reconnectAttempt = 0
+            if !isConnected {
+                isConnected = true
+            }
+            if let task = webSocketTask {
+                let pingMs = (json["pingIntervalMs"] as? NSNumber)?.intValue ?? 20_000
+                startPingLoop(for: task, intervalMs: pingMs)
+            }
+            // Replay active subscriptions seamlessly after reconnect
+            if !subscribedPresenceUids.isEmpty {
+                sendDictionary(["type": "presence:subscribe", "uids": subscribedPresenceUids])
+            }
+            if !subscribedChannelIds.isEmpty {
+                sendDictionary(["type": "channel:subscribe", "channelIds": subscribedChannelIds])
+            }
+            connectedPublisher.send(())
+
+        case "pong":
+            let receiveMs = Int64(Date().timeIntervalSince1970 * 1000)
+            if let sendMs = (json["clientTsMs"] as? NSNumber)?.int64Value,
+               let serverNow = (json["serverNowMs"] as? NSNumber)?.int64Value {
+                clockEstimator.recordSample(clientSendMs: sendMs, serverNowMs: serverNow, clientReceiveMs: receiveMs)
+                serverClockOffsetMs = clockEstimator.offsetMs
+            }
+
+        case "presence:snapshot":
+            if let users = json["users"] as? [String: [String: Any]] {
+                for (uid, info) in users {
+                    let isOnline = (info["isOnline"] as? Bool) ?? false
+                    let lastSeen = (info["lastSeenMs"] as? NSNumber)?.int64Value ?? 0
+                    presenceUpdatePublisher.send(.init(uid: uid, isOnline: isOnline, lastSeenMs: lastSeen))
+                }
+            }
+
+        case "presence:update":
+            if let uid = json["uid"] as? String {
+                let isOnline = (json["isOnline"] as? Bool) ?? false
+                let lastSeen = (json["lastSeenMs"] as? NSNumber)?.int64Value ?? 0
+                presenceUpdatePublisher.send(.init(uid: uid, isOnline: isOnline, lastSeenMs: lastSeen))
+            }
+
+        case "chat:typing":
+            if let chatId = json["chatId"] as? String,
+               let senderUid = json["senderUid"] as? String {
+                let isTyping = (json["isTyping"] as? Bool) ?? false
+                let serverNow = (json["serverNowMs"] as? NSNumber)?.int64Value ?? calibratedNowMs
+                typingPublisher.send(.init(chatId: chatId, senderUid: senderUid, isTyping: isTyping, serverNowMs: serverNow))
+            }
+
+        case "chat:event":
+            if let chatId = json["chatId"] as? String,
+               let senderUid = json["senderUid"] as? String,
+               let peerUid = json["peerUid"] as? String,
+               let action = json["action"] as? String {
+                let serverNow = (json["serverNowMs"] as? NSNumber)?.int64Value ?? calibratedNowMs
+                chatEventPublisher.send(
+                    SlooshRealtimeChatEvent(
+                        chatId: chatId,
+                        senderUid: senderUid,
+                        peerUid: peerUid,
+                        action: action,
+                        messageId: json["messageId"] as? String,
+                        messageDict: json["message"] as? [String: Any],
+                        reactions: json["reactions"] as? [String: String],
+                        emoji: json["emoji"] as? String,
+                        readUpToMs: (json["readUpToMs"] as? NSNumber)?.int64Value,
+                        conversationPreview: json["conversationPreview"] as? String,
+                        serverNowMs: serverNow
+                    )
+                )
+            }
+
+        case "channel:event":
+            if let channelId = json["channelId"] as? String,
+               let postId = json["postId"] as? String,
+               let action = json["action"] as? String,
+               let actorUid = json["actorUid"] as? String {
+                let serverNow = (json["serverNowMs"] as? NSNumber)?.int64Value ?? calibratedNowMs
+                channelEventPublisher.send(
+                    SlooshRealtimeChannelEvent(
+                        channelId: channelId,
+                        postId: postId,
+                        action: action,
+                        actorUid: actorUid,
+                        postDict: json["post"] as? [String: Any],
+                        emoji: json["emoji"] as? String,
+                        serverNowMs: serverNow
+                    )
+                )
+            }
+
+        case "wp:invite":
+            if let partyId = json["partyId"] as? String,
+               let fromUid = json["fromUid"] as? String,
+               let title = json["title"] as? String {
+                watchPartyInvitePublisher.send(
+                    SlooshRealtimeWatchPartyInvite(
+                        partyId: partyId,
+                        fromUid: fromUid,
+                        fromName: (json["fromName"] as? String) ?? "Друг",
+                        mode: (json["mode"] as? String) ?? "watch",
+                        mediaId: (json["mediaId"] as? String) ?? "",
+                        mediaType: (json["mediaType"] as? String) ?? "movie",
+                        title: title,
+                        posterUrl: json["posterUrl"] as? String,
+                        season: (json["season"] as? NSNumber)?.intValue,
+                        episode: (json["episode"] as? NSNumber)?.intValue,
+                        translationName: json["translationName"] as? String,
+                        streamSource: json["streamSource"] as? String,
+                        serverNowMs: (json["serverNowMs"] as? NSNumber)?.int64Value ?? calibratedNowMs
+                    )
+                )
+            }
+
+        case "wp:state":
+            if let room = json["room"] as? [String: Any] {
+                watchPartyStatePublisher.send(room)
+            }
+
+        case "wp:sync":
+            if let partyId = json["partyId"] as? String,
+               let playback = json["playback"] as? [String: Any] {
+                watchPartySyncPublisher.send(
+                    SlooshRealtimeWatchPartySync(
+                        partyId: partyId,
+                        roomDict: json,
+                        playbackDict: playback,
+                        mediaId: json["mediaId"] as? String,
+                        mediaType: json["mediaType"] as? String,
+                        title: json["title"] as? String,
+                        posterUrl: json["posterUrl"] as? String,
+                        season: (json["season"] as? NSNumber)?.intValue,
+                        episode: (json["episode"] as? NSNumber)?.intValue,
+                        translationName: json["translationName"] as? String,
+                        streamSource: json["streamSource"] as? String,
+                        serverNowMs: (json["serverNowMs"] as? NSNumber)?.int64Value ?? calibratedNowMs
+                    )
+                )
+            }
+
+        case "wp:reaction":
+            if let partyId = json["partyId"] as? String,
+               let emoji = json["emoji"] as? String,
+               let senderUid = json["senderUid"] as? String {
+                let reaction = WatchPartyLiveReaction(
+                    id: (json["id"] as? String) ?? UUID().uuidString,
+                    partyId: partyId,
+                    emoji: emoji,
+                    senderUid: senderUid,
+                    senderName: (json["senderName"] as? String) ?? "Друг",
+                    serverNowMs: (json["serverNowMs"] as? NSNumber)?.int64Value ?? calibratedNowMs
+                )
+                watchPartyReactionPublisher.send(reaction)
+            }
+
+        case "wp:participant":
+            if let partyId = json["partyId"] as? String,
+               let uid = json["uid"] as? String,
+               let action = json["action"] as? String {
+                let participants = (json["participantUids"] as? [String]) ?? []
+                watchPartyParticipantPublisher.send(
+                    SlooshRealtimeWatchPartyParticipant(
+                        partyId: partyId,
+                        uid: uid,
+                        displayName: json["displayName"] as? String,
+                        action: action,
+                        participantUids: participants
+                    )
+                )
+            }
+
+        case "wp:closed":
+            if let partyId = json["partyId"] as? String {
+                watchPartyClosedPublisher.send(partyId)
+            }
+
+        case "wp:swipe:state":
+            if let session = decodeSwipeSession(from: json) {
+                watchPartySwipeStatePublisher.send(session)
+            }
+
+        case "wp:swipe:progress":
+            if let partyId = json["partyId"] as? String,
+               let voterUid = json["voterUid"] as? String,
+               let mediaId = json["mediaId"] as? String {
+                watchPartySwipeProgressPublisher.send(
+                    SlooshRealtimeSwipeProgress(
+                        partyId: partyId,
+                        voterUid: voterUid,
+                        mediaId: mediaId,
+                        votedCount: (json["votedCount"] as? NSNumber)?.intValue ?? 0,
+                        totalDeck: (json["totalDeck"] as? NSNumber)?.intValue ?? 0
+                    )
+                )
+            }
+
+        case "wp:swipe:match":
+            if let partyId = json["partyId"] as? String,
+               let cardDict = json["matchedMedia"] as? [String: Any],
+               let cardData = try? JSONSerialization.data(withJSONObject: cardDict),
+               let card = try? JSONDecoder().decode(WatchPartySwipeCard.self, from: cardData) {
+                watchPartySwipeMatchPublisher.send((partyId: partyId, media: card))
+            }
+
+        default:
+            break
+        }
+    }
+
+    private func decodeSwipeSession(from json: [String: Any]) -> WatchPartySwipeSession? {
+        guard let partyId = json["partyId"] as? String,
+              let hostUid = json["hostUid"] as? String,
+              let swipeDict = json["swipe"] as? [String: Any] else {
+            return nil
+        }
+        let participants = (json["participantUids"] as? [String]) ?? []
+        var merged = swipeDict
+        merged["partyId"] = partyId
+        merged["hostUid"] = hostUid
+        merged["participantUids"] = participants
+        guard let data = try? JSONSerialization.data(withJSONObject: merged),
+              let session = try? JSONDecoder().decode(WatchPartySwipeSession.self, from: data) else {
+            return nil
+        }
+        return session
+    }
+
+    private func sendDictionary(_ dict: [String: Any]) {
+        guard isConnected, let task = webSocketTask else { return }
+        guard let data = try? JSONSerialization.data(withJSONObject: dict),
+              let text = String(data: data, encoding: .utf8) else {
+            return
+        }
+        task.send(.string(text)) { _ in }
+    }
+
+    // MARK: - Presence & Messenger Outbound Helpers
+
+    public func subscribePresence(uids: [String]) {
+        let normalized = Array(Set(uids.filter { !$0.isEmpty })).sorted()
+        guard normalized != subscribedPresenceUids else { return }
+        subscribedPresenceUids = normalized
+        guard !normalized.isEmpty else { return }
+        sendDictionary(["type": "presence:subscribe", "uids": normalized])
+    }
+
+    public func queryPresence(uids: [String]) {
+        let normalized = Array(Set(uids.filter { !$0.isEmpty }))
+        guard !normalized.isEmpty else { return }
+        sendDictionary(["type": "presence:query", "uids": normalized])
+    }
+
+    public func subscribeChannels(ids: [String]) {
+        let normalized = Array(Set(ids.filter { !$0.isEmpty })).sorted()
+        guard normalized != subscribedChannelIds else { return }
+        subscribedChannelIds = normalized
+        guard !normalized.isEmpty else { return }
+        sendDictionary(["type": "channel:subscribe", "channelIds": normalized])
+    }
+
+    public func sendTyping(chatId: String, peerUid: String, isTyping: Bool) {
+        sendDictionary([
+            "type": "chat:typing",
+            "chatId": chatId,
+            "peerUid": peerUid,
+            "isTyping": isTyping
+        ])
+    }
+
+    public func sendChatEvent(
+        chatId: String,
+        peerUid: String,
+        action: String,
+        messageId: String? = nil,
+        message: ChatMessage? = nil,
+        reactions: [String: String]? = nil,
+        emoji: String? = nil,
+        readUpToMs: Int64? = nil,
+        conversationPreview: String? = nil
+    ) {
+        var payload: [String: Any] = [
+            "type": "chat:event",
+            "chatId": chatId,
+            "peerUid": peerUid,
+            "action": action
+        ]
+        if let messageId { payload["messageId"] = messageId }
+        if let message,
+           let encoded = try? JSONEncoder().encode(message),
+           let dict = try? JSONSerialization.jsonObject(with: encoded) as? [String: Any] {
+            payload["message"] = dict
+        }
+        if let reactions { payload["reactions"] = reactions }
+        if let emoji { payload["emoji"] = emoji }
+        if let readUpToMs { payload["readUpToMs"] = readUpToMs }
+        if let conversationPreview { payload["conversationPreview"] = conversationPreview }
+        sendDictionary(payload)
+    }
+
+    public func sendChannelEvent(
+        channelId: String,
+        postId: String,
+        action: String,
+        post: ChannelPost? = nil,
+        emoji: String? = nil
+    ) {
+        var payload: [String: Any] = [
+            "type": "channel:event",
+            "channelId": channelId,
+            "postId": postId,
+            "action": action
+        ]
+        if let post,
+           let encoded = try? JSONEncoder().encode(post),
+           let dict = try? JSONSerialization.jsonObject(with: encoded) as? [String: Any] {
+            payload["post"] = dict
+        }
+        if let emoji { payload["emoji"] = emoji }
+        sendDictionary(payload)
+    }
+
+    // MARK: - Watch Party 2.0 Outbound Helpers
+
+    public func createWatchPartyRoom(_ session: WatchPartySession) {
+        var payload: [String: Any] = [
+            "type": "wp:create",
+            "partyId": session.id,
+            "hostName": session.hostName,
+            "mediaId": session.mediaId,
+            "mediaType": session.mediaType,
+            "title": session.title,
+            "positionSec": session.playback.positionSec,
+            "isPlaying": session.playback.isPlaying,
+            "playbackRate": session.playback.speed
+        ]
+        if let guestUid = session.guestUid { payload["guestUid"] = guestUid }
+        if let posterUrl = session.posterUrl { payload["posterUrl"] = posterUrl }
+        if let season = session.season { payload["season"] = season }
+        if let episode = session.episode { payload["episode"] = episode }
+        if let translationName = session.translationName { payload["translationName"] = translationName }
+        if let streamSource = session.streamSource { payload["streamSource"] = streamSource }
+        sendDictionary(payload)
+    }
+
+    public func joinWatchPartyRoom(partyId: String, displayName: String) {
+        sendDictionary([
+            "type": "wp:join",
+            "partyId": partyId,
+            "displayName": displayName
+        ])
+    }
+
+    public func syncWatchPartyRoom(
+        partyId: String,
+        actionType: String,
+        isPlaying: Bool,
+        positionSec: Double,
+        playbackRate: Float,
+        scheduledStartMs: Int64? = nil,
+        season: Int? = nil,
+        episode: Int? = nil,
+        translationName: String? = nil,
+        streamSource: String? = nil,
+        actorName: String? = nil
+    ) {
+        var payload: [String: Any] = [
+            "type": "wp:sync",
+            "partyId": partyId,
+            "actionType": actionType,
+            "isPlaying": isPlaying,
+            "positionSec": positionSec,
+            "playbackRate": playbackRate
+        ]
+        if let scheduledStartMs { payload["scheduledStartMs"] = scheduledStartMs }
+        if let season { payload["season"] = season }
+        if let episode { payload["episode"] = episode }
+        if let translationName { payload["translationName"] = translationName }
+        if let streamSource { payload["streamSource"] = streamSource }
+        if let actorName { payload["actorName"] = actorName }
+        sendDictionary(payload)
+    }
+
+    public func sendWatchPartyReaction(partyId: String, emoji: String, senderName: String) {
+        sendDictionary([
+            "type": "wp:reaction",
+            "partyId": partyId,
+            "emoji": emoji,
+            "senderName": senderName
+        ])
+    }
+
+    public func leaveWatchPartyRoom(partyId: String, closeParty: Bool) {
+        sendDictionary([
+            "type": "wp:leave",
+            "partyId": partyId,
+            "closeParty": closeParty
+        ])
+    }
+
+    // MARK: - Watch Party Swipe Room Outbound Helpers
+
+    public func createSwipeRoom(
+        partyId: String,
+        guestUid: String?,
+        hostName: String,
+        category: WatchPartySwipeCategory,
+        deck: [WatchPartySwipeCard] = []
+    ) {
+        var payload: [String: Any] = [
+            "type": "wp:swipe:create",
+            "partyId": partyId,
+            "hostName": hostName,
+            "category": category.rawValue
+        ]
+        if let guestUid, !guestUid.isEmpty { payload["guestUid"] = guestUid }
+        if !deck.isEmpty,
+           let encoded = try? JSONEncoder().encode(deck),
+           let arr = try? JSONSerialization.jsonObject(with: encoded) as? [[String: Any]] {
+            payload["deck"] = arr
+        }
+        sendDictionary(payload)
+    }
+
+    public func joinSwipeRoom(partyId: String) {
+        sendDictionary([
+            "type": "wp:swipe:join",
+            "partyId": partyId
+        ])
+    }
+
+    public func voteSwipeCard(partyId: String, mediaId: String, liked: Bool) {
+        sendDictionary([
+            "type": "wp:swipe:vote",
+            "partyId": partyId,
+            "mediaId": mediaId,
+            "liked": liked
+        ])
+    }
+
+    public func resetSwipeRoom(partyId: String, category: WatchPartySwipeCategory) {
+        sendDictionary([
+            "type": "wp:swipe:reset",
+            "partyId": partyId,
+            "category": category.rawValue
+        ])
+    }
+}

@@ -1152,7 +1152,8 @@ private final class ContinueViewModel: ObservableObject {
 
             let translation = preferredTranslation(
                 in: finalEpisode.translations,
-                preferredVoiceover: savedVoiceover
+                preferredVoiceover: savedVoiceover,
+                mediaKey: item.rootMediaKey
             )
 
             guard let translation else { return nil }
@@ -1194,7 +1195,8 @@ private final class ContinueViewModel: ObservableObject {
         guard let movie = result.movie else { return nil }
         guard let translation = preferredTranslation(
             in: movie.translations,
-            preferredVoiceover: savedVoiceover
+            preferredVoiceover: savedVoiceover,
+            mediaKey: item.rootMediaKey
         ) else {
             return nil
         }
@@ -1252,8 +1254,9 @@ private final class ContinueViewModel: ObservableObject {
         Task { await reload() }
     }
 
-    private func preferredTranslation(in translations: [AllohaTranslation], preferredVoiceover: String?) -> AllohaTranslation? {
-        bestTranslation(in: translations, preferredName: preferredVoiceover)
+    private func preferredTranslation(in translations: [AllohaTranslation], preferredVoiceover: String?, mediaKey: String? = nil) -> AllohaTranslation? {
+        let community = PlaybackAnalyticsService.shared.cachedCommunityPopularVoices(for: mediaKey)
+        return bestTranslation(in: translations, preferredName: preferredVoiceover, communityPopularVoices: community)
     }
 
     private func preferredQualityForResume() -> VideoQualityPreference? {

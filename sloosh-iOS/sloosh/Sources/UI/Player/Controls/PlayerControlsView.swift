@@ -14,7 +14,10 @@ struct PlayerControlsView: View {
     var onInteraction: (() -> Void)? = nil
 
     @ObservedObject private var subtitleSettings = SubtitleSettings.shared
+    @ObservedObject private var watchPartyRepo = WatchPartyRepository.shared
     @Namespace private var bottomGlassNS
+
+    private let quickReactionEmojis = ["🔥", "😂", "😮", "❤️", "😭", "👏"]
 
     private var hudAnimation: Animation {
         showControls
@@ -74,6 +77,12 @@ struct PlayerControlsView: View {
                                 Spacer(minLength: 10)
                                 
                                 VStack(alignment: .trailing, spacing: 8) {
+                                    if watchPartyRepo.isConnected {
+                                        watchPartyReactionsBar
+                                            .glassEffectID("wpReactions", in: bottomGlassNS)
+                                            .transition(.move(edge: .trailing).combined(with: .opacity).combined(with: .scale(scale: 0.92)))
+                                    }
+
                                     if vm.showSkipIntro {
                                         skipIntroButton
                                             .glassEffectID("skipIntro", in: bottomGlassNS)
@@ -212,6 +221,29 @@ struct PlayerControlsView: View {
         }
         .buttonStyle(.glassPress)
         .glassEffect(.regular.interactive(), in: .capsule)
+    }
+
+    private var watchPartyReactionsBar: some View {
+        HStack(spacing: 2) {
+            ForEach(quickReactionEmojis, id: \.self) { emoji in
+                Button {
+                    SlooshHaptics.like()
+                    watchPartyRepo.sendReaction(emoji)
+                    onInteraction?()
+                } label: {
+                    Text(emoji)
+                        .font(.system(size: 16))
+                        .frame(width: 32, height: 32)
+                        .contentShape(Circle())
+                }
+                .buttonStyle(.glassPress)
+            }
+        }
+        .padding(.horizontal, 6)
+        .frame(height: 38)
+        .glassEffect(.regular.interactive(), in: .capsule)
+        .accessibilityElement(children: .contain)
+        .accessibilityLabel("Реакции совместного просмотра")
     }
 }
 

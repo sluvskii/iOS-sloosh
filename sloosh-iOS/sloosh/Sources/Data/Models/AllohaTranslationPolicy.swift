@@ -830,13 +830,24 @@ enum VoiceoverAffinityStore {
     }
 }
 
+/// Проверяет, является ли название общей обезличенной меткой дубляжа (без конкретной студии).
+func isGenericDubbingName(_ name: String) -> Bool {
+    let lower = name.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+    if lower.isEmpty { return false }
+    if lower == "дубляж" || lower == "полное дублирование" || lower == "русский дубляж" || lower == "официальный дубляж" {
+        return true
+    }
+    return false
+}
+
 /// Выбирает наиболее подходящую озвучку для пользователя, учитывая историю тайтла,
-/// кросс-источниковый перенос студии, глобальный выбор, изученные предпочтения и русский дубляж.
+/// кросс-источниковый перенос студии, глобальный выбор, изученные предпочтения, рейтинг сообщества и русский дубляж.
 func bestTranslation(
     in translations: [AllohaTranslation],
     preferredName: String?,
     crossSourcePreferredName: String? = nil,
-    affinityDefaults: UserDefaults? = .standard
+    affinityDefaults: UserDefaults? = .standard,
+    communityPopularVoices: [String] = []
 ) -> AllohaTranslation? {
     guard !translations.isEmpty else { return nil }
 
@@ -876,9 +887,14 @@ func bestTranslation(
     for globalKey in ["sloosh_last_voiceover_global", "alloha_last_translation_name", "collaps_last_translation_name"] {
         if let global = defaults.string(forKey: globalKey),
            !isOriginalOrEnglishTranslation(global),
-           !isPlaceholderAudioTrackName(global),
-           let match = bestMatch(for: global) {
-            return match
+           !isPlaceholderAudioTrackName(global) {
+            // Если на сервере уже есть популярный выбор сообщества, старый обезличенный "Дубляж" не должен его перекрывать
+            if isGenericDubbingName(global) && !communityPopularVoices.isEmpty {
+                continue
+            }
+            if let match = bestMatch(for: global) {
+                return match
+            }
         }
     }
 
@@ -891,6 +907,13 @@ func bestTranslation(
         })
         .max(by: { $0.1 < $1.1 })?.0 {
         return favoriteByAffinity
+    }
+
+    // Автовыбор популярной озвучки по выбору других пользователей на сервере
+    for communityVoice in communityPopularVoices {
+        if let communityMatch = bestMatch(for: communityVoice) {
+            return communityMatch
+        }
     }
 
     if let dubMatch = pool.first(where: {

@@ -208,6 +208,13 @@ struct PlayerContainerView: View {
                     .allowsHitTesting(false)
                     .transition(.move(edge: .top).combined(with: .opacity).combined(with: .scale(scale: 0.94)))
                 }
+
+                // 10. Живые реакции совместного просмотра (Watch Party 2.0)
+                if !vm.isClipMode && !watchPartyRepo.liveReactions.isEmpty {
+                    WatchPartyLiveReactionsOverlay(reactions: watchPartyRepo.liveReactions)
+                        .allowsHitTesting(false)
+                        .zIndex(18)
+                }
             }
         }
         .environment(\.colorScheme, .dark)
@@ -876,5 +883,42 @@ private struct MultiSeekFeedbackView: View {
             }
         }
         .ignoresSafeArea() // Полностью игнорируем челку/островки для плотного прилегания
+    }
+}
+
+private struct WatchPartyLiveReactionsOverlay: View {
+    let reactions: [WatchPartyLiveReaction]
+
+    var body: some View {
+        VStack {
+            Spacer()
+            HStack {
+                Spacer()
+                VStack(alignment: .trailing, spacing: 6) {
+                    ForEach(reactions.suffix(5)) { item in
+                        HStack(spacing: 6) {
+                            Text(item.emoji)
+                                .font(.system(size: 18))
+                            Text(item.senderName)
+                                .font(.system(size: 12, weight: .semibold))
+                                .foregroundStyle(.white.opacity(0.92))
+                                .lineLimit(1)
+                        }
+                        .padding(.horizontal, 12)
+                        .padding(.vertical, 6)
+                        .glassEffect(.regular, in: Capsule())
+                        .transition(
+                            .asymmetric(
+                                insertion: .move(edge: .bottom).combined(with: .opacity).combined(with: .scale(scale: 0.85)),
+                                removal: .move(edge: .top).combined(with: .opacity)
+                            )
+                        )
+                    }
+                }
+                .padding(.trailing, 18)
+                .padding(.bottom, 128)
+            }
+        }
+        .animation(.spring(response: 0.36, dampingFraction: 0.78), value: reactions.map(\.id))
     }
 }

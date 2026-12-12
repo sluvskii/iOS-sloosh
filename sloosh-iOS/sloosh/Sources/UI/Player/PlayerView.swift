@@ -4148,10 +4148,13 @@ class PlayerViewModel: ObservableObject {
         if pref == nil, let kpId = currentKpId, kpId > 0 {
             pref = PlaybackProgressStore.shared.loadLastVoiceover(kpId: kpId, source: sourceKey)
         }
-        if pref == nil {
-            pref = UserDefaults.standard.string(forKey: "\(sourceKey)_last_translation_name")
-        }
-        return bestTranslation(in: episode.translations, preferredName: pref)
+        let key = rootMediaKey ?? mediaKey
+        let community = PlaybackAnalyticsService.shared.cachedCommunityPopularVoices(for: key)
+        return bestTranslation(
+            in: episode.translations,
+            preferredName: pref,
+            communityPopularVoices: community
+        )
     }
 
 
@@ -5015,10 +5018,13 @@ class PlayerViewModel: ObservableObject {
                     targetSubs = collaps.movieSubtitles
                 }
 
+                let key = rootMediaKey ?? self.mediaKey
+                let community = PlaybackAnalyticsService.shared.cachedCommunityPopularVoices(for: key)
                 guard let chosen = bestTranslation(
                     in: targetTranslations,
                     preferredName: desiredVoice,
-                    crossSourcePreferredName: desiredVoice
+                    crossSourcePreferredName: desiredVoice,
+                    communityPopularVoices: community
                 ),
                 let streamUrl = chosen.streamUrl, !streamUrl.isEmpty else {
                     if automatic {
@@ -5103,10 +5109,13 @@ class PlayerViewModel: ObservableObject {
                         ?? []
                 }
 
+                let key = rootMediaKey ?? self.mediaKey
+                let community = PlaybackAnalyticsService.shared.cachedCommunityPopularVoices(for: key)
                 guard let chosen = bestTranslation(
                     in: targetTranslations,
                     preferredName: desiredVoice,
-                    crossSourcePreferredName: desiredVoice
+                    crossSourcePreferredName: desiredVoice,
+                    communityPopularVoices: community
                 ),
                 !chosen.iframeUrl.isEmpty else {
                     if automatic {
@@ -5176,14 +5185,15 @@ class PlayerViewModel: ObservableObject {
                 recordAffinity: recordAffinity
             )
         }
-        if !isOriginalOrEnglishTranslation(validName) {
+        if recordAffinity && !isOriginalOrEnglishTranslation(validName) && !isGenericDubbingName(validName) {
             UserDefaults.standard.set(validName, forKey: "sloosh_last_voiceover_global")
             UserDefaults.standard.set(validName, forKey: "\(sourceKey)_last_translation_name")
         }
         PlaybackAnalyticsService.shared.updateWatching(
             season: currentSeason,
             episode: currentEpisode,
-            translation: validName
+            translation: validName,
+            explicit: recordAffinity
         )
     }
 

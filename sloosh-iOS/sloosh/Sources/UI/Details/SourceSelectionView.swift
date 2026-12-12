@@ -758,6 +758,7 @@ struct SingleSourceContentView: View {
     @State private var selectedEpisode: Int?
     @State private var selectedTranslationName: String?
     @State private var topTranslationNames: Set<String> = []
+    @State private var hasUserTouchedTranslation = false
 
     private let catalog: PreparedSourceCatalog
     let initialSeason: Int?
@@ -851,11 +852,17 @@ struct SingleSourceContentView: View {
     }
 
     func preferredTranslation(in translations: [AllohaTranslation], preferredName: String?) -> AllohaTranslation? {
-        bestTranslation(in: translations, preferredName: preferredName)
+        let community = PlaybackAnalyticsService.shared.cachedCommunityPopularVoices(for: mediaKey)
+        return bestTranslation(
+            in: translations,
+            preferredName: preferredName,
+            communityPopularVoices: community
+        )
     }
 
     // Selection actions
     func selectTranslation(_ name: String) {
+        hasUserTouchedTranslation = true
         selectedTranslationName = name
         if isSerial {
             var s = selectedSeason
@@ -888,7 +895,7 @@ struct SingleSourceContentView: View {
            let currentT = selectedTranslationName,
            !episodeHasTranslation(season: s, episode: currentE, name: currentT),
            let epObj = catalog.index.episode(season: s, episode: currentE),
-           let bestT = bestTranslation(in: epObj.translations, preferredName: currentT) {
+           let bestT = preferredTranslation(in: epObj.translations, preferredName: currentT) {
             selectedTranslationName = bestT.name
         }
     }
@@ -899,11 +906,11 @@ struct SingleSourceContentView: View {
             if let currentT = selectedTranslationName {
                 if !episodeHasTranslation(season: s, episode: e, name: currentT),
                    let epObj = catalog.index.episode(season: s, episode: e),
-                   let bestT = bestTranslation(in: epObj.translations, preferredName: currentT) {
+                   let bestT = preferredTranslation(in: epObj.translations, preferredName: currentT) {
                     selectedTranslationName = bestT.name
                 }
             } else if let epObj = catalog.index.episode(season: s, episode: e),
-                      let bestT = bestTranslation(in: epObj.translations, preferredName: nil) {
+                      let bestT = preferredTranslation(in: epObj.translations, preferredName: nil) {
                 selectedTranslationName = bestT.name
             }
         }
@@ -923,14 +930,17 @@ struct SingleSourceContentView: View {
         requestedEpisode: Int? = nil
     ) -> (season: Int?, episode: Int?, translationName: String?) {
         let currentKey = PreparedSourceCatalog.resolveMediaKey(kpId: kpId, details: details)
+        let community = PlaybackAnalyticsService.shared.cachedCommunityPopularVoices(for: currentKey)
 
         var savedVoiceover = PlaybackProgressStore.shared.loadLastVoiceover(mediaKey: currentKey, source: sourceKey)
         if savedVoiceover == nil, let kpId, kpId > 0 {
             savedVoiceover = PlaybackProgressStore.shared.loadLastVoiceover(kpId: kpId, source: sourceKey)
         }
+        // Не подставляем обезличенный глобальный "Дубляж", если уже есть рейтинг сообщества
         if savedVoiceover == nil && sourceKey == "alloha",
            let globalVoiceover = UserDefaults.standard.string(forKey: "alloha_last_translation_name"),
-           !isOriginalOrEnglishTranslation(globalVoiceover) {
+           !isOriginalOrEnglishTranslation(globalVoiceover),
+           !(isGenericDubbingName(globalVoiceover) && !community.isEmpty) {
             savedVoiceover = globalVoiceover
         }
 
@@ -977,13 +987,23 @@ struct SingleSourceContentView: View {
                let epNums = index.episodesBySeason[seasonNum], !epNums.isEmpty {
                 let resolvedEpNum = initialEpisode.flatMap { index.episode(season: seasonNum, episode: $0) != nil ? $0 : nil } ?? epNums.first
                 let epObj = resolvedEpNum.flatMap { index.episode(season: seasonNum, episode: $0) }
-                let tName = epObj.flatMap { bestTranslation(in: $0.translations, preferredName: savedVoiceover)?.name }
+                let tName = epObj.flatMap {
+                    bestTranslation(
+                        in: $0.translations,
+                        preferredName: savedVoiceover,
+                        communityPopularVoices: community
+                    )?.name
+                }
                 return (seasonNum, resolvedEpNum, tName)
             }
             return (initialSeason, initialEpisode, nil)
         } else {
             let movieTranslations = result.movie?.translations ?? result.seasons.first?.episodes.first?.translations ?? []
-            let tName = bestTranslation(in: movieTranslations, preferredName: savedVoiceover)?.name
+            let tName = bestTranslation(
+                in: movieTranslations,
+                preferredName: savedVoiceover,
+                communityPopularVoices: community
+            )?.name
             return (nil, nil, tName)
         }
     }
@@ -1071,12 +1091,35 @@ struct SingleSourceContentView: View {
             let key = mediaKey
             if key != "unknown",
                let stats = await PlaybackAnalyticsService.shared.fetchMediaStats(mediaKey: key),
-               allTranslations.count > 1,
-               let top = stats.topTranslation,
-               top.count >= 2 {
-                topTranslationNames = Set(
-                    allTranslations.map(\.name).filter { allohaTranslationNamesMatch($0, top.translation) }
-                )
+               allTranslations.count > 1 {
+                let communityVoices = PlaybackAnalyticsService.shared.cachedCommunityPopularVoices(for: key)
+                if let top = stats.topTranslation,
+                   (!communityVoices.isEmpty || top.count >= 2) {
+                    topTranslationNames = Set(
+                        allTranslations.map(\.name).filter { allohaTranslationNamesMatch($0, top.translation) }
+                    )
+                }
+                if !hasUserTouchedTranslation && !communityVoices.isEmpty {
+                    let sourceKey = source == .source2 ? "collaps" : "alloha"
+                    let hasTitleHistory = PlaybackProgressStore.shared.loadLastVoiceover(mediaKey: key, source: sourceKey) != nil
+                        || ((kpId ?? 0) > 0 && PlaybackProgressStore.shared.loadLastVoiceover(kpId: kpId!, source: sourceKey) != nil)
+                    if !hasTitleHistory {
+                        let pool: [AllohaTranslation] = {
+                            if isSerial, let s = selectedSeason, let e = selectedEpisode,
+                               let epObj = catalog.index.episode(season: s, episode: e) {
+                                return epObj.translations
+                            }
+                            return result.movie?.translations ?? result.seasons.first?.episodes.first?.translations ?? []
+                        }()
+                        if let best = bestTranslation(
+                            in: pool,
+                            preferredName: nil,
+                            communityPopularVoices: communityVoices
+                        ), isTranslationAvailable(best.name) {
+                            selectedTranslationName = best.name
+                        }
+                    }
+                }
             }
         }
     }

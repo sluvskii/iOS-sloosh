@@ -31,6 +31,12 @@ enum WatchPartyPlayerResolver {
             isTv: isTv
         )
 
+        let statsKey = resolvedKpId > 0 ? "kp_\(resolvedKpId)" : (resolvedTmdbId.map { "tmdb_\($0)" } ?? "")
+        if !statsKey.isEmpty {
+            _ = await PlaybackAnalyticsService.shared.fetchMediaStats(mediaKey: statsKey)
+        }
+        let communityVoices = PlaybackAnalyticsService.shared.cachedCommunityPopularVoices(for: statsKey)
+
         guard let wrapper = vm.sourceResultWrapper else {
             ToastManager.shared.show(
                 title: "Смотреть вместе",
@@ -74,7 +80,7 @@ enum WatchPartyPlayerResolver {
             }) ?? translations.first(where: { t in
                 guard let targetVoice else { return false }
                 return allohaTranslationNamesMatch(t.name, targetVoice, exactOnly: false)
-            }) ?? translations.first(where: { $0.name == targetVoice }) ?? translations.first
+            }) ?? bestTranslation(in: translations, preferredName: targetVoice, communityPopularVoices: communityVoices) ?? translations.first
         } else {
             let translations = result.movie?.translations ?? result.seasons.first?.episodes.first?.translations ?? []
             chosenTranslation = translations.first(where: { t in
@@ -84,7 +90,7 @@ enum WatchPartyPlayerResolver {
             }) ?? translations.first(where: { t in
                 guard let targetVoice else { return false }
                 return allohaTranslationNamesMatch(t.name, targetVoice, exactOnly: false)
-            }) ?? translations.first(where: { $0.name == targetVoice }) ?? translations.first
+            }) ?? bestTranslation(in: translations, preferredName: targetVoice, communityPopularVoices: communityVoices) ?? translations.first
         }
 
         guard let translation = chosenTranslation else {

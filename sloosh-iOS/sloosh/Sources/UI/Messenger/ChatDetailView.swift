@@ -79,6 +79,7 @@ public struct ChatDetailView: View {
     @State private var pendingReactionOverrides: [String: (emoji: String?, expiresAt: Date)] = [:]
 
     @State private var isPeerTyping: Bool = false
+    @State private var typingExpiryTask: Task<Void, Never>? = nil
     @State private var livePresence: (isOnline: Bool, lastSeenMs: Int64?)
 
     @FocusState private var isInputFocused: Bool
@@ -225,8 +226,39 @@ public struct ChatDetailView: View {
                 }
             }
         }
+        .onReceive(repo.realtimeChatEventPublisher) { event in
+            guard event.chatId == currentChatId else { return }
+            let updatedList = repo.loadMessagesFromDisk(chatId: currentChatId)
+            Task { @MainActor in
+                await syncMessages(remoteList: updatedList)
+            }
+        }
+        .onReceive(SlooshRealtimeClient.shared.presenceUpdatePublisher) { update in
+            guard update.uid == peerUser.id else { return }
+            let lastSeen: Int64? = update.lastSeenMs > 0 ? update.lastSeenMs : livePresence.lastSeenMs
+            withAnimation(.easeInOut(duration: 0.2)) {
+                self.livePresence = (update.isOnline, lastSeen)
+            }
+        }
+        .onReceive(SlooshRealtimeClient.shared.typingPublisher) { event in
+            guard event.chatId == currentChatId, event.senderUid == peerUser.id else { return }
+            typingExpiryTask?.cancel()
+            withAnimation(.easeInOut(duration: 0.18)) {
+                self.isPeerTyping = event.isTyping
+            }
+            if event.isTyping {
+                typingExpiryTask = Task { @MainActor in
+                    try? await Task.sleep(nanoseconds: 5_000_000_000)
+                    guard !Task.isCancelled else { return }
+                    withAnimation(.easeInOut(duration: 0.2)) {
+                        self.isPeerTyping = false
+                    }
+                }
+            }
+        }
         .task {
             let chatId = currentChatId
+            UserPresenceService.shared.subscribe(uids: [peerUser.id])
             let cached = repo.loadMessagesFromDisk(chatId: chatId)
             if !cached.isEmpty {
                 self.messages = cached
@@ -240,9 +272,9 @@ public struct ChatDetailView: View {
         .onChange(of: messageText) { _, newVal in
             let chatId = currentChatId
             if !newVal.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-                UserPresenceService.shared.sendTyping(chatId: chatId)
+                UserPresenceService.shared.sendTyping(chatId: chatId, peerUserId: peerUser.id)
             } else {
-                UserPresenceService.shared.clearTyping(chatId: chatId)
+                UserPresenceService.shared.clearTyping(chatId: chatId, peerUserId: peerUser.id)
             }
         }
         .onChange(of: scenePhase) { _, phase in
@@ -275,7 +307,9 @@ public struct ChatDetailView: View {
         .onDisappear {
             let chatId = currentChatId
             repo.clearActiveChat(chatId)
-            UserPresenceService.shared.clearTyping(chatId: chatId)
+            UserPresenceService.shared.clearTyping(chatId: chatId, peerUserId: peerUser.id)
+            typingExpiryTask?.cancel()
+            typingExpiryTask = nil
             pollTask?.cancel()
             pollTask = nil
             highlightResetTask?.cancel()
@@ -572,12 +606,24 @@ public struct ChatDetailView: View {
 
     private var inputBar: some View {
         HStack(alignment: .bottom, spacing: 8) {
-            // Attach Movie Button
+            // Attach Movie / Shared Picker Menu
             if editingMessage == nil {
-                Button {
-                    isInputFocused = false
-                    SlooshHaptics.selection()
-                    activeSheet = .movieSelector
+                Menu {
+                    Button {
+                        isInputFocused = false
+                        SlooshHaptics.selection()
+                        activeSheet = .movieSelector
+                    } label: {
+                        Label("Прикрепить фильм", systemImage: "film")
+                    }
+
+                    Button {
+                        isInputFocused = false
+                        SlooshHaptics.action()
+                        WatchPartyRepository.shared.openNewSwipeRoom(with: peerUser)
+                    } label: {
+                        Label("Выбрать фильм вдвоём", systemImage: "sparkles.tv")
+                    }
                 } label: {
                     Image(systemName: "film")
                         .font(.system(size: 16, weight: .semibold))
@@ -589,7 +635,7 @@ public struct ChatDetailView: View {
                 }
                 .buttonStyle(.glassPress)
                 .transition(.scale(scale: 0.6).combined(with: .opacity))
-                .accessibilityLabel("Прикрепить фильм")
+                .accessibilityLabel("Фильм или совместный выбор")
             }
 
             // Floating Glass Text Field Capsule / Morphing Box (Telegram-style inline reply/edit)
@@ -812,27 +858,30 @@ public struct ChatDetailView: View {
         pollTask = Task {
             while !Task.isCancelled {
                 let policy = NetworkMonitor.shared.adaptivePolicy
-                let intervalSeconds = max(1.6, min(4.0, policy.messengerPollIntervalSeconds * 0.55))
+                let wsLive = SlooshRealtimeClient.shared.isConnected
+                let intervalSeconds = wsLive
+                    ? max(24.0, policy.messengerPollIntervalSeconds * 6.0)
+                    : max(1.6, min(4.0, policy.messengerPollIntervalSeconds * 0.55))
                 try? await Task.sleep(nanoseconds: UInt64(intervalSeconds * 1_000_000_000))
                 if Task.isCancelled { break }
                 guard NetworkMonitor.shared.isConnected else { continue }
                 let chatId = currentChatId
 
-                async let fetchMsg = repo.fetchMessages(chatId: chatId)
-                async let fetchPresence = UserPresenceService.shared.fetchUserPresence(userId: peerUser.id)
-                async let fetchTyping = UserPresenceService.shared.isPeerTyping(chatId: chatId, peerUserId: peerUser.id)
-
-                let (list, presence, typing) = await (fetchMsg, fetchPresence, fetchTyping)
-
+                let list = await repo.fetchMessages(chatId: chatId)
                 if Task.isCancelled { break }
-
                 await syncMessages(remoteList: list)
 
-                await MainActor.run {
-                    if self.livePresence.isOnline != presence.isOnline || self.livePresence.lastSeenMs != presence.lastSeenMs || self.isPeerTyping != typing {
-                        withAnimation(.easeInOut(duration: 0.2)) {
-                            self.livePresence = presence
-                            self.isPeerTyping = typing
+                if !SlooshRealtimeClient.shared.isConnected {
+                    async let fetchPresence = UserPresenceService.shared.fetchUserPresence(userId: peerUser.id)
+                    async let fetchTyping = UserPresenceService.shared.isPeerTyping(chatId: chatId, peerUserId: peerUser.id)
+                    let (presence, typing) = await (fetchPresence, fetchTyping)
+                    if Task.isCancelled { break }
+                    await MainActor.run {
+                        if self.livePresence.isOnline != presence.isOnline || self.livePresence.lastSeenMs != presence.lastSeenMs || self.isPeerTyping != typing {
+                            withAnimation(.easeInOut(duration: 0.2)) {
+                                self.livePresence = presence
+                                self.isPeerTyping = typing
+                            }
                         }
                     }
                 }
@@ -1109,8 +1158,15 @@ private struct PeakMessageBubbleContent: View {
 
                     WatchPartyInviteCardView(payload: party, isFromMe: isFromMe) { invite in
                         guard !isPreview else { return }
-                        let cid = invite.chatId ?? MessengerRepository.shared.getOrCreateChatId(peerUserId: peerUser.id)
-                        WatchPartyRepository.shared.acceptInviteFromChat(partyId: invite.partyId, chatId: cid)
+                        if invite.isSwipeMode {
+                            WatchPartyRepository.shared.pendingSwipeRoomPresentation = WatchPartySwipePresentation(
+                                partyId: invite.partyId,
+                                peerUser: peerUser
+                            )
+                        } else {
+                            let cid = invite.chatId ?? MessengerRepository.shared.getOrCreateChatId(peerUserId: peerUser.id)
+                            WatchPartyRepository.shared.acceptInviteFromChat(partyId: invite.partyId, chatId: cid)
+                        }
                     }
                 }
             } else if message.type == .media, let media = message.media {

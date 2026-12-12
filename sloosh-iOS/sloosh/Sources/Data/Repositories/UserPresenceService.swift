@@ -75,10 +75,60 @@ public final class UserPresenceService: ObservableObject {
     private var lastOnlineHeartbeatUserId: String?
     private var typingDebounceTask: Task<Void, Never>?
     private var lastTypingSentAt: Date = .distantPast
+    private var lastWsTypingSentAt: Date = .distantPast
     private var presenceLastFetchedAt: [String: Date] = [:]
+    private var wsCancellables = Set<AnyCancellable>()
+    private var wsAuthoritativeUids = Set<String>()
+    private var wsTypingExpiryTasks: [String: Task<Void, Never>] = [:]
+    @Published private(set) var wsTypingState: [String: (isTyping: Bool, expiresAt: Date)] = [:]
     @Published private(set) var presenceCache: [String: (isOnline: Bool, lastSeenMs: Int64?)] = [:]
 
-    private init() {}
+    private init() {
+        let client = SlooshRealtimeClient.shared
+        client.presenceUpdatePublisher
+            .sink { [weak self] update in
+                guard let self else { return }
+                self.wsAuthoritativeUids.insert(update.uid)
+                let lastSeen: Int64? = update.lastSeenMs > 0 ? update.lastSeenMs : self.presenceCache[update.uid]?.lastSeenMs
+                self.updateCache(userId: update.uid, isOnline: update.isOnline, lastSeenMs: lastSeen)
+            }
+            .store(in: &wsCancellables)
+
+        client.typingPublisher
+            .sink { [weak self] evt in
+                guard let self else { return }
+                let key = "\(evt.chatId)|\(evt.senderUid)"
+                self.wsTypingExpiryTasks[key]?.cancel()
+                self.wsTypingExpiryTasks.removeValue(forKey: key)
+                if evt.isTyping {
+                    self.wsTypingState[key] = (true, Date().addingTimeInterval(5.5))
+                    self.wsTypingExpiryTasks[key] = Task { @MainActor [weak self] in
+                        try? await Task.sleep(nanoseconds: 5_500_000_000)
+                        guard !Task.isCancelled else { return }
+                        self?.wsTypingState.removeValue(forKey: key)
+                        self?.wsTypingExpiryTasks.removeValue(forKey: key)
+                    }
+                } else {
+                    self.wsTypingState.removeValue(forKey: key)
+                }
+            }
+            .store(in: &wsCancellables)
+    }
+
+    public func subscribe(uids: [String]) {
+        SlooshRealtimeClient.shared.subscribePresence(uids: uids)
+    }
+
+    public func liveTypingState(chatId: String, peerUserId: String) -> Bool? {
+        guard SlooshRealtimeClient.shared.isConnected else { return nil }
+        let key = "\(chatId)|\(peerUserId)"
+        guard let entry = wsTypingState[key] else { return false }
+        if entry.expiresAt > Date() {
+            return entry.isTyping
+        }
+        wsTypingState.removeValue(forKey: key)
+        return false
+    }
 
     private func makeURL(path: String) async -> URL? {
         await MessengerRepository.shared.makeURL(path: path)
@@ -86,6 +136,9 @@ public final class UserPresenceService: ObservableObject {
 
     public func getCachedPresence(userId: String) -> (isOnline: Bool, lastSeenMs: Int64?)? {
         if let cached = presenceCache[userId] {
+            if SlooshRealtimeClient.shared.isConnected && wsAuthoritativeUids.contains(userId) {
+                return (cached.isOnline, cached.lastSeenMs)
+            }
             let trulyOnline = PresenceFormatter.isOnline(isOnlineFlag: cached.isOnline, lastSeenMs: cached.lastSeenMs)
             return (trulyOnline, cached.lastSeenMs)
         }
@@ -108,8 +161,9 @@ public final class UserPresenceService: ObservableObject {
         stopHeartbeat()
         setOnline()
 
-        // Пинг каждые 30 секунд
-        heartbeatTimer = Timer.scheduledTimer(withTimeInterval: 30.0, repeats: true) { [weak self] _ in
+        // Если WebSocket активен, RTDB пинг нужен лишь изредка (60с) для резервных клиентов
+        let interval = SlooshRealtimeClient.shared.isConnected ? 60.0 : 30.0
+        heartbeatTimer = Timer.scheduledTimer(withTimeInterval: interval, repeats: true) { [weak self] _ in
             Task { @MainActor [weak self] in
                 self?.sendHeartbeat(isOnline: true)
             }
@@ -178,6 +232,12 @@ public final class UserPresenceService: ObservableObject {
     // MARK: - Live User Presence Query
 
     public func fetchUserPresence(userId: String) async -> (isOnline: Bool, lastSeenMs: Int64?) {
+        if SlooshRealtimeClient.shared.isConnected,
+           wsAuthoritativeUids.contains(userId),
+           let cached = presenceCache[userId] {
+            return (cached.isOnline, cached.lastSeenMs)
+        }
+
         let now = Date()
         if let lastFetch = presenceLastFetchedAt[userId], now.timeIntervalSince(lastFetch) < 15.0,
            let cached = presenceCache[userId] {
@@ -239,13 +299,18 @@ public final class UserPresenceService: ObservableObject {
 
     // MARK: - Typing Indicator
 
-    public func sendTyping(chatId: String) {
+    public func sendTyping(chatId: String, peerUserId: String? = nil) {
         guard let currentUser = AuthRepository.shared.currentUser, !currentUser.isAnonymous else { return }
         let now = Date()
         let nowMs = Int64(now.timeIntervalSince1970 * 1000)
+        let resolvedPeer = peerUserId ?? inferPeerUid(chatId: chatId, selfUid: currentUser.id)
 
-        // Троттлинг: шлем запрос в сеть не чаще одного раза в 3 секунды при непрерывном вводе
-        if now.timeIntervalSince(lastTypingSentAt) > 3.0 {
+        if SlooshRealtimeClient.shared.isConnected, let peer = resolvedPeer {
+            if now.timeIntervalSince(lastWsTypingSentAt) > 1.2 {
+                lastWsTypingSentAt = now
+                SlooshRealtimeClient.shared.sendTyping(chatId: chatId, peerUid: peer, isTyping: true)
+            }
+        } else if now.timeIntervalSince(lastTypingSentAt) > 3.0 {
             lastTypingSentAt = now
             Task {
                 if let url = await makeURL(path: "chats/\(chatId)/typing/\(currentUser.id)") {
@@ -263,14 +328,21 @@ public final class UserPresenceService: ObservableObject {
         typingDebounceTask = Task {
             try? await Task.sleep(nanoseconds: 3_500_000_000)
             guard !Task.isCancelled else { return }
-            self.clearTyping(chatId: chatId)
+            self.clearTyping(chatId: chatId, peerUserId: resolvedPeer)
         }
     }
 
-    public func clearTyping(chatId: String) {
+    public func clearTyping(chatId: String, peerUserId: String? = nil) {
         guard let currentUser = AuthRepository.shared.currentUser, !currentUser.isAnonymous else { return }
         typingDebounceTask?.cancel()
         typingDebounceTask = nil
+        lastWsTypingSentAt = .distantPast
+
+        let resolvedPeer = peerUserId ?? inferPeerUid(chatId: chatId, selfUid: currentUser.id)
+        if SlooshRealtimeClient.shared.isConnected, let peer = resolvedPeer {
+            SlooshRealtimeClient.shared.sendTyping(chatId: chatId, peerUid: peer, isTyping: false)
+            return
+        }
 
         Task {
             if let url = await makeURL(path: "chats/\(chatId)/typing/\(currentUser.id)") {
@@ -282,6 +354,9 @@ public final class UserPresenceService: ObservableObject {
     }
 
     public func isPeerTyping(chatId: String, peerUserId: String) async -> Bool {
+        if let live = liveTypingState(chatId: chatId, peerUserId: peerUserId) {
+            return live
+        }
         guard let url = await makeURL(path: "chats/\(chatId)/typing/\(peerUserId)") else { return false }
         guard let (data, response) = try? await URLSession.shared.data(from: url),
               let http = response as? HTTPURLResponse, (200...299).contains(http.statusCode),
@@ -294,5 +369,17 @@ public final class UserPresenceService: ObservableObject {
 
         let now = Int64(Date().timeIntervalSince1970 * 1000)
         return (now - timestamp) >= 0 && (now - timestamp) < 4_500
+    }
+
+    private func inferPeerUid(chatId: String, selfUid: String) -> String? {
+        if chatId.hasPrefix("\(selfUid)_") {
+            let rest = String(chatId.dropFirst(selfUid.count + 1))
+            return rest.isEmpty ? nil : rest
+        }
+        if chatId.hasSuffix("_\(selfUid)") {
+            let rest = String(chatId.dropLast(selfUid.count + 1))
+            return rest.isEmpty ? nil : rest
+        }
+        return nil
     }
 }
