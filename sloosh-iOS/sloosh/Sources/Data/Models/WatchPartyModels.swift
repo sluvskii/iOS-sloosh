@@ -349,6 +349,26 @@ public struct WatchPartySwipeSession: Codable, Sendable, Equatable, Hashable {
     public var votes: [String: [String: Bool]]
     public var matchedMedia: WatchPartySwipeCard?
 
+    public init(
+        partyId: String,
+        hostUid: String,
+        participantUids: [String],
+        category: String,
+        status: String,
+        deck: [WatchPartySwipeCard],
+        votes: [String: [String: Bool]],
+        matchedMedia: WatchPartySwipeCard? = nil
+    ) {
+        self.partyId = partyId
+        self.hostUid = hostUid
+        self.participantUids = participantUids
+        self.category = category
+        self.status = status
+        self.deck = deck
+        self.votes = votes
+        self.matchedMedia = matchedMedia
+    }
+
     public var isMatched: Bool {
         status == "matched" && matchedMedia != nil
     }

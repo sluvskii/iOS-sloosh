@@ -240,10 +240,10 @@ struct WatchPartySyncTests {
         check(abs(clock.calibratedNowMs(localNowMs: 10_000) - 10_500) <= 5, "Calibrated clock compensates local time accurately")
 
         // Test 11: Backwards compatibility for legacy WatchPartyInvitePayload + Swipe models
-        let legacyJson = """
+        let legacyInviteJson = """
         {"partyId":"wp_leg","mediaId":"kp_1","mediaType":"movie","title":"Матрица","status":"active"}
         """.data(using: .utf8)!
-        let decodedLegacy = try! decoder.decode(WatchPartyInvitePayload.self, from: legacyJson)
+        let decodedLegacy = try! decoder.decode(WatchPartyInvitePayload.self, from: legacyInviteJson)
         check(!decodedLegacy.isSwipeMode && decodedLegacy.mode == nil, "Legacy WatchPartyInvitePayload decodes without mode field")
 
         let swipeSession = WatchPartySwipeSession(

@@ -123,11 +123,7 @@ public final class UserPresenceService: ObservableObject {
         guard SlooshRealtimeClient.shared.isConnected else { return nil }
         let key = "\(chatId)|\(peerUserId)"
         guard let entry = wsTypingState[key] else { return false }
-        if entry.expiresAt > Date() {
-            return entry.isTyping
-        }
-        wsTypingState.removeValue(forKey: key)
-        return false
+        return entry.expiresAt > Date() ? entry.isTyping : false
     }
 
     private func makeURL(path: String) async -> URL? {
