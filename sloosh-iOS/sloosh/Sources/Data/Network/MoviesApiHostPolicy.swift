@@ -260,6 +260,14 @@ public enum MoviesRepositoryCacheKeyPolicy {
 /// the active images gateway (`api.slooshapp.ru`) so cached records never stall on blocked mirrors.
 public enum ImageProxyURLRewriter {
     private static let tmdbSizeRegex = try? NSRegularExpression(pattern: #"/api/v1/images/tmdb/(w\d+|original)/"#)
+    private static let youtubeThumbRegex = try? NSRegularExpression(
+        pattern: #"^https?://(?:img\.youtube\.com|i\d*\.ytimg\.com)/vi/([A-Za-z0-9_-]{11})/([a-z0-9_]+\.jpg)(?:\?.*)?$"#,
+        options: [.caseInsensitive]
+    )
+    private static let ytProxiedThumbRegex = try? NSRegularExpression(
+        pattern: #"/api/v1/images/yt/([A-Za-z0-9_-]{11})/([a-z0-9_]+(?:\.jpg)?)$"#,
+        options: [.caseInsensitive]
+    )
     private static let kinopoiskSizeTokens: Set<String> = ["orig", "300x450", "600x900", "x1000", "1920x"]
 
     public static func rewrite(
@@ -285,6 +293,35 @@ public enum ImageProxyURLRewriter {
             str = str
                 .replacingOccurrences(of: "https://api.sloosh.workers.dev", with: base)
                 .replacingOccurrences(of: "http://api.sloosh.workers.dev", with: base)
+        }
+
+        // Proxy YouTube trailer thumbnails through our active gateway (zero-disk streaming pass-through)
+        if let regex = youtubeThumbRegex {
+            let fullRange = NSRange(str.startIndex..<str.endIndex, in: str)
+            if let match = regex.firstMatch(in: str, options: [], range: fullRange),
+               let idRange = Range(match.range(at: 1), in: str),
+               let fileRange = Range(match.range(at: 2), in: str) {
+                let videoId = String(str[idRange])
+                let rawFile = String(str[fileRange]).lowercased()
+                let targetFile = (isLowQuality && rawFile != "default.jpg") ? "mqdefault.jpg" : rawFile
+                str = "\(base)/api/v1/images/yt/\(videoId)/\(targetFile)"
+                return URL(string: str) ?? original
+            }
+        }
+
+        // Adapt already-proxied YouTube thumbnail quality when Low Data Mode / low quality toggles
+        if str.contains("/api/v1/images/yt/"), let regex = ytProxiedThumbRegex {
+            let fullRange = NSRange(str.startIndex..<str.endIndex, in: str)
+            if let match = regex.firstMatch(in: str, options: [], range: fullRange),
+               let idRange = Range(match.range(at: 1), in: str),
+               let fileRange = Range(match.range(at: 2), in: str) {
+                let videoId = String(str[idRange])
+                let rawFile = String(str[fileRange]).lowercased()
+                let normalizedFile = rawFile.hasSuffix(".jpg") ? rawFile : "\(rawFile).jpg"
+                let targetFile = (isLowQuality && normalizedFile != "default.jpg") ? "mqdefault.jpg" : normalizedFile
+                str = "\(base)/api/v1/images/yt/\(videoId)/\(targetFile)"
+                return URL(string: str) ?? original
+            }
         }
 
         // Proxy raw TMDB images through the active gateway

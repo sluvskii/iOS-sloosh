@@ -206,6 +206,27 @@ struct SlooshCacheAndErrorTests {
             "colorSampleURL maps 4K TMDB backdrop to compact w300 thumbnail"
         )
 
+        // YouTube trailer thumbnail proxying (img.youtube.com & i.ytimg.com -> active gateway /api/v1/images/yt/...)
+        let ytImgThumb = URL(string: "https://img.youtube.com/vi/Way9Dexny3w/hqdefault.jpg")
+        check(
+            ImageProxyURLRewriter.rewrite(url: ytImgThumb, activeImagesBaseURL: primary, isLowQuality: false)?.absoluteString == "https://api.slooshapp.ru/api/v1/images/yt/Way9Dexny3w/hqdefault.jpg",
+            "img.youtube.com trailer thumbnail proxies through active gateway"
+        )
+        check(
+            ImageProxyURLRewriter.rewrite(url: ytImgThumb, activeImagesBaseURL: primary, isLowQuality: true)?.absoluteString == "https://api.slooshapp.ru/api/v1/images/yt/Way9Dexny3w/mqdefault.jpg",
+            "YouTube trailer thumbnail downsizes to mqdefault.jpg in low quality mode"
+        )
+        let iYtImgThumb = URL(string: "https://i.ytimg.com/vi/uJMCNJP2ipI/maxresdefault.jpg?sqp=123")
+        check(
+            ImageProxyURLRewriter.rewrite(url: iYtImgThumb, activeImagesBaseURL: primary, isLowQuality: false)?.absoluteString == "https://api.slooshapp.ru/api/v1/images/yt/uJMCNJP2ipI/maxresdefault.jpg",
+            "i.ytimg.com trailer thumbnail strips query noise and proxies through active gateway"
+        )
+        let proxiedYtThumb = URL(string: "https://api.sloosh.workers.dev/api/v1/images/yt/Way9Dexny3w/hqdefault.jpg")
+        check(
+            ImageProxyURLRewriter.rewrite(url: proxiedYtThumb, activeImagesBaseURL: primary, isLowQuality: true)?.absoluteString == "https://api.slooshapp.ru/api/v1/images/yt/Way9Dexny3w/mqdefault.jpg",
+            "Legacy workers.dev proxied YouTube thumbnail rewrites to active gateway and adapts quality"
+        )
+
         // 11. AuthTokenExpiryPolicy: cold-start JWT exp decoding skips unnecessary Google refresh
         func makeJWT(exp: TimeInterval) -> String {
             func b64url(_ text: String) -> String {
