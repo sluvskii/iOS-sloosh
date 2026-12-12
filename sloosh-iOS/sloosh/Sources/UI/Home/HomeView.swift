@@ -1271,8 +1271,7 @@ class HomeViewModel: ObservableObject {
                 return
             }
             print("Failed to load category data: \(error)")
-            if key.searchFilters.isEmpty,
-               (cachedItems[key] == nil || cachedItems[key]?.isEmpty == true),
+            if key.searchFilters.isEmpty, (cachedItems[key] == nil || cachedItems[key]?.isEmpty == true),
                let fallback = await loadFallbackFromDisk(for: cat, filter: key.filter),
                !fallback.isEmpty {
                 cachedItems[key] = fallback
