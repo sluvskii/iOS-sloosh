@@ -111,7 +111,11 @@ public final class PlaybackProgressStore: ObservableObject {
     }
 
     private init() {
+        // Реагируем только на реальную смену учётной записи (а не на тихое обновление idToken)
         AuthRepository.shared.$currentUser
+            .map { $0?.isAnonymous == false ? $0?.id : nil }
+            .removeDuplicates()
+            .dropFirst()
             .receive(on: RunLoop.main)
             .sink { [weak self] _ in
                 self?.handleUserChanged()
@@ -194,15 +198,7 @@ public final class PlaybackProgressStore: ObservableObject {
             }
             lastSyncedUserId = user.id
             lastSyncTime = now
-            
-            Task {
-                if let remoteProgress = await CloudSyncService.shared.fetchRemoteProgress(userId: user.id, idToken: user.idToken) {
-                    await self.syncRemoteProgressToLocal(remoteProgress, userId: user.id)
-                }
-                if let remoteMetadata = await CloudSyncService.shared.fetchRemoteMetadata(userId: user.id, idToken: user.idToken) {
-                    await self.syncRemoteMetadataToLocal(remoteMetadata, userId: user.id)
-                }
-            }
+            CloudSyncService.shared.syncAllData(force: force)
         } else {
             lastSyncedUserId = nil
         }

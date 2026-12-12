@@ -17,6 +17,8 @@ public final class AuthRepository: ObservableObject {
     private let userDefaultsKey = "sloosh_user_profile"
     private var tokenLastRefreshedAt: Date = .distantPast
     private let tokenRefreshCooldown: TimeInterval = 3000 // 50 минут (Firebase ID token валиден 60 мин)
+    private var lastTokenRefreshFailureAt: Date = .distantPast
+    private let tokenRefreshFailureBackoff: TimeInterval = 15
     private var inFlightTokenRefresh: Task<String?, Never>?
     private var tokenRefreshGeneration = 0
 
@@ -110,6 +112,7 @@ public final class AuthRepository: ObservableObject {
         }
         if user.idToken != nil {
             self.tokenLastRefreshedAt = Date()
+            self.lastTokenRefreshFailureAt = .distantPast
         }
         if let data = try? JSONEncoder().encode(user) {
             UserDefaults.standard.set(data, forKey: userDefaultsKey)
@@ -118,6 +121,15 @@ public final class AuthRepository: ObservableObject {
             Task {
                 await checkAdminStatus()
             }
+        }
+    }
+
+    private func persistRefreshedTokens(_ user: UserProfile) {
+        self.currentUser = user
+        self.tokenLastRefreshedAt = Date()
+        self.lastTokenRefreshFailureAt = .distantPast
+        if let data = try? JSONEncoder().encode(user) {
+            UserDefaults.standard.set(data, forKey: userDefaultsKey)
         }
     }
 
@@ -527,6 +539,7 @@ public final class AuthRepository: ObservableObject {
         inFlightTokenRefresh?.cancel()
         inFlightTokenRefresh = nil
         tokenLastRefreshedAt = .distantPast
+        lastTokenRefreshFailureAt = .distantPast
 
         self.currentUser = nil
         self.isAdmin = false
@@ -576,8 +589,23 @@ public final class AuthRepository: ObservableObject {
             return currentUser?.idToken
         }
 
-        // Если токен уже есть и был обновлён менее 50 минут назад — отдаём мгновенно без сетевого запроса!
-        if !force, let token = user.idToken, !token.isEmpty, Date().timeIntervalSince(tokenLastRefreshedAt) < tokenRefreshCooldown {
+        // Проверяем реальный JWT `exp` (с запасом 5 минут) и локальный cooldown:
+        // на холодном старте свежий токен отдаётся за 0 мс без блокирующего запроса в Google.
+        if !force,
+           let token = user.idToken,
+           !token.isEmpty,
+           !AuthTokenExpiryPolicy.needsRefresh(
+               idToken: token,
+               lastRefreshedAt: tokenLastRefreshedAt,
+               cooldown: tokenRefreshCooldown
+           ) {
+            return token
+        }
+
+        if !force,
+           Date().timeIntervalSince(lastTokenRefreshFailureAt) < tokenRefreshFailureBackoff,
+           let token = user.idToken,
+           !token.isEmpty {
             return token
         }
 
@@ -619,10 +647,10 @@ public final class AuthRepository: ObservableObject {
                 guard let httpResp = response as? HTTPURLResponse, httpResp.statusCode == 200,
                       let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
                       let newIdToken = json["id_token"] as? String else {
+                    self.lastTokenRefreshFailureAt = Date()
                     return liveUser.idToken
                 }
 
-                self.tokenLastRefreshedAt = Date()
                 let newRefreshToken = (json["refresh_token"] as? String) ?? liveUser.refreshToken ?? refreshToken
 
                 // Сохраняем актуальные поля профиля (имя, тег, аватар), обновляя только токены
@@ -638,10 +666,14 @@ public final class AuthRepository: ObservableObject {
                     refreshToken: newRefreshToken,
                     createdAt: liveUser.createdAt
                 )
-                self.saveUser(updatedUser)
+                self.persistRefreshedTokens(updatedUser)
                 return newIdToken
             } catch {
-                guard let self, self.currentUser?.id == targetUserId else { return nil }
+                guard let self,
+                      !Task.isCancelled,
+                      self.tokenRefreshGeneration == generation,
+                      self.currentUser?.id == targetUserId else { return nil }
+                self.lastTokenRefreshFailureAt = Date()
                 return self.currentUser?.idToken
             }
         }

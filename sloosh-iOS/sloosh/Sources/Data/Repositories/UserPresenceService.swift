@@ -71,6 +71,8 @@ public final class UserPresenceService: ObservableObject {
     public static let shared = UserPresenceService()
 
     private var heartbeatTimer: Timer?
+    private var lastOnlineHeartbeatAt: Date = .distantPast
+    private var lastOnlineHeartbeatUserId: String?
     private var typingDebounceTask: Task<Void, Never>?
     private var lastTypingSentAt: Date = .distantPast
     private var presenceLastFetchedAt: [String: Date] = [:]
@@ -97,6 +99,12 @@ public final class UserPresenceService: ObservableObject {
     // MARK: - Heartbeat & Online Lifecycle
 
     public func startHeartbeat() {
+        let currentUserId = AuthRepository.shared.currentUser?.id
+        if heartbeatTimer != nil,
+           currentUserId == lastOnlineHeartbeatUserId,
+           Date().timeIntervalSince(lastOnlineHeartbeatAt) < 20.0 {
+            return
+        }
         stopHeartbeat()
         setOnline()
 
@@ -124,6 +132,12 @@ public final class UserPresenceService: ObservableObject {
 
     private func sendHeartbeat(isOnline: Bool = true) {
         guard let currentUser = AuthRepository.shared.currentUser, !currentUser.isAnonymous else { return }
+        if isOnline {
+            lastOnlineHeartbeatAt = Date()
+            lastOnlineHeartbeatUserId = currentUser.id
+        } else {
+            lastOnlineHeartbeatAt = .distantPast
+        }
         let nowMs = Int64(Date().timeIntervalSince1970 * 1000)
 
         updateCache(userId: currentUser.id, isOnline: isOnline, lastSeenMs: nowMs)

@@ -52,6 +52,7 @@ public final class NetworkMonitor: ObservableObject {
     private let queue = DispatchQueue(label: "com.sloosh.networkmonitor", qos: .utility)
     private var hasReportedInitial = false
     private var confirmedOffline = false
+    private var lastInterfaceSignature: String = ""
     private var offlineDebounceTask: Task<Void, Never>?
     private var reconnectDebounceTask: Task<Void, Never>?
     private var powerObserver: NSObjectProtocol?
@@ -81,15 +82,19 @@ public final class NetworkMonitor: ObservableObject {
                 isExpensive: expensive,
                 isConstrained: constrained
             )
+            let interfaceNames = path.availableInterfaces.map(\.name).sorted().joined(separator: ",")
+            let interfaceSignature = "\(newProfile.rawValue)|\(interfaceNames)"
 
             Task { @MainActor [weak self] in
                 guard let self else { return }
                 let wasConnected = self.isConnected
+                let previousSignature = self.lastInterfaceSignature
                 self.isConnected = connected
                 self.isCellular = cellular
                 self.isExpensive = expensive
                 self.isConstrained = constrained
                 self.profile = newProfile
+                self.lastInterfaceSignature = interfaceSignature
                 Self.updateSnapshot(profile: newProfile, lowPower: self.isLowPowerMode)
 
                 if self.hasReportedInitial {
@@ -97,6 +102,10 @@ public final class NetworkMonitor: ObservableObject {
                         self.scheduleOfflineNotification()
                     } else if connected && !wasConnected {
                         self.handleReconnection()
+                    } else if connected && wasConnected && !previousSignature.isEmpty && previousSignature != interfaceSignature {
+                        // Wi-Fi <-> Cellular or VPN toggle: reset host health immediately so previously
+                        // cooled-down hosts are retried on the new route without waiting out cooldown.
+                        MoviesApi.resetHostHealth()
                     }
                 } else {
                     self.hasReportedInitial = true

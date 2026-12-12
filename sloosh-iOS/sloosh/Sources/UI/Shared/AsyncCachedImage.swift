@@ -3,9 +3,60 @@ import UIKit
 import ImageIO
 import Combine
 
-public final class ImageCache {
+private actor ImagePrefetchCoordinator {
+    static let shared = ImagePrefetchCoordinator()
+
+    private let maxConcurrent = 2
+    private var activeCount = 0
+    private var waiters: [CheckedContinuation<Void, Never>] = []
+
+    func withPermit<T: Sendable>(_ operation: @Sendable () async -> T) async -> T {
+        await acquire()
+        defer { release() }
+        return await operation()
+    }
+
+    private func acquire() async {
+        if activeCount < maxConcurrent {
+            activeCount += 1
+            return
+        }
+        await withCheckedContinuation { continuation in
+            waiters.append(continuation)
+        }
+    }
+
+    private func release() {
+        if !waiters.isEmpty {
+            let next = waiters.removeFirst()
+            next.resume()
+        } else {
+            activeCount = max(0, activeCount - 1)
+        }
+    }
+}
+
+public final class ImageCache: @unchecked Sendable {
     public static let shared = ImageCache()
     private let cache = NSCache<NSString, UIImage>()
+
+    private final class InFlightLoadEntry: @unchecked Sendable {
+        let id: UUID
+        let task: Task<UIImage?, Never>
+        var waiterCount: Int = 1
+
+        init(id: UUID, task: Task<UIImage?, Never>) {
+            self.id = id
+            self.task = task
+        }
+    }
+
+    private final class WaiterReleaseFlag: @unchecked Sendable {
+        var didRelease = false
+    }
+
+    private let inFlightLock = NSLock()
+    private var inFlightLoads: [String: InFlightLoadEntry] = [:]
 
     /// Сеть для картинок: короткий таймаут ожидания ответа, чтобы при блокировке
     /// хостинга постеры не «висели» по минуте (системный таймаут по умолчанию — 60 с).
@@ -19,12 +70,10 @@ public final class ImageCache {
         config.httpMaximumConnectionsPerHost = 8
         return URLSession(configuration: config)
     }()
-    
+
     private init() {
-        // 120 MB in memory (40 MB in Low Power) prevents large backdrops from evicting visible cards during swipes
-        let limit = ProcessInfo.processInfo.isLowPowerModeEnabled ? 40 * 1024 * 1024 : 120 * 1024 * 1024
-        cache.totalCostLimit = limit
-        
+        updateMemoryLimit()
+
         NotificationCenter.default.addObserver(
             forName: UIApplication.didReceiveMemoryWarningNotification,
             object: nil,
@@ -32,6 +81,31 @@ public final class ImageCache {
         ) { [weak self] _ in
             self?.clear()
         }
+
+        NotificationCenter.default.addObserver(
+            forName: Notification.Name.NSProcessInfoPowerStateDidChange,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            self?.updateMemoryLimit()
+        }
+    }
+
+    private func updateMemoryLimit() {
+        // 120 MB in memory (40 MB in Low Power) prevents large backdrops from evicting visible cards during swipes
+        let limit = ProcessInfo.processInfo.isLowPowerModeEnabled ? 40 * 1024 * 1024 : 120 * 1024 * 1024
+        cache.totalCostLimit = limit
+    }
+
+    private static func permitsMemoryCache(_ cachePolicy: URLRequest.CachePolicy) -> Bool {
+        cachePolicy == .returnCacheDataElseLoad
+            || cachePolicy == .returnCacheDataDontLoad
+            || cachePolicy == .useProtocolCachePolicy
+    }
+
+    private static func inFlightKey(url: URL, maxPixelSize: CGFloat, cachePolicy: URLRequest.CachePolicy) -> String {
+        let policyBucket = cachePolicy == .reloadIgnoringLocalCacheData ? "reload" : "cached"
+        return "\(url.absoluteString)|\(Int(maxPixelSize))|\(policyBucket)"
     }
     
     public func image(forKey key: String) -> UIImage? {
@@ -115,31 +189,238 @@ public final class ImageCache {
         )
     }
 
-    public static func prefetch(urls: [URL]) {
+    /// Joins an already-running download for `url` without starting a new network request.
+    /// Used by dominant-color preloading to reuse the hero backdrop already being fetched.
+    public func existingInFlightImage(for url: URL, maxPixelSize: CGFloat = 1440) async -> UIImage? {
+        let effectiveUrl = Self.resolveEffectiveUrl(url) ?? url
+        let coalescingKey = Self.inFlightKey(url: effectiveUrl, maxPixelSize: maxPixelSize, cachePolicy: .returnCacheDataElseLoad)
+
+        let entry: InFlightLoadEntry? = inFlightLock.withLock {
+            guard let existing = inFlightLoads[coalescingKey] else { return nil }
+            existing.waiterCount += 1
+            return existing
+        }
+
+        guard let entry else { return nil }
+        return await awaitInFlightEntry(entry, forKey: coalescingKey)
+    }
+
+    /// Coalesced image loader shared by `AsyncCachedImage`, UIKit carousels, and background prefetch.
+    /// Guarantees only one network request per effective URL + decode size at any time.
+    public func loadImage(
+        url: URL,
+        resolveEffective: Bool = true,
+        cachePolicy: URLRequest.CachePolicy = .returnCacheDataElseLoad,
+        maxPixelSize: CGFloat = 1440,
+        allowRetry: Bool = true,
+        storeInMemory: Bool = true
+    ) async -> UIImage? {
+        guard !Task.isCancelled else { return nil }
+        let effectiveUrl = resolveEffective ? (Self.resolveEffectiveUrl(url) ?? url) : url
+        let key = effectiveUrl.absoluteString
+        let usesMemory = storeInMemory && Self.permitsMemoryCache(cachePolicy)
+
+        if usesMemory, let cached = image(forKey: key) {
+            return cached
+        }
+        if isFailed(url: key) {
+            return nil
+        }
+
+        let coalescingKey = Self.inFlightKey(url: effectiveUrl, maxPixelSize: maxPixelSize, cachePolicy: cachePolicy)
+        let entry: InFlightLoadEntry = inFlightLock.withLock {
+            if let existing = inFlightLoads[coalescingKey] {
+                existing.waiterCount += 1
+                return existing
+            }
+            let entryId = UUID()
+            let task = Task.detached(priority: allowRetry ? .userInitiated : .utility) { [weak self] () -> UIImage? in
+                guard let self else { return nil }
+                defer {
+                    self.inFlightLock.withLock {
+                        if self.inFlightLoads[coalescingKey]?.id == entryId {
+                            self.inFlightLoads.removeValue(forKey: coalescingKey)
+                        }
+                    }
+                }
+                return await self.performSingleLoad(
+                    url: effectiveUrl,
+                    cachePolicy: cachePolicy,
+                    maxPixelSize: maxPixelSize,
+                    allowRetry: allowRetry,
+                    storeInMemory: storeInMemory
+                )
+            }
+            let created = InFlightLoadEntry(id: entryId, task: task)
+            inFlightLoads[coalescingKey] = created
+            return created
+        }
+
+        return await awaitInFlightEntry(entry, forKey: coalescingKey)
+    }
+
+    private func awaitInFlightEntry(_ entry: InFlightLoadEntry, forKey coalescingKey: String) async -> UIImage? {
+        let releaseFlag = WaiterReleaseFlag()
+        let releaseWaiter: @Sendable (Bool) -> Void = { [weak self] cancelled in
+            guard let self else { return }
+            self.inFlightLock.withLock {
+                guard !releaseFlag.didRelease else { return }
+                releaseFlag.didRelease = true
+                entry.waiterCount -= 1
+                if cancelled && entry.waiterCount <= 0 {
+                    if self.inFlightLoads[coalescingKey] === entry {
+                        self.inFlightLoads.removeValue(forKey: coalescingKey)
+                    }
+                    entry.task.cancel()
+                }
+            }
+        }
+
+        let result = await withTaskCancellationHandler {
+            let value = await entry.task.value
+            releaseWaiter(false)
+            return value
+        } onCancel: {
+            releaseWaiter(true)
+        }
+
+        guard !Task.isCancelled else { return nil }
+        return result
+    }
+
+    private func performSingleLoad(
+        url: URL,
+        cachePolicy: URLRequest.CachePolicy,
+        maxPixelSize: CGFloat,
+        allowRetry: Bool,
+        storeInMemory: Bool
+    ) async -> UIImage? {
+        let key = url.absoluteString
+        let usesMemory = storeInMemory && Self.permitsMemoryCache(cachePolicy)
+        if usesMemory, let cached = image(forKey: key) {
+            return cached
+        }
+        if isFailed(url: key) {
+            return nil
+        }
+
+        var request = URLRequest(url: url, cachePolicy: cachePolicy)
+        request.setValue(
+            "Mozilla/5.0 (iPhone; CPU iPhone OS 18_0 like Mac OS X) AppleWebKit/605.1.15",
+            forHTTPHeaderField: "User-Agent"
+        )
+
+        if cachePolicy == .returnCacheDataElseLoad || cachePolicy == .returnCacheDataDontLoad,
+           let cached = URLCache.shared.cachedResponse(for: request),
+           let prepared = await Self.decodeImage(from: cached.data, maxPixelSize: maxPixelSize) {
+            guard !Task.isCancelled else { return nil }
+            if storeInMemory {
+                insertImage(prepared, forKey: key)
+            }
+            return prepared
+        }
+
+        if cachePolicy == .returnCacheDataDontLoad {
+            return nil
+        }
+
+        let maxAttempts = allowRetry ? 2 : 1
+        for attempt in 0..<maxAttempts {
+            guard !Task.isCancelled else { return nil }
+            if attempt > 0 {
+                try? await Task.sleep(nanoseconds: 350_000_000)
+                guard !Task.isCancelled else { return nil }
+            }
+            do {
+                let (data, response) = try await Self.session.data(for: request)
+                guard !Task.isCancelled else { return nil }
+                if let http = response as? HTTPURLResponse, !(200..<300).contains(http.statusCode) {
+                    if http.statusCode == 404 {
+                        URLCache.shared.removeCachedResponse(for: request)
+                        markFailed(url: key)
+                        break
+                    }
+                    if http.statusCode == 400 || http.statusCode == 403 || http.statusCode == 410 {
+                        URLCache.shared.removeCachedResponse(for: request)
+                        markFailed(url: key)
+                        logNetworkFailure(host: url.host ?? "unknown", detail: "http_\(http.statusCode)")
+                        break
+                    }
+                    if (500...599).contains(http.statusCode), attempt + 1 < maxAttempts {
+                        continue
+                    }
+                    logNetworkFailure(host: url.host ?? "unknown", detail: "http_\(http.statusCode)")
+                    break
+                }
+                guard let prepared = await Self.decodeImage(from: data, maxPixelSize: maxPixelSize) else {
+                    guard !Task.isCancelled else { return nil }
+                    if attempt + 1 < maxAttempts {
+                        continue
+                    }
+                    URLCache.shared.removeCachedResponse(for: request)
+                    markFailed(url: key)
+                    logNetworkFailure(host: url.host ?? "unknown", detail: "decode_failed")
+                    break
+                }
+                guard !Task.isCancelled else { return nil }
+                if storeInMemory {
+                    insertImage(prepared, forKey: key)
+                }
+                return prepared
+            } catch let urlError as URLError {
+                if urlError.code == .cancelled { return nil }
+                guard !Task.isCancelled else { return nil }
+                if attempt + 1 < maxAttempts {
+                    continue
+                }
+                logNetworkFailure(host: url.host ?? "unknown", detail: "url_err=\(urlError.code.rawValue)")
+            } catch {
+                guard !Task.isCancelled else { return nil }
+                break
+            }
+        }
+        return nil
+    }
+
+    @discardableResult
+    public static func prefetch(urls: [URL]) -> Task<Void, Never>? {
         let policy = NetworkMonitor.currentAdaptivePolicySnapshot
-        guard policy.allowsBackgroundPrefetch, policy.maxPrefetchItems > 0 else { return }
-        for rawUrl in urls.prefix(policy.maxPrefetchItems) {
+        guard policy.allowsBackgroundPrefetch, policy.maxPrefetchItems > 0 else { return nil }
+
+        var seen = Set<String>()
+        var resolvedUrls: [URL] = []
+        resolvedUrls.reserveCapacity(min(urls.count, policy.maxPrefetchItems))
+
+        for rawUrl in urls {
+            if resolvedUrls.count >= policy.maxPrefetchItems { break }
             guard let url = resolveEffectiveUrl(rawUrl) else { continue }
-            if shared.image(forKey: url.absoluteString) != nil {
+            let key = url.absoluteString
+            if seen.contains(key) || shared.image(forKey: key) != nil || shared.isFailed(url: key) {
                 continue
             }
-            
-            Task.detached(priority: .userInitiated) {
-                var request = URLRequest(url: url, cachePolicy: .returnCacheDataElseLoad)
-                request.setValue("Mozilla/5.0 (iPhone; CPU iPhone OS 18_0 like Mac OS X) AppleWebKit/605.1.15", forHTTPHeaderField: "User-Agent")
-                
-                if let cached = URLCache.shared.cachedResponse(for: request),
-                   let decoded = await ImageCache.decodeImage(from: cached.data) {
-                    shared.insertImage(decoded, forKey: url.absoluteString)
-                    return
-                }
-                
-                if let (data, resp) = try? await ImageCache.session.data(for: request),
-                   let http = resp as? HTTPURLResponse, http.statusCode == 200,
-                   let decoded = await ImageCache.decodeImage(from: data) {
-                    let cachedResponse = CachedURLResponse(response: http, data: data)
-                    URLCache.shared.storeCachedResponse(cachedResponse, for: request)
-                    shared.insertImage(decoded, forKey: url.absoluteString)
+            seen.insert(key)
+            resolvedUrls.append(url)
+        }
+
+        guard !resolvedUrls.isEmpty else { return nil }
+
+        return Task.detached(priority: .utility) {
+            await withTaskGroup(of: Void.self) { group in
+                for url in resolvedUrls {
+                    guard !Task.isCancelled else { break }
+                    group.addTask(priority: .utility) {
+                        guard !Task.isCancelled else { return }
+                        await ImagePrefetchCoordinator.shared.withPermit {
+                            guard !Task.isCancelled else { return }
+                            _ = await ImageCache.shared.loadImage(
+                                url: url,
+                                resolveEffective: false,
+                                cachePolicy: .returnCacheDataElseLoad,
+                                maxPixelSize: 1440,
+                                allowRetry: false
+                            )
+                        }
+                    }
                 }
             }
         }
@@ -156,6 +437,7 @@ public struct AsyncCachedImage<Placeholder: View, Content: View, Fallback: View>
     public var isExternalLoading: Binding<Bool>? = nil
     
     @State private var revision = 0
+    @State private var configRefreshTick = 0
 
     public init(
         url: URL?,
@@ -173,31 +455,43 @@ public struct AsyncCachedImage<Placeholder: View, Content: View, Fallback: View>
         self.placeholder = placeholder
         self.content = content
         self.fallback = fallback
-        
     }
 
     public var body: some View {
-        let identity = ImageRequestIdentity(primary: ImageCache.resolveEffectiveUrl(url),
-                                            fallback: ImageCache.resolveEffectiveUrl(fallbackUrl),
+        let _ = configRefreshTick
+        let resolvedPrimary = ImageCache.resolveEffectiveUrl(url)
+        let resolvedFallback = ImageCache.resolveEffectiveUrl(fallbackUrl)
+        let identity = ImageRequestIdentity(primary: resolvedPrimary,
+                                            fallback: resolvedFallback,
                                             policy: cachePolicy.rawValue, revision: revision)
         CachedImageRequestView(identity: identity, cachePolicy: cachePolicy,
                                isExternalLoading: isExternalLoading,
                                placeholder: placeholder, content: content, fallback: fallback)
             .id(identity)
-            .onReceive(NotificationCenter.default.publisher(for: .posterQualityDidChange)) { _ in revision += 1 }
-            .onReceive(NotificationCenter.default.publisher(for: .useLogosInCatalogDidChange)) { _ in revision += 1 }
-            .onReceive(NotificationCenter.default.publisher(for: .mediaArtworkOverridesDidChange)) { _ in revision += 1 }
-            .onReceive(NotificationCenter.default.publisher(for: .imagesBaseURLDidChange)) { _ in revision += 1 }
+            .onReceive(NotificationCenter.default.publisher(for: .posterQualityDidChange)) { _ in
+                configRefreshTick += 1
+            }
+            .onReceive(NotificationCenter.default.publisher(for: .mediaArtworkOverridesDidChange)) { _ in
+                configRefreshTick += 1
+            }
+            .onReceive(NotificationCenter.default.publisher(for: .imagesBaseURLDidChange)) { _ in
+                configRefreshTick += 1
+            }
             .onReceive(NetworkMonitor.shared.$reconnectGeneration.dropFirst()) { _ in
-                if let key = ImageCache.resolveEffectiveUrl(url)?.absoluteString,
-                   ImageCache.shared.image(forKey: key) != nil {
+                let candidates = [resolvedPrimary, resolvedFallback].compactMap { $0 }
+                guard !candidates.isEmpty else { return }
+                if candidates.contains(where: { ImageCache.shared.image(forKey: $0.absoluteString) != nil }) {
                     return
                 }
                 revision += 1
             }
             .onReceive(NotificationCenter.default.publisher(for: UIApplication.didBecomeActiveNotification)) { _ in
-                if let key = ImageCache.resolveEffectiveUrl(url)?.absoluteString,
-                   ImageCache.shared.image(forKey: key) != nil {
+                let candidates = [resolvedPrimary, resolvedFallback].compactMap { $0 }
+                guard !candidates.isEmpty else { return }
+                if candidates.contains(where: { ImageCache.shared.image(forKey: $0.absoluteString) != nil }) {
+                    return
+                }
+                if candidates.allSatisfy({ ImageCache.shared.isFailed(url: $0.absoluteString) }) {
                     return
                 }
                 revision += 1
@@ -250,77 +544,25 @@ private struct CachedImageRequestView<Placeholder: View, Content: View, Fallback
         .onChange(of: isLoading, initial: true) { _, value in isExternalLoading?.wrappedValue = value }
     }
 
-    private func decoded(_ data: Data) async -> UIImage? {
-        await ImageCache.decodeImage(from: data)
-    }
-
     private func load() async {
         for candidate in [identity.primary, identity.fallback].compactMap({ $0 }) {
             guard !Task.isCancelled else { return }
-            let key = candidate.absoluteString
-            if usesMemoryCache, let cached = ImageCache.shared.image(forKey: key) {
-                image = cached; isLoading = false
-                return
-            }
-            if ImageCache.shared.isFailed(url: key) { continue }
-            var request = URLRequest(url: candidate, cachePolicy: cachePolicy)
-            request.setValue("Mozilla/5.0 (iPhone; CPU iPhone OS 18_0 like Mac OS X) AppleWebKit/605.1.15", forHTTPHeaderField: "User-Agent")
-            if cachePolicy == .returnCacheDataElseLoad || cachePolicy == .returnCacheDataDontLoad,
-               let cached = URLCache.shared.cachedResponse(for: request), let prepared = await decoded(cached.data) {
+            if let loaded = await ImageCache.shared.loadImage(
+                url: candidate,
+                resolveEffective: false,
+                cachePolicy: cachePolicy,
+                maxPixelSize: 1440,
+                allowRetry: true
+            ) {
                 guard !Task.isCancelled else { return }
-                ImageCache.shared.insertImage(prepared, forKey: key)
-                image = prepared; isLoading = false
+                image = loaded
+                isLoading = false
                 return
-            }
-            for attempt in 0..<2 {
-                guard !Task.isCancelled else { return }
-                if attempt > 0 {
-                    try? await Task.sleep(nanoseconds: 350_000_000)
-                    guard !Task.isCancelled else { return }
-                }
-                do {
-                    let (data, response) = try await ImageCache.session.data(for: request)
-                    guard !Task.isCancelled else { return }
-                    if let http = response as? HTTPURLResponse, !(200..<300).contains(http.statusCode) {
-                        if http.statusCode == 404 {
-                            URLCache.shared.removeCachedResponse(for: request)
-                            ImageCache.shared.markFailed(url: key)
-                            break
-                        }
-                        if (500...599).contains(http.statusCode), attempt == 0 {
-                            continue
-                        }
-                        ImageCache.shared.logNetworkFailure(
-                            host: candidate.host ?? "unknown",
-                            detail: "http_\(http.statusCode)"
-                        )
-                        break
-                    }
-                    guard let prepared = await decoded(data), !Task.isCancelled else {
-                        if attempt == 0 { continue }
-                        break
-                    }
-                    ImageCache.shared.insertImage(prepared, forKey: key)
-                    image = prepared; isLoading = false
-                    return
-                } catch let urlError as URLError {
-                    if urlError.code == .cancelled { return }
-                    guard !Task.isCancelled else { return }
-                    if attempt == 0 {
-                        continue
-                    }
-                    ImageCache.shared.logNetworkFailure(
-                        host: candidate.host ?? "unknown",
-                        detail: "url_err=\(urlError.code.rawValue)"
-                    )
-                } catch {
-                    guard !Task.isCancelled else { return }
-                    break
-                }
             }
         }
         guard !Task.isCancelled else { return }
-        image = nil; isLoading = false
+        image = nil
+        isLoading = false
     }
 }
 

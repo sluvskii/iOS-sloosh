@@ -231,6 +231,7 @@ private struct HomeCategoryGridView: View, Equatable {
     let items: [MediaDto]?
     let isLoading: Bool
     let isLoadingMore: Bool
+    let hasError: Bool
     let hasActiveFilters: Bool
     let cardDensity: CardDensity
     let spacing: CGFloat
@@ -250,6 +251,7 @@ private struct HomeCategoryGridView: View, Equatable {
         items: [MediaDto]?,
         isLoading: Bool,
         isLoadingMore: Bool,
+        hasError: Bool,
         hasActiveFilters: Bool,
         cardDensity: CardDensity,
         spacing: CGFloat,
@@ -266,6 +268,7 @@ private struct HomeCategoryGridView: View, Equatable {
         self.items = items
         self.isLoading = isLoading
         self.isLoadingMore = isLoadingMore
+        self.hasError = hasError
         self.hasActiveFilters = hasActiveFilters
         self.cardDensity = cardDensity
         self.spacing = spacing
@@ -284,6 +287,7 @@ private struct HomeCategoryGridView: View, Equatable {
         lhs.filter == rhs.filter &&
         lhs.isLoading == rhs.isLoading &&
         lhs.isLoadingMore == rhs.isLoadingMore &&
+        lhs.hasError == rhs.hasError &&
         lhs.hasActiveFilters == rhs.hasActiveFilters &&
         lhs.cardDensity == rhs.cardDensity &&
         lhs.spacing == rhs.spacing &&
@@ -330,7 +334,7 @@ private struct HomeCategoryGridView: View, Equatable {
                     }
                 }
                 .padding(.horizontal, padding)
-            } else if isLoading || items == nil {
+            } else if isLoading || (items == nil && !hasError) {
                 LazyVGrid(columns: columns, spacing: spacing) {
                     ForEach(0..<12, id: \.self) { _ in
                         MoviePosterCardPlaceholder()
@@ -343,6 +347,7 @@ private struct HomeCategoryGridView: View, Equatable {
                     category: category,
                     filter: filter,
                     hasActiveFilters: hasActiveFilters,
+                    hasError: hasError,
                     onRetry: onRetry,
                     onResetFilters: onResetFilters
                 )
@@ -402,6 +407,7 @@ private struct HomeGalleryStageView: View {
                         items: items,
                         isLoading: viewModel.isLoading[key] ?? false,
                         isLoadingMore: isActive && (viewModel.isLoadingMore[key] ?? false),
+                        hasError: viewModel.failedKeys.contains(key),
                         hasActiveFilters: !viewModel.searchFilters.isEmpty,
                         cardDensity: cardDensity,
                         spacing: spacing,
@@ -698,11 +704,12 @@ private struct HomeEmptyState: View {
     let category: HomeCategory
     let filter: HomeFilter
     let hasActiveFilters: Bool
+    let hasError: Bool
     let onRetry: () -> Void
     let onResetFilters: () -> Void
 
     var body: some View {
-        if !NetworkMonitor.shared.isConnected {
+        if !NetworkMonitor.shared.isConnected || hasError {
             AppEmptyStateView.networkError(onRetry: onRetry)
         } else if hasActiveFilters {
             AppEmptyStateView(
@@ -1079,6 +1086,7 @@ class HomeViewModel: ObservableObject {
     @Published var cachedItems: [HomeCacheKey: [MediaDto]] = [:]
     @Published var isLoading: [HomeCacheKey: Bool] = [:]
     @Published var isLoadingMore: [HomeCacheKey: Bool] = [:]
+    @Published var failedKeys: Set<HomeCacheKey> = []
     
     @Published var directPlaybackMovie: MediaDto? = nil
     @Published var playerConfig: PlayerConfig? = nil
@@ -1090,6 +1098,7 @@ class HomeViewModel: ObservableObject {
     private let homeFreshTTL: TimeInterval = 5 * 60
     private var hasPerformedInitialLoad = false
     private var prefetchTask: Task<Void, Never>? = nil
+    private var prefetchImageTasks: [Task<Void, Never>] = []
 
     init() {
         if let savedCategory = UserContextMemory.load(forKey: UserContextMemory.homeCategoryKey),
@@ -1171,6 +1180,7 @@ class HomeViewModel: ObservableObject {
         }
 
         inFlightKeys.insert(key)
+        failedKeys.remove(key)
         let existingItems = cachedItems[key] ?? []
         if existingItems.isEmpty {
             isLoading[key] = true
@@ -1250,57 +1260,71 @@ class HomeViewModel: ObservableObject {
 
             if prefetchAdjacent {
                 prefetchTask?.cancel()
+                prefetchImageTasks.forEach { $0.cancel() }
+                prefetchImageTasks.removeAll()
                 prefetchTask = Task(priority: .utility) { [weak self] in
                     await self?.prefetchAdjacentCategories(currentCategory: cat)
                 }
             }
         } catch {
+            if error is CancellationError || (error as? URLError)?.code == .cancelled {
+                return
+            }
             print("Failed to load category data: \(error)")
-            if key.searchFilters.isEmpty, (cachedItems[key] == nil || cachedItems[key]?.isEmpty == true), let fallback = await loadFallbackFromDisk(for: cat) {
+            if key.searchFilters.isEmpty,
+               (cachedItems[key] == nil || cachedItems[key]?.isEmpty == true),
+               let fallback = await loadFallbackFromDisk(for: cat, filter: key.filter),
+               !fallback.isEmpty {
                 cachedItems[key] = fallback
+                failedKeys.remove(key)
+            } else if cachedItems[key] == nil || cachedItems[key]?.isEmpty == true {
+                failedKeys.insert(key)
             }
         }
     }
 
-    private func loadFallbackFromDisk(for category: HomeCategory) async -> [MediaDto]? {
+    private func loadFallbackFromDisk(for category: HomeCategory, filter: HomeFilter) async -> [MediaDto]? {
         let repo = MoviesRepository.shared
         switch category {
         case .all:
-            if selectedFilter == .topRated {
-                if let top = try? await repo.getTopMovies(page: 1, force: false), !top.isEmpty {
+            if filter == .topRated {
+                if let top = await repo.loadCachedListFromDiskOnly(key: "topMovies_1"), !top.isEmpty {
                     return top.filter { !isTalkShowOrReality($0) }
                 }
-                if let trending = try? await repo.getTrending(page: 1, force: false) {
+                if let trending = await repo.loadCachedListFromDiskOnly(key: "trending_1"), !trending.isEmpty {
                     return trending.filter { !isTalkShowOrReality($0) }
                 }
                 return nil
             } else {
-                if let trending = try? await repo.getTrending(page: 1, force: false), !trending.isEmpty {
+                if let trending = await repo.loadCachedListFromDiskOnly(key: "trending_1"), !trending.isEmpty {
                     return trending.filter { !isTalkShowOrReality($0) }
                 }
-                if let popular = try? await repo.getPopularMovies(page: 1, force: false) {
+                if let popular = await repo.loadCachedListFromDiskOnly(key: "popular_1"), !popular.isEmpty {
                     return popular.filter { !isTalkShowOrReality($0) }
                 }
                 return nil
             }
         case .movies:
-            if selectedFilter == .topRated {
-                return try? await repo.getTopMovies(page: 1, force: false)
+            if filter == .topRated {
+                return await repo.loadCachedListFromDiskOnly(key: "topMovies_1")
             } else {
-                return try? await repo.getPopularMovies(page: 1, force: false)
+                return await repo.loadCachedListFromDiskOnly(key: "popular_1")
             }
         case .tvShows:
-            if let tv = try? await repo.getTopTv(page: 1, force: false) {
+            if filter == .popular, let popularTv = await repo.loadCachedListFromDiskOnly(key: "tv_popular_1"), !popularTv.isEmpty {
+                return popularTv.filter { !isTalkShowOrReality($0) }
+            }
+            if let tv = await repo.loadCachedListFromDiskOnly(key: "topTv_1"), !tv.isEmpty {
                 return tv.filter { !isTalkShowOrReality($0) }
             }
             return nil
         case .cartoons:
-            return try? await repo.getCartoons(page: 1, force: false)
+            return await repo.loadCachedListFromDiskOnly(key: "cartoons_1")
         case .anime:
-            if selectedFilter == .topRated {
-                return try? await repo.getTopAnime(page: 1, force: false)
+            if filter == .topRated {
+                return await repo.loadCachedListFromDiskOnly(key: "anime_top_1")
             } else {
-                return try? await repo.getPopularAnime(page: 1, force: false)
+                return await repo.loadCachedListFromDiskOnly(key: "anime_popular_1")
             }
         }
     }
@@ -1308,6 +1332,10 @@ class HomeViewModel: ObservableObject {
     private func prefetchAdjacentCategories(currentCategory: HomeCategory) async {
         let policy = NetworkMonitor.shared.adaptivePolicy
         guard policy.allowsBackgroundPrefetch else { return }
+
+        // Give visible cards on the active shelf a head start on the HTTP/2 connection pool
+        try? await Task.sleep(for: .milliseconds(400))
+        guard !Task.isCancelled else { return }
 
         let all = HomeCategory.allCases
         guard let currentIndex = all.firstIndex(of: currentCategory) else { return }
@@ -1317,8 +1345,9 @@ class HomeViewModel: ObservableObject {
             if currentIndex + delta < all.count { ordered.append(all[currentIndex + delta]) }
             if currentIndex - delta >= 0 { ordered.append(all[currentIndex - delta]) }
         }
-        let maxCats = policy.profile == .cellular ? 1 : (searchFilters.isEmpty ? ordered.count : 2)
+        let maxCats = policy.profile == .cellular ? 1 : 2
         let targets = Array(ordered.prefix(maxCats))
+        let posterLimit = min(policy.maxPrefetchItems, 6)
 
         for cat in targets {
             if Task.isCancelled { break }
@@ -1328,8 +1357,10 @@ class HomeViewModel: ObservableObject {
             }
             if Task.isCancelled { break }
             if let items = cachedItems[key], !items.isEmpty {
-                let urls = items.prefix(policy.maxPrefetchItems).compactMap { $0.displayPosterUrl(forLogoMode: false).flatMap(URL.init(string:)) }
-                ImageCache.prefetch(urls: urls)
+                let urls = items.prefix(posterLimit).compactMap { $0.displayPosterUrl(forLogoMode: false).flatMap(URL.init(string:)) }
+                if let task = ImageCache.prefetch(urls: urls) {
+                    prefetchImageTasks.append(task)
+                }
             }
         }
     }
@@ -1346,11 +1377,17 @@ class HomeViewModel: ObservableObject {
                     async let cartoonsTask = MoviesRepository.shared.getCartoons(page: cursor.page, force: force)
                     async let animeTask = MoviesRepository.shared.getPopularAnime(page: cursor.page, force: force)
 
-                    let trending = (try? await trendingTask) ?? []
-                    let popularMovies = (try? await popularMoviesTask) ?? []
-                    let popularTv = (try? await popularTvTask) ?? []
-                    let cartoons = (try? await cartoonsTask) ?? []
-                    let anime = (try? await animeTask) ?? []
+                    var firstError: Error?
+                    let trending: [MediaDto]
+                    do { trending = try await trendingTask } catch { firstError = firstError ?? error; trending = [] }
+                    let popularMovies: [MediaDto]
+                    do { popularMovies = try await popularMoviesTask } catch { firstError = firstError ?? error; popularMovies = [] }
+                    let popularTv: [MediaDto]
+                    do { popularTv = try await popularTvTask } catch { firstError = firstError ?? error; popularTv = [] }
+                    let cartoons: [MediaDto]
+                    do { cartoons = try await cartoonsTask } catch { firstError = firstError ?? error; cartoons = [] }
+                    let anime: [MediaDto]
+                    do { anime = try await animeTask } catch { firstError = firstError ?? error; anime = [] }
 
                     let trendingMovies = trending.filter { $0.isMovieType && !isCartoon($0) }
                     let trendingTv = trending.filter { $0.isTvType && !isCartoon($0) && !isTalkShowOrReality($0) }
@@ -1370,7 +1407,10 @@ class HomeViewModel: ObservableObject {
                     )
 
                     if balanced.isEmpty {
-                        return try await MoviesRepository.shared.getPopularMovies(page: cursor.page, force: force)
+                        if let firstError {
+                            throw firstError
+                        }
+                        return []
                     } else {
                         return balanced
                     }
@@ -1380,10 +1420,15 @@ class HomeViewModel: ObservableObject {
                     async let cartoonsTask = MoviesRepository.shared.getCartoons(page: cursor.page, force: force)
                     async let animeTask = MoviesRepository.shared.getTopAnime(page: cursor.page, force: force)
 
-                    let movies = (try? await moviesTask) ?? []
-                    let tv = (try? await tvTask) ?? []
-                    let cartoons = (try? await cartoonsTask) ?? []
-                    let anime = (try? await animeTask) ?? []
+                    var firstError: Error?
+                    let movies: [MediaDto]
+                    do { movies = try await moviesTask } catch { firstError = firstError ?? error; movies = [] }
+                    let tv: [MediaDto]
+                    do { tv = try await tvTask } catch { firstError = firstError ?? error; tv = [] }
+                    let cartoons: [MediaDto]
+                    do { cartoons = try await cartoonsTask } catch { firstError = firstError ?? error; cartoons = [] }
+                    let anime: [MediaDto]
+                    do { anime = try await animeTask } catch { firstError = firstError ?? error; anime = [] }
 
                     let filteredTv = tv.filter { $0.isTvType && !isCartoon($0) && !isTalkShowOrReality($0) }
                     let balanced = interleaveBalancedMedia(
@@ -1393,7 +1438,10 @@ class HomeViewModel: ObservableObject {
                         anime: anime.filter { isAnime($0) }
                     )
                     if balanced.isEmpty {
-                        return try await MoviesRepository.shared.getTopMovies(page: cursor.page, force: force)
+                        if let firstError {
+                            throw firstError
+                        }
+                        return []
                     } else {
                         return balanced
                     }

@@ -64,8 +64,8 @@ public struct MoviesApiHostHealthTracker: Sendable {
     }
 
     /// Returns deduplicated candidate base URLs prioritizing healthy hosts.
-    /// If all hosts are currently on cooldown, falls back to `[primary] + fallbacks`
-    /// so the primary host is always retried first.
+    /// If all hosts are currently on cooldown, retries only the primary host
+    /// instead of re-paying timeout penalties on already cooled-down blocked mirrors.
     public mutating func orderedCandidates(
         primary: String,
         fallbacks: [String],
@@ -79,7 +79,10 @@ public struct MoviesApiHostHealthTracker: Sendable {
             all.append(fb)
         }
         let healthy = all.filter { isHealthy($0, at: now) }
-        return healthy.isEmpty ? all : healthy
+        if !healthy.isEmpty {
+            return healthy
+        }
+        return primary.isEmpty ? all : [primary]
     }
 
     public static func maxNetworkAttempts(isPrimary: Bool) -> Int {
@@ -96,10 +99,169 @@ public struct MoviesApiHostHealthTracker: Sendable {
     }
 }
 
+/// Pure bootstrap, remote-config validation, and candidate selection policy for `MoviesApi`.
+/// Kept Foundation-only so it is covered directly by standalone macOS CI tests.
+public enum MoviesApiBootstrapPolicy {
+    public static let defaultBaseURL = "https://api.slooshapp.ru"
+
+    /// Sanitizes persisted `UserDefaults` gateway URLs.
+    /// Rejects legacy Vercel hosts always, and migrates legacy `api.sloosh.workers.dev`
+    /// installs straight onto `api.slooshapp.ru` until a fresh validated `endpoint.json`
+    /// has been applied post-migration.
+    public static func sanitizeCachedBaseURL(
+        _ cached: String?,
+        hasMigratedToPrimary: Bool,
+        defaultBase: String = defaultBaseURL
+    ) -> String {
+        guard let raw = cached?.trimmingCharacters(in: .whitespacesAndNewlines), !raw.isEmpty else {
+            return defaultBase
+        }
+        let clean = raw.hasSuffix("/") ? String(raw.dropLast()) : raw
+        let lower = clean.lowercased()
+        guard lower.hasPrefix("https://") || lower.hasPrefix("http://") else {
+            return defaultBase
+        }
+        if lower.contains("vercel.app") {
+            return defaultBase
+        }
+        if !hasMigratedToPrimary && lower.contains("api.sloosh.workers.dev") {
+            return defaultBase
+        }
+        return clean
+    }
+
+    /// Validates that a remote config payload is real JSON with a valid `https://` `apiBaseUrl`.
+    /// Prevents ISP captive-portal / block HTML 200 responses from winning the config race.
+    public static func validatedRemoteConfigJSON(from data: Data) -> [String: Any]? {
+        guard !data.isEmpty,
+              let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+              let rawBase = (json["apiBaseUrl"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines),
+              !rawBase.isEmpty,
+              rawBase.lowercased().hasPrefix("https://"),
+              let url = URL(string: rawBase),
+              let host = url.host, !host.isEmpty else {
+            return nil
+        }
+        return json
+    }
+
+    /// Builds ordered raw candidate list ensuring `defaultBase` (`api.slooshapp.ru`) is always
+    /// tried ahead of legacy fallback mirrors even if cached `UserDefaults` held an older host,
+    /// and skips blocked fallback mirrors immediately when the device is offline.
+    public static func candidateBaseURLs(
+        primary: String,
+        fallbacks: [String],
+        defaultBase: String = defaultBaseURL,
+        isOffline: Bool
+    ) -> [String] {
+        func normalize(_ raw: String) -> String {
+            let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+            return trimmed.hasSuffix("/") ? String(trimmed.dropLast()) : trimmed
+        }
+
+        var result: [String] = []
+        let cleanPrimary = normalize(primary)
+        let cleanDefault = normalize(defaultBase)
+        if !cleanPrimary.isEmpty {
+            result.append(cleanPrimary)
+        }
+        if !cleanDefault.isEmpty && !result.contains(cleanDefault) {
+            result.append(cleanDefault)
+        }
+        guard !isOffline else {
+            return result.isEmpty ? [cleanDefault] : [result[0]]
+        }
+        for fb in fallbacks {
+            let clean = normalize(fb)
+            if !clean.isEmpty && !result.contains(clean) {
+                result.append(clean)
+            }
+        }
+        return result
+    }
+}
+
+/// Pure JWT `exp` parser so cold starts skip blocking network token refreshes
+/// whenever the stored Firebase ID token still has sufficient remaining validity.
+public enum AuthTokenExpiryPolicy {
+    public static func jwtExpirationDate(_ jwt: String) -> Date? {
+        let parts = jwt.split(separator: ".", omittingEmptySubsequences: false)
+        guard parts.count == 3 else { return nil }
+        var base64 = String(parts[1])
+            .replacingOccurrences(of: "-", with: "+")
+            .replacingOccurrences(of: "_", with: "/")
+        let remainder = base64.count % 4
+        if remainder != 0 {
+            base64.append(String(repeating: "=", count: 4 - remainder))
+        }
+        guard let payloadData = Data(base64Encoded: base64),
+              let json = try? JSONSerialization.jsonObject(with: payloadData) as? [String: Any] else {
+            return nil
+        }
+        if let exp = json["exp"] as? TimeInterval, exp > 0 {
+            return Date(timeIntervalSince1970: exp)
+        }
+        if let expNum = json["exp"] as? NSNumber, expNum.doubleValue > 0 {
+            return Date(timeIntervalSince1970: expNum.doubleValue)
+        }
+        return nil
+    }
+
+    public static func needsRefresh(
+        idToken: String?,
+        lastRefreshedAt: Date,
+        cooldown: TimeInterval = 3000,
+        leeway: TimeInterval = 300,
+        now: Date = Date()
+    ) -> Bool {
+        guard let token = idToken, !token.isEmpty else { return true }
+        if let expiration = jwtExpirationDate(token) {
+            return expiration.timeIntervalSince(now) <= leeway
+        }
+        return now.timeIntervalSince(lastRefreshedAt) >= cooldown
+    }
+}
+
+/// Canonical details cache key normalizer preventing split keys like `"movie_movie_550"` vs `"movie_550"`.
+public enum MoviesRepositoryCacheKeyPolicy {
+    public static func detailsKey(id: String, type: String?) -> String {
+        let trimmed = id.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return trimmed }
+
+        var normalizedType: String? = {
+            switch type?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() {
+            case "tv", "series", "serial", "tv_series", "mini_series", "show":
+                return "tv"
+            case "movie", "film", "cinema":
+                return "movie"
+            default:
+                return nil
+            }
+        }()
+
+        var bare = trimmed
+        if trimmed.hasPrefix("tv_") {
+            normalizedType = "tv"
+            bare = String(trimmed.dropFirst(3))
+        } else if trimmed.hasPrefix("movie_") {
+            normalizedType = "movie"
+            bare = String(trimmed.dropFirst(6))
+        }
+
+        if let normalizedType {
+            return "\(normalizedType)_\(bare)"
+        }
+        return bare
+    }
+}
+
 /// Pure image URL rewriter shared by `ImageCache.resolveEffectiveUrl(_:)` and unit tests.
 /// Ensures legacy Vercel and Cloudflare Workers proxy URLs are transparently routed through
 /// the active images gateway (`api.slooshapp.ru`) so cached records never stall on blocked mirrors.
 public enum ImageProxyURLRewriter {
+    private static let tmdbSizeRegex = try? NSRegularExpression(pattern: #"/api/v1/images/tmdb/(w\d+|original)/"#)
+    private static let kinopoiskSizeTokens: Set<String> = ["orig", "300x450", "600x900", "x1000", "1920x"]
+
     public static func rewrite(
         url: URL?,
         activeImagesBaseURL: String,
@@ -132,22 +294,73 @@ public enum ImageProxyURLRewriter {
                 .replacingOccurrences(of: "http://image.tmdb.org/t/p/", with: "\(base)/api/v1/images/tmdb/")
         }
 
-        // Apply adaptive TMDB size tier for proxied images
+        // Apply adaptive TMDB size tier for proxied images while preserving explicit compact w300 logos
         if str.contains("/api/v1/images/tmdb/") {
-            let isBackdrop = str.contains("/original/") || str.contains("/w780/") || str.contains("/w1280/")
-            let targetSize = isBackdrop ? (isLowQuality ? "w780" : "original") : (isLowQuality ? "w185" : "w500")
-            let pattern = #"/api/v1/images/tmdb/(w\d+|original)/"#
-            if let regex = try? NSRegularExpression(pattern: pattern) {
-                let range = NSRange(str.startIndex..<str.endIndex, in: str)
-                str = regex.stringByReplacingMatches(
-                    in: str,
-                    options: [],
-                    range: range,
-                    withTemplate: "/api/v1/images/tmdb/\(targetSize)/"
-                )
+            if !str.contains("/api/v1/images/tmdb/w300/") {
+                let isBackdrop = str.contains("/original/") || str.contains("/w780/") || str.contains("/w1280/")
+                let targetSize = isBackdrop ? (isLowQuality ? "w780" : "original") : (isLowQuality ? "w185" : "w500")
+                if let regex = tmdbSizeRegex {
+                    let range = NSRange(str.startIndex..<str.endIndex, in: str)
+                    str = regex.stringByReplacingMatches(
+                        in: str,
+                        options: [],
+                        range: range,
+                        withTemplate: "/api/v1/images/tmdb/\(targetSize)/"
+                    )
+                }
+            }
+        } else if str.contains("get-kinopoisk-image") || str.contains("mds.yandex.net") {
+            if let lastSlashIndex = str.lastIndex(of: "/") {
+                let suffixToken = String(str[str.index(after: lastSlashIndex)...])
+                let cleanToken = suffixToken.split(separator: "?").first.map(String.init) ?? suffixToken
+                if kinopoiskSizeTokens.contains(cleanToken) {
+                    let prefix = str[..<lastSlashIndex]
+                    let targetSuffix = isLowQuality ? "300x450" : "orig"
+                    let queryPart = suffixToken.contains("?") ? String(suffixToken[suffixToken.firstIndex(of: "?")!...]) : ""
+                    str = String(prefix) + "/" + targetSuffix + queryPart
+                }
+            }
+        } else if str.contains("/api/v1/images/backdrops/") {
+            if isLowQuality {
+                str = str
+                    .replacingOccurrences(of: "/original", with: "/small")
+                    .replacingOccurrences(of: "/large", with: "/small")
+            } else {
+                str = str
+                    .replacingOccurrences(of: "/small", with: "/original")
+                    .replacingOccurrences(of: "/large", with: "/original")
+            }
+        } else if str.contains("/api/v1/images/kp/") || str.contains("/api/v1/images/kp_small/") {
+            if isLowQuality {
+                str = str.replacingOccurrences(of: "/api/v1/images/kp/", with: "/api/v1/images/kp_small/")
+            } else {
+                str = str.replacingOccurrences(of: "/api/v1/images/kp_small/", with: "/api/v1/images/kp/")
             }
         }
 
         return URL(string: str) ?? original
+    }
+
+    /// Produces a tiny thumbnail URL (~15 KB `w300`) solely for 32px dominant-color sampling
+    /// when the full-resolution image is not already in memory or in flight.
+    public static func colorSampleURL(
+        from url: URL?,
+        activeImagesBaseURL: String
+    ) -> URL? {
+        guard let rewritten = rewrite(url: url, activeImagesBaseURL: activeImagesBaseURL, isLowQuality: true) else {
+            return nil
+        }
+        var str = rewritten.absoluteString
+        if str.contains("/api/v1/images/tmdb/"), let regex = tmdbSizeRegex {
+            let range = NSRange(str.startIndex..<str.endIndex, in: str)
+            str = regex.stringByReplacingMatches(
+                in: str,
+                options: [],
+                range: range,
+                withTemplate: "/api/v1/images/tmdb/w300/"
+            )
+            return URL(string: str) ?? rewritten
+        }
+        return rewritten
     }
 }

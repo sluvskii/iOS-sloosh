@@ -979,7 +979,7 @@ struct MediaDetailsDto: Codable {
     
     var previewBackdropUrl: String? {
         if let backdrop = backdrop, !backdrop.isEmpty {
-            return normalizeImageUrl(path: backdrop, id: id, isBackdrop: true) ?? backdrop
+            return normalizeImageUrl(path: backdrop, id: id, isBackdrop: false) ?? backdrop
         }
         if let poster = poster, !poster.isEmpty {
             return normalizeImageUrl(path: poster, id: id, isBackdrop: false) ?? poster

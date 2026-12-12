@@ -222,6 +222,7 @@ final class AllohaRepository: @unchecked Sendable {
     }
     
     private var catalogCache: [String: (result: AllohaApiResult, expiresAt: Date)] = [:]
+    private var inFlightLookups: [String: Task<AllohaApiResult, Error>] = [:]
     private let cacheTtl: TimeInterval = 5 * 60 // 5 minutes
     private let cacheQueue = DispatchQueue(label: "ru.sloosh.alloharepo.cache", attributes: .concurrent)
 
@@ -267,7 +268,56 @@ final class AllohaRepository: @unchecked Sendable {
             if let cached = cached, cached.expiresAt > Date() {
                 return cached.result
             }
+
+            let lookupTask: Task<AllohaApiResult, Error> = cacheQueue.sync(flags: .barrier) {
+                if let existing = self.inFlightLookups[cacheKey] {
+                    return existing
+                }
+                let task = Task<AllohaApiResult, Error> {
+                    defer {
+                        self.cacheQueue.async(flags: .barrier) {
+                            self.inFlightLookups.removeValue(forKey: cacheKey)
+                        }
+                    }
+                    return try await self.performFetchByKpId(
+                        kpId: kpId,
+                        tmdbId: tmdbId,
+                        imdbId: imdbId,
+                        title: title,
+                        originalTitle: originalTitle,
+                        year: year,
+                        isTv: isTv,
+                        cacheKey: cacheKey
+                    )
+                }
+                self.inFlightLookups[cacheKey] = task
+                return task
+            }
+            return try await lookupTask.value
         }
+
+        return try await performFetchByKpId(
+            kpId: kpId,
+            tmdbId: tmdbId,
+            imdbId: imdbId,
+            title: title,
+            originalTitle: originalTitle,
+            year: year,
+            isTv: isTv,
+            cacheKey: nil
+        )
+    }
+
+    private func performFetchByKpId(
+        kpId: Int,
+        tmdbId: Int?,
+        imdbId: String?,
+        title: String?,
+        originalTitle: String?,
+        year: Int?,
+        isTv: Bool?,
+        cacheKey: String?
+    ) async throws -> AllohaApiResult {
 
         func saveToCache(_ result: AllohaApiResult) {
             if let cacheKey {

@@ -42,6 +42,20 @@ public final class CacheManager: ObservableObject {
         return false
     }
 
+    /// Live SQLite backing directories owned by `URLCache.shared`.
+    /// Counted in cache size reporting, but cleared via `URLCache.shared.removeAllCachedResponses()`
+    /// rather than `FileManager.removeItem` so open SQLite file descriptors stay intact.
+    private nonisolated func isLiveURLCacheDirectory(_ url: URL) -> Bool {
+        let name = url.lastPathComponent
+        if name == "sloosh_image_cache" {
+            return true
+        }
+        if let bundleId = Bundle.main.bundleIdentifier, name == bundleId {
+            return true
+        }
+        return false
+    }
+
     private nonisolated func computeDiskCacheSize() -> Int64 {
         let fm = FileManager.default
         var total: Int64 = 0
@@ -136,7 +150,7 @@ public final class CacheManager: ObservableObject {
             if let cacheDir = fm.urls(for: .cachesDirectory, in: .userDomainMask).first {
                 if let items = try? fm.contentsOfDirectory(at: cacheDir, includingPropertiesForKeys: nil) {
                     for item in items {
-                        if !self.isSystemDirectory(item) {
+                        if !self.isSystemDirectory(item) && !self.isLiveURLCacheDirectory(item) {
                             try? fm.removeItem(at: item)
                         }
                     }

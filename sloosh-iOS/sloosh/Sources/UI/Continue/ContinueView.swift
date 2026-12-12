@@ -87,7 +87,7 @@ struct ContinueView: View {
                     selectedCategory = resolved
                 }
             }
-            .autoRetryOnReconnect(when: viewModel.items.isEmpty) {
+            .autoRetryOnReconnect(when: viewModel.items.isEmpty || viewModel.hasMissingMetadata) {
                 await CloudSyncService.shared.syncAllDataAsync()
                 await viewModel.reload()
             }
@@ -95,9 +95,14 @@ struct ContinueView: View {
                 Task {
                     await viewModel.reload()
                     validateSavedCategoryIfNeeded()
+                    let syncBefore = CloudSyncService.shared.lastSyncDate
+                    let fingerprintBefore = viewModel.progressStoreFingerprint()
                     await CloudSyncService.shared.syncAllDataAsync()
-                    await viewModel.reload()
-                    validateSavedCategoryIfNeeded()
+                    if CloudSyncService.shared.lastSyncDate != syncBefore
+                        || viewModel.progressStoreFingerprint() != fingerprintBefore {
+                        await viewModel.reload()
+                        validateSavedCategoryIfNeeded()
+                    }
                 }
             }
             .fullScreenCover(item: $viewModel.activePresentation, onDismiss: {
@@ -676,9 +681,20 @@ private final class ContinueViewModel: ObservableObject {
 
     private let store = PlaybackProgressStore.shared
     private var metadataBackfillAttempted = Set<String>()
+    private var lastMissingMetadataKeys = Set<String>()
     private var isReloading = false
     private var hasPendingReload = false
     private var pendingForceMetadataRefresh = false
+
+    var hasMissingMetadata: Bool {
+        !lastMissingMetadataKeys.isEmpty
+    }
+
+    func progressStoreFingerprint() -> String {
+        let records = store.listProgressRecords()
+        let latestMs = records.map(\.updatedAtMs).max() ?? 0
+        return "\(records.count)|\(latestMs)"
+    }
 
     init() {
         let records = filteredRecords()
@@ -704,6 +720,7 @@ private final class ContinueViewModel: ObservableObject {
 
             let records = filteredRecords()
             let (initialItems, missingMetadataKeys) = makeItems(from: records)
+            lastMissingMetadataKeys = missingMetadataKeys
             if itemsChanged(items, initialItems) {
                 items = initialItems
             }
@@ -720,11 +737,11 @@ private final class ContinueViewModel: ObservableObject {
             }
 
             if !keysToRefresh.isEmpty {
-                metadataBackfillAttempted.formUnion(keysToRefresh)
                 await backfillMetadata(for: keysToRefresh, records: records)
 
                 let freshRecords = filteredRecords()
-                let (refreshedItems, _) = makeItems(from: freshRecords)
+                let (refreshedItems, remainingMissing) = makeItems(from: freshRecords)
+                lastMissingMetadataKeys = remainingMissing
                 if itemsChanged(items, refreshedItems) {
                     items = refreshedItems
                 }
@@ -962,6 +979,7 @@ private final class ContinueViewModel: ObservableObject {
             do {
                 if let details = try await MoviesRepository.shared.getDetails(id: queryId, type: inferredType) {
                     store.saveMetadata(details: details)
+                    metadataBackfillAttempted.insert(key)
                 }
             } catch {
                 continue

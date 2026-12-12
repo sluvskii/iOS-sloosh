@@ -212,7 +212,6 @@ struct slooshApp: App {
                 await Self.warmupAuthenticatedServices()
             }
             await configLoad
-            PlaybackAnalyticsService.shared.sendSessionHeartbeat()
             await ClipsRepository.shared.fetchFeed()
         }
     }

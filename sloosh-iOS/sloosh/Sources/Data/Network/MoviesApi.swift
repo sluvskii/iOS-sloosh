@@ -46,23 +46,23 @@ class MoviesApi {
     static let shared = MoviesApi()
     
     // MARK: - Dynamic Endpoint Resolution
-    private static let defaultBaseURL = "https://api.slooshapp.ru"
+    private static let defaultBaseURL = MoviesApiBootstrapPolicy.defaultBaseURL
     private static let userDefaultsKey = "sloosh_cached_api_base_url"
     private static let fallbackUrlsKey = "sloosh_cached_fallback_urls"
+    private static let primaryGatewayMigratedKey = "sloosh_primary_gateway_migrated_v2"
 
     /// Текущий активный базовый URL бэкенда (кэшируется в UserDefaults)
     public static var activeBaseURL: String {
         get {
-            if let cached = UserDefaults.standard.string(forKey: userDefaultsKey),
-               !cached.isEmpty,
-               !cached.contains("vercel.app") {
-                return cached
-            }
-            return defaultBaseURL
+            let cached = UserDefaults.standard.string(forKey: userDefaultsKey)
+            let migrated = UserDefaults.standard.bool(forKey: primaryGatewayMigratedKey)
+            return MoviesApiBootstrapPolicy.sanitizeCachedBaseURL(cached, hasMigratedToPrimary: migrated)
         }
         set {
-            if !newValue.contains("vercel.app") {
-                UserDefaults.standard.set(newValue, forKey: userDefaultsKey)
+            let trimmed = newValue.trimmingCharacters(in: .whitespacesAndNewlines)
+            let clean = trimmed.hasSuffix("/") ? String(trimmed.dropLast()) : trimmed
+            if !clean.isEmpty && !clean.contains("vercel.app") {
+                UserDefaults.standard.set(clean, forKey: userDefaultsKey)
             }
         }
     }
@@ -72,16 +72,19 @@ class MoviesApi {
     /// Текущий активный базовый URL для картинок (управляется через endpoint.json, кэшируется в UserDefaults)
     public static var activeImagesBaseURL: String {
         get {
-            if let cached = UserDefaults.standard.string(forKey: imagesUserDefaultsKey),
-               !cached.isEmpty,
-               !cached.contains("vercel.app") {
-                return cached
-            }
-            return activeBaseURL
+            let cached = UserDefaults.standard.string(forKey: imagesUserDefaultsKey)
+            let migrated = UserDefaults.standard.bool(forKey: primaryGatewayMigratedKey)
+            return MoviesApiBootstrapPolicy.sanitizeCachedBaseURL(
+                cached,
+                hasMigratedToPrimary: migrated,
+                defaultBase: activeBaseURL
+            )
         }
         set {
-            if !newValue.contains("vercel.app") {
-                UserDefaults.standard.set(newValue, forKey: imagesUserDefaultsKey)
+            let trimmed = newValue.trimmingCharacters(in: .whitespacesAndNewlines)
+            let clean = trimmed.hasSuffix("/") ? String(trimmed.dropLast()) : trimmed
+            if !clean.isEmpty && !clean.contains("vercel.app") {
+                UserDefaults.standard.set(clean, forKey: imagesUserDefaultsKey)
             }
         }
     }
@@ -217,13 +220,15 @@ class MoviesApi {
             return inFlight
         }
 
-        if !force, let last = lastRemoteConfigSuccessDate,
+        let needsMigration = !UserDefaults.standard.bool(forKey: primaryGatewayMigratedKey)
+        if !force, !needsMigration, let last = lastRemoteConfigSuccessDate,
            Date().timeIntervalSince(last) < remoteConfigHealingCooldown {
             return nil
         }
 
+        let attemptCooldown: TimeInterval = force ? 15 : remoteConfigAttemptCooldown
         if let lastAttempt = lastRemoteConfigAttemptDate,
-           Date().timeIntervalSince(lastAttempt) < remoteConfigAttemptCooldown {
+           Date().timeIntervalSince(lastAttempt) < attemptCooldown {
             return nil
         }
 
@@ -254,38 +259,56 @@ class MoviesApi {
             MoviesApi.clearConfigTask()
         }
 
-        // Все источники опрашиваются одновременно: один заблокированный хост больше не
-        // добавляет seconds к запуску (раньше 3 адреса шли по очереди с таймаутом 6с каждый).
+        // Приоритет — наш основной VPS; резервные CDN подключаются со смещением 250мс,
+        // а любой HTML/битый 200 ответ отклоняется валидатором схемы ДО отмены остальных задач.
         guard let data = await MoviesApi.fetchRemoteConfigData(),
-              let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
+              let json = MoviesApiBootstrapPolicy.validatedRemoteConfigJSON(from: data) else {
             return
         }
+
+        let previousEffectiveBase = MoviesApi.activeBaseURL
+        let previousEffectiveImages = MoviesApi.activeImagesBaseURL
 
         MoviesApi.configLock.withLock {
             MoviesApi.lastRemoteConfigSuccessDate = Date()
             self._lastRemoteConfigCheckDate = Date()
         }
 
-        // 1. API Base URL
+        // 1. API Base URL (persisted unconditionally so legacy workers.dev entries in UserDefaults
+        // are rewritten before flipping primaryGatewayMigratedKey)
         if let remoteBase = (json["apiBaseUrl"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines),
            !remoteBase.isEmpty {
             let cleanBase = remoteBase.hasSuffix("/") ? String(remoteBase.dropLast()) : remoteBase
-            if !cleanBase.contains("vercel.app") && MoviesApi.activeBaseURL != cleanBase {
-                print("[MoviesApi] Updated activeBaseURL via remote config to: \(cleanBase)")
+            if !cleanBase.contains("vercel.app") {
                 MoviesApi.activeBaseURL = cleanBase
+                if previousEffectiveBase != cleanBase {
+                    print("[MoviesApi] Updated activeBaseURL via remote config to: \(cleanBase)")
+                    MoviesApi.resetHostHealth()
+                }
             }
         }
 
-        // 2. Images Base URL
+        // 2. Images Base URL (if omitted in remote config, clear any legacy workers.dev/vercel.app
+        // override before flipping the migration flag so images inherit activeBaseURL)
         if let remoteImages = (json["imagesBaseUrl"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines),
            !remoteImages.isEmpty {
             let cleanImages = remoteImages.hasSuffix("/") ? String(remoteImages.dropLast()) : remoteImages
-            if !cleanImages.contains("vercel.app") && MoviesApi.activeImagesBaseURL != cleanImages {
-                print("[MoviesApi] Updated activeImagesBaseURL via remote config to: \(cleanImages)")
+            if !cleanImages.contains("vercel.app") {
                 MoviesApi.activeImagesBaseURL = cleanImages
-                await MainActor.run {
-                    NotificationCenter.default.post(name: .imagesBaseURLDidChange, object: nil)
-                }
+            }
+        } else if let storedImages = UserDefaults.standard.string(forKey: MoviesApi.imagesUserDefaultsKey),
+                  storedImages.contains("api.sloosh.workers.dev") || storedImages.contains("vercel.app") {
+            UserDefaults.standard.removeObject(forKey: MoviesApi.imagesUserDefaultsKey)
+        }
+
+        // Flip migration flag only AFTER persisting fresh base/image hosts to avoid race reversion
+        UserDefaults.standard.set(true, forKey: MoviesApi.primaryGatewayMigratedKey)
+
+        let updatedEffectiveImages = MoviesApi.activeImagesBaseURL
+        if previousEffectiveImages != updatedEffectiveImages {
+            print("[MoviesApi] Updated activeImagesBaseURL via remote config to: \(updatedEffectiveImages)")
+            await MainActor.run {
+                NotificationCenter.default.post(name: .imagesBaseURLDidChange, object: nil)
             }
         }
 
@@ -353,23 +376,26 @@ class MoviesApi {
             RemoteCampaignStore.shared.apply(campaignData)
         }
 
-        Task {
-            await MediaOverridesRepository.shared.fetchOverrides()
-        }
+        // MediaOverridesRepository manages its own realtime SSE stream and cooldown.
     }
 
-    /// Гонка источников: берём первый ответивший, а не ждём по очереди все.
+    /// Гонка источников с форой 250мс для основного VPS и строгой JSON-валидацией до отмены остальных:
+    /// HTML-заглушки провайдера и устаревшие CDN не могут выиграть гонку у живого api.slooshapp.ru.
     private static func fetchRemoteConfigData() async -> Data? {
         let configURLs = [
             "https://api.slooshapp.ru/endpoint.json",
             "https://sluvskii.github.io/iOS-sloosh/endpoint.json",
-            "https://cdn.jsdelivr.net/gh/sluvskii/iOS-sloosh@main/endpoint.json",
-            "https://raw.githubusercontent.com/sluvskii/iOS-sloosh/main/endpoint.json"
+            "https://raw.githubusercontent.com/sluvskii/iOS-sloosh/main/endpoint.json",
+            "https://cdn.jsdelivr.net/gh/sluvskii/iOS-sloosh@main/endpoint.json"
         ]
 
         return await withTaskGroup(of: (Int, Data?).self) { group in
             for (index, urlString) in configURLs.enumerated() {
                 group.addTask {
+                    if index > 0 {
+                        try? await Task.sleep(nanoseconds: 250_000_000)
+                        if Task.isCancelled { return (index, nil) }
+                    }
                     guard let url = URL(string: urlString) else { return (index, nil) }
                     var request = URLRequest(url: url)
                     request.timeoutInterval = 4
@@ -378,7 +404,7 @@ class MoviesApi {
                         let (data, response) = try await URLSession.shared.data(for: request)
                         guard let http = response as? HTTPURLResponse,
                               (200...299).contains(http.statusCode),
-                              !data.isEmpty else {
+                              MoviesApiBootstrapPolicy.validatedRemoteConfigJSON(from: data) != nil else {
                             return (index, nil)
                         }
                         return (index, data)
@@ -403,22 +429,28 @@ class MoviesApi {
         method: String = "GET",
         queryItems: [URLQueryItem] = [],
         body: Data? = nil,
+        ignoreCache: Bool = false,
         allowSelfHealingRetry: Bool = true
     ) async throws -> T {
         let isCatalogSearch = endpoint == "api/v1/search" || endpoint == "api/v2/search" || endpoint == "api/v1/search/suggestions"
         if isCatalogSearch { try Task.checkCancellation() }
         let searchTrace = String(UUID().uuidString.prefix(8))
         let primaryBase = MoviesApi.activeBaseURL
-        let baseCandidates = MoviesApi.orderedCandidates(
+        let rawCandidates = MoviesApiBootstrapPolicy.candidateBaseURLs(
             primary: primaryBase,
-            fallbacks: MoviesApi.fallbackBaseURLs
+            fallbacks: MoviesApi.fallbackBaseURLs,
+            defaultBase: MoviesApi.defaultBaseURL,
+            isOffline: !NetworkMonitor.currentProfileSnapshot.isOnline
+        )
+        let baseCandidates = MoviesApi.orderedCandidates(
+            primary: rawCandidates.first ?? primaryBase,
+            fallbacks: Array(rawCandidates.dropFirst())
         )
         var lastError: Error = NetworkError.timeout
         var shouldTryRemoteConfigHealing = false
-        var sawConnectivityFailure = false
 
         for currentBase in baseCandidates {
-            let isPrimary = (currentBase == primaryBase)
+            let isPrimary = (currentBase == primaryBase || currentBase == MoviesApi.defaultBaseURL)
             var components = URLComponents(string: "\(currentBase)/\(endpoint)")
             if !queryItems.isEmpty {
                 components?.queryItems = queryItems
@@ -428,7 +460,12 @@ class MoviesApi {
             
             var request = URLRequest(url: url)
             request.httpMethod = method
-            request.timeoutInterval = MoviesApiHostHealthTracker.requestTimeout(isPrimary: isPrimary)
+            if ignoreCache {
+                request.cachePolicy = .reloadIgnoringLocalCacheData
+            }
+            request.timeoutInterval = isPrimary
+                ? NetworkMonitor.currentAdaptivePolicySnapshot.requestTimeoutInterval
+                : MoviesApiHostHealthTracker.requestTimeout(isPrimary: false)
             if let body = body {
                 request.httpBody = body
                 request.setValue("application/json", forHTTPHeaderField: "Content-Type")
@@ -523,7 +560,6 @@ class MoviesApi {
                         continue
                     }
                     MoviesApi.markHostFailed(currentBase, isPrimary: isPrimary)
-                    sawConnectivityFailure = true
                     MoviesApi.logNetworkDiagnostic(
                         host: currentBase,
                         endpoint: endpoint,
@@ -542,14 +578,12 @@ class MoviesApi {
             }
         }
         
-        // Self-Healing: если все кандидаты упали или получен 401/403, пробуем один раз
-        // принудительно обновить Firebase-токен (401 — истёкший токен) и remote config
-        // (сменившиеся хосты), после чего повторить запрос. Секретов в endpoint.json больше нет:
-        // remote config отвечает только за хосты/объявления/кампании.
-        // Если упала именно сеть (а не авторизация), обновлять конфиг из GitHub бессмысленно:
-        // это лишние секунды ожидания на заблокированном канале.
+        // Self-Healing: если получен 401/403 (истёкший токен), сменился активный шлюз пока шёл запрос,
+        // либо при сетевой ошибке онлайн конфиг устарел — обновляем токен/endpoint.json и повторяем 1 раз.
         let hasFreshConfig = (Date().timeIntervalSince(MoviesApi.lastRemoteConfigSuccessDate ?? .distantPast) < MoviesApi.remoteConfigHealingCooldown)
-        if allowSelfHealingRetry && (shouldTryRemoteConfigHealing || (!sawConnectivityFailure && !hasFreshConfig)) {
+        let baseChangedWhileInFlight = (MoviesApi.activeBaseURL != primaryBase)
+        let canHealViaRemoteConfig = (!hasFreshConfig && NetworkMonitor.currentProfileSnapshot.isOnline)
+        if allowSelfHealingRetry && (shouldTryRemoteConfigHealing || baseChangedWhileInFlight || canHealViaRemoteConfig) {
             let previousBase = MoviesApi.activeBaseURL
             let previousFallbacks = MoviesApi.fallbackBaseURLs
 
@@ -558,12 +592,14 @@ class MoviesApi {
                 _ = await AuthRepository.shared.ensureFreshToken(force: true)
             }
 
-            await loadRemoteConfig(force: !hasFreshConfig)
+            if !hasFreshConfig || shouldTryRemoteConfigHealing {
+                await loadRemoteConfig(force: !hasFreshConfig)
+            }
 
             let configChanged = (MoviesApi.activeBaseURL != previousBase) ||
                                 (MoviesApi.fallbackBaseURLs != previousFallbacks)
 
-            if configChanged || shouldTryRemoteConfigHealing {
+            if configChanged || baseChangedWhileInFlight || shouldTryRemoteConfigHealing {
                 #if DEBUG
                 print("[MoviesApi] Self-healing triggered: \(shouldTryRemoteConfigHealing ? "auth refreshed" : "config updated"), retrying request to \(endpoint)...")
                 #endif
@@ -572,6 +608,7 @@ class MoviesApi {
                     method: method,
                     queryItems: queryItems,
                     body: body,
+                    ignoreCache: ignoreCache,
                     allowSelfHealingRetry: false
                 )
             }
@@ -580,43 +617,43 @@ class MoviesApi {
         throw lastError
     }
     
-    func getPopularMovies(page: Int = 1) async throws -> ApiEnvelope<MediaResponse> {
-        return try await performRequest(endpoint: "api/v1/movies/popular", queryItems: [URLQueryItem(name: "page", value: String(page))])
+    func getPopularMovies(page: Int = 1, ignoreCache: Bool = false) async throws -> ApiEnvelope<MediaResponse> {
+        return try await performRequest(endpoint: "api/v1/movies/popular", queryItems: [URLQueryItem(name: "page", value: String(page))], ignoreCache: ignoreCache)
     }
     
-    func getTopMovies(page: Int = 1) async throws -> ApiEnvelope<MediaResponse> {
-        return try await performRequest(endpoint: "api/v1/movies/top-rated", queryItems: [URLQueryItem(name: "page", value: String(page))])
+    func getTopMovies(page: Int = 1, ignoreCache: Bool = false) async throws -> ApiEnvelope<MediaResponse> {
+        return try await performRequest(endpoint: "api/v1/movies/top-rated", queryItems: [URLQueryItem(name: "page", value: String(page))], ignoreCache: ignoreCache)
     }
     
-    func getTopTv(page: Int = 1) async throws -> ApiEnvelope<MediaResponse> {
-        return try await performRequest(endpoint: "api/v1/tv/top-rated", queryItems: [URLQueryItem(name: "page", value: String(page))])
+    func getTopTv(page: Int = 1, ignoreCache: Bool = false) async throws -> ApiEnvelope<MediaResponse> {
+        return try await performRequest(endpoint: "api/v1/tv/top-rated", queryItems: [URLQueryItem(name: "page", value: String(page))], ignoreCache: ignoreCache)
     }
     
-    func getPopularTv(page: Int = 1) async throws -> ApiEnvelope<MediaResponse> {
-        return try await performRequest(endpoint: "api/v1/tv/popular", queryItems: [URLQueryItem(name: "page", value: String(page))])
+    func getPopularTv(page: Int = 1, ignoreCache: Bool = false) async throws -> ApiEnvelope<MediaResponse> {
+        return try await performRequest(endpoint: "api/v1/tv/popular", queryItems: [URLQueryItem(name: "page", value: String(page))], ignoreCache: ignoreCache)
     }
     
-    func getCartoons(page: Int = 1) async throws -> ApiEnvelope<MediaResponse> {
-        return try await performRequest(endpoint: "api/v1/cartoons", queryItems: [URLQueryItem(name: "page", value: String(page))])
+    func getCartoons(page: Int = 1, ignoreCache: Bool = false) async throws -> ApiEnvelope<MediaResponse> {
+        return try await performRequest(endpoint: "api/v1/cartoons", queryItems: [URLQueryItem(name: "page", value: String(page))], ignoreCache: ignoreCache)
     }
 
-    func getAnime(page: Int = 1, order: String? = nil) async throws -> ApiEnvelope<MediaResponse> {
+    func getAnime(page: Int = 1, order: String? = nil, ignoreCache: Bool = false) async throws -> ApiEnvelope<MediaResponse> {
         var queryItems = [URLQueryItem(name: "page", value: String(page))]
         if let order = order, !order.isEmpty {
             queryItems.append(URLQueryItem(name: "order", value: order))
         }
-        return try await performRequest(endpoint: "api/v1/anime", queryItems: queryItems)
+        return try await performRequest(endpoint: "api/v1/anime", queryItems: queryItems, ignoreCache: ignoreCache)
     }
 
-    func getTrending(page: Int = 1, window: String = "week") async throws -> ApiEnvelope<MediaResponse> {
+    func getTrending(page: Int = 1, window: String = "week", ignoreCache: Bool = false) async throws -> ApiEnvelope<MediaResponse> {
         var queryItems = [URLQueryItem(name: "page", value: String(page))]
         if !window.isEmpty {
             queryItems.append(URLQueryItem(name: "window", value: window))
         }
-        return try await performRequest(endpoint: "api/v1/trending", queryItems: queryItems)
+        return try await performRequest(endpoint: "api/v1/trending", queryItems: queryItems, ignoreCache: ignoreCache)
     }
     
-    func getDetails(id: String, type: String? = nil) async throws -> ApiEnvelope<MediaDetailsDto> {
+    func getDetails(id: String, type: String? = nil, ignoreCache: Bool = false) async throws -> ApiEnvelope<MediaDetailsDto> {
         let cleanId = id.replacingOccurrences(of: "tv_", with: "").replacingOccurrences(of: "movie_", with: "")
         let inferredType = type ?? (id.hasPrefix("tv_") ? "tv" : (id.hasPrefix("movie_") ? "movie" : nil))
         
@@ -634,7 +671,7 @@ class MoviesApi {
             queryItems.append(URLQueryItem(name: "type", value: t))
         }
         
-        return try await performRequest(endpoint: endpoint, queryItems: queryItems)
+        return try await performRequest(endpoint: endpoint, queryItems: queryItems, ignoreCache: ignoreCache)
     }
     
     func getMediaImages(id: String, type: String? = nil) async throws -> ApiEnvelope<MediaImagesResponseDto> {
@@ -665,8 +702,8 @@ class MoviesApi {
         return try await performRequest(endpoint: "api/v1/tv/\(id)/season/\(season)/episode/\(episode)")
     }
 
-    func getPersonDetails(id: Int) async throws -> ApiEnvelope<PersonDetailsDto> {
-        return try await performRequest(endpoint: "api/v2/person/\(id)")
+    func getPersonDetails(id: Int, ignoreCache: Bool = false) async throws -> ApiEnvelope<PersonDetailsDto> {
+        return try await performRequest(endpoint: "api/v2/person/\(id)", ignoreCache: ignoreCache)
     }
     
     func searchMovies(query: String, page: Int = 1, filters: SearchFilters = SearchFilters(), cursor: String? = nil) async throws -> ApiEnvelope<MediaResponse> {
@@ -688,15 +725,15 @@ class MoviesApi {
 
     // MARK: - Categories & Collections (feat/ts-migration)
 
-    func getCategories() async throws -> ApiEnvelope<[CategorySectionDto]> {
-        return try await performRequest(endpoint: "api/v1/categories")
+    func getCategories(ignoreCache: Bool = false) async throws -> ApiEnvelope<[CategorySectionDto]> {
+        return try await performRequest(endpoint: "api/v1/categories", ignoreCache: ignoreCache)
     }
 
-    func getCollection(id: String, page: Int = 1) async throws -> ApiEnvelope<MediaResponse> {
+    func getCollection(id: String, page: Int = 1, ignoreCache: Bool = false) async throws -> ApiEnvelope<MediaResponse> {
         let queryItems = [
             URLQueryItem(name: "page", value: String(page))
         ]
-        return try await performRequest(endpoint: "api/v1/collection/\(id)", queryItems: queryItems)
+        return try await performRequest(endpoint: "api/v1/collection/\(id)", queryItems: queryItems, ignoreCache: ignoreCache)
     }
 
     func getRelatedByStudio(type: String, id: String, page: Int = 1) async throws -> ApiEnvelope<RelatedStudioResponse> {
@@ -731,16 +768,22 @@ class MoviesApi {
     /// Прокси-запрос каталога Alloha через sloosh-api: клиент вообще не получает и не хранит токены балансера.
     func lookupAllohaCatalog(params: [String: String], allowAuthRetry: Bool = true) async -> AllohaProxyLookupResult {
         let primaryBase = MoviesApi.activeBaseURL
-        let baseCandidates = MoviesApi.orderedCandidates(
+        let rawCandidates = MoviesApiBootstrapPolicy.candidateBaseURLs(
             primary: primaryBase,
-            fallbacks: MoviesApi.fallbackBaseURLs
+            fallbacks: MoviesApi.fallbackBaseURLs,
+            defaultBase: MoviesApi.defaultBaseURL,
+            isOffline: !NetworkMonitor.currentProfileSnapshot.isOnline
+        )
+        let baseCandidates = MoviesApi.orderedCandidates(
+            primary: rawCandidates.first ?? primaryBase,
+            fallbacks: Array(rawCandidates.dropFirst())
         )
         let queryItems = params.map { URLQueryItem(name: $0.key, value: $0.value) }
 
         var sawAuthError = false
 
         for currentBase in baseCandidates {
-            let isPrimary = (currentBase == primaryBase)
+            let isPrimary = (currentBase == primaryBase || currentBase == MoviesApi.defaultBaseURL)
             guard var components = URLComponents(string: "\(currentBase)/api/v1/streams/alloha") else { continue }
             components.queryItems = queryItems
             guard let url = components.url else { continue }

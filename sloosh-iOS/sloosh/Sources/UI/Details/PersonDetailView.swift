@@ -1,4 +1,5 @@
 import SwiftUI
+import Combine
 import Photos
 import UIKit
 
@@ -40,7 +41,7 @@ struct PersonDetailView: View {
 
         if let initialPhoto, let url = URL(string: initialPhoto) {
             let key = url.absoluteString
-            if let cached = Self.dominantColorCacheLock.withLock({ Self.dominantColorCache[key] }) {
+            if let cached = Self.dominantColorCache.object(forKey: key as NSString) {
                 _dominantColor = State(initialValue: cached)
             }
         }
@@ -74,18 +75,18 @@ struct PersonDetailView: View {
         return list
     }
 
-    private static var dominantColorCache: [String: UIColor] = [:]
-    private static let dominantColorCacheLock = NSLock()
+    private static let dominantColorCache: NSCache<NSString, UIColor> = {
+        let cache = NSCache<NSString, UIColor>()
+        cache.countLimit = 64
+        return cache
+    }()
 
     private func preloadDominantColor(from photoUrl: String?) async {
         guard let photoUrl, let url = URL(string: photoUrl) else { return }
         let key = url.absoluteString
 
-        // 1. Проверяем кеш уже вычисленных цветов
-        let cachedColor: UIColor? = Self.dominantColorCacheLock.withLock {
-            Self.dominantColorCache[key]
-        }
-        if let cachedColor {
+        // 1. Проверяем ограниченный кеш уже вычисленных цветов
+        if let cachedColor = Self.dominantColorCache.object(forKey: key as NSString) {
             await MainActor.run {
                 withAnimation(.easeInOut(duration: 0.35)) {
                     self.dominantColor = cachedColor
@@ -96,57 +97,55 @@ struct PersonDetailView: View {
 
         // 2. Проверяем наличие UIImage в оперативной памяти (мгновенно, без сети!)
         let effectiveUrl = ImageCache.resolveEffectiveUrl(url)
-        if let ramImage = ImageCache.shared.image(forKey: key) ?? effectiveUrl.flatMap({ ImageCache.shared.image(forKey: $0.absoluteString) }),
-           let color = ramImage.averageColor {
-            Self.dominantColorCacheLock.withLock {
-                Self.dominantColorCache[key] = color
-            }
-            await MainActor.run {
-                withAnimation(.easeInOut(duration: 0.35)) {
-                    self.dominantColor = color
-                }
-            }
-            return
-        }
-
-        // 3. Загружаем из кеша URLSession со сверхбыстрым даунсемплингом 32px
-        let color = await Task.detached(priority: .userInitiated) { () -> UIColor? in
-            do {
-                let targetUrl = effectiveUrl ?? url
-                var request = URLRequest(url: targetUrl, cachePolicy: .returnCacheDataElseLoad)
-                request.setValue("Mozilla/5.0 (iPhone; CPU iPhone OS 18_0 like Mac OS X) AppleWebKit/605.1.15", forHTTPHeaderField: "User-Agent")
-                let (data, response) = try await URLSession.shared.data(for: request)
-                guard let httpResponse = response as? HTTPURLResponse, httpResponse.statusCode == 200 else {
-                    return nil
-                }
-
-                let options: [CFString: Any] = [
-                    kCGImageSourceCreateThumbnailFromImageAlways: true,
-                    kCGImageSourceShouldCacheImmediately: true,
-                    kCGImageSourceCreateThumbnailWithTransform: true,
-                    kCGImageSourceThumbnailMaxPixelSize: 32
-                ]
-
-                var avg: UIColor? = nil
-                if let source = CGImageSourceCreateWithData(data as CFData, nil),
-                   let thumbCg = CGImageSourceCreateThumbnailAtIndex(source, 0, options as CFDictionary) {
-                    avg = UIImage(cgImage: thumbCg).averageColor
-                } else if let image = UIImage(data: data) {
-                    avg = image.averageColor
-                }
-
-                if let avg {
-                    Self.dominantColorCacheLock.withLock {
-                        Self.dominantColorCache[key] = avg
+        if let ramImage = ImageCache.shared.image(forKey: key) ?? effectiveUrl.flatMap({ ImageCache.shared.image(forKey: $0.absoluteString) }) {
+            let color = await Task.detached(priority: .utility) { ramImage.averageColor }.value
+            if let color {
+                Self.dominantColorCache.setObject(color, forKey: key as NSString)
+                await MainActor.run {
+                    withAnimation(.easeInOut(duration: 0.35)) {
+                        self.dominantColor = color
                     }
                 }
-                return avg
-            } catch {
-                return nil
+                return
             }
-        }.value
+        }
+
+        // 3. Присоединяемся к уже идущей загрузке hero-фото в ImageCache (0 лишних HTTP-запросов)
+        if let effectiveUrl,
+           let inFlightImage = await ImageCache.shared.existingInFlightImage(for: effectiveUrl, maxPixelSize: 1440) {
+            guard !Task.isCancelled else { return }
+            let color = await Task.detached(priority: .utility) { inFlightImage.averageColor }.value
+            if let color {
+                Self.dominantColorCache.setObject(color, forKey: key as NSString)
+                await MainActor.run {
+                    withAnimation(.easeInOut(duration: 0.35)) {
+                        self.dominantColor = color
+                    }
+                }
+                return
+            }
+        }
+
+        // 4. Иначе загружаем миниатюру w300 через ImageCache (без загрязнения RAM-кэша)
+        let sampleUrl = ImageProxyURLRewriter.colorSampleURL(
+            from: url,
+            activeImagesBaseURL: MoviesApi.activeImagesBaseURL
+        ) ?? effectiveUrl ?? url
+        guard let sampleImage = await ImageCache.shared.loadImage(
+            url: sampleUrl,
+            resolveEffective: false,
+            cachePolicy: .returnCacheDataElseLoad,
+            maxPixelSize: 64,
+            allowRetry: false,
+            storeInMemory: false
+        ) else {
+            return
+        }
+        guard !Task.isCancelled else { return }
+        let color = await Task.detached(priority: .utility) { sampleImage.averageColor }.value
 
         if let color, !Task.isCancelled {
+            Self.dominantColorCache.setObject(color, forKey: key as NSString)
             await MainActor.run {
                 withAnimation(.easeInOut(duration: 0.35)) {
                     self.dominantColor = color
@@ -156,12 +155,21 @@ struct PersonDetailView: View {
     }
 
     private func savePhotoToLibrary(_ urlString: String) async {
-        guard let url = URL(string: urlString) else { return }
+        guard let rawUrl = URL(string: urlString) else { return }
+        let effectiveUrl = ImageCache.resolveEffectiveUrl(rawUrl) ?? rawUrl
         do {
-            let (data, _) = try await URLSession.shared.data(from: url)
-            guard let image = UIImage(data: data) else {
-                ToastManager.shared.show(title: "Не удалось загрузить фото", icon: "xmark.circle")
-                return
+            let image: UIImage
+            if let cached = ImageCache.shared.image(forKey: effectiveUrl.absoluteString) {
+                image = cached
+            } else {
+                var request = URLRequest(url: effectiveUrl, cachePolicy: .returnCacheDataElseLoad)
+                request.setValue("Mozilla/5.0 (iPhone; CPU iPhone OS 18_0 like Mac OS X) AppleWebKit/605.1.15", forHTTPHeaderField: "User-Agent")
+                let (data, _) = try await ImageCache.session.data(for: request)
+                guard let decoded = UIImage(data: data) else {
+                    ToastManager.shared.show(title: "Не удалось загрузить фото", icon: "xmark.circle")
+                    return
+                }
+                image = decoded
             }
             let status = await PHPhotoLibrary.requestAuthorization(for: .addOnly)
             guard status == .authorized || status == .limited else {
@@ -178,13 +186,16 @@ struct PersonDetailView: View {
     }
 
     private func sharePhotoUrl(_ urlString: String) {
-        guard let url = URL(string: urlString) else { return }
+        guard let rawUrl = URL(string: urlString) else { return }
+        let effectiveUrl = ImageCache.resolveEffectiveUrl(rawUrl) ?? rawUrl
         var items: [Any] = []
-        if let data = URLCache.shared.cachedResponse(for: URLRequest(url: url))?.data,
+        if let cached = ImageCache.shared.image(forKey: effectiveUrl.absoluteString) {
+            items.append(cached)
+        } else if let data = URLCache.shared.cachedResponse(for: URLRequest(url: effectiveUrl))?.data,
            let img = UIImage(data: data) {
             items.append(img)
         } else {
-            items.append(url)
+            items.append(effectiveUrl)
         }
         let av = UIActivityViewController(activityItems: items, applicationActivities: nil)
         if let windowScene = UIApplication.shared.connectedScenes
@@ -924,12 +935,18 @@ struct PersonPhotoGalleryView: View {
         guard photos.indices.contains(index), let url = URL(string: photos[index]) else { return }
         let effectiveUrl = resolveEffectiveUrl(url)
         do {
-            var request = URLRequest(url: effectiveUrl, cachePolicy: .returnCacheDataElseLoad)
-            request.setValue("Mozilla/5.0 (iPhone; CPU iPhone OS 18_0 like Mac OS X) AppleWebKit/605.1.15", forHTTPHeaderField: "User-Agent")
-            let (data, _) = try await URLSession.shared.data(for: request)
-            guard let image = UIImage(data: data) else {
-                ToastManager.shared.show(title: "Не удалось загрузить фото", icon: "xmark.circle")
-                return
+            let image: UIImage
+            if let cached = ImageCache.shared.image(forKey: effectiveUrl.absoluteString) {
+                image = cached
+            } else {
+                var request = URLRequest(url: effectiveUrl, cachePolicy: .returnCacheDataElseLoad)
+                request.setValue("Mozilla/5.0 (iPhone; CPU iPhone OS 18_0 like Mac OS X) AppleWebKit/605.1.15", forHTTPHeaderField: "User-Agent")
+                let (data, _) = try await ImageCache.session.data(for: request)
+                guard let decoded = UIImage(data: data) else {
+                    ToastManager.shared.show(title: "Не удалось загрузить фото", icon: "xmark.circle")
+                    return
+                }
+                image = decoded
             }
             let status = await PHPhotoLibrary.requestAuthorization(for: .addOnly)
             guard status == .authorized || status == .limited else {
@@ -1317,40 +1334,22 @@ private final class PhotoPageViewController: UIViewController, UIScrollViewDeleg
             return
         }
 
-        var request = URLRequest(url: effectiveUrl, cachePolicy: .returnCacheDataElseLoad)
-        request.setValue("Mozilla/5.0 (iPhone; CPU iPhone OS 18_0 like Mac OS X) AppleWebKit/605.1.15", forHTTPHeaderField: "User-Agent")
-
-        if let cachedResponse = URLCache.shared.cachedResponse(for: request),
-           let img = UIImage(data: cachedResponse.data) {
-            ImageCache.shared.insertImage(img, forKey: effectiveUrl.absoluteString)
-            imageView.image = img
-            updateImageLayout()
-            return
-        }
-
         spinner.startAnimating()
+        loadTask?.cancel()
         loadTask = Task { [weak self] in
-            do {
-                let (data, response) = try await ImageCache.session.data(for: request)
-                guard !Task.isCancelled else { return }
-                guard let http = response as? HTTPURLResponse, http.statusCode == 200,
-                      let img = UIImage(data: data) else {
-                    await MainActor.run {
-                        self?.spinner.stopAnimating()
-                    }
-                    return
-                }
-                ImageCache.shared.insertImage(img, forKey: effectiveUrl.absoluteString)
-                await MainActor.run {
-                    self?.spinner.stopAnimating()
+            let img = await ImageCache.shared.loadImage(
+                url: effectiveUrl,
+                resolveEffective: false,
+                cachePolicy: .returnCacheDataElseLoad,
+                maxPixelSize: 1440,
+                allowRetry: true
+            )
+            guard !Task.isCancelled else { return }
+            await MainActor.run {
+                self?.spinner.stopAnimating()
+                if let img {
                     self?.imageView.image = img
                     self?.updateImageLayout()
-                }
-            } catch {
-                if !Task.isCancelled {
-                    await MainActor.run {
-                        self?.spinner.stopAnimating()
-                    }
                 }
             }
         }
@@ -1535,6 +1534,7 @@ final class PersonDetailViewModel: ObservableObject {
     }
 
     let personId: Int
+    private var personRefreshCancellable: AnyCancellable?
 
     init(personId: Int) {
         self.personId = personId
@@ -1542,10 +1542,22 @@ final class PersonDetailViewModel: ObservableObject {
             self.details = cached
             self.isLoading = false
         }
+        personRefreshCancellable = MoviesRepository.shared.personDidRefresh
+            .receive(on: DispatchQueue.main)
+            .sink { [weak self] update in
+                guard let self, update.id == self.personId else { return }
+                self.details = update.details
+                self.isLoading = false
+            }
     }
 
     func loadDetails(force: Bool = false) async {
-        if !force && details != nil { return }
+        if !force && details != nil {
+            if !MoviesRepository.shared.isPersonFresh(id: personId) {
+                _ = try? await MoviesRepository.shared.getPersonDetails(id: personId, force: false)
+            }
+            return
+        }
         if details == nil {
             isLoading = true
         }

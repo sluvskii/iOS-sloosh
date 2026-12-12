@@ -159,6 +159,9 @@ public final class PlaybackAnalyticsService: ObservableObject {
     private var watchingPingTimer: Timer?
     private var currentWatchingMedia: LiveWatchingMedia?
     private var recordedVotesThisSession = Set<String>()
+    private var lastSessionHeartbeatAt: Date = .distantPast
+    private var lastSessionHeartbeatUserId: String?
+    private let sessionHeartbeatMinInterval: TimeInterval = 20.0
 
     @Published public private(set) var activeMediaStatsCache: [String: MediaAnalyticsStats] = [:]
 
@@ -215,10 +218,19 @@ public final class PlaybackAnalyticsService: ObservableObject {
     // MARK: - Heartbeat & Session Reporting
 
     public func sendSessionHeartbeat() {
-        let sessionId = currentSessionId
-        let nowMs = Int64(Date().timeIntervalSince1970 * 1000)
+        let now = Date()
         let currentUser = AuthRepository.shared.currentUser
         let isAuth = currentUser != nil && !(currentUser?.isAnonymous ?? true)
+        let userId = isAuth ? currentUser?.id : nil
+        if userId == lastSessionHeartbeatUserId,
+           now.timeIntervalSince(lastSessionHeartbeatAt) < sessionHeartbeatMinInterval {
+            return
+        }
+        lastSessionHeartbeatUserId = userId
+        lastSessionHeartbeatAt = now
+
+        let sessionId = currentSessionId
+        let nowMs = Int64(now.timeIntervalSince1970 * 1000)
 
         let sessionPayload: [String: Any] = [
             "sessionId": sessionId,

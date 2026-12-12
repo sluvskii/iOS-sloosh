@@ -100,11 +100,11 @@ struct SlooshCacheAndErrorTests {
         check(!health.isHealthy(primary, at: t0.addingTimeInterval(10)), "Two consecutive failures place primary on cooldown")
         check(health.orderedCandidates(primary: primary, fallbacks: [fb1, fb2], at: t0.addingTimeInterval(10)) == [fb1, fb2], "Fallbacks are tried while primary is on cooldown")
 
-        // Fallback fails fast (1 failure -> 180s cooldown); if all hosts fail, primary is retried first
+        // Fallback fails fast (1 failure -> 180s cooldown); if all hosts fail, only primary is retried without re-burning blocked mirrors
         health.recordFailure(host: fb1, isPrimary: false, at: t0.addingTimeInterval(11))
         health.recordFailure(host: fb2, isPrimary: false, at: t0.addingTimeInterval(12))
         check(!health.isHealthy(fb1, at: t0.addingTimeInterval(100)), "Blocked fallback stays cooled down for 180s")
-        check(health.orderedCandidates(primary: primary, fallbacks: [fb1, fb2], at: t0.addingTimeInterval(15)) == [primary, fb1, fb2], "When all hosts are cooled down, primary is retried first")
+        check(health.orderedCandidates(primary: primary, fallbacks: [fb1, fb2], at: t0.addingTimeInterval(15)) == [primary], "When all hosts are cooled down, only primary is retried instead of cooled-down fallbacks")
 
         // Primary recovers automatically after 20s while blocked fallbacks remain cooled down
         check(health.isHealthy(primary, at: t0.addingTimeInterval(27)), "Primary exits short 20s cooldown automatically")
@@ -116,7 +116,51 @@ struct SlooshCacheAndErrorTests {
         check(MoviesApiHostHealthTracker.requestTimeout(isPrimary: false) < MoviesApiHostHealthTracker.requestTimeout(isPrimary: true), "Fallback mirrors use a shorter timeout than primary")
         check(!MoviesApiHostHealthTracker.shouldPersistActiveBase(succeededHost: fb1, currentActiveBase: primary), "Transient fallback success must never overwrite activeBaseURL")
 
-        // 9. ImageProxyURLRewriter rewrites both legacy Vercel and Workers URLs to active gateway
+        // 9. MoviesApiBootstrapPolicy: workers.dev migration, HTML captive-portal rejection, offline candidate filtering
+        check(
+            MoviesApiBootstrapPolicy.sanitizeCachedBaseURL(fb1, hasMigratedToPrimary: false) == primary,
+            "Unmigrated legacy workers.dev cached base auto-migrates to api.slooshapp.ru"
+        )
+        check(
+            MoviesApiBootstrapPolicy.sanitizeCachedBaseURL(fb1, hasMigratedToPrimary: true) == fb1,
+            "Explicit remote config host is respected after one-time primary migration"
+        )
+        check(
+            MoviesApiBootstrapPolicy.sanitizeCachedBaseURL(fb2, hasMigratedToPrimary: true) == primary,
+            "Legacy vercel.app cached base is always sanitized to api.slooshapp.ru"
+        )
+        check(
+            MoviesApiBootstrapPolicy.sanitizeCachedBaseURL("https://api.slooshapp.ru/", hasMigratedToPrimary: false) == primary,
+            "Trailing slash is stripped from cached base URL"
+        )
+        check(
+            MoviesApiBootstrapPolicy.validatedRemoteConfigJSON(from: Data("<html>Blocked by ISP</html>".utf8)) == nil,
+            "HTML captive-portal payload is rejected as invalid endpoint.json"
+        )
+        check(
+            MoviesApiBootstrapPolicy.validatedRemoteConfigJSON(from: Data(#"{"apiBaseUrl":"http://insecure.example"}"#.utf8)) == nil,
+            "Non-HTTPS apiBaseUrl is rejected as invalid endpoint.json"
+        )
+        check(
+            MoviesApiBootstrapPolicy.validatedRemoteConfigJSON(from: Data(#"{"apiBaseUrl":"https://api.slooshapp.ru"}"#.utf8)) != nil,
+            "Valid HTTPS endpoint.json passes validation"
+        )
+        let customCandidates = MoviesApiBootstrapPolicy.candidateBaseURLs(
+            primary: "https://custom.slooshapp.ru/",
+            fallbacks: [fb1, "\(primary)/"],
+            defaultBase: "\(primary)/",
+            isOffline: false
+        )
+        check(
+            customCandidates == ["https://custom.slooshapp.ru", primary, fb1],
+            "Online candidate list prioritizes api.slooshapp.ru ahead of legacy fallbacks and deduplicates trailing slashes"
+        )
+        check(
+            MoviesApiBootstrapPolicy.candidateBaseURLs(primary: primary, fallbacks: [fb1, fb2], defaultBase: primary, isOffline: true) == [primary],
+            "Offline requests skip blocked fallback mirrors"
+        )
+
+        // 10. ImageProxyURLRewriter: legacy rewriting, w300 logo preservation, Kinopoisk/backdrops Low Data Mode, colorSampleURL
         let workersPoster = URL(string: "https://api.sloosh.workers.dev/api/v1/images/tmdb/w500/abc.jpg")
         let rewrittenWorkers = ImageProxyURLRewriter.rewrite(url: workersPoster, activeImagesBaseURL: primary, isLowQuality: false)
         check(rewrittenWorkers?.absoluteString == "https://api.slooshapp.ru/api/v1/images/tmdb/w500/abc.jpg", "Legacy workers.dev poster URL rewrites to api.slooshapp.ru")
@@ -131,6 +175,73 @@ struct SlooshCacheAndErrorTests {
 
         let workersActive = ImageProxyURLRewriter.rewrite(url: workersPoster, activeImagesBaseURL: fb1, isLowQuality: false)
         check(workersActive?.absoluteString == "https://api.sloosh.workers.dev/api/v1/images/tmdb/w500/abc.jpg", "Workers URL is preserved when workers is explicitly the active base")
+
+        let compactLogo = URL(string: "https://api.slooshapp.ru/api/v1/images/tmdb/w300/logo.png")
+        check(
+            ImageProxyURLRewriter.rewrite(url: compactLogo, activeImagesBaseURL: primary, isLowQuality: false)?.absoluteString == compactLogo?.absoluteString,
+            "Explicit w300 catalog logo is preserved in high quality mode"
+        )
+        check(
+            ImageProxyURLRewriter.rewrite(url: compactLogo, activeImagesBaseURL: primary, isLowQuality: true)?.absoluteString == compactLogo?.absoluteString,
+            "Explicit w300 catalog logo is preserved in low quality mode"
+        )
+
+        let kpAvatar = URL(string: "https://avatars.mds.yandex.net/get-kinopoisk-image/12345/orig?v=1")
+        check(
+            ImageProxyURLRewriter.rewrite(url: kpAvatar, activeImagesBaseURL: primary, isLowQuality: true)?.absoluteString == "https://avatars.mds.yandex.net/get-kinopoisk-image/12345/300x450?v=1",
+            "Kinopoisk/Yandex avatar downsizes to 300x450 in low quality while keeping query string"
+        )
+        let kpBackdrop = URL(string: "https://api.slooshapp.ru/api/v1/images/backdrops/999/original")
+        check(
+            ImageProxyURLRewriter.rewrite(url: kpBackdrop, activeImagesBaseURL: primary, isLowQuality: true)?.absoluteString == "https://api.slooshapp.ru/api/v1/images/backdrops/999/small",
+            "Backend backdrop proxy downsizes /original to /small in low quality"
+        )
+        let kpPoster = URL(string: "https://api.slooshapp.ru/api/v1/images/kp/999")
+        check(
+            ImageProxyURLRewriter.rewrite(url: kpPoster, activeImagesBaseURL: primary, isLowQuality: true)?.absoluteString == "https://api.slooshapp.ru/api/v1/images/kp_small/999",
+            "Backend kp proxy switches /kp/ to /kp_small/ in low quality"
+        )
+        check(
+            ImageProxyURLRewriter.colorSampleURL(from: vercelBackdrop, activeImagesBaseURL: primary)?.absoluteString == "https://api.slooshapp.ru/api/v1/images/tmdb/w300/bg.jpg",
+            "colorSampleURL maps 4K TMDB backdrop to compact w300 thumbnail"
+        )
+
+        // 11. AuthTokenExpiryPolicy: cold-start JWT exp decoding skips unnecessary Google refresh
+        func makeJWT(exp: TimeInterval) -> String {
+            func b64url(_ text: String) -> String {
+                Data(text.utf8).base64EncodedString()
+                    .replacingOccurrences(of: "+", with: "-")
+                    .replacingOccurrences(of: "/", with: "_")
+                    .replacingOccurrences(of: "=", with: "")
+            }
+            return "\(b64url(#"{"alg":"RS256"}"#)).\(b64url(#"{"exp":\#(Int(exp))}"#)).sig"
+        }
+        let freshJwt = makeJWT(exp: t0.addingTimeInterval(30 * 60).timeIntervalSince1970)
+        check(
+            !AuthTokenExpiryPolicy.needsRefresh(idToken: freshJwt, lastRefreshedAt: .distantPast, cooldown: 3000, now: t0),
+            "Cold start skips blocking Google refresh when cached JWT still has >5 min remaining"
+        )
+        let expiringJwt = makeJWT(exp: t0.addingTimeInterval(120).timeIntervalSince1970)
+        check(
+            AuthTokenExpiryPolicy.needsRefresh(idToken: expiringJwt, lastRefreshedAt: t0, cooldown: 3000, now: t0),
+            "JWT expiring within 5-minute leeway triggers proactive refresh"
+        )
+        check(
+            !AuthTokenExpiryPolicy.needsRefresh(idToken: "opaque-token", lastRefreshedAt: t0.addingTimeInterval(-60), cooldown: 3000, now: t0),
+            "Non-JWT token falls back to lastRefreshedAt cooldown"
+        )
+        check(
+            AuthTokenExpiryPolicy.needsRefresh(idToken: "opaque-token", lastRefreshedAt: .distantPast, cooldown: 3000, now: t0),
+            "Non-JWT token with expired cooldown triggers refresh"
+        )
+
+        // 12. MoviesRepositoryCacheKeyPolicy: canonical details cache key prevents double-prefix collisions
+        check(MoviesRepositoryCacheKeyPolicy.detailsKey(id: "movie_550", type: "movie") == "movie_550", "Already-prefixed movie ID does not double-prefix")
+        check(MoviesRepositoryCacheKeyPolicy.detailsKey(id: "550", type: "movie") == "movie_550", "Numeric ID with movie type canonicalizes to movie_550")
+        check(MoviesRepositoryCacheKeyPolicy.detailsKey(id: "tv_42", type: "tv") == "tv_42", "Already-prefixed tv ID does not double-prefix")
+        check(MoviesRepositoryCacheKeyPolicy.detailsKey(id: "42", type: "tv") == "tv_42", "Numeric ID with tv type canonicalizes to tv_42")
+        check(MoviesRepositoryCacheKeyPolicy.detailsKey(id: "kp_12345", type: "movie") == "movie_kp_12345", "KP ID preserves type isolation")
+        check(MoviesRepositoryCacheKeyPolicy.detailsKey(id: "movie_550", type: nil) == "movie_550", "Nil type preserves prefixed ID as-is")
 
         print("sloosh-cache-and-error: \(checks) checks passed")
     }

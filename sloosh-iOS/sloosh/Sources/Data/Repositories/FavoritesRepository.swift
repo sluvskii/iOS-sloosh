@@ -22,8 +22,11 @@ public final class FavoritesRepository: ObservableObject {
     }
 
     private init() {
-        // Подписываемся на смену пользователя в AuthRepository
+        // Реагируем только на реальную смену учётной записи (а не на тихое обновление idToken)
         AuthRepository.shared.$currentUser
+            .map { $0?.isAnonymous == false ? $0?.id : nil }
+            .removeDuplicates()
+            .dropFirst()
             .receive(on: RunLoop.main)
             .sink { [weak self] _ in
                 self?.handleUserChanged()
@@ -36,9 +39,11 @@ public final class FavoritesRepository: ObservableObject {
     
     private var lastSyncedUserId: String?
     private var lastSyncTime: Date = .distantPast
+    private var metadataBackfillAttempted: Set<String> = []
 
     public func handleUserChanged(force: Bool = false) {
         reloadFromDb()
+        metadataBackfillAttempted.removeAll()
         
         let user = AuthRepository.shared.currentUser
         
@@ -49,13 +54,7 @@ public final class FavoritesRepository: ObservableObject {
             }
             lastSyncedUserId = user.id
             lastSyncTime = now
-            
-            Task {
-                // Загружаем удаленные избранные конкретного аккаунта из облака Firebase
-                if let remoteFavorites = await CloudSyncService.shared.fetchRemoteFavorites(userId: user.id, idToken: user.idToken) {
-                    await self.syncRemoteFavoritesToLocal(remoteFavorites, userId: user.id)
-                }
-            }
+            CloudSyncService.shared.syncAllData(force: force)
         } else {
             lastSyncedUserId = nil
         }
@@ -241,10 +240,16 @@ public final class FavoritesRepository: ObservableObject {
         }
     }
 
+    private func needsMetadataBackfill(_ favorite: FavoriteDto) -> Bool {
+        guard let mediaId = favorite.mediaId, !mediaId.isEmpty else { return false }
+        let attemptKey = "\(currentUserId)_\(mediaId)_\(favorite.type ?? "")"
+        guard !metadataBackfillAttempted.contains(attemptKey) else { return false }
+        // Невышедшие тайтлы законно имеют rating == nil/0: не перезапрашиваем их вечно, если год и жанры уже известны
+        return favorite.year == nil || favorite.genres == nil
+    }
+
     public func refreshMissingMetadataIfNeeded() {
-        let needsRefresh = favorites.contains {
-            (($0.rating == nil || $0.rating == 0 || $0.year == nil || $0.genres == nil) && ($0.mediaId?.isEmpty == false))
-        }
+        let needsRefresh = favorites.contains { needsMetadataBackfill($0) }
 
         guard needsRefresh else { return }
 
@@ -258,13 +263,15 @@ public final class FavoritesRepository: ObservableObject {
 
         for favorite in favorites {
             guard let mediaId = favorite.mediaId, !mediaId.isEmpty else { continue }
-            guard favorite.rating == nil || favorite.rating == 0 || favorite.year == nil || favorite.genres == nil else { continue }
+            guard needsMetadataBackfill(favorite) else { continue }
+            let attemptKey = "\(currentUserId)_\(mediaId)_\(favorite.type ?? "")"
 
             do {
                 let inferredType = (favorite.type?.lowercased() == "tv" || favorite.type?.lowercased() == "series") ? "tv" : (favorite.type?.lowercased() == "movie" ? "movie" : nil)
                 guard let details = try await MoviesRepository.shared.getDetails(id: mediaId, type: inferredType) else {
                     continue
                 }
+                metadataBackfillAttempted.insert(attemptKey)
 
                 let extractedYear = details.year?.description
                 let newTitle = favorite.title ?? details.title ?? details.originalTitle

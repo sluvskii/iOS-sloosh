@@ -706,11 +706,27 @@ class PlayerViewModel: ObservableObject {
     private var lastObservedNetworkProfile: NetworkProfile = NetworkMonitor.shared.profile
 
     var displayLogoUrl: URL? {
-        if let logo = logoUrl, let url = URL(string: logo) {
+        let inferredType = (currentSeason != nil || seriesResult != nil || mediaKey?.hasPrefix("tv_") == true) ? "tv" : "movie"
+        if let item = MediaOverridesRepository.shared.override(
+            for: mediaKey,
+            tmdbId: tmdbId,
+            kpId: currentKpId,
+            type: inferredType
+        ),
+           let overrideLogo = item.logoUrl,
+           !overrideLogo.isEmpty,
+           let versioned = item.artworkURL(overrideLogo),
+           let url = URL(string: versioned) {
             return url
         }
+        if let logo = logoUrl, !logo.isEmpty, let url = URL(string: logo) {
+            return url
+        }
+        if let tmdb = tmdbId, tmdb > 0 {
+            return URL(string: "\(MoviesApi.activeImagesBaseURL)/api/v1/images/logos/\(inferredType)_\(tmdb)/original")
+        }
         if let kpId = currentKpId, kpId > 0 {
-            return URL(string: "\(MoviesApi.activeImagesBaseURL)/api/v1/images/logos/\(kpId)/original")
+            return URL(string: "\(MoviesApi.activeImagesBaseURL)/api/v1/images/logos/kp_\(kpId)/original")
         }
         return nil
     }

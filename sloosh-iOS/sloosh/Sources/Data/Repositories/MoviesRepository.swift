@@ -1,9 +1,14 @@
 import Foundation
 import UIKit
+import Combine
 
 @MainActor
 class MoviesRepository: ObservableObject {
     static let shared = MoviesRepository()
+
+    let detailsDidRefresh = PassthroughSubject<(cacheKey: String, details: MediaDetailsDto), Never>()
+    let personDidRefresh = PassthroughSubject<(id: Int, details: PersonDetailsDto), Never>()
+    let listDidRefresh = PassthroughSubject<(key: String, items: [MediaDto]), Never>()
 
     // MARK: - List caches (in-memory, session-scoped + SWR timestamps)
     private var popularCache: [Int: [MediaDto]] = [:]
@@ -94,11 +99,6 @@ class MoviesRepository: ObservableObject {
         detailsFetchedAt.removeAll()
         personMemory.removeAll()
         personFetchedAt.removeAll()
-        Task {
-            await detailsDiskCache.cleanUpExpired()
-            await listDiskCache.cleanUpExpired()
-            await personDiskCache.cleanUpExpired()
-        }
     }
 
     @MainActor
@@ -132,12 +132,19 @@ class MoviesRepository: ObservableObject {
 
     // MARK: - Generic List SWR Helper
 
+    func loadCachedListFromDiskOnly(key: String) async -> [MediaDto]? {
+        guard let snapshot = await listDiskCache.loadSnapshot(key: key), !snapshot.items.isEmpty else {
+            return nil
+        }
+        return snapshot.items
+    }
+
     private func fetchListSWR(
         key: String,
         force: Bool,
         readMemory: @escaping @MainActor () -> [MediaDto]?,
         writeMemory: @escaping @MainActor ([MediaDto]) -> Void,
-        networkFetch: @escaping () async throws -> [MediaDto]
+        networkFetch: @escaping (_ ignoreCache: Bool) async throws -> [MediaDto]
     ) async throws -> [MediaDto] {
         if !force {
             if let cached = readMemory(), !cached.isEmpty {
@@ -163,13 +170,15 @@ class MoviesRepository: ObservableObject {
         }
 
         let task = Task<[MediaDto], Error> {
-            try await networkFetch()
+            try await networkFetch(force)
         }
         inFlightLists[key] = task
 
         do {
             let results = try await task.value
-            inFlightLists.removeValue(forKey: key)
+            if inFlightLists[key] == task {
+                inFlightLists.removeValue(forKey: key)
+            }
             if !results.isEmpty {
                 writeMemory(results)
                 listFetchedAt[key] = Date()
@@ -177,7 +186,9 @@ class MoviesRepository: ObservableObject {
             }
             return results
         } catch {
-            inFlightLists.removeValue(forKey: key)
+            if inFlightLists[key] == task {
+                inFlightLists.removeValue(forKey: key)
+            }
             if let cached = readMemory(), !cached.isEmpty { return cached }
             if let stale = await listDiskCache.loadSnapshot(key: key), !stale.items.isEmpty {
                 writeMemory(stale.items)
@@ -190,18 +201,23 @@ class MoviesRepository: ObservableObject {
     private func triggerBackgroundListRefresh(
         key: String,
         writeMemory: @escaping @MainActor ([MediaDto]) -> Void,
-        networkFetch: @escaping () async throws -> [MediaDto]
+        networkFetch: @escaping (_ ignoreCache: Bool) async throws -> [MediaDto]
     ) {
         let task = Task<[MediaDto], Error> {
-            try await networkFetch()
+            try await networkFetch(false)
         }
         inFlightLists[key] = task
         Task { @MainActor [weak self] in
-            defer { self?.inFlightLists.removeValue(forKey: key) }
+            defer {
+                if self?.inFlightLists[key] == task {
+                    self?.inFlightLists.removeValue(forKey: key)
+                }
+            }
             if let results = try? await task.value, !results.isEmpty {
                 writeMemory(results)
                 self?.listFetchedAt[key] = Date()
                 await self?.listDiskCache.save(results, key: key)
+                self?.listDidRefresh.send((key: key, items: results))
             }
         }
     }
@@ -214,8 +230,8 @@ class MoviesRepository: ObservableObject {
             force: force,
             readMemory: { self.popularCache[page] },
             writeMemory: { self.popularCache[page] = $0 },
-            networkFetch: {
-                let response = try await MoviesApi.shared.getPopularMovies(page: page)
+            networkFetch: { ignoreCache in
+                let response = try await MoviesApi.shared.getPopularMovies(page: page, ignoreCache: ignoreCache)
                 return response.data?.results ?? []
             }
         )
@@ -227,8 +243,8 @@ class MoviesRepository: ObservableObject {
             force: force,
             readMemory: { self.topMoviesCache[page] },
             writeMemory: { self.topMoviesCache[page] = $0 },
-            networkFetch: {
-                let response = try await MoviesApi.shared.getTopMovies(page: page)
+            networkFetch: { ignoreCache in
+                let response = try await MoviesApi.shared.getTopMovies(page: page, ignoreCache: ignoreCache)
                 return response.data?.results ?? []
             }
         )
@@ -240,8 +256,8 @@ class MoviesRepository: ObservableObject {
             force: force,
             readMemory: { self.topTvCache[page] },
             writeMemory: { self.topTvCache[page] = $0 },
-            networkFetch: {
-                let response = try await MoviesApi.shared.getTopTv(page: page)
+            networkFetch: { ignoreCache in
+                let response = try await MoviesApi.shared.getTopTv(page: page, ignoreCache: ignoreCache)
                 return response.data?.results ?? []
             }
         )
@@ -254,8 +270,8 @@ class MoviesRepository: ObservableObject {
                 force: force,
                 readMemory: { self.popularTvCache[page] },
                 writeMemory: { self.popularTvCache[page] = $0 },
-                networkFetch: {
-                    let response = try await MoviesApi.shared.getPopularTv(page: page)
+                networkFetch: { ignoreCache in
+                    let response = try await MoviesApi.shared.getPopularTv(page: page, ignoreCache: ignoreCache)
                     return response.data?.results ?? []
                 }
             )
@@ -272,8 +288,8 @@ class MoviesRepository: ObservableObject {
             force: force,
             readMemory: { self.cartoonsCache[page] },
             writeMemory: { self.cartoonsCache[page] = $0 },
-            networkFetch: {
-                let response = try await MoviesApi.shared.getCartoons(page: page)
+            networkFetch: { ignoreCache in
+                let response = try await MoviesApi.shared.getCartoons(page: page, ignoreCache: ignoreCache)
                 return response.data?.results ?? []
             }
         )
@@ -285,8 +301,8 @@ class MoviesRepository: ObservableObject {
             force: force,
             readMemory: { self.popularAnimeCache[page] },
             writeMemory: { self.popularAnimeCache[page] = $0 },
-            networkFetch: {
-                let response = try await MoviesApi.shared.getAnime(page: page, order: "popular")
+            networkFetch: { ignoreCache in
+                let response = try await MoviesApi.shared.getAnime(page: page, order: "popular", ignoreCache: ignoreCache)
                 return response.data?.results ?? []
             }
         )
@@ -298,8 +314,8 @@ class MoviesRepository: ObservableObject {
             force: force,
             readMemory: { self.topAnimeCache[page] },
             writeMemory: { self.topAnimeCache[page] = $0 },
-            networkFetch: {
-                let response = try await MoviesApi.shared.getAnime(page: page, order: "top")
+            networkFetch: { ignoreCache in
+                let response = try await MoviesApi.shared.getAnime(page: page, order: "top", ignoreCache: ignoreCache)
                 return response.data?.results ?? []
             }
         )
@@ -311,8 +327,8 @@ class MoviesRepository: ObservableObject {
             force: force,
             readMemory: { self.trendingCache[page] },
             writeMemory: { self.trendingCache[page] = $0 },
-            networkFetch: {
-                let response = try await MoviesApi.shared.getTrending(page: page)
+            networkFetch: { ignoreCache in
+                let response = try await MoviesApi.shared.getTrending(page: page, ignoreCache: ignoreCache)
                 return response.data?.allItems ?? response.data?.results ?? []
             }
         )
@@ -320,21 +336,30 @@ class MoviesRepository: ObservableObject {
 
     // MARK: - Details (two-level SWR: memory → disk → coalesced network)
 
+    func canonicalDetailsKey(id: String, type: String? = nil) -> String {
+        MoviesRepositoryCacheKeyPolicy.detailsKey(id: id, type: type)
+    }
+
+    func isDetailsFresh(id: String, type: String? = nil) -> Bool {
+        let cacheKey = canonicalDetailsKey(id: id, type: type)
+        return detailsFetchedAt[cacheKey].map { Date().timeIntervalSince($0) < detailsMemoryFreshTTL } ?? false
+    }
+
     func getCachedDetails(id: String, type: String? = nil) -> MediaDetailsDto? {
         let inferredType = type ?? (id.hasPrefix("tv_") ? "tv" : (id.hasPrefix("movie_") ? "movie" : nil))
-        let cacheKey = inferredType != nil ? "\(inferredType!)_\(id)" : id
+        let cacheKey = canonicalDetailsKey(id: id, type: inferredType)
         if let hit = detailsMemory[cacheKey] { return hit }
-        if let hit = detailsMemory[id], (inferredType == nil || hit.type == inferredType) { return hit }
+        if cacheKey != id, let hit = detailsMemory[id], (inferredType == nil || hit.type == inferredType) { return hit }
         return nil
     }
 
     func getDetails(id: String, type: String? = nil, force: Bool = false) async throws -> MediaDetailsDto? {
         let inferredType = type ?? (id.hasPrefix("tv_") ? "tv" : (id.hasPrefix("movie_") ? "movie" : nil))
-        let cacheKey = inferredType != nil ? "\(inferredType!)_\(id)" : id
+        let cacheKey = canonicalDetailsKey(id: id, type: inferredType)
 
         if !force {
             // 1. Memory hit (with lazy SWR refresh if stale)
-            if let hit = detailsMemory[cacheKey] ?? (detailsMemory[id].flatMap { inferredType == nil || $0.type == inferredType ? $0 : nil }) {
+            if let hit = detailsMemory[cacheKey] ?? (cacheKey != id ? detailsMemory[id].flatMap { inferredType == nil || $0.type == inferredType ? $0 : nil } : nil) {
                 let isFresh = detailsFetchedAt[cacheKey].map { Date().timeIntervalSince($0) < detailsMemoryFreshTTL } ?? false
                 if !isFresh && inFlightDetails[cacheKey] == nil {
                     triggerBackgroundDetailsRefresh(id: id, inferredType: inferredType, cacheKey: cacheKey)
@@ -352,7 +377,8 @@ class MoviesRepository: ObservableObject {
                 }
                 return snapshot.details
             }
-            if let snapshot = await detailsDiskCache.loadSnapshot(id: id),
+            if cacheKey != id,
+               let snapshot = await detailsDiskCache.loadSnapshot(id: id),
                (inferredType == nil || snapshot.details.type == inferredType) {
                 detailsMemory[cacheKey] = snapshot.details
                 if snapshot.isFresh {
@@ -370,14 +396,16 @@ class MoviesRepository: ObservableObject {
 
         // 3. Network (coalesced)
         let task = Task<MediaDetailsDto?, Error> {
-            let response = try await MoviesApi.shared.getDetails(id: id, type: inferredType)
+            let response = try await MoviesApi.shared.getDetails(id: id, type: inferredType, ignoreCache: force)
             return response.data
         }
         inFlightDetails[cacheKey] = task
 
         do {
             let details = try await task.value
-            inFlightDetails.removeValue(forKey: cacheKey)
+            if inFlightDetails[cacheKey] == task {
+                inFlightDetails.removeValue(forKey: cacheKey)
+            }
             if let details {
                 detailsMemory[cacheKey] = details
                 detailsFetchedAt[cacheKey] = Date()
@@ -385,7 +413,9 @@ class MoviesRepository: ObservableObject {
             }
             return details
         } catch {
-            inFlightDetails.removeValue(forKey: cacheKey)
+            if inFlightDetails[cacheKey] == task {
+                inFlightDetails.removeValue(forKey: cacheKey)
+            }
             if let cached = getCachedDetails(id: id, type: inferredType) { return cached }
             if let stale = await detailsDiskCache.loadSnapshot(id: cacheKey)?.details {
                 detailsMemory[cacheKey] = stale
@@ -402,11 +432,16 @@ class MoviesRepository: ObservableObject {
         }
         inFlightDetails[cacheKey] = task
         Task { @MainActor [weak self] in
-            defer { self?.inFlightDetails.removeValue(forKey: cacheKey) }
+            defer {
+                if self?.inFlightDetails[cacheKey] == task {
+                    self?.inFlightDetails.removeValue(forKey: cacheKey)
+                }
+            }
             if let details = try? await task.value {
                 self?.detailsMemory[cacheKey] = details
                 self?.detailsFetchedAt[cacheKey] = Date()
                 await self?.detailsDiskCache.save(details, id: cacheKey)
+                self?.detailsDidRefresh.send((cacheKey: cacheKey, details: details))
             }
         }
     }
@@ -445,6 +480,10 @@ class MoviesRepository: ObservableObject {
 
     // MARK: - Person Details
 
+    func isPersonFresh(id: Int) -> Bool {
+        personFetchedAt[id].map { Date().timeIntervalSince($0) < personMemoryFreshTTL } ?? false
+    }
+
     func getCachedPersonDetails(id: Int) -> PersonDetailsDto? {
         personMemory[id]
     }
@@ -473,14 +512,16 @@ class MoviesRepository: ObservableObject {
         }
 
         let task = Task<PersonDetailsDto?, Error> {
-            let response = try await MoviesApi.shared.getPersonDetails(id: id)
+            let response = try await MoviesApi.shared.getPersonDetails(id: id, ignoreCache: force)
             return response.data
         }
         inFlightPersons[id] = task
 
         do {
             let details = try await task.value
-            inFlightPersons.removeValue(forKey: id)
+            if inFlightPersons[id] == task {
+                inFlightPersons.removeValue(forKey: id)
+            }
             if let details {
                 personMemory[id] = details
                 personFetchedAt[id] = Date()
@@ -488,7 +529,9 @@ class MoviesRepository: ObservableObject {
             }
             return details
         } catch {
-            inFlightPersons.removeValue(forKey: id)
+            if inFlightPersons[id] == task {
+                inFlightPersons.removeValue(forKey: id)
+            }
             if let cached = personMemory[id] { return cached }
             if let stale = await personDiskCache.loadSnapshot(id: id)?.details {
                 personMemory[id] = stale
@@ -505,11 +548,16 @@ class MoviesRepository: ObservableObject {
         }
         inFlightPersons[id] = task
         Task { @MainActor [weak self] in
-            defer { self?.inFlightPersons.removeValue(forKey: id) }
+            defer {
+                if self?.inFlightPersons[id] == task {
+                    self?.inFlightPersons.removeValue(forKey: id)
+                }
+            }
             if let details = try? await task.value {
                 self?.personMemory[id] = details
                 self?.personFetchedAt[id] = Date()
                 await self?.personDiskCache.save(details, id: id)
+                self?.personDidRefresh.send((id: id, details: details))
             }
         }
     }
@@ -558,11 +606,13 @@ class MoviesRepository: ObservableObject {
             if let cached = categoriesCache, !cached.isEmpty {
                 let isFresh = categoriesFetchedAt.map { Date().timeIntervalSince($0) < categoriesFreshTTL } ?? false
                 if !isFresh && inFlightCategories == nil {
-                    let bgTask = Task<[CategorySectionDto], Never> { await self.fetchCategoriesFromNetwork() }
+                    let bgTask = Task<[CategorySectionDto], Never> { await self.fetchCategoriesFromNetwork(ignoreCache: false) }
                     inFlightCategories = bgTask
                     Task { @MainActor [weak self] in
                         let sections = await bgTask.value
-                        self?.inFlightCategories = nil
+                        if self?.inFlightCategories == bgTask {
+                            self?.inFlightCategories = nil
+                        }
                         if !sections.isEmpty {
                             self?.categoriesCache = sections
                             self?.categoriesFetchedAt = Date()
@@ -583,10 +633,12 @@ class MoviesRepository: ObservableObject {
             }
         }
 
-        let task = Task<[CategorySectionDto], Never> { await self.fetchCategoriesFromNetwork() }
+        let task = Task<[CategorySectionDto], Never> { await self.fetchCategoriesFromNetwork(ignoreCache: force) }
         inFlightCategories = task
         let sections = await task.value
-        inFlightCategories = nil
+        if inFlightCategories == task {
+            inFlightCategories = nil
+        }
         if !sections.isEmpty {
             categoriesCache = sections
             categoriesFetchedAt = Date()
@@ -597,9 +649,9 @@ class MoviesRepository: ObservableObject {
         return Self.fallbackCategories()
     }
 
-    private func fetchCategoriesFromNetwork() async -> [CategorySectionDto] {
+    private func fetchCategoriesFromNetwork(ignoreCache: Bool = false) async -> [CategorySectionDto] {
         do {
-            let response = try await MoviesApi.shared.getCategories()
+            let response = try await MoviesApi.shared.getCategories(ignoreCache: ignoreCache)
             if let sections = response.data, !sections.isEmpty {
                 return sections
             }
@@ -667,13 +719,15 @@ class MoviesRepository: ObservableObject {
         }
 
         let task = Task<CollectionCachePayload, Error> {
-            try await self.fetchCollectionFromNetwork(id: id, page: page)
+            try await self.fetchCollectionFromNetwork(id: id, page: page, ignoreCache: force)
         }
         inFlightCollections[key] = task
 
         do {
             let payload = try await task.value
-            inFlightCollections.removeValue(forKey: key)
+            if inFlightCollections[key] == task {
+                inFlightCollections.removeValue(forKey: key)
+            }
             if !payload.items.isEmpty {
                 collectionCache[key] = payload
                 collectionFetchedAt[key] = Date()
@@ -681,7 +735,9 @@ class MoviesRepository: ObservableObject {
             }
             return (payload.items, payload.totalPages)
         } catch {
-            inFlightCollections.removeValue(forKey: key)
+            if inFlightCollections[key] == task {
+                inFlightCollections.removeValue(forKey: key)
+            }
             if let cached = collectionCache[key], !cached.items.isEmpty {
                 return (cached.items, cached.totalPages)
             }
@@ -696,11 +752,15 @@ class MoviesRepository: ObservableObject {
 
     private func triggerBackgroundCollectionRefresh(id: String, page: Int, key: String) {
         let task = Task<CollectionCachePayload, Error> {
-            try await self.fetchCollectionFromNetwork(id: id, page: page)
+            try await self.fetchCollectionFromNetwork(id: id, page: page, ignoreCache: false)
         }
         inFlightCollections[key] = task
         Task { @MainActor [weak self] in
-            defer { self?.inFlightCollections.removeValue(forKey: key) }
+            defer {
+                if self?.inFlightCollections[key] == task {
+                    self?.inFlightCollections.removeValue(forKey: key)
+                }
+            }
             if let payload = try? await task.value, !payload.items.isEmpty {
                 self?.collectionCache[key] = payload
                 self?.collectionFetchedAt[key] = Date()
@@ -709,9 +769,9 @@ class MoviesRepository: ObservableObject {
         }
     }
 
-    private func fetchCollectionFromNetwork(id: String, page: Int) async throws -> CollectionCachePayload {
+    private func fetchCollectionFromNetwork(id: String, page: Int, ignoreCache: Bool = false) async throws -> CollectionCachePayload {
         do {
-            let response = try await MoviesApi.shared.getCollection(id: id, page: page)
+            let response = try await MoviesApi.shared.getCollection(id: id, page: page, ignoreCache: ignoreCache)
             let items = response.data?.allItems ?? []
             let totalPages = response.data?.effectiveTotalPages ?? 1
             if !items.isEmpty {
@@ -878,6 +938,7 @@ class MoviesRepository: ObservableObject {
 /// Кэширует MediaDetailsDto на диске (Library/Caches) с TTL 24 часа.
 actor MediaDetailsDiskCache {
     private let ttl: TimeInterval = 24 * 60 * 60
+    private let maxEntries = 150
 
     private struct Entry: Codable {
         let savedAt: Date
@@ -930,21 +991,6 @@ actor MediaDetailsDiskCache {
             try? FileManager.default.removeItem(at: url)
             return nil
         }
-        // If entry has no similar media (from older build before similar was added), treat as cache miss
-        if entry.details.similar == nil {
-            try? FileManager.default.removeItem(at: url)
-            return nil
-        }
-        // If entry has no crew or directors (from older build before crew was added), treat as cache miss
-        if entry.details.crew == nil && entry.details.directors == nil {
-            try? FileManager.default.removeItem(at: url)
-            return nil
-        }
-        // If entry has no backdrops (from older build before backdrops was added), treat as cache miss
-        if entry.details.backdrops == nil {
-            try? FileManager.default.removeItem(at: url)
-            return nil
-        }
         let isFresh = Date().timeIntervalSince(entry.savedAt) < ttl
         return Snapshot(details: entry.details, savedAt: entry.savedAt, isFresh: isFresh)
     }
@@ -957,6 +1003,26 @@ actor MediaDetailsDiskCache {
         let entry = Entry(savedAt: Date(), details: details)
         guard let data = try? JSONEncoder().encode(entry) else { return }
         try? data.write(to: url, options: .atomic)
+        pruneIfNeeded()
+    }
+
+    private func pruneIfNeeded() {
+        guard let dir = cacheDir,
+              let files = try? FileManager.default.contentsOfDirectory(
+                  at: dir,
+                  includingPropertiesForKeys: [.contentModificationDateKey]
+              ),
+              files.count > maxEntries else {
+            return
+        }
+        let sorted = files.sorted { a, b in
+            let da = (try? a.resourceValues(forKeys: [.contentModificationDateKey]).contentModificationDate) ?? .distantPast
+            let db = (try? b.resourceValues(forKeys: [.contentModificationDateKey]).contentModificationDate) ?? .distantPast
+            return da > db
+        }
+        for excess in sorted.dropFirst(maxEntries) {
+            try? FileManager.default.removeItem(at: excess)
+        }
     }
 
     func clearAll() {
@@ -984,6 +1050,7 @@ actor MediaDetailsDiskCache {
 /// Кэширует списки (popular, top) на диске с TTL 4 часа.
 actor MediaListDiskCache {
     private let ttl: TimeInterval = 4 * 60 * 60
+    private let maxEntries = 60
 
     private struct Entry: Codable {
         let savedAt: Date
@@ -1041,6 +1108,26 @@ actor MediaListDiskCache {
         let entry = Entry(savedAt: Date(), items: items)
         guard let data = try? JSONEncoder().encode(entry) else { return }
         try? data.write(to: url, options: .atomic)
+        pruneIfNeeded()
+    }
+
+    private func pruneIfNeeded() {
+        guard let dir = cacheDir,
+              let files = try? FileManager.default.contentsOfDirectory(
+                  at: dir,
+                  includingPropertiesForKeys: [.contentModificationDateKey]
+              ),
+              files.count > maxEntries else {
+            return
+        }
+        let sorted = files.sorted { a, b in
+            let da = (try? a.resourceValues(forKeys: [.contentModificationDateKey]).contentModificationDate) ?? .distantPast
+            let db = (try? b.resourceValues(forKeys: [.contentModificationDateKey]).contentModificationDate) ?? .distantPast
+            return da > db
+        }
+        for excess in sorted.dropFirst(maxEntries) {
+            try? FileManager.default.removeItem(at: excess)
+        }
     }
 
     func clearAll() {
@@ -1068,6 +1155,7 @@ actor MediaListDiskCache {
 /// Кэширует PersonDetailsDto на диске (Library/Caches) с TTL 24 часа.
 actor PersonDetailsDiskCache {
     private let ttl: TimeInterval = 24 * 60 * 60
+    private let maxEntries = 100
 
     private struct Entry: Codable {
         let savedAt: Date
@@ -1120,6 +1208,26 @@ actor PersonDetailsDiskCache {
         let entry = Entry(savedAt: Date(), details: details)
         guard let data = try? JSONEncoder().encode(entry) else { return }
         try? data.write(to: url, options: .atomic)
+        pruneIfNeeded()
+    }
+
+    private func pruneIfNeeded() {
+        guard let dir = cacheDir,
+              let files = try? FileManager.default.contentsOfDirectory(
+                  at: dir,
+                  includingPropertiesForKeys: [.contentModificationDateKey]
+              ),
+              files.count > maxEntries else {
+            return
+        }
+        let sorted = files.sorted { a, b in
+            let da = (try? a.resourceValues(forKeys: [.contentModificationDateKey]).contentModificationDate) ?? .distantPast
+            let db = (try? b.resourceValues(forKeys: [.contentModificationDateKey]).contentModificationDate) ?? .distantPast
+            return da > db
+        }
+        for excess in sorted.dropFirst(maxEntries) {
+            try? FileManager.default.removeItem(at: excess)
+        }
     }
 
     func clearAll() {

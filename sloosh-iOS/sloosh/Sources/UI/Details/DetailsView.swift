@@ -445,25 +445,16 @@ private final class BackdropSlideViewController: UIViewController {
         loadTask = Task { [weak self] in
             for url in candidates {
                 guard !Task.isCancelled else { return }
-                let key = url.absoluteString
-                if let cached = ImageCache.shared.image(forKey: key) {
-                    self?.imageView.image = cached
-                    return
-                }
-                var request = URLRequest(url: url, cachePolicy: .returnCacheDataElseLoad)
-                request.setValue("Mozilla/5.0 (iPhone; CPU iPhone OS 18_0 like Mac OS X) AppleWebKit/605.1.15", forHTTPHeaderField: "User-Agent")
-                do {
-                    let (data, response) = try await ImageCache.session.data(for: request)
+                if let decoded = await ImageCache.shared.loadImage(
+                    url: url,
+                    resolveEffective: false,
+                    cachePolicy: .returnCacheDataElseLoad,
+                    maxPixelSize: 1440,
+                    allowRetry: true
+                ) {
                     guard !Task.isCancelled else { return }
-                    guard let http = response as? HTTPURLResponse, http.statusCode == 200,
-                          let image = UIImage(data: data) else { continue }
-                    let decoded = await image.byPreparingForDisplay() ?? image
-                    guard !Task.isCancelled else { return }
-                    ImageCache.shared.insertImage(decoded, forKey: key)
                     self?.imageView.image = decoded
                     return
-                } catch {
-                    guard !Task.isCancelled else { return }
                 }
             }
         }
@@ -834,85 +825,87 @@ struct DetailsView: View {
         }
     }
 
-    nonisolated(unsafe) private static var dominantColorCache: [String: UIColor] = [:]
-    nonisolated(unsafe) private static let dominantColorCacheLock = NSLock()
+    private static let dominantColorCache: NSCache<NSString, UIColor> = {
+        let cache = NSCache<NSString, UIColor>()
+        cache.countLimit = 64
+        return cache
+    }()
 
     private func fetchAverageColor(from url: URL?) async -> UIColor? {
         guard let url else { return nil }
         let key = url.absoluteString
 
-        // 1. Проверяем кеш уже вычисленных цветов
-        let cachedColor: UIColor? = Self.dominantColorCacheLock.withLock {
-            Self.dominantColorCache[key]
+        // 1. Проверяем ограниченный кеш уже вычисленных цветов
+        if let cachedColor = Self.dominantColorCache.object(forKey: key as NSString) {
+            return cachedColor
         }
-        if let cachedColor { return cachedColor }
 
         // 2. Проверяем наличие UIImage в оперативной памяти (мгновенно, без сети!)
         let effectiveUrl = ImageCache.resolveEffectiveUrl(url)
         if let ramImage = ImageCache.shared.image(forKey: key) ?? effectiveUrl.flatMap({ ImageCache.shared.image(forKey: $0.absoluteString) }) {
-            if let avg = ramImage.averageColor {
-                Self.dominantColorCacheLock.withLock {
-                    Self.dominantColorCache[key] = avg
-                }
+            let avg = await Task.detached(priority: .utility) { ramImage.averageColor }.value
+            if let avg {
+                Self.dominantColorCache.setObject(avg, forKey: key as NSString)
                 return avg
             }
         }
 
-        // 3. Если изображения нет в памяти — загружаем из кеша URLSession со сверхбыстрым даунсемплингом
-        return await Task.detached(priority: .userInitiated) {
-            do {
-                let targetUrl = effectiveUrl ?? url
-                var request = URLRequest(url: targetUrl, cachePolicy: .returnCacheDataElseLoad)
-                request.setValue("Mozilla/5.0 (iPhone; CPU iPhone OS 18_0 like Mac OS X) AppleWebKit/605.1.15", forHTTPHeaderField: "User-Agent")
-                let (data, response) = try await URLSession.shared.data(for: request)
-                guard let httpResponse = response as? HTTPURLResponse, httpResponse.statusCode == 200 else {
-                    return nil
-                }
-
-                let options: [CFString: Any] = [
-                    kCGImageSourceCreateThumbnailFromImageAlways: true,
-                    kCGImageSourceShouldCacheImmediately: true,
-                    kCGImageSourceCreateThumbnailWithTransform: true,
-                    kCGImageSourceThumbnailMaxPixelSize: 32
-                ]
-
-                var avg: UIColor? = nil
-                if let source = CGImageSourceCreateWithData(data as CFData, nil),
-                   let thumbCg = CGImageSourceCreateThumbnailAtIndex(source, 0, options as CFDictionary) {
-                    avg = UIImage(cgImage: thumbCg).averageColor
-                } else if let image = UIImage(data: data) {
-                    avg = image.averageColor
-                }
-
-                if let avg {
-                    Self.dominantColorCacheLock.withLock {
-                        Self.dominantColorCache[key] = avg
-                    }
-                }
+        // 3. Если hero-изображение уже загружается в ImageCache — переиспользуем тот же запрос (0 лишних HTTP-запросов)
+        if let effectiveUrl,
+           let inFlightImage = await ImageCache.shared.existingInFlightImage(for: effectiveUrl, maxPixelSize: 1440) {
+            guard !Task.isCancelled else { return nil }
+            let avg = await Task.detached(priority: .utility) { inFlightImage.averageColor }.value
+            if let avg {
+                Self.dominantColorCache.setObject(avg, forKey: key as NSString)
                 return avg
-            } catch {
-                return nil
             }
-        }.value
+        }
+
+        // 4. Иначе скачиваем лёгкую миниатюру w300 (~15 КБ) вместо повторного 4K /original/
+        let sampleUrl = ImageProxyURLRewriter.colorSampleURL(
+            from: url,
+            activeImagesBaseURL: MoviesApi.activeImagesBaseURL
+        ) ?? effectiveUrl ?? url
+        guard let sampleImage = await ImageCache.shared.loadImage(
+            url: sampleUrl,
+            resolveEffective: false,
+            cachePolicy: .returnCacheDataElseLoad,
+            maxPixelSize: 64,
+            allowRetry: false,
+            storeInMemory: false
+        ) else {
+            return nil
+        }
+        guard !Task.isCancelled else { return nil }
+        let avg = await Task.detached(priority: .utility) { sampleImage.averageColor }.value
+        if let avg {
+            Self.dominantColorCache.setObject(avg, forKey: key as NSString)
+        }
+        return avg
     }
 
     private func preloadAllBackdropColors(for details: MediaDetailsDto) {
-        Task.detached(priority: .utility) {
+        backdropColorPreloadTask?.cancel()
+        let secondaryUrls = Array(details.displayBackdropUrls.dropFirst().prefix(4))
+        guard !secondaryUrls.isEmpty else { return }
+        backdropColorPreloadTask = Task(priority: .utility) {
             // Даем 1.5 секунды приоритета плавной анимации перехода на экран
             try? await Task.sleep(nanoseconds: 1_500_000_000)
-            if Task.isCancelled { return }
-            for urlStr in details.displayBackdropUrls {
-                if Task.isCancelled { return }
+            guard !Task.isCancelled else { return }
+            for urlStr in secondaryUrls {
+                guard !Task.isCancelled else { return }
                 if let url = URL(string: urlStr) {
-                    _ = await self.fetchAverageColor(from: url)
+                    _ = await fetchAverageColor(from: url)
                 }
             }
         }
     }
 
     private func preloadDominantColor(for details: MediaDetailsDto) async {
-        async let backdropColor = fetchAverageColor(from: URL(string: details.previewBackdropUrl ?? ""))
-        async let posterColor = fetchAverageColor(from: URL(string: details.displayPosterUrl ?? ""))
+        let heroBackdropUrl = (details.displayBackdropUrls.first ?? details.previewBackdropUrl).flatMap(URL.init(string:))
+        let posterUrl = details.displayPosterUrl.flatMap(URL.init(string:))
+        async let backdropColor = fetchAverageColor(from: heroBackdropUrl)
+        async let posterColor = fetchAverageColor(from: posterUrl)
         
         let (backdrop, poster) = await (backdropColor, posterColor)
         
@@ -928,6 +921,8 @@ struct DetailsView: View {
     
     @State private var isLogoAtTop: Bool = false
     @State private var isSavingImage: Bool = false
+    @State private var backdropPrefetchTask: Task<Void, Never>? = nil
+    @State private var backdropColorPreloadTask: Task<Void, Never>? = nil
     @Namespace private var actorTransitionNamespace
     @Namespace private var crewTransitionNamespace
     
@@ -990,7 +985,9 @@ struct DetailsView: View {
             .task(id: viewModel.details?.id) {
                 guard let details = viewModel.details else { return }
                 selectedBackdropIndex = 0
-                ImageCache.prefetch(urls: details.displayBackdropUrls.compactMap { URL(string: $0) })
+                backdropPrefetchTask?.cancel()
+                let nextBackdrops = Array(details.displayBackdropUrls.dropFirst().prefix(2)).compactMap { URL(string: $0) }
+                backdropPrefetchTask = ImageCache.prefetch(urls: nextBackdrops)
                 preloadAllBackdropColors(for: details)
                 await preloadDominantColor(for: details)
             }
@@ -999,7 +996,9 @@ struct DetailsView: View {
                 withAnimation(.easeInOut(duration: 0.35)) {
                     selectedBackdropIndex = 0
                 }
-                ImageCache.prefetch(urls: details.displayBackdropUrls.compactMap { URL(string: $0) })
+                backdropPrefetchTask?.cancel()
+                let nextBackdrops = Array(details.displayBackdropUrls.dropFirst().prefix(2)).compactMap { URL(string: $0) }
+                backdropPrefetchTask = ImageCache.prefetch(urls: nextBackdrops)
                 preloadAllBackdropColors(for: details)
                 Task {
                     await preloadDominantColor(for: details)
@@ -1242,6 +1241,11 @@ struct DetailsView: View {
         .onDisappear {
             sourceFetchTask?.cancel()
             sourceFetchTask = nil
+            backdropPrefetchTask?.cancel()
+            backdropPrefetchTask = nil
+            backdropColorPreloadTask?.cancel()
+            backdropColorPreloadTask = nil
+            viewModel.cancelSecondaryTasks()
         }
         .sheet(item: activeOuterSheet, onDismiss: {
             if let pending = pendingDirectPlayerConfig {
@@ -1531,15 +1535,24 @@ struct DetailsView: View {
 
     @MainActor
     private func saveImage(from urlString: String?, label: String) async {
-        guard let urlString, let url = URL(string: urlString) else { return }
+        guard let urlString, let rawUrl = URL(string: urlString) else { return }
+        let effectiveUrl = ImageCache.resolveEffectiveUrl(rawUrl) ?? rawUrl
         isSavingImage = true
         defer { isSavingImage = false }
 
         do {
-            let (data, _) = try await URLSession.shared.data(from: url)
-            guard let image = UIImage(data: data) else {
-                ToastManager.shared.show(title: "Не удалось загрузить \(label)", icon: "xmark.circle")
-                return
+            let image: UIImage
+            if let cached = ImageCache.shared.image(forKey: effectiveUrl.absoluteString) {
+                image = cached
+            } else {
+                var request = URLRequest(url: effectiveUrl, cachePolicy: .returnCacheDataElseLoad)
+                request.setValue("Mozilla/5.0 (iPhone; CPU iPhone OS 18_0 like Mac OS X) AppleWebKit/605.1.15", forHTTPHeaderField: "User-Agent")
+                let (data, _) = try await ImageCache.session.data(for: request)
+                guard let decoded = UIImage(data: data) else {
+                    ToastManager.shared.show(title: "Не удалось загрузить \(label)", icon: "xmark.circle")
+                    return
+                }
+                image = decoded
             }
             let status = await PHPhotoLibrary.requestAuthorization(for: .addOnly)
             guard status == .authorized || status == .limited else {
@@ -1557,17 +1570,24 @@ struct DetailsView: View {
 
     private func shareImages(posterUrl: String?, backdropUrl: String?) {
         var items: [Any] = []
-        if let str = backdropUrl, let url = URL(string: str),
-           let data = URLCache.shared.cachedResponse(for: URLRequest(url: url))?.data,
-           let img = UIImage(data: data) {
-            items.append(img)
-        } else if let str = posterUrl, let url = URL(string: str),
-           let data = URLCache.shared.cachedResponse(for: URLRequest(url: url))?.data,
-           let img = UIImage(data: data) {
-            items.append(img)
+        let candidates = [backdropUrl, posterUrl].compactMap { $0 }.compactMap(URL.init(string:))
+        for rawUrl in candidates {
+            let effectiveUrl = ImageCache.resolveEffectiveUrl(rawUrl) ?? rawUrl
+            if let cached = ImageCache.shared.image(forKey: effectiveUrl.absoluteString) {
+                items.append(cached)
+                break
+            }
+            if let data = URLCache.shared.cachedResponse(for: URLRequest(url: effectiveUrl))?.data,
+               let img = UIImage(data: data) {
+                items.append(img)
+                break
+            }
         }
         if items.isEmpty {
-            if let str = backdropUrl ?? posterUrl { items.append(str) }
+            if let str = backdropUrl ?? posterUrl,
+               let raw = URL(string: str) {
+                items.append((ImageCache.resolveEffectiveUrl(raw) ?? raw).absoluteString)
+            }
         }
         guard !items.isEmpty else { return }
 
@@ -3600,19 +3620,44 @@ class DetailsViewModel: ObservableObject {
 
     private let allohaTranslationPreferenceKey = "alloha_last_translation_name"
     private var favoritesCancellable: AnyCancellable?
+    private var detailsRefreshCancellable: AnyCancellable?
+    private var trackedDetailsKey: String?
+    private var inlineSeasonsTask: Task<Void, Never>?
+    private var relatedStudioTask: Task<Void, Never>?
+    private var movieCollectionTask: Task<Void, Never>?
     private var sourceFetchGeneration = 0
 
     init(id: String? = nil, type: String? = nil) {
-        if let id = id, let cached = MoviesRepository.shared.getCachedDetails(id: id, type: type) {
-            self.details = cached
-            self.isLoading = false
-            self.checkFavoriteStatus()
+        if let id = id {
+            self.trackedDetailsKey = MoviesRepository.shared.canonicalDetailsKey(id: id, type: type)
+            if let cached = MoviesRepository.shared.getCachedDetails(id: id, type: type) {
+                self.details = cached
+                self.isLoading = false
+                self.checkFavoriteStatus()
+            }
         }
         favoritesCancellable = FavoritesRepository.shared.$favorites
             .receive(on: DispatchQueue.main)
             .sink { [weak self] _ in
                 self?.checkFavoriteStatus()
             }
+        detailsRefreshCancellable = MoviesRepository.shared.detailsDidRefresh
+            .receive(on: DispatchQueue.main)
+            .sink { [weak self] update in
+                guard let self, let key = self.trackedDetailsKey, update.cacheKey == key else { return }
+                self.details = update.details
+                PlaybackProgressStore.shared.saveMetadata(details: update.details)
+                self.checkFavoriteStatus()
+            }
+    }
+
+    func cancelSecondaryTasks() {
+        inlineSeasonsTask?.cancel()
+        inlineSeasonsTask = nil
+        relatedStudioTask?.cancel()
+        relatedStudioTask = nil
+        movieCollectionTask?.cancel()
+        movieCollectionTask = nil
     }
 
     // MARK: - Sources cache (5 min TTL)
@@ -3662,6 +3707,7 @@ class DetailsViewModel: ObservableObject {
 
     func loadDetails(id: String, type: String? = nil, force: Bool = false, studio: StudioBrand? = nil) async {
         let inferredType = type ?? (id.hasPrefix("tv_") ? "tv" : (id.hasPrefix("movie_") ? "movie" : nil))
+        trackedDetailsKey = MoviesRepository.shared.canonicalDetailsKey(id: id, type: inferredType)
         let hasMatchingDetails = details != nil
             && (details?.id == id || details?.ids?.kp?.description == id.replacingOccurrences(of: "kp_", with: ""))
             && (inferredType == nil || details?.type == inferredType)
@@ -3669,6 +3715,9 @@ class DetailsViewModel: ObservableObject {
         if !force && hasMatchingDetails {
             checkFavoriteStatus()
             loadSecondarySectionsIfNeeded(id: id, inferredType: inferredType, studio: studio, force: false)
+            if !MoviesRepository.shared.isDetailsFresh(id: id, type: inferredType) {
+                _ = try? await MoviesRepository.shared.getDetails(id: id, type: inferredType, force: false)
+            }
             return
         }
 
@@ -3702,7 +3751,8 @@ class DetailsViewModel: ObservableObject {
            (force || inlineSourceWrapper == nil),
            !isFetchingInlineSeasons,
            ((effectiveKpId ?? 0) > 0 || (tmdbId ?? 0) > 0 || effectiveImdbId != nil || !(currentDetails.title ?? "").isEmpty) {
-            Task { [weak self] in
+            inlineSeasonsTask?.cancel()
+            inlineSeasonsTask = Task { [weak self] in
                 await self?.fetchInlineSeasons(
                     kpId: effectiveKpId ?? 0,
                     tmdbId: tmdbId,
@@ -3717,12 +3767,14 @@ class DetailsViewModel: ObservableObject {
         let studioToFetch = currentDetails.identifiedStudio ?? studio
         let resolvedType = currentDetails.type ?? inferredType ?? "movie"
         if force || relatedStudio == nil {
-            Task { [weak self] in
+            relatedStudioTask?.cancel()
+            relatedStudioTask = Task { [weak self] in
                 await self?.fetchRelatedByStudio(type: resolvedType, id: id, studio: studioToFetch)
             }
         }
         if !isTv && (force || movieCollection == nil) {
-            Task { [weak self] in
+            movieCollectionTask?.cancel()
+            movieCollectionTask = Task { [weak self] in
                 await self?.fetchMovieCollection(id: id)
             }
         }
@@ -3803,40 +3855,55 @@ class DetailsViewModel: ObservableObject {
         let effectiveKp = kpId > 0 ? kpId : (self.details?.ids?.kp ?? self.details?.externalIds?.kp)
         let preferredRaw = UserDefaults.standard.string(forKey: "preferredStreamSource") ?? MediaStreamSource.source1.rawValue
         let preferCollaps = (MediaStreamSource(rawValue: preferredRaw) == .source2)
-
-        async let allohaTask: AllohaApiResult? = try? AllohaRepository.shared.fetchByKpId(
-            kpId: kpId,
-            tmdbId: effectiveTmdbId,
-            imdbId: effectiveImdbId,
-            title: effectiveTitle,
-            originalTitle: effectiveOriginal,
-            year: effectiveYear,
-            isTv: true
-        )
-        async let collapsTask: CollapsParser.ParseResult? = try? CollapsRepository.shared.fetchMedia(
-            kpId: effectiveKp,
-            imdbId: effectiveImdbId,
-            title: effectiveTitle,
-            isTv: true
-        )
+        let resolvedKpId = kpId > 0 ? kpId : (effectiveTmdbId ?? 0)
 
         if preferCollaps {
-            if let collaps = await collapsTask, collaps.apiResult.isSerial && !collaps.apiResult.seasons.isEmpty {
-                let al = await allohaTask
-                let validAl = (al?.isSerial == true && !(al?.seasons.isEmpty ?? true)) ? al : nil
-                self.inlineSourceWrapper = SourceResultWrapper(allohaResult: validAl ?? collaps.apiResult, collapsResult: collaps, kpId: kpId > 0 ? kpId : (effectiveTmdbId ?? 0))
+            if let collaps = try? await CollapsRepository.shared.fetchMedia(
+                kpId: effectiveKp,
+                imdbId: effectiveImdbId,
+                title: effectiveTitle,
+                isTv: true
+            ), collaps.apiResult.isSerial && !collaps.apiResult.seasons.isEmpty {
+                guard !Task.isCancelled else { return }
+                self.inlineSourceWrapper = SourceResultWrapper(allohaResult: collaps.apiResult, collapsResult: collaps, kpId: resolvedKpId)
                 return
             }
-            if let al = await allohaTask, al.isSerial && !al.seasons.isEmpty {
-                self.inlineSourceWrapper = SourceResultWrapper(allohaResult: al, collapsResult: nil, kpId: kpId > 0 ? kpId : (effectiveTmdbId ?? 0))
+            guard !Task.isCancelled else { return }
+            if let al = try? await AllohaRepository.shared.fetchByKpId(
+                kpId: kpId,
+                tmdbId: effectiveTmdbId,
+                imdbId: effectiveImdbId,
+                title: effectiveTitle,
+                originalTitle: effectiveOriginal,
+                year: effectiveYear,
+                isTv: true
+            ), al.isSerial && !al.seasons.isEmpty {
+                guard !Task.isCancelled else { return }
+                self.inlineSourceWrapper = SourceResultWrapper(allohaResult: al, collapsResult: nil, kpId: resolvedKpId)
             }
         } else {
-            if let al = await allohaTask, al.isSerial && !al.seasons.isEmpty {
-                self.inlineSourceWrapper = SourceResultWrapper(allohaResult: al, collapsResult: nil, kpId: kpId > 0 ? kpId : (effectiveTmdbId ?? 0))
+            if let al = try? await AllohaRepository.shared.fetchByKpId(
+                kpId: kpId,
+                tmdbId: effectiveTmdbId,
+                imdbId: effectiveImdbId,
+                title: effectiveTitle,
+                originalTitle: effectiveOriginal,
+                year: effectiveYear,
+                isTv: true
+            ), al.isSerial && !al.seasons.isEmpty {
+                guard !Task.isCancelled else { return }
+                self.inlineSourceWrapper = SourceResultWrapper(allohaResult: al, collapsResult: nil, kpId: resolvedKpId)
                 return
             }
-            if let collaps = await collapsTask, collaps.apiResult.isSerial && !collaps.apiResult.seasons.isEmpty {
-                self.inlineSourceWrapper = SourceResultWrapper(allohaResult: collaps.apiResult, collapsResult: collaps, kpId: kpId > 0 ? kpId : (effectiveTmdbId ?? 0))
+            guard !Task.isCancelled else { return }
+            if let collaps = try? await CollapsRepository.shared.fetchMedia(
+                kpId: effectiveKp,
+                imdbId: effectiveImdbId,
+                title: effectiveTitle,
+                isTv: true
+            ), collaps.apiResult.isSerial && !collaps.apiResult.seasons.isEmpty {
+                guard !Task.isCancelled else { return }
+                self.inlineSourceWrapper = SourceResultWrapper(allohaResult: collaps.apiResult, collapsResult: collaps, kpId: resolvedKpId)
             }
         }
     }

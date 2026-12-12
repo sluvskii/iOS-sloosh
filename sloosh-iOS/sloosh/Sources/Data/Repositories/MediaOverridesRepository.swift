@@ -19,6 +19,10 @@ public final class MediaOverridesRepository: ObservableObject {
     private var store = ArtworkOverrideStore()
     private var generation = 0
     private var isWriting = false
+    private var isStreamConnected = false
+    private var streamGeneration = 0
+    private var lastSuccessfulFetchAt: Date = .distantPast
+    private let fetchCooldown: TimeInterval = 20
     private var streamTask: Task<Void, Never>?
     private var heartbeatTask: Task<Void, Never>?
     private var cancellables = Set<AnyCancellable>()
@@ -31,16 +35,38 @@ public final class MediaOverridesRepository: ObservableObject {
             store = ArtworkOverrideStore(records: cached)
             publish()
         }
-        Task { await fetchOverrides(); startRealtimeStream() }
+        Task {
+            await fetchOverrides()
+            startRealtimeStream()
+        }
         heartbeatTask = Task { [weak self] in
             while !Task.isCancelled {
-                do { try await Task.sleep(for: .seconds(30)) } catch { return }
-                await self?.fetchOverrides()
+                do { try await Task.sleep(for: .seconds(120)) } catch { return }
+                guard let self else { return }
+                guard UIApplication.shared.applicationState == .active,
+                      !self.isStreamConnected,
+                      NetworkMonitor.shared.isConnected else {
+                    continue
+                }
+                await self.fetchOverrides()
             }
         }
         NotificationCenter.default.publisher(for: UIApplication.didBecomeActiveNotification)
             .sink { [weak self] _ in
-                Task { await self?.fetchOverrides(); self?.startRealtimeStream() }
+                guard let self else { return }
+                let needsReconnect = self.streamTask == nil || !self.isStreamConnected
+                if needsReconnect {
+                    self.startRealtimeStream(forceRestart: true)
+                    Task { await self.fetchOverrides() }
+                }
+            }.store(in: &cancellables)
+        NotificationCenter.default.publisher(for: UIApplication.didEnterBackgroundNotification)
+            .sink { [weak self] _ in
+                guard let self else { return }
+                self.streamGeneration += 1
+                self.streamTask?.cancel()
+                self.streamTask = nil
+                self.isStreamConnected = false
             }.store(in: &cancellables)
     }
 
@@ -92,8 +118,11 @@ public final class MediaOverridesRepository: ObservableObject {
         return data
     }
 
-    public func fetchOverrides() async {
+    public func fetchOverrides(force: Bool = false) async {
         guard !isLoading, !isWriting else { return }
+        if !force, Date().timeIntervalSince(lastSuccessfulFetchAt) < fetchCooldown {
+            return
+        }
         isLoading = true
         defer { isLoading = false }
         let started = generation
@@ -111,35 +140,69 @@ public final class MediaOverridesRepository: ObservableObject {
             } catch { AppDiagnostics.shared.log("Artwork snapshot unavailable; retaining last confirmed state") }
         }
         guard let snapshot, started == generation, !isWriting else { return }
+        lastSuccessfulFetchAt = Date()
         store = snapshot
         publish()
     }
 
-    private func startRealtimeStream() {
+    private func startRealtimeStream(forceRestart: Bool = false) {
+        if !forceRestart, streamTask != nil, isStreamConnected {
+            return
+        }
+        streamGeneration += 1
+        let gen = streamGeneration
         streamTask?.cancel()
+        isStreamConnected = false
         streamTask = Task { [weak self] in
             while !Task.isCancelled {
-                guard let self else { return }
+                guard let self, self.streamGeneration == gen else { return }
+                guard UIApplication.shared.applicationState != .background else {
+                    self.isStreamConnected = false
+                    return
+                }
+                if !NetworkMonitor.shared.isConnected {
+                    self.isStreamConnected = false
+                    do { try await Task.sleep(for: .seconds(5)) } catch { return }
+                    continue
+                }
                 do {
                     var request = try await self.firebaseRequest()
+                    guard !Task.isCancelled, self.streamGeneration == gen else { return }
                     request.setValue("text/event-stream", forHTTPHeaderField: "Accept")
                     request.timeoutInterval = 300
                     let (bytes, response) = try await URLSession.shared.bytes(for: request)
+                    guard !Task.isCancelled, self.streamGeneration == gen else { return }
                     guard let http = response as? HTTPURLResponse, http.statusCode == 200 else { throw URLError(.badServerResponse) }
+                    self.isStreamConnected = true
                     var event = ""
                     for try await line in bytes.lines {
-                        guard !Task.isCancelled else { return }
+                        guard !Task.isCancelled, self.streamGeneration == gen else {
+                            if self.streamGeneration == gen {
+                                self.isStreamConnected = false
+                            }
+                            return
+                        }
                         if line.hasPrefix("event:") { event = line.dropFirst(6).trimmingCharacters(in: .whitespaces) }
                         else if line.hasPrefix("data:"), !self.isWriting {
                             let payload = line.dropFirst(5).trimmingCharacters(in: .whitespaces)
                             if self.store.apply(event: event, payload: payload) {
                                 self.generation += 1
+                                self.lastSuccessfulFetchAt = Date()
                                 self.publish()
                             }
                         }
                     }
-                } catch { /* Reconnect without logging authenticated URLs. */ }
-                do { try await Task.sleep(for: .seconds(3)) } catch { return }
+                    if self.streamGeneration == gen {
+                        self.isStreamConnected = false
+                    }
+                } catch {
+                    if self.streamGeneration == gen {
+                        self.isStreamConnected = false
+                    }
+                    /* Reconnect without logging authenticated URLs. */
+                }
+                guard !Task.isCancelled, self.streamGeneration == gen else { return }
+                do { try await Task.sleep(for: .seconds(5)) } catch { return }
             }
         }
     }
