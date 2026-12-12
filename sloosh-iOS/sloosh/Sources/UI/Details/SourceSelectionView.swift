@@ -1041,9 +1041,9 @@ struct SingleSourceContentView: View {
                 if hasUserTouchedTranslation {
                     PlaybackAnalyticsService.shared.recordTranslationPick(
                         mediaKey: currentKey,
-                        title: details?.title ?? details?.name ?? "",
+                        title: details?.title ?? details?.originalTitle ?? "",
                         translation: translation.name,
-                        posterUrl: details?.posterUrl,
+                        posterUrl: details?.displayPosterUrl,
                         explicit: true
                     )
                 }
@@ -1074,9 +1074,9 @@ struct SingleSourceContentView: View {
                 if hasUserTouchedTranslation {
                     PlaybackAnalyticsService.shared.recordTranslationPick(
                         mediaKey: currentKey,
-                        title: details?.title ?? details?.name ?? "",
+                        title: details?.title ?? details?.originalTitle ?? "",
                         translation: translation.name,
-                        posterUrl: details?.posterUrl,
+                        posterUrl: details?.displayPosterUrl,
                         explicit: true
                     )
                 }
