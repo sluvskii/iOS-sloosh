@@ -137,6 +137,7 @@ public final class SlooshRealtimeClient: ObservableObject {
     private var pendingOutboundFrames: [PendingOutboundFrame] = []
     private var networkCancellable: AnyCancellable?
     private var apiBaseObserver: NSObjectProtocol?
+    private var gatewayRecoveryObserver: NSObjectProtocol?
 
     public var hasCalibratedClock: Bool {
         clockEstimator.sampleCount > 0
@@ -170,6 +171,18 @@ public final class SlooshRealtimeClient: ObservableObject {
         ) { [weak self] _ in
             Task { @MainActor [weak self] in
                 self?.handleApiBaseURLChanged()
+            }
+        }
+
+        self.gatewayRecoveryObserver = NotificationCenter.default.addObserver(
+            forName: .networkGatewayDidRecover,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            Task { @MainActor [weak self] in
+                guard let self, self.shouldStayConnected, !self.isConnected else { return }
+                self.reconnectAttempt = 0
+                self.scheduleReconnect(immediate: true)
             }
         }
     }
@@ -308,12 +321,22 @@ public final class SlooshRealtimeClient: ObservableObject {
     }
 
     private func handleSocketFailure(task: URLSessionWebSocketTask, error: Error) {
+        let isTransportTimeoutOrReachabilityError: Bool = {
+            guard let urlErr = error as? URLError else { return false }
+            switch urlErr.code {
+            case .timedOut, .cannotFindHost, .cannotConnectToHost, .networkConnectionLost, .notConnectedToInternet, .dnsLookupFailed:
+                return true
+            default:
+                return false
+            }
+        }()
+
         if let httpResponse = (task.response as? HTTPURLResponse),
            httpResponse.statusCode == 401 || httpResponse.statusCode == 403 {
             forceTokenRefreshOnNextConnect = true
         } else if (error as? URLError)?.code == .badServerResponse
             || (error as NSError).code == 401
-            || reconnectAttempt >= 2 {
+            || (!isTransportTimeoutOrReachabilityError && reconnectAttempt >= 2) {
             forceTokenRefreshOnNextConnect = true
         }
 

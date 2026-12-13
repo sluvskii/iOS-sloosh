@@ -17,6 +17,7 @@ public struct MoviesApiHostHealthTracker: Sendable {
     public var fallbackCooldown: TimeInterval
 
     private var consecutiveFailures: [String: Int] = [:]
+    private var consecutiveCooldownCycles: [String: Int] = [:]
     private var cooldownUntil: [String: Date] = [:]
 
     public init(
@@ -41,6 +42,7 @@ public struct MoviesApiHostHealthTracker: Sendable {
 
     public mutating func recordFailure(host: String, isPrimary: Bool, at now: Date = Date()) {
         if consecutiveFailures.count > 24 { consecutiveFailures.removeAll() }
+        if consecutiveCooldownCycles.count > 24 { consecutiveCooldownCycles.removeAll() }
         if cooldownUntil.count > 24 { cooldownUntil.removeAll() }
 
         let nextCount = (consecutiveFailures[host] ?? 0) + 1
@@ -48,19 +50,48 @@ public struct MoviesApiHostHealthTracker: Sendable {
 
         let threshold = isPrimary ? primaryFailureThreshold : 1
         if nextCount >= threshold {
-            let cooldown = isPrimary ? primaryCooldown : fallbackCooldown
+            let cooldown: TimeInterval
+            if isPrimary {
+                let cycle = consecutiveCooldownCycles[host] ?? 0
+                let multiplier = min(3, 1 << min(cycle, 2))
+                cooldown = min(60, primaryCooldown * Double(multiplier))
+                consecutiveCooldownCycles[host] = cycle + 1
+            } else {
+                cooldown = fallbackCooldown
+            }
             cooldownUntil[host] = now.addingTimeInterval(cooldown)
         }
     }
 
     public mutating func recordSuccess(host: String) {
         consecutiveFailures.removeValue(forKey: host)
+        consecutiveCooldownCycles.removeValue(forKey: host)
         cooldownUntil.removeValue(forKey: host)
+    }
+
+    @discardableResult
+    public mutating func recordSuccessReportingRecovery(host: String) -> Bool {
+        let wasCooledDown = cooldownUntil[host] != nil || (consecutiveCooldownCycles[host] ?? 0) > 0
+        recordSuccess(host: host)
+        return wasCooledDown
     }
 
     public mutating func reset() {
         consecutiveFailures.removeAll()
+        consecutiveCooldownCycles.removeAll()
         cooldownUntil.removeAll()
+    }
+
+    @discardableResult
+    public mutating func resetReportingOutage() -> Bool {
+        let hadOutage = !cooldownUntil.isEmpty || !consecutiveCooldownCycles.isEmpty
+        reset()
+        return hadOutage
+    }
+
+    public func hasActiveCooldown(for host: String, at now: Date = Date()) -> Bool {
+        guard let until = cooldownUntil[host] else { return false }
+        return now < until
     }
 
     /// Returns deduplicated candidate base URLs prioritizing healthy hosts.
@@ -91,6 +122,18 @@ public struct MoviesApiHostHealthTracker: Sendable {
 
     public static func requestTimeout(isPrimary: Bool) -> TimeInterval {
         isPrimary ? 12.0 : 6.0
+    }
+
+    /// Returns `true` when a transport error indicates a host stall/block (timeout, DNS failure,
+    /// unreachable port) and a healthy fallback candidate exists, avoiding a second full timeout wait.
+    public static func shouldFailOverImmediately(for urlError: URLError, hasHealthyFallback: Bool) -> Bool {
+        guard hasHealthyFallback else { return false }
+        switch urlError.code {
+        case .timedOut, .cannotFindHost, .cannotConnectToHost, .dnsLookupFailed, .notConnectedToInternet:
+            return true
+        default:
+            return false
+        }
     }
 
     public static func shouldPersistActiveBase(succeededHost: String, currentActiveBase: String) -> Bool {
@@ -399,5 +442,67 @@ public enum ImageProxyURLRewriter {
             return URL(string: str) ?? rewritten
         }
         return rewritten
+    }
+
+    /// Canonical `scheme://host[:port]` origin string matching gateway base URLs.
+    public static func originString(for url: URL) -> String? {
+        guard let scheme = url.scheme?.lowercased(),
+              let host = url.host?.lowercased(),
+              !scheme.isEmpty, !host.isEmpty else {
+            return nil
+        }
+        if let port = url.port {
+            return "\(scheme)://\(host):\(port)"
+        }
+        return "\(scheme)://\(host)"
+    }
+
+    /// Produces ordered failover gateway URLs for proxied sloosh image paths (`/api/v1/images/...`).
+    /// Non-gateway external URLs (avatars, third-party CDNs) return `[effectiveURL]` unchanged.
+    public static func failoverImageURLs(
+        for effectiveURL: URL,
+        orderedGatewayBases: [String],
+        knownGatewayHosts: Set<String> = []
+    ) -> [URL] {
+        let path = effectiveURL.path
+        guard path.hasPrefix("/api/v1/images/") || path.hasPrefix("/api/v2/images/"),
+              let host = effectiveURL.host?.lowercased() else {
+            return [effectiveURL]
+        }
+
+        let isSlooshGateway = host == "api.slooshapp.ru"
+            || host.hasSuffix(".slooshapp.ru")
+            || host == "api-sloosh.vercel.app"
+            || host == "api.sloosh.workers.dev"
+            || knownGatewayHosts.contains(host)
+        guard isSlooshGateway else {
+            return [effectiveURL]
+        }
+
+        var result: [URL] = []
+        var seen = Set<String>()
+
+        for rawBase in orderedGatewayBases {
+            let trimmed = rawBase.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !trimmed.isEmpty,
+                  let baseComponents = URLComponents(string: trimmed),
+                  let baseScheme = baseComponents.scheme,
+                  let baseHost = baseComponents.host,
+                  !baseScheme.isEmpty, !baseHost.isEmpty,
+                  var targetComponents = URLComponents(url: effectiveURL, resolvingAgainstBaseURL: false) else {
+                continue
+            }
+            targetComponents.scheme = baseScheme
+            targetComponents.host = baseHost
+            targetComponents.port = baseComponents.port
+            if let candidate = targetComponents.url, seen.insert(candidate.absoluteString).inserted {
+                result.append(candidate)
+            }
+        }
+
+        if seen.insert(effectiveURL.absoluteString).inserted {
+            result.append(effectiveURL)
+        }
+        return result.isEmpty ? [effectiveURL] : result
     }
 }

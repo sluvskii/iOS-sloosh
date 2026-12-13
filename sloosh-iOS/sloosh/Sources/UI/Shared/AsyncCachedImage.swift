@@ -304,14 +304,14 @@ public final class ImageCache: @unchecked Sendable {
             return nil
         }
 
-        var request = URLRequest(url: url, cachePolicy: cachePolicy)
-        request.setValue(
+        let primaryRequest = URLRequest(url: url, cachePolicy: cachePolicy)
+        primaryRequest.setValue(
             "Mozilla/5.0 (iPhone; CPU iPhone OS 18_0 like Mac OS X) AppleWebKit/605.1.15",
             forHTTPHeaderField: "User-Agent"
         )
 
         if cachePolicy == .returnCacheDataElseLoad || cachePolicy == .returnCacheDataDontLoad,
-           let cached = URLCache.shared.cachedResponse(for: request),
+           let cached = URLCache.shared.cachedResponse(for: primaryRequest),
            let prepared = await Self.decodeImage(from: cached.data, maxPixelSize: maxPixelSize) {
             guard !Task.isCancelled else { return nil }
             if storeInMemory {
@@ -324,59 +324,126 @@ public final class ImageCache: @unchecked Sendable {
             return nil
         }
 
-        let maxAttempts = allowRetry ? 2 : 1
-        for attempt in 0..<maxAttempts {
+        let orderedGatewayBases = MoviesApi.orderedImageCandidateBases(primaryImagesBase: MoviesApi.activeImagesBaseURL)
+        let knownGatewayHosts = MoviesApi.allKnownGatewayHosts()
+        let candidates = ImageProxyURLRewriter.failoverImageURLs(
+            for: url,
+            orderedGatewayBases: orderedGatewayBases,
+            knownGatewayHosts: knownGatewayHosts
+        )
+        let usesGatewayFailover = candidates.count > 1
+
+        for (candidateIndex, candidateURL) in candidates.enumerated() {
             guard !Task.isCancelled else { return nil }
-            if attempt > 0 {
-                try? await Task.sleep(nanoseconds: 350_000_000)
-                guard !Task.isCancelled else { return nil }
-            }
-            do {
-                let (data, response) = try await Self.session.data(for: request)
-                guard !Task.isCancelled else { return nil }
-                if let http = response as? HTTPURLResponse, !(200..<300).contains(http.statusCode) {
-                    if http.statusCode == 404 {
-                        URLCache.shared.removeCachedResponse(for: request)
-                        markFailed(url: key)
-                        break
-                    }
-                    if http.statusCode == 400 || http.statusCode == 403 || http.statusCode == 410 {
-                        URLCache.shared.removeCachedResponse(for: request)
-                        markFailed(url: key)
-                        logNetworkFailure(host: url.host ?? "unknown", detail: "http_\(http.statusCode)")
-                        break
-                    }
-                    if (500...599).contains(http.statusCode), attempt + 1 < maxAttempts {
-                        continue
-                    }
-                    logNetworkFailure(host: url.host ?? "unknown", detail: "http_\(http.statusCode)")
-                    break
-                }
-                guard let prepared = await Self.decodeImage(from: data, maxPixelSize: maxPixelSize) else {
-                    guard !Task.isCancelled else { return nil }
-                    if attempt + 1 < maxAttempts {
-                        continue
-                    }
-                    URLCache.shared.removeCachedResponse(for: request)
-                    markFailed(url: key)
-                    logNetworkFailure(host: url.host ?? "unknown", detail: "decode_failed")
-                    break
-                }
+            let hasNextCandidate = (candidateIndex + 1) < candidates.count
+            let candidateOrigin = ImageProxyURLRewriter.originString(for: candidateURL) ?? ""
+            let isPrimaryOrigin = candidateOrigin.isEmpty ? true : MoviesApi.isPrimaryGatewayOrigin(candidateOrigin)
+
+            var request = URLRequest(url: candidateURL, cachePolicy: cachePolicy)
+            request.setValue(
+                "Mozilla/5.0 (iPhone; CPU iPhone OS 18_0 like Mac OS X) AppleWebKit/605.1.15",
+                forHTTPHeaderField: "User-Agent"
+            )
+            request.timeoutInterval = isPrimaryOrigin ? (hasNextCandidate ? 8.0 : 10.0) : 6.0
+
+            if candidateURL != url,
+               (cachePolicy == .returnCacheDataElseLoad || cachePolicy == .useProtocolCachePolicy),
+               let cached = URLCache.shared.cachedResponse(for: request),
+               let prepared = await Self.decodeImage(from: cached.data, maxPixelSize: maxPixelSize) {
                 guard !Task.isCancelled else { return nil }
                 if storeInMemory {
                     insertImage(prepared, forKey: key)
                 }
                 return prepared
-            } catch let urlError as URLError {
-                if urlError.code == .cancelled { return nil }
+            }
+
+            let maxAttempts = (allowRetry && !hasNextCandidate) ? 2 : 1
+            for attempt in 0..<maxAttempts {
                 guard !Task.isCancelled else { return nil }
-                if attempt + 1 < maxAttempts {
-                    continue
+                if attempt > 0 {
+                    try? await Task.sleep(nanoseconds: 350_000_000)
+                    guard !Task.isCancelled else { return nil }
                 }
-                logNetworkFailure(host: url.host ?? "unknown", detail: "url_err=\(urlError.code.rawValue)")
-            } catch {
-                guard !Task.isCancelled else { return nil }
-                break
+                do {
+                    let (data, response) = try await Self.session.data(for: request)
+                    guard !Task.isCancelled else { return nil }
+                    if let http = response as? HTTPURLResponse, !(200..<300).contains(http.statusCode) {
+                        if http.statusCode == 404 {
+                            if usesGatewayFailover && !candidateOrigin.isEmpty {
+                                MoviesApi.markHostHealthy(candidateOrigin)
+                            }
+                            URLCache.shared.removeCachedResponse(for: primaryRequest)
+                            markFailed(url: key)
+                            return nil
+                        }
+                        if http.statusCode == 400 || http.statusCode == 403 || http.statusCode == 410 {
+                            if usesGatewayFailover && !candidateOrigin.isEmpty {
+                                MoviesApi.markHostHealthy(candidateOrigin)
+                            }
+                            URLCache.shared.removeCachedResponse(for: primaryRequest)
+                            markFailed(url: key)
+                            logNetworkFailure(host: candidateURL.host ?? "unknown", detail: "http_\(http.statusCode)")
+                            return nil
+                        }
+                        if (500...599).contains(http.statusCode), attempt + 1 < maxAttempts {
+                            continue
+                        }
+                        logNetworkFailure(host: candidateURL.host ?? "unknown", detail: "http_\(http.statusCode)")
+                        break
+                    }
+                    guard let prepared = await Self.decodeImage(from: data, maxPixelSize: maxPixelSize) else {
+                        guard !Task.isCancelled else { return nil }
+                        if attempt + 1 < maxAttempts {
+                            continue
+                        }
+                        URLCache.shared.removeCachedResponse(for: request)
+                        if !hasNextCandidate {
+                            markFailed(url: key)
+                        }
+                        logNetworkFailure(host: candidateURL.host ?? "unknown", detail: "decode_failed")
+                        break
+                    }
+                    guard !Task.isCancelled else { return nil }
+                    if usesGatewayFailover && !candidateOrigin.isEmpty {
+                        MoviesApi.markHostHealthy(candidateOrigin)
+                    }
+                    if storeInMemory {
+                        insertImage(prepared, forKey: key)
+                    }
+                    if candidateURL != url, cachePolicy != .reloadIgnoringLocalCacheData {
+                        let contentType = (response as? HTTPURLResponse)?.value(forHTTPHeaderField: "Content-Type") ?? "image/jpeg"
+                        if let canonicalResponse = HTTPURLResponse(
+                            url: url,
+                            statusCode: (response as? HTTPURLResponse)?.statusCode ?? 200,
+                            httpVersion: "HTTP/1.1",
+                            headerFields: [
+                                "Content-Type": contentType,
+                                "Cache-Control": "public, max-age=86400"
+                            ]
+                        ) {
+                            URLCache.shared.storeCachedResponse(
+                                CachedURLResponse(response: canonicalResponse, data: data),
+                                for: primaryRequest
+                            )
+                        }
+                    }
+                    return prepared
+                } catch let urlError as URLError {
+                    if urlError.code == .cancelled { return nil }
+                    guard !Task.isCancelled else { return nil }
+                    if usesGatewayFailover && !candidateOrigin.isEmpty {
+                        MoviesApi.markHostFailed(candidateOrigin, isPrimary: isPrimaryOrigin)
+                    }
+                    if attempt + 1 < maxAttempts,
+                       !MoviesApiHostHealthTracker.shouldFailOverImmediately(for: urlError, hasHealthyFallback: hasNextCandidate) {
+                        continue
+                    }
+                    logNetworkFailure(host: candidateURL.host ?? "unknown", detail: "url_err=\(urlError.code.rawValue)")
+                    break
+                } catch {
+                    guard !Task.isCancelled else { return nil }
+                    break
+                }
             }
         }
         return nil
@@ -476,26 +543,29 @@ public struct AsyncCachedImage<Placeholder: View, Content: View, Fallback: View>
             }
             .onReceive(NotificationCenter.default.publisher(for: .imagesBaseURLDidChange)) { _ in
                 configRefreshTick += 1
+                retryImageIfNeeded(primary: resolvedPrimary, fallback: resolvedFallback, skipFailed: true)
+            }
+            .onReceive(NotificationCenter.default.publisher(for: .networkGatewayDidRecover)) { _ in
+                retryImageIfNeeded(primary: resolvedPrimary, fallback: resolvedFallback, skipFailed: true)
             }
             .onReceive(NetworkMonitor.shared.$reconnectGeneration.dropFirst()) { _ in
-                let candidates = [resolvedPrimary, resolvedFallback].compactMap { $0 }
-                guard !candidates.isEmpty else { return }
-                if candidates.contains(where: { ImageCache.shared.image(forKey: $0.absoluteString) != nil }) {
-                    return
-                }
-                revision += 1
+                retryImageIfNeeded(primary: resolvedPrimary, fallback: resolvedFallback, skipFailed: false)
             }
             .onReceive(NotificationCenter.default.publisher(for: UIApplication.didBecomeActiveNotification)) { _ in
-                let candidates = [resolvedPrimary, resolvedFallback].compactMap { $0 }
-                guard !candidates.isEmpty else { return }
-                if candidates.contains(where: { ImageCache.shared.image(forKey: $0.absoluteString) != nil }) {
-                    return
-                }
-                if candidates.allSatisfy({ ImageCache.shared.isFailed(url: $0.absoluteString) }) {
-                    return
-                }
-                revision += 1
+                retryImageIfNeeded(primary: resolvedPrimary, fallback: resolvedFallback, skipFailed: true)
             }
+    }
+
+    private func retryImageIfNeeded(primary: URL?, fallback: URL?, skipFailed: Bool) {
+        let candidates = [primary, fallback].compactMap { $0 }
+        guard !candidates.isEmpty else { return }
+        if candidates.contains(where: { ImageCache.shared.image(forKey: $0.absoluteString) != nil }) {
+            return
+        }
+        if skipFailed && candidates.allSatisfy({ ImageCache.shared.isFailed(url: $0.absoluteString) }) {
+            return
+        }
+        revision += 1
     }
 }
 

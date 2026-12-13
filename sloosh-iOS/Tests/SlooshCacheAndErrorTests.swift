@@ -115,6 +115,50 @@ struct SlooshCacheAndErrorTests {
         check(MoviesApiHostHealthTracker.maxNetworkAttempts(isPrimary: false) == 1, "Fallback mirrors fail fast with 1 attempt")
         check(MoviesApiHostHealthTracker.requestTimeout(isPrimary: false) < MoviesApiHostHealthTracker.requestTimeout(isPrimary: true), "Fallback mirrors use a shorter timeout than primary")
         check(!MoviesApiHostHealthTracker.shouldPersistActiveBase(succeededHost: fb1, currentActiveBase: primary), "Transient fallback success must never overwrite activeBaseURL")
+        check(
+            MoviesApiHostHealthTracker.shouldFailOverImmediately(for: URLError(.timedOut), hasHealthyFallback: true),
+            "Primary timeout with healthy fallback skips redundant second timeout wait"
+        )
+        check(
+            !MoviesApiHostHealthTracker.shouldFailOverImmediately(for: URLError(.networkConnectionLost), hasHealthyFallback: true),
+            "Transient keep-alive reset still permits immediate primary retry"
+        )
+        check(
+            !MoviesApiHostHealthTracker.shouldFailOverImmediately(for: URLError(.timedOut), hasHealthyFallback: false),
+            "Timeout without healthy fallback keeps primary retry"
+        )
+
+        // Repeated unbroken outage steps up cooldown cleanly and resets on recovery
+        health.recordFailure(host: primary, isPrimary: true, at: t0.addingTimeInterval(28))
+        health.recordFailure(host: primary, isPrimary: true, at: t0.addingTimeInterval(29))
+        check(health.hasActiveCooldown(for: primary, at: t0.addingTimeInterval(35)), "Repeated failure enters extended cooldown")
+        check(health.hasActiveCooldown(for: primary, at: t0.addingTimeInterval(55)), "Second consecutive outage uses stepped 40s cooldown")
+        check(health.recordSuccessReportingRecovery(host: primary), "Primary success after cooldown reports recovery")
+        check(!health.recordSuccessReportingRecovery(host: primary), "Subsequent healthy success does not re-trigger recovery")
+
+        // Gateway failover URL generation for proxied images
+        let primaryImg = URL(string: "https://api.slooshapp.ru/api/v1/images/tmdb/w500/poster.jpg?v=2")!
+        let imgFailovers = ImageProxyURLRewriter.failoverImageURLs(
+            for: primaryImg,
+            orderedGatewayBases: [fb2, primary, fb1]
+        )
+        check(
+            imgFailovers.map(\.absoluteString) == [
+                "https://api-sloosh.vercel.app/api/v1/images/tmdb/w500/poster.jpg?v=2",
+                "https://api.slooshapp.ru/api/v1/images/tmdb/w500/poster.jpg?v=2",
+                "https://api.sloosh.workers.dev/api/v1/images/tmdb/w500/poster.jpg?v=2"
+            ],
+            "Proxied image fails over to healthy fallback gateways while preserving path and query"
+        )
+        let extAvatar = URL(string: "https://avatars.mds.yandex.net/get-kinopoisk-image/123/orig")!
+        check(
+            ImageProxyURLRewriter.failoverImageURLs(for: extAvatar, orderedGatewayBases: [fb2, primary]) == [extAvatar],
+            "External non-gateway image URLs are untouched by gateway failover"
+        )
+        check(
+            ImageProxyURLRewriter.originString(for: primaryImg) == "https://api.slooshapp.ru",
+            "Canonical origin extractor strips path/query"
+        )
 
         // 9. MoviesApiBootstrapPolicy: workers.dev migration, HTML captive-portal rejection, offline candidate filtering
         check(

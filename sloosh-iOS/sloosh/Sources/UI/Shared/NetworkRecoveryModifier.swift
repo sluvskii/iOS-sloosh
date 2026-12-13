@@ -13,16 +13,23 @@ struct AutoRetryOnReconnectModifier: ViewModifier {
     func body(content: Content) -> some View {
         content
             .onChange(of: networkMonitor.reconnectGeneration) { _, _ in
-                guard shouldRetry else { return }
-                retryTask?.cancel()
-                retryTask = Task { @MainActor in
-                    await action()
-                }
+                triggerRetryIfNeeded()
+            }
+            .onReceive(NotificationCenter.default.publisher(for: .networkGatewayDidRecover)) { _ in
+                triggerRetryIfNeeded()
             }
             .onDisappear {
                 retryTask?.cancel()
                 retryTask = nil
             }
+    }
+
+    private func triggerRetryIfNeeded() {
+        guard shouldRetry else { return }
+        retryTask?.cancel()
+        retryTask = Task { @MainActor in
+            await action()
+        }
     }
 }
 

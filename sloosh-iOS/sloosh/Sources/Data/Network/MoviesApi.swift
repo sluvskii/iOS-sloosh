@@ -4,6 +4,7 @@ import SwiftUI
 public extension Notification.Name {
     static let imagesBaseURLDidChange = Notification.Name("sloosh_images_base_url_did_change")
     static let apiBaseURLDidChange = Notification.Name("sloosh_api_base_url_did_change")
+    static let networkGatewayDidRecover = Notification.Name("sloosh_network_gateway_did_recover")
 }
 
 public struct RemoteNotice: Codable, Equatable, Identifiable {
@@ -93,7 +94,10 @@ class MoviesApi {
     /// Резервные URL бэкенда (зеркала)
     public static var fallbackBaseURLs: [String] {
         get {
-            return UserDefaults.standard.stringArray(forKey: fallbackUrlsKey) ?? []
+            if let stored = UserDefaults.standard.stringArray(forKey: fallbackUrlsKey) {
+                return stored
+            }
+            return ["https://api-sloosh.vercel.app", "https://api.sloosh.workers.dev"]
         }
         set {
             UserDefaults.standard.set(newValue, forKey: fallbackUrlsKey)
@@ -109,6 +113,11 @@ class MoviesApi {
     nonisolated(unsafe) private static let hostHealthLock = NSLock()
     nonisolated(unsafe) private static var hostHealthTracker = MoviesApiHostHealthTracker()
     nonisolated(unsafe) private static var lastNetworkErrorLogAt: Date = .distantPast
+    nonisolated(unsafe) private static var primaryWasMarkedUnhealthy = false
+    nonisolated(unsafe) private static var notifiedFallbackRecoveryForOutage = false
+    nonisolated(unsafe) private static var lastRecoveryBroadcastAt: Date = .distantPast
+    nonisolated(unsafe) private static var primaryRecoveryProbeTask: Task<Void, Never>?
+    nonisolated(unsafe) private static var primaryRecoveryProbeCount = 0
 
     static func isHostHealthy(_ base: String) -> Bool {
         hostHealthLock.lock()
@@ -122,28 +131,141 @@ class MoviesApi {
         return hostHealthTracker.orderedCandidates(primary: primary, fallbacks: fallbacks)
     }
 
+    static func isPrimaryGatewayOrigin(_ origin: String) -> Bool {
+        let clean = origin.hasSuffix("/") ? String(origin.dropLast()) : origin
+        guard !clean.isEmpty else { return false }
+        return clean == activeBaseURL || clean == activeImagesBaseURL || clean == defaultBaseURL
+    }
+
+    static func allKnownGatewayHosts() -> Set<String> {
+        let origins = [activeBaseURL, activeImagesBaseURL, defaultBaseURL] + fallbackBaseURLs
+        return Set(origins.compactMap { URL(string: $0)?.host?.lowercased() })
+    }
+
+    static func orderedImageCandidateBases(primaryImagesBase: String = activeImagesBaseURL) -> [String] {
+        let raw = MoviesApiBootstrapPolicy.candidateBaseURLs(
+            primary: primaryImagesBase,
+            fallbacks: fallbackBaseURLs,
+            defaultBase: defaultBaseURL,
+            isOffline: !NetworkMonitor.currentProfileSnapshot.isOnline
+        )
+        return orderedCandidates(primary: raw.first ?? primaryImagesBase, fallbacks: Array(raw.dropFirst()))
+    }
+
     static func markHostFailed(_ base: String, isPrimary: Bool = false) {
-        hostHealthLock.lock()
-        defer { hostHealthLock.unlock() }
-        hostHealthTracker.recordFailure(host: base, isPrimary: isPrimary)
+        let shouldScheduleProbe: Bool = hostHealthLock.withLock {
+            hostHealthTracker.recordFailure(host: base, isPrimary: isPrimary)
+            if isPrimary && hostHealthTracker.hasActiveCooldown(for: base) {
+                primaryWasMarkedUnhealthy = true
+                return primaryRecoveryProbeTask == nil
+                    && primaryRecoveryProbeCount < 12
+                    && NetworkMonitor.currentProfileSnapshot.isOnline
+            }
+            return false
+        }
+        if shouldScheduleProbe {
+            schedulePrimaryRecoveryProbe(for: base)
+        }
     }
 
     static func markHostHealthy(_ base: String) {
-        hostHealthLock.lock()
-        defer { hostHealthLock.unlock() }
-        hostHealthTracker.recordSuccess(host: base)
+        let isPrimary = isPrimaryGatewayOrigin(base)
+        let shouldBroadcast: Bool = hostHealthLock.withLock {
+            let recoveredFromCooldown = hostHealthTracker.recordSuccessReportingRecovery(host: base)
+            let now = Date()
+            if isPrimary {
+                let hadOutage = recoveredFromCooldown || primaryWasMarkedUnhealthy
+                primaryWasMarkedUnhealthy = false
+                notifiedFallbackRecoveryForOutage = false
+                primaryRecoveryProbeCount = 0
+                primaryRecoveryProbeTask?.cancel()
+                primaryRecoveryProbeTask = nil
+                guard hadOutage, now.timeIntervalSince(lastRecoveryBroadcastAt) >= 2.0 else {
+                    return false
+                }
+                lastRecoveryBroadcastAt = now
+                return true
+            } else if primaryWasMarkedUnhealthy && !notifiedFallbackRecoveryForOutage {
+                notifiedFallbackRecoveryForOutage = true
+                guard now.timeIntervalSince(lastRecoveryBroadcastAt) >= 2.0 else {
+                    return false
+                }
+                lastRecoveryBroadcastAt = now
+                return true
+            }
+            return false
+        }
+        if shouldBroadcast {
+            Task { @MainActor in
+                NotificationCenter.default.post(name: .networkGatewayDidRecover, object: nil)
+            }
+        }
     }
 
     /// Сбрасывает отметки о недоступных хостах (например, после смены сети, возврата из фона или VPN),
     /// чтобы приложение не считало рабочий хост «мёртвым» по старой ошибке.
     static func resetHostHealth() {
-        hostHealthLock.lock()
-        hostHealthTracker.reset()
-        hostHealthLock.unlock()
+        let shouldBroadcast: Bool = hostHealthLock.withLock {
+            let hadOutage = hostHealthTracker.resetReportingOutage() || primaryWasMarkedUnhealthy
+            primaryWasMarkedUnhealthy = false
+            notifiedFallbackRecoveryForOutage = false
+            primaryRecoveryProbeCount = 0
+            primaryRecoveryProbeTask?.cancel()
+            primaryRecoveryProbeTask = nil
+            let now = Date()
+            guard hadOutage,
+                  NetworkMonitor.currentProfileSnapshot.isOnline,
+                  now.timeIntervalSince(lastRecoveryBroadcastAt) >= 2.0 else {
+                return false
+            }
+            lastRecoveryBroadcastAt = now
+            return true
+        }
 
         configLock.lock()
         lastRemoteConfigAttemptDate = nil
         configLock.unlock()
+
+        if shouldBroadcast {
+            Task { @MainActor in
+                NotificationCenter.default.post(name: .networkGatewayDidRecover, object: nil)
+            }
+        }
+    }
+
+    private static func schedulePrimaryRecoveryProbe(for primaryBase: String) {
+        let probeDelaySeconds: TimeInterval = hostHealthLock.withLock {
+            primaryRecoveryProbeCount += 1
+            let step = min(60.0, 21.0 * Double(min(primaryRecoveryProbeCount, 3)))
+            return step
+        }
+        let task = Task.detached(priority: .utility) {
+            try? await Task.sleep(nanoseconds: UInt64(probeDelaySeconds * 1_000_000_000))
+            hostHealthLock.withLock {
+                primaryRecoveryProbeTask = nil
+            }
+            guard !Task.isCancelled, NetworkMonitor.currentProfileSnapshot.isOnline else { return }
+            let targetBase = activeBaseURL.isEmpty ? primaryBase : activeBaseURL
+            guard let url = URL(string: "\(targetBase)/health") else { return }
+            var req = URLRequest(url: url, cachePolicy: .reloadIgnoringLocalAndRemoteCacheData, timeoutInterval: 5.0)
+            req.httpMethod = "GET"
+            do {
+                let (_, response) = try await URLSession.shared.data(for: req)
+                if let http = response as? HTTPURLResponse, (200...299).contains(http.statusCode) {
+                    MoviesApi.markHostHealthy(targetBase)
+                    return
+                }
+            } catch {
+                if (error as? URLError)?.code == .cancelled { return }
+            }
+            if !Task.isCancelled && NetworkMonitor.currentProfileSnapshot.isOnline {
+                MoviesApi.markHostFailed(targetBase, isPrimary: true)
+            }
+        }
+        hostHealthLock.withLock {
+            primaryRecoveryProbeTask?.cancel()
+            primaryRecoveryProbeTask = task
+        }
     }
 
     private static func logNetworkDiagnostic(host: String, endpoint: String, detail: String) {
@@ -453,8 +575,9 @@ class MoviesApi {
         var lastError: Error = NetworkError.timeout
         var shouldTryRemoteConfigHealing = false
 
-        for currentBase in baseCandidates {
+        for (candidateIndex, currentBase) in baseCandidates.enumerated() {
             let isPrimary = (currentBase == primaryBase || currentBase == MoviesApi.defaultBaseURL)
+            let hasHealthyFallback = (candidateIndex + 1) < baseCandidates.count
             var components = URLComponents(string: "\(currentBase)/\(endpoint)")
             if !queryItems.isEmpty {
                 components?.queryItems = queryItems
@@ -555,7 +678,8 @@ class MoviesApi {
                         throw URLError(.cancelled)
                     }
                     lastError = (urlError.code == .timedOut) ? NetworkError.timeout : NetworkError.noInternetConnection
-                    if attempt + 1 < maxRetries {
+                    if attempt + 1 < maxRetries,
+                       !MoviesApiHostHealthTracker.shouldFailOverImmediately(for: urlError, hasHealthyFallback: hasHealthyFallback) {
                         MoviesApi.logNetworkDiagnostic(
                             host: currentBase,
                             endpoint: endpoint,

@@ -171,7 +171,7 @@ struct HomeView: View {
                 UserContextMemory.save(newFilter.rawValue, forKey: UserContextMemory.homeFilterKey)
                 Task { await viewModel.applyCurrentSelection() }
             }
-            .autoRetryOnReconnect(when: viewModel.hasEmptyCurrentShelf) {
+            .autoRetryOnReconnect(when: viewModel.needsRecoveryRetryForCurrentShelf) {
                 await viewModel.applyCurrentSelection(force: true)
             }
             .onChange(of: viewModel.searchFilters) { _, _ in
@@ -1087,6 +1087,7 @@ class HomeViewModel: ObservableObject {
     @Published var isLoading: [HomeCacheKey: Bool] = [:]
     @Published var isLoadingMore: [HomeCacheKey: Bool] = [:]
     @Published var failedKeys: Set<HomeCacheKey> = []
+    @Published private(set) var fallbackDisplayedKeys: Set<HomeCacheKey> = []
     
     @Published var directPlaybackMovie: MediaDto? = nil
     @Published var playerConfig: PlayerConfig? = nil
@@ -1114,6 +1115,13 @@ class HomeViewModel: ObservableObject {
     var hasEmptyCurrentShelf: Bool {
         let key = HomeCacheKey(category: selectedCategory, filter: selectedFilter, searchFilters: searchFilters)
         return cachedItems[key]?.isEmpty ?? true
+    }
+
+    var needsRecoveryRetryForCurrentShelf: Bool {
+        let key = HomeCacheKey(category: selectedCategory, filter: selectedFilter, searchFilters: searchFilters)
+        return (cachedItems[key]?.isEmpty ?? true)
+            || failedKeys.contains(key)
+            || fallbackDisplayedKeys.contains(key)
     }
 
     func applyCurrentSelection(force: Bool = false) async {
@@ -1256,6 +1264,7 @@ class HomeViewModel: ObservableObject {
             cachedCanLoadMore[key] = canLoad
             if !newItems.isEmpty {
                 categoryFetchedAt[key] = Date()
+                fallbackDisplayedKeys.remove(key)
             }
 
             if prefetchAdjacent {
@@ -1276,6 +1285,7 @@ class HomeViewModel: ObservableObject {
                !fallback.isEmpty {
                 cachedItems[key] = fallback
                 failedKeys.remove(key)
+                fallbackDisplayedKeys.insert(key)
             } else if cachedItems[key] == nil || cachedItems[key]?.isEmpty == true {
                 failedKeys.insert(key)
             }
