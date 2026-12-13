@@ -304,7 +304,7 @@ public final class ImageCache: @unchecked Sendable {
             return nil
         }
 
-        let primaryRequest = URLRequest(url: url, cachePolicy: cachePolicy)
+        var primaryRequest = URLRequest(url: url, cachePolicy: cachePolicy)
         primaryRequest.setValue(
             "Mozilla/5.0 (iPhone; CPU iPhone OS 18_0 like Mac OS X) AppleWebKit/605.1.15",
             forHTTPHeaderField: "User-Agent"
