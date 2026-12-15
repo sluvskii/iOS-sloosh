@@ -349,11 +349,16 @@ struct SlooshCacheAndErrorTests {
         check(pacer.reserveRevealDelay(now: burstStart) == 0.0, "First poster in burst reveals immediately")
         check(pacer.reserveRevealDelay(now: burstStart.addingTimeInterval(0.002)) == 0.0, "Second poster in same window reveals immediately")
         let thirdDelay = pacer.reserveRevealDelay(now: burstStart.addingTimeInterval(0.003))
+        let fourthDelay = pacer.reserveRevealDelay(now: burstStart.addingTimeInterval(0.003))
         let fifthDelay = pacer.reserveRevealDelay(now: burstStart.addingTimeInterval(0.004))
-        let sixthDelay = pacer.reserveRevealDelay(now: burstStart.addingTimeInterval(0.005))
+        var maxDelay = fifthDelay
+        for i in 0..<20 {
+            maxDelay = max(maxDelay, pacer.reserveRevealDelay(now: burstStart.addingTimeInterval(0.005 + Double(i) * 0.0001)))
+        }
         check(thirdDelay > 0.0 && thirdDelay <= 0.020, "Third poster in burst is paced to next frame window")
-        check(fifthDelay >= thirdDelay, "Subsequent burst posters stay monotonic")
-        check(sixthDelay <= 0.14, "Burst pacer caps maximum stagger delay at 140ms")
+        check(abs(fourthDelay - thirdDelay) < 0.001, "Fourth poster shares the second frame bucket")
+        check(fifthDelay > thirdDelay, "Fifth poster advances to the next frame bucket")
+        check(maxDelay <= 0.140001, "Burst pacer caps maximum stagger delay at 140ms")
         check(pacer.reserveRevealDelay(now: burstStart.addingTimeInterval(0.050)) == 0.0, "Pacer resets to 0ms once frame window elapses")
 
         print("sloosh-cache-and-error: \(checks) checks passed")
