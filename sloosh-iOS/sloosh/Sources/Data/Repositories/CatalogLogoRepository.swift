@@ -1,7 +1,63 @@
 import Foundation
 
+private actor CatalogArtworkFetchLimiter {
+    private let maxConcurrent: Int
+    private var activeCount = 0
+    private var waiters: [(id: UUID, continuation: CheckedContinuation<Bool, Never>)] = []
+
+    init(maxConcurrent: Int = 4) {
+        self.maxConcurrent = max(1, maxConcurrent)
+    }
+
+    func acquire() async -> Bool {
+        if Task.isCancelled { return false }
+        if activeCount < maxConcurrent {
+            activeCount += 1
+            return true
+        }
+        let waiterId = UUID()
+        return await withTaskCancellationHandler {
+            await self.enqueueWaiter(id: waiterId)
+        } onCancel: {
+            Task { await self.cancelWaiter(id: waiterId) }
+        }
+    }
+
+    private func enqueueWaiter(id: UUID) async -> Bool {
+        if Task.isCancelled { return false }
+        if activeCount < maxConcurrent {
+            activeCount += 1
+            return true
+        }
+        return await withCheckedContinuation { continuation in
+            if Task.isCancelled {
+                continuation.resume(returning: false)
+                return
+            }
+            waiters.append((id, continuation))
+        }
+    }
+
+    private func cancelWaiter(id: UUID) {
+        if let idx = waiters.firstIndex(where: { $0.id == id }) {
+            let removed = waiters.remove(at: idx)
+            removed.continuation.resume(returning: false)
+        }
+    }
+
+    func release() {
+        if !waiters.isEmpty {
+            let next = waiters.removeFirst()
+            next.continuation.resume(returning: true)
+            return
+        }
+        activeCount = max(0, activeCount - 1)
+    }
+}
+
 /// Fetch missing catalog logos from the existing typed artwork endpoint, never
-/// from a guessed numeric image-proxy URL. Coalesce requests across shelves.
+/// from a guessed numeric image-proxy URL. Coalesce requests across shelves
+/// and cap concurrent metadata fetches so visible posters keep bandwidth priority.
 @MainActor
 final class CatalogLogoRepository {
     static let shared = CatalogLogoRepository()
@@ -16,6 +72,7 @@ final class CatalogLogoRepository {
     }
     private var cache: [CatalogArtworkIdentity: Entry] = [:]
     private var inFlight: [CatalogArtworkIdentity: Task<Artwork, Never>] = [:]
+    private let fetchLimiter = CatalogArtworkFetchLimiter(maxConcurrent: 4)
 
     private var generation = 0
 
@@ -34,9 +91,17 @@ final class CatalogLogoRepository {
         if let entry = cache[identity], entry.expires > Date() { return entry.artwork }
         if let task = inFlight[identity] { return await task.value }
         let started = generation
+        let limiter = fetchLimiter
         let task = Task<Artwork, Never> {
-            guard let response = try? await MoviesApi.shared.getMediaImages(id: identity.requestId, type: identity.mediaType),
-                  let data = response.data else { return Artwork() }
+            let acquired = await limiter.acquire()
+            guard acquired else { return Artwork() }
+            if Task.isCancelled {
+                await limiter.release()
+                return Artwork()
+            }
+            let response = try? await MoviesApi.shared.getMediaImages(id: identity.requestId, type: identity.mediaType)
+            await limiter.release()
+            guard !Task.isCancelled, let data = response?.data else { return Artwork() }
             func rank(_ language: String?) -> Int {
                 switch language?.lowercased() {
                 case "ru": return 0

@@ -236,8 +236,13 @@ class MoviesApi {
     private static func schedulePrimaryRecoveryProbe(for primaryBase: String) {
         let probeDelaySeconds: TimeInterval = hostHealthLock.withLock {
             primaryRecoveryProbeCount += 1
-            let step = min(60.0, 21.0 * Double(min(primaryRecoveryProbeCount, 3)))
-            return step
+            // Probe sooner after the first blip (10s -> 25s -> 45s) so a brief cellular hiccup
+            // restores api.slooshapp.ru quickly instead of stranding requests on blocked fallbacks.
+            switch primaryRecoveryProbeCount {
+            case 1: return 10.0
+            case 2: return 25.0
+            default: return 45.0
+            }
         }
         let task = Task.detached(priority: .utility) {
             try? await Task.sleep(nanoseconds: UInt64(probeDelaySeconds * 1_000_000_000))

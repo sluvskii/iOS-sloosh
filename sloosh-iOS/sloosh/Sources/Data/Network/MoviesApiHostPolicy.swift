@@ -45,6 +45,13 @@ public struct MoviesApiHostHealthTracker: Sendable {
         if consecutiveCooldownCycles.count > 24 { consecutiveCooldownCycles.removeAll() }
         if cooldownUntil.count > 24 { cooldownUntil.removeAll() }
 
+        // Concurrent failures from the same in-flight burst (e.g. 12 posters failing
+        // during a 0.5s radio switch) must not re-escalate an already-active cooldown
+        // straight from 20s to 60s.
+        if let until = cooldownUntil[host], now < until {
+            return
+        }
+
         let nextCount = (consecutiveFailures[host] ?? 0) + 1
         consecutiveFailures[host] = nextCount
 
@@ -60,6 +67,7 @@ public struct MoviesApiHostHealthTracker: Sendable {
                 cooldown = fallbackCooldown
             }
             cooldownUntil[host] = now.addingTimeInterval(cooldown)
+            consecutiveFailures.removeValue(forKey: host)
         }
     }
 
@@ -121,7 +129,7 @@ public struct MoviesApiHostHealthTracker: Sendable {
     }
 
     public static func requestTimeout(isPrimary: Bool) -> TimeInterval {
-        isPrimary ? 12.0 : 6.0
+        isPrimary ? 12.0 : 4.5
     }
 
     /// Returns `true` when a transport error indicates a host stall/block (timeout, DNS failure,
@@ -375,18 +383,33 @@ public enum ImageProxyURLRewriter {
         }
 
         // Apply adaptive TMDB size tier for proxied images while preserving explicit compact w300 logos
+        // and keeping PNG/SVG ClearLogos crisp (TMDB does not serve w1280 for logos).
         if str.contains("/api/v1/images/tmdb/") {
             if !str.contains("/api/v1/images/tmdb/w300/") {
-                let isBackdrop = str.contains("/original/") || str.contains("/w780/") || str.contains("/w1280/")
-                let targetSize = isBackdrop ? (isLowQuality ? "w780" : "original") : (isLowQuality ? "w185" : "w500")
-                if let regex = tmdbSizeRegex {
-                    let range = NSRange(str.startIndex..<str.endIndex, in: str)
-                    str = regex.stringByReplacingMatches(
-                        in: str,
-                        options: [],
-                        range: range,
-                        withTemplate: "/api/v1/images/tmdb/\(targetSize)/"
-                    )
+                let pathWithoutQuery = str.split(separator: "?", maxSplits: 1).first.map(String.init) ?? str
+                let lowerPath = pathWithoutQuery.lowercased()
+                let isVectorOrLogo = lowerPath.hasSuffix(".png") || lowerPath.hasSuffix(".svg")
+                if isVectorOrLogo {
+                    if isLowQuality && str.contains("/original/") {
+                        str = str.replacingOccurrences(
+                            of: "/api/v1/images/tmdb/original/",
+                            with: "/api/v1/images/tmdb/w500/"
+                        )
+                    }
+                } else {
+                    let isBackdrop = str.contains("/original/") || str.contains("/w780/") || str.contains("/w1280/")
+                    // Cap high-quality backdrops at w1280 (exact 3x Retina width for iPhone and 5-25x
+                    // lighter than 4K /original/, which ImageCache.decodeImage downsamples to 1440px anyway).
+                    let targetSize = isBackdrop ? (isLowQuality ? "w780" : "w1280") : (isLowQuality ? "w185" : "w500")
+                    if let regex = tmdbSizeRegex {
+                        let range = NSRange(str.startIndex..<str.endIndex, in: str)
+                        str = regex.stringByReplacingMatches(
+                            in: str,
+                            options: [],
+                            range: range,
+                            withTemplate: "/api/v1/images/tmdb/\(targetSize)/"
+                        )
+                    }
                 }
             }
         } else if str.contains("get-kinopoisk-image") || str.contains("mds.yandex.net") {

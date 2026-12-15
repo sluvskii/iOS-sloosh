@@ -1342,8 +1342,9 @@ class HomeViewModel: ObservableObject {
         let policy = NetworkMonitor.shared.adaptivePolicy
         guard policy.allowsBackgroundPrefetch else { return }
 
-        // Give visible cards on the active shelf a head start on the HTTP/2 connection pool
-        try? await Task.sleep(for: .milliseconds(400))
+        // Give visible cards on the active shelf a comfortable head start on the HTTP/2 connection pool
+        // before pulling adjacent categories and off-screen posters in the background.
+        try? await Task.sleep(for: .milliseconds(1200))
         guard !Task.isCancelled else { return }
 
         let all = HomeCategory.allCases

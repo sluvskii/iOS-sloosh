@@ -97,6 +97,10 @@ struct SlooshCacheAndErrorTests {
 
         // 2 consecutive failures place primary on short 20s cooldown
         health.recordFailure(host: primary, isPrimary: true, at: t0.addingTimeInterval(6))
+        // Additional concurrent failures arriving inside the same active cooldown window must NOT escalate 20s -> 40s/60s
+        health.recordFailure(host: primary, isPrimary: true, at: t0.addingTimeInterval(6.1))
+        health.recordFailure(host: primary, isPrimary: true, at: t0.addingTimeInterval(6.2))
+        health.recordFailure(host: primary, isPrimary: true, at: t0.addingTimeInterval(6.3))
         check(!health.isHealthy(primary, at: t0.addingTimeInterval(10)), "Two consecutive failures place primary on cooldown")
         check(health.orderedCandidates(primary: primary, fallbacks: [fb1, fb2], at: t0.addingTimeInterval(10)) == [fb1, fb2], "Fallbacks are tried while primary is on cooldown")
 
@@ -210,8 +214,20 @@ struct SlooshCacheAndErrorTests {
         check(rewrittenWorkers?.absoluteString == "https://api.slooshapp.ru/api/v1/images/tmdb/w500/abc.jpg", "Legacy workers.dev poster URL rewrites to api.slooshapp.ru")
 
         let vercelBackdrop = URL(string: "https://api-sloosh.vercel.app/api/v1/images/tmdb/original/bg.jpg")
+        let rewrittenVercelHigh = ImageProxyURLRewriter.rewrite(url: vercelBackdrop, activeImagesBaseURL: primary, isLowQuality: false)
+        check(rewrittenVercelHigh?.absoluteString == "https://api.slooshapp.ru/api/v1/images/tmdb/w1280/bg.jpg", "High-quality JPEG backdrop caps at w1280 instead of 4K original")
         let rewrittenVercelLow = ImageProxyURLRewriter.rewrite(url: vercelBackdrop, activeImagesBaseURL: primary, isLowQuality: true)
         check(rewrittenVercelLow?.absoluteString == "https://api.slooshapp.ru/api/v1/images/tmdb/w780/bg.jpg", "Legacy vercel backdrop URL rewrites to active gateway and respects low quality")
+
+        let originalPngLogo = URL(string: "https://api.slooshapp.ru/api/v1/images/tmdb/original/clearlogo.png")
+        check(
+            ImageProxyURLRewriter.rewrite(url: originalPngLogo, activeImagesBaseURL: primary, isLowQuality: false)?.absoluteString == originalPngLogo?.absoluteString,
+            "PNG ClearLogo stays original in high quality (never rewritten to invalid w1280)"
+        )
+        check(
+            ImageProxyURLRewriter.rewrite(url: originalPngLogo, activeImagesBaseURL: primary, isLowQuality: true)?.absoluteString == "https://api.slooshapp.ru/api/v1/images/tmdb/w500/clearlogo.png",
+            "PNG ClearLogo downsizes safely to w500 in low quality"
+        )
 
         let rawTmdb = URL(string: "https://image.tmdb.org/t/p/w500/poster.jpg")
         let rewrittenTmdb = ImageProxyURLRewriter.rewrite(url: rawTmdb, activeImagesBaseURL: primary, isLowQuality: true)

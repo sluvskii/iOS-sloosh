@@ -200,13 +200,10 @@ struct slooshApp: App {
         // Прогреваем локальный HLS прокси, чтобы порт 8181 был открыт и готов до первого клика в плеер
         HlsProxyServer.shared.start(headers: [:], voices: [], subtitles: [], mediaId: "idle")
         
-        // Упреждающе подгружаем актуальный адрес бэкенда и разогреваем WebKit.
-        // API-зависимый прогрев (стрим-токены, скрейперы, overrides) требует валидного Firebase ID
-        // токена и выполняется только после входа — сразу при активной сцене (см. onChange ниже).
-        // Конфиг и разогрев WebKit идут параллельно: раньше запуск ждал загрузку endpoint.json
-        // с внешних хостов, которые в России часто недоступны.
+        // Упреждающе подгружаем актуальный адрес бэкенда и авторизованные сервисы,
+        // а тяжёлый WebKit-преварм и невидимую на старте ленту Моментов слегка откладываем (~1.2 с),
+        // чтобы первые экраны каталога и видимые постеры не конкурировали за CPU и сеть.
         Task { @MainActor in
-            SharedWebViewProvider.shared.prewarm()
             async let configLoad: Void = MoviesApi.shared.loadRemoteConfig()
             if AuthRepository.shared.isAuthenticated {
                 await Self.warmupAuthenticatedServices()
@@ -215,6 +212,8 @@ struct slooshApp: App {
             if AuthRepository.shared.isAuthenticated {
                 SlooshRealtimeClient.shared.connectIfNeeded()
             }
+            try? await Task.sleep(for: .milliseconds(1200))
+            SharedWebViewProvider.shared.prewarm()
             await ClipsRepository.shared.fetchFeed()
         }
     }

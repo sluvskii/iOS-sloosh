@@ -58,6 +58,17 @@ public final class ImageCache: @unchecked Sendable {
     private let inFlightLock = NSLock()
     private var inFlightLoads: [String: InFlightLoadEntry] = [:]
 
+    private final class PriorityTaskDelegate: NSObject, URLSessionTaskDelegate, @unchecked Sendable {
+        let priority: Float
+        init(priority: Float) { self.priority = priority }
+        func urlSession(_ session: URLSession, didCreateTask task: URLSessionTask) {
+            task.priority = priority
+        }
+    }
+
+    private static let visiblePriorityDelegate = PriorityTaskDelegate(priority: 0.85)
+    private static let prefetchPriorityDelegate = PriorityTaskDelegate(priority: 0.15)
+
     /// Сеть для картинок: короткий таймаут ожидания ответа, чтобы при блокировке
     /// хостинга постеры не «висели» по минуте (системный таймаут по умолчанию — 60 с).
     /// timeoutIntervalForRequest — это простой между пакетами, поэтому медленная,
@@ -65,8 +76,9 @@ public final class ImageCache: @unchecked Sendable {
     public static let session: URLSession = {
         let config = URLSessionConfiguration.default
         config.timeoutIntervalForRequest = 10
-        config.timeoutIntervalForResource = 35
+        config.timeoutIntervalForResource = 30
         config.requestCachePolicy = .useProtocolCachePolicy
+        config.urlCache = URLCache.shared
         config.httpMaximumConnectionsPerHost = 8
         return URLSession(configuration: config)
     }()
@@ -311,7 +323,8 @@ public final class ImageCache: @unchecked Sendable {
         )
 
         if cachePolicy == .returnCacheDataElseLoad || cachePolicy == .returnCacheDataDontLoad,
-           let cached = URLCache.shared.cachedResponse(for: primaryRequest),
+           let cached = URLCache.shared.cachedResponse(for: primaryRequest)
+                ?? URLCache.shared.cachedResponse(for: URLRequest(url: url, cachePolicy: cachePolicy)),
            let prepared = await Self.decodeImage(from: cached.data, maxPixelSize: maxPixelSize) {
             guard !Task.isCancelled else { return nil }
             if storeInMemory {
@@ -332,6 +345,7 @@ public final class ImageCache: @unchecked Sendable {
             knownGatewayHosts: knownGatewayHosts
         )
         let usesGatewayFailover = candidates.count > 1
+        let priorityDelegate = allowRetry ? Self.visiblePriorityDelegate : Self.prefetchPriorityDelegate
 
         for (candidateIndex, candidateURL) in candidates.enumerated() {
             guard !Task.isCancelled else { return nil }
@@ -344,7 +358,9 @@ public final class ImageCache: @unchecked Sendable {
                 "Mozilla/5.0 (iPhone; CPU iPhone OS 18_0 like Mac OS X) AppleWebKit/605.1.15",
                 forHTTPHeaderField: "User-Agent"
             )
-            request.timeoutInterval = isPrimaryOrigin ? (hasNextCandidate ? 8.0 : 10.0) : 6.0
+            // Primary gateway gets a fast single retry on transient socket resets; secondary fallback mirrors
+            // fail fast (4.5s, 1 attempt) so blocked mirrors never stall posters for 12+ seconds.
+            request.timeoutInterval = isPrimaryOrigin ? (hasNextCandidate ? 7.0 : 10.0) : 4.5
 
             if candidateURL != url,
                (cachePolicy == .returnCacheDataElseLoad || cachePolicy == .useProtocolCachePolicy),
@@ -357,15 +373,15 @@ public final class ImageCache: @unchecked Sendable {
                 return prepared
             }
 
-            let maxAttempts = (allowRetry && !hasNextCandidate) ? 2 : 1
+            let maxAttempts = (allowRetry && (isPrimaryOrigin || !usesGatewayFailover)) ? 2 : 1
             for attempt in 0..<maxAttempts {
                 guard !Task.isCancelled else { return nil }
                 if attempt > 0 {
-                    try? await Task.sleep(nanoseconds: 350_000_000)
+                    try? await Task.sleep(nanoseconds: 250_000_000)
                     guard !Task.isCancelled else { return nil }
                 }
                 do {
-                    let (data, response) = try await Self.session.data(for: request)
+                    let (data, response) = try await Self.session.data(for: request, delegate: priorityDelegate)
                     guard !Task.isCancelled else { return nil }
                     if let http = response as? HTTPURLResponse, !(200..<300).contains(http.statusCode) {
                         if http.statusCode == 404 {
@@ -410,33 +426,41 @@ public final class ImageCache: @unchecked Sendable {
                     if storeInMemory {
                         insertImage(prepared, forKey: key)
                     }
-                    if candidateURL != url, cachePolicy != .reloadIgnoringLocalCacheData {
-                        let contentType = (response as? HTTPURLResponse)?.value(forHTTPHeaderField: "Content-Type") ?? "image/jpeg"
-                        if let canonicalResponse = HTTPURLResponse(
-                            url: url,
-                            statusCode: (response as? HTTPURLResponse)?.statusCode ?? 200,
-                            httpVersion: "HTTP/1.1",
-                            headerFields: [
-                                "Content-Type": contentType,
-                                "Cache-Control": "public, max-age=86400"
-                            ]
-                        ) {
-                            URLCache.shared.storeCachedResponse(
-                                CachedURLResponse(response: canonicalResponse, data: data),
-                                for: primaryRequest
-                            )
+                    if cachePolicy != .reloadIgnoringLocalCacheData && data.count <= 4 * 1024 * 1024 {
+                        let needsCanonicalWrite = candidateURL != url
+                            || URLCache.shared.cachedResponse(for: primaryRequest) == nil
+                        if needsCanonicalWrite {
+                            let contentType = (response as? HTTPURLResponse)?.value(forHTTPHeaderField: "Content-Type") ?? "image/jpeg"
+                            let isImmutablePath = url.path.contains("/api/v1/images/tmdb/")
+                            let maxAge = isImmutablePath ? "31536000, immutable" : "86400"
+                            if let canonicalResponse = HTTPURLResponse(
+                                url: url,
+                                statusCode: (response as? HTTPURLResponse)?.statusCode ?? 200,
+                                httpVersion: "HTTP/1.1",
+                                headerFields: [
+                                    "Content-Type": contentType,
+                                    "Cache-Control": "public, max-age=\(maxAge)"
+                                ]
+                            ) {
+                                URLCache.shared.storeCachedResponse(
+                                    CachedURLResponse(response: canonicalResponse, data: data),
+                                    for: primaryRequest
+                                )
+                            }
                         }
                     }
                     return prepared
                 } catch let urlError as URLError {
                     if urlError.code == .cancelled { return nil }
                     guard !Task.isCancelled else { return nil }
-                    if usesGatewayFailover && !candidateOrigin.isEmpty {
-                        MoviesApi.markHostFailed(candidateOrigin, isPrimary: isPrimaryOrigin)
-                    }
                     if attempt + 1 < maxAttempts,
                        !MoviesApiHostHealthTracker.shouldFailOverImmediately(for: urlError, hasHealthyFallback: hasNextCandidate) {
                         continue
+                    }
+                    // Only report a host failure after primary exhausts its immediate retry or hits a hard
+                    // reachability/timeout error — prevents transient socket blips from cooling down primary.
+                    if usesGatewayFailover && !candidateOrigin.isEmpty {
+                        MoviesApi.markHostFailed(candidateOrigin, isPrimary: isPrimaryOrigin)
                     }
                     logNetworkFailure(host: candidateURL.host ?? "unknown", detail: "url_err=\(urlError.code.rawValue)")
                     break

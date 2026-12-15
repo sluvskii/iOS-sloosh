@@ -318,7 +318,7 @@ struct MediaDto: Codable, Identifiable {
         }
         if let path = backdrop_path, !path.isEmpty {
             let isLowQuality = UserDefaults.standard.string(forKey: "posterQuality") == "low"
-            let targetSize = isLowQuality ? "w780" : "original"
+            let targetSize = isLowQuality ? "w780" : "w1280"
             return normalizeImageUrl(path: path, id: originalId?.stringValue, isBackdrop: true) ?? (path.hasPrefix("http") ? path : "\(MoviesApi.activeImagesBaseURL)/api/v1/images/tmdb/\(targetSize)\(path)")
         }
         return displayPosterUrl
@@ -495,11 +495,23 @@ func adjustExternalImageUrl(urlStr: String, isLowQuality: Bool, isBackdrop: Bool
     }
     // 2. TMDB Proxy (/api/v1/images/tmdb/<size>/<file>)
     else if result.contains("/api/v1/images/tmdb/") {
-        let targetSize = isBackdrop ? (isLowQuality ? "w780" : "original") : (isLowQuality ? "w185" : "w500")
-        let pattern = #"/api/v1/images/tmdb/(w\d+|original)/"#
-        if let regex = try? NSRegularExpression(pattern: pattern) {
-            let range = NSRange(result.startIndex..<result.endIndex, in: result)
-            result = regex.stringByReplacingMatches(in: result, options: [], range: range, withTemplate: "/api/v1/images/tmdb/\(targetSize)/")
+        let pathWithoutQuery = result.split(separator: "?", maxSplits: 1).first.map(String.init) ?? result
+        let lowerPath = pathWithoutQuery.lowercased()
+        let isVectorOrLogo = lowerPath.hasSuffix(".png") || lowerPath.hasSuffix(".svg")
+        if isVectorOrLogo {
+            if isLowQuality && result.contains("/original/") {
+                result = result.replacingOccurrences(
+                    of: "/api/v1/images/tmdb/original/",
+                    with: "/api/v1/images/tmdb/w500/"
+                )
+            }
+        } else {
+            let targetSize = isBackdrop ? (isLowQuality ? "w780" : "w1280") : (isLowQuality ? "w185" : "w500")
+            let pattern = #"/api/v1/images/tmdb/(w\d+|original)/"#
+            if let regex = try? NSRegularExpression(pattern: pattern) {
+                let range = NSRange(result.startIndex..<result.endIndex, in: result)
+                result = regex.stringByReplacingMatches(in: result, options: [], range: range, withTemplate: "/api/v1/images/tmdb/\(targetSize)/")
+            }
         }
     }
     // 3. Backend Kinopoisk backdrops proxy (/backdrops/:id/original vs /small)
@@ -595,7 +607,14 @@ func normalizeImageUrl(path: String?, id: String? = nil, isBackdrop: Bool = fals
                     let range = NSRange(cleanPath.startIndex..<cleanPath.endIndex, in: cleanPath)
                     cleanPath = regex.stringByReplacingMatches(in: cleanPath, options: [], range: range, withTemplate: "/")
                 }
-                let targetSize = isBackdrop ? (isLowQuality ? "w780" : "original") : (isLowQuality ? "w185" : "w500")
+                let lowerClean = cleanPath.lowercased()
+                let isVectorOrLogo = lowerClean.hasSuffix(".png") || lowerClean.hasSuffix(".svg")
+                let targetSize: String
+                if isVectorOrLogo {
+                    targetSize = isLowQuality ? "w500" : "original"
+                } else {
+                    targetSize = isBackdrop ? (isLowQuality ? "w780" : "w1280") : (isLowQuality ? "w185" : "w500")
+                }
                 return "\(baseUrl)/api/v1/images/tmdb/\(targetSize)\(cleanPath)"
             }
             return (baseUrl + val).addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed) ?? (baseUrl + val)
