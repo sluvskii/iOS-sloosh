@@ -20,7 +20,11 @@ private struct DownloadArtworkView: View {
                     .aspectRatio(contentMode: .fill)
                     .frame(maxWidth: .infinity, maxHeight: .infinity)
             } else if let remote = remoteUrl, let normalized = normalizeImageUrl(path: remote), let url = URL(string: normalized) {
-                AsyncCachedImage(url: url, maxPixelSize: 960) {
+                AsyncCachedImage(
+                    url: url,
+                    maxPixelSize: 960,
+                    revealStyle: .vignetteMaterialize(cornerRadius: 20)
+                ) {
                     PosterShimmerPlaceholder(cornerRadius: 20, seed: url.absoluteString)
                 } content: { image in
                     Image(uiImage: image)

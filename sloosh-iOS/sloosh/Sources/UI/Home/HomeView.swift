@@ -749,6 +749,7 @@ struct RemotePosterView<Overlay: View>: View {
             url: url,
             fallbackUrl: fallbackUrl,
             maxPixelSize: 800,
+            revealStyle: .vignetteMaterialize(cornerRadius: cornerRadius),
             isExternalLoading: $isLoading
         ) {
             PosterShimmerPlaceholder(cornerRadius: cornerRadius, seed: url?.absoluteString ?? fallbackUrl?.absoluteString)
@@ -1035,21 +1036,22 @@ struct MoviePosterCardPlaceholder: View {
     @AppStorage("cardStyle") private var cardStyle: CardStyle = .classic
     @AppStorage("useLogosInCatalog") private var useLogosInCatalog: Bool = false
     @AppStorage("showCatalogMetadata") private var showCatalogMetadata = true
+    @State private var cardSeed: String = UUID().uuidString
     
     var body: some View {
         switch cardStyle {
         case .classic:
             VStack(alignment: .leading, spacing: 8) {
-                PosterShimmerPlaceholder(cornerRadius: 12)
+                PosterShimmerPlaceholder(cornerRadius: 12, seed: cardSeed)
                     .aspectRatio(2/3, contentMode: .fill)
                 
                 CatalogCaptionSkeleton(isOverlay: false, useLogos: useLogosInCatalog, showsMetadata: showCatalogMetadata)
                     .padding(.horizontal, 4)
                     .padding(.bottom, 2)
-                    .shimmer()
+                    .posterCaptionShimmer(seed: cardSeed)
             }
         case .overlay:
-            PosterShimmerPlaceholder(cornerRadius: 12)
+            PosterShimmerPlaceholder(cornerRadius: 12, seed: cardSeed)
                 .aspectRatio(2/3, contentMode: .fit)
         }
     }

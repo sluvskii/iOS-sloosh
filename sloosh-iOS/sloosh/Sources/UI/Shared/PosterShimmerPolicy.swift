@@ -19,9 +19,9 @@ public enum PosterPlaceholderPolicy {
         reduceMotion || !isSceneActive || isLowPowerMode
     }
 
-    /// Reveal duration for decoded images:
+    /// Reveal duration for standard fade images (logos, avatars, icons):
     /// - RAM cache hits appear instantaneously (0ms) so scrolling back never flashes.
-    /// - Asynchronous disk/network loads crossfade smoothly over the dot-wave placeholder.
+    /// - Asynchronous disk/network loads crossfade smoothly.
     public static func revealDuration(
         wasCachedInMemory: Bool,
         reduceMotion: Bool
@@ -32,6 +32,17 @@ public enum PosterPlaceholderPolicy {
         return reduceMotion ? 0.16 : 0.36
     }
 
+    /// Materialization duration for poster & media cards using the Gemini vignette + halftone reveal.
+    public static func materializeDuration(
+        wasCachedInMemory: Bool,
+        reduceMotion: Bool
+    ) -> TimeInterval {
+        if wasCachedInMemory {
+            return 0.0
+        }
+        return reduceMotion ? 0.18 : 0.54
+    }
+
     /// Subtle optical settle scale on asynchronous reveal (disabled for RAM hits & Reduce Motion).
     public static func initialRevealScale(
         wasCachedInMemory: Bool,
@@ -40,7 +51,7 @@ public enum PosterPlaceholderPolicy {
         if wasCachedInMemory || reduceMotion {
             return 1.0
         }
-        return 1.022
+        return 1.028
     }
 
     /// Deterministic per-card wave phase in [0, 2*pi) so neighboring cards in a grid

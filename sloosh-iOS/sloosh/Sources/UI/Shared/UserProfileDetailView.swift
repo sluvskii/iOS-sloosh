@@ -541,7 +541,11 @@ private struct AuthorMomentPosterCard: View {
     private var posterImageView: some View {
         Group {
             if let url = thumbnailURL {
-                AsyncCachedImage(url: url, maxPixelSize: 800) {
+                AsyncCachedImage(
+                    url: url,
+                    maxPixelSize: 800,
+                    revealStyle: .vignetteMaterialize(cornerRadius: 12)
+                ) {
                     PosterShimmerPlaceholder(cornerRadius: 12, seed: url.absoluteString)
                         .aspectRatio(2/3, contentMode: .fit)
                 } content: { img in

@@ -101,7 +101,8 @@ public struct MediaMessageCardView: View {
                         if let posterUrl = media.posterUrl, !posterUrl.isEmpty {
                             AsyncCachedImage(
                                 url: URL(string: posterUrl),
-                                maxPixelSize: 640
+                                maxPixelSize: 640,
+                                revealStyle: .vignetteMaterialize(cornerRadius: 14)
                             ) {
                                 PosterShimmerPlaceholder(cornerRadius: 14, seed: posterUrl)
                                     .aspectRatio(2/3, contentMode: .fit)

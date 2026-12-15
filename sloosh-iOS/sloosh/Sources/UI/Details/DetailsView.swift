@@ -2535,7 +2535,11 @@ struct EpisodeDetailsSheet: View {
                         return nil
                     }()
                     
-                    AsyncCachedImage(url: previewUrl, maxPixelSize: 960) {
+                    AsyncCachedImage(
+                        url: previewUrl,
+                        maxPixelSize: 960,
+                        revealStyle: .vignetteMaterialize(cornerRadius: 16)
+                    ) {
                         PosterShimmerPlaceholder(cornerRadius: 16, seed: previewUrl?.absoluteString)
                             .aspectRatio(16/9, contentMode: .fill)
                     } content: { image in
@@ -3005,7 +3009,11 @@ struct EpisodeCellView: View {
                     .frame(width: 160, height: 90)
                 
                 // Preview Image
-                AsyncCachedImage(url: previewUrl, maxPixelSize: 640) {
+                AsyncCachedImage(
+                    url: previewUrl,
+                    maxPixelSize: 640,
+                    revealStyle: .vignetteMaterialize(cornerRadius: 12)
+                ) {
                     PosterShimmerPlaceholder(cornerRadius: 12, seed: previewUrl?.absoluteString)
                         .frame(width: 160, height: 90)
                 } content: { image in
@@ -4361,7 +4369,11 @@ private struct TrailerCardView: View {
         VStack(alignment: .leading, spacing: 8) {
             ZStack(alignment: .center) {
                 if let url = trailer.thumbnailUrl {
-                    AsyncCachedImage(url: url, maxPixelSize: 800) {
+                    AsyncCachedImage(
+                        url: url,
+                        maxPixelSize: 800,
+                        revealStyle: .vignetteMaterialize(cornerRadius: 14)
+                    ) {
                         PosterShimmerPlaceholder(cornerRadius: 14, seed: url.absoluteString)
                             .frame(width: 220, height: 124)
                     } content: { image in

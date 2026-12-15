@@ -102,6 +102,7 @@ struct TierListCardView: View {
                 AsyncCachedImage(
                     url: URL(string: urlString),
                     maxPixelSize: 480,
+                    revealStyle: .vignetteMaterialize(cornerRadius: 10),
                     placeholder: {
                         PosterShimmerPlaceholder(cornerRadius: 10, seed: urlString)
                     },

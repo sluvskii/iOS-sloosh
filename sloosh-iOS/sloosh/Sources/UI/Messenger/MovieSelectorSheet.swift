@@ -151,7 +151,8 @@ public struct MovieSelectorSheet: View {
                             ZStack(alignment: .topLeading) {
                                 AsyncCachedImage(
                                     url: movie.displayPosterUrl.flatMap { URL(string: $0) },
-                                    maxPixelSize: 640
+                                    maxPixelSize: 640,
+                                    revealStyle: .vignetteMaterialize(cornerRadius: 12)
                                 ) {
                                     PosterShimmerPlaceholder(cornerRadius: 12, seed: movie.displayPosterUrl)
                                         .aspectRatio(2/3, contentMode: .fit)

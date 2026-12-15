@@ -11,11 +11,11 @@ struct CatalogCaptionSkeleton: View {
         let layout = CatalogCaptionLayout(isOverlay: isOverlay, showsMetadata: showsMetadata, scale: scale)
         GeometryReader { geometry in
             VStack(alignment: .leading, spacing: layout.spacing) {
-                RoundedRectangle(cornerRadius: 3)
+                RoundedRectangle(cornerRadius: 5, style: .continuous)
                     .fill(Color.secondary.opacity(0.25))
-                    .frame(width: geometry.size.width * (useLogos && !showsMetadata ? 0.9 : 0.7), height: layout.titleAreaHeight)
+                    .frame(width: geometry.size.width * (useLogos && !showsMetadata ? 0.9 : 0.72), height: layout.titleAreaHeight)
                 if showsMetadata {
-                    RoundedRectangle(cornerRadius: 2)
+                    RoundedRectangle(cornerRadius: 4, style: .continuous)
                         .fill(Color.secondary.opacity(0.15))
                         .frame(width: geometry.size.width * 0.5, height: layout.metadataHeight)
                 }

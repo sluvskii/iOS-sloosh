@@ -336,25 +336,22 @@ struct TierListsHomeView: View {
     private var skeletonRow: some View {
         HStack(spacing: 12) {
             HStack(spacing: previewPosterSpacing) {
-                ForEach(0..<3, id: \.self) { _ in
-                    RoundedRectangle(cornerRadius: 6, style: .continuous)
-                        .fill(Color(UIColor.tertiarySystemFill))
+                ForEach(0..<3, id: \.self) { index in
+                    PosterShimmerPlaceholder(cornerRadius: 6, seed: "tier_skeleton_\(index)")
                         .frame(width: previewPosterWidth, height: previewPosterHeight)
-                        .shimmer()
                 }
             }
             .frame(width: previewTotalWidth, height: previewPosterHeight)
 
             VStack(alignment: .leading, spacing: 6) {
-                RoundedRectangle(cornerRadius: 4, style: .continuous)
-                    .fill(Color(UIColor.tertiarySystemFill))
+                RoundedRectangle(cornerRadius: 5, style: .continuous)
+                    .fill(Color.secondary.opacity(0.25))
                     .frame(width: 140, height: 14)
-                    .shimmer()
                 RoundedRectangle(cornerRadius: 4, style: .continuous)
-                    .fill(Color(UIColor.tertiarySystemFill))
+                    .fill(Color.secondary.opacity(0.15))
                     .frame(width: 90, height: 11)
-                    .shimmer()
             }
+            .posterCaptionShimmer(seed: "tier_skeleton_0")
             Spacer(minLength: 0)
         }
         .padding(.vertical, 3)

@@ -2,30 +2,27 @@
 using namespace metal;
 
 [[ stitchable ]] half4 shimmerEffect(float2 position, half4 color, float time, float2 size) {
-    // Return early if fully transparent
-    if (color.a == 0.0) {
+    if (color.a <= 0.001h || size.x <= 1.0 || size.y <= 1.0) {
         return color;
     }
 
-    float angle = 0.5; // ~30 degrees
-    float spread = 0.25;
-    float speed = 1.0;
-    
+    float angle = 0.42;
+    float spread = 0.34;
+    float speed = 0.58;
+
     float2 uv = position / size;
     float x = uv.x * cos(angle) - uv.y * sin(angle);
-    
-    // We want the shimmer to sweep across and pause, or just loop
-    // fract(time) goes 0..1. Multiply to widen the range to let it sweep past edges.
-    float offset = fract(time * speed) * 3.0 - 1.0;
-    
+    float offset = fract(time * speed) * 2.8 - 0.9;
+
     float distance = abs(x - offset);
     float intensity = 1.0 - smoothstep(0.0, spread, distance);
-    
-    // The base shimmer logic. Add a slight brightening.
-    half shine = half(intensity * 0.4);
-    
-    return half4(clamp(color.r + shine, 0.0h, 1.0h),
-                 clamp(color.g + shine, 0.0h, 1.0h),
-                 clamp(color.b + shine, 0.0h, 1.0h),
-                 color.a);
+
+    // Calm, refined pearlescent sweep preserving premultiplied alpha
+    half3 shine = half3(0.22h, 0.23h, 0.26h) * half(intensity) * color.a;
+    return half4(
+        clamp(color.r + shine.r, 0.0h, color.a),
+        clamp(color.g + shine.g, 0.0h, color.a),
+        clamp(color.b + shine.b, 0.0h, color.a),
+        color.a
+    );
 }

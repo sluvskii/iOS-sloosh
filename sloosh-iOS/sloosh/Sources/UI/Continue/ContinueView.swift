@@ -1452,7 +1452,11 @@ private struct ContinueArtworkView: View {
     let url: URL?
 
     var body: some View {
-        AsyncCachedImage(url: url, maxPixelSize: 960) {
+        AsyncCachedImage(
+            url: url,
+            maxPixelSize: 960,
+            revealStyle: .vignetteMaterialize(cornerRadius: 24)
+        ) {
             PosterShimmerPlaceholder(cornerRadius: 24, seed: url?.absoluteString)
         } content: { image in
             Image(uiImage: image)

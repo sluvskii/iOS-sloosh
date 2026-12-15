@@ -623,6 +623,7 @@ private struct TierPosterTileView: View {
                 AsyncCachedImage(
                     url: item.resolvedPosterURL.flatMap { URL(string: $0) },
                     maxPixelSize: 480,
+                    revealStyle: .vignetteMaterialize(cornerRadius: 9),
                     placeholder: {
                         PosterShimmerPlaceholder(cornerRadius: 9, seed: item.resolvedPosterURL)
                     },

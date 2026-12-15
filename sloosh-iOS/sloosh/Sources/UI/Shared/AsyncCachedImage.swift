@@ -632,6 +632,7 @@ public struct AsyncCachedImage<Placeholder: View, Content: View, Fallback: View>
     public let cachePolicy: URLRequest.CachePolicy
     public let maxPixelSize: CGFloat
     public let revealsSmoothly: Bool
+    public let revealStyle: ImageRevealStyle
     @ViewBuilder public let placeholder: () -> Placeholder
     @ViewBuilder public let content: (UIImage) -> Content
     @ViewBuilder public let fallback: () -> Fallback
@@ -646,6 +647,7 @@ public struct AsyncCachedImage<Placeholder: View, Content: View, Fallback: View>
         cachePolicy: URLRequest.CachePolicy = .returnCacheDataElseLoad,
         maxPixelSize: CGFloat = 1440,
         revealsSmoothly: Bool = true,
+        revealStyle: ImageRevealStyle = .fade,
         isExternalLoading: Binding<Bool>? = nil,
         @ViewBuilder placeholder: @escaping () -> Placeholder,
         @ViewBuilder content: @escaping (UIImage) -> Content,
@@ -656,6 +658,7 @@ public struct AsyncCachedImage<Placeholder: View, Content: View, Fallback: View>
         self.cachePolicy = cachePolicy
         self.maxPixelSize = maxPixelSize
         self.revealsSmoothly = revealsSmoothly
+        self.revealStyle = revealStyle
         self.isExternalLoading = isExternalLoading
         self.placeholder = placeholder
         self.content = content
@@ -677,6 +680,7 @@ public struct AsyncCachedImage<Placeholder: View, Content: View, Fallback: View>
             cachePolicy: cachePolicy,
             maxPixelSize: maxPixelSize,
             revealsSmoothly: revealsSmoothly,
+            revealStyle: revealStyle,
             isExternalLoading: isExternalLoading,
             placeholder: placeholder,
             content: content,
@@ -719,6 +723,7 @@ private struct CachedImageRequestView<Placeholder: View, Content: View, Fallback
     let cachePolicy: URLRequest.CachePolicy
     let maxPixelSize: CGFloat
     let revealsSmoothly: Bool
+    let revealStyle: ImageRevealStyle
     let isExternalLoading: Binding<Bool>?
     let placeholder: () -> Placeholder
     let content: (UIImage) -> Content
@@ -727,7 +732,8 @@ private struct CachedImageRequestView<Placeholder: View, Content: View, Fallback
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @State private var image: UIImage?
     @State private var isLoading: Bool
-    @State private var isRevealed: Bool
+    @State private var revealProgress: Double
+    @State private var isRevealEffectActive: Bool
     @State private var keepPlaceholderMounted: Bool
 
     init(
@@ -735,6 +741,7 @@ private struct CachedImageRequestView<Placeholder: View, Content: View, Fallback
         cachePolicy: URLRequest.CachePolicy,
         maxPixelSize: CGFloat,
         revealsSmoothly: Bool,
+        revealStyle: ImageRevealStyle,
         isExternalLoading: Binding<Bool>?,
         placeholder: @escaping () -> Placeholder,
         content: @escaping (UIImage) -> Content,
@@ -744,6 +751,7 @@ private struct CachedImageRequestView<Placeholder: View, Content: View, Fallback
         self.cachePolicy = cachePolicy
         self.maxPixelSize = maxPixelSize
         self.revealsSmoothly = revealsSmoothly
+        self.revealStyle = revealStyle
         self.isExternalLoading = isExternalLoading
         self.placeholder = placeholder
         self.content = content
@@ -751,9 +759,11 @@ private struct CachedImageRequestView<Placeholder: View, Content: View, Fallback
         let permitsMemory = cachePolicy == .returnCacheDataElseLoad || cachePolicy == .returnCacheDataDontLoad || cachePolicy == .useProtocolCachePolicy
         let cached = permitsMemory ? identity.primary.flatMap { ImageCache.shared.image(forKey: $0.absoluteString) } : nil
         let hasRequest = identity.primary != nil || identity.fallback != nil
+        let instant = cached != nil || !revealsSmoothly
         _image = State(initialValue: cached)
         _isLoading = State(initialValue: cached == nil && hasRequest)
-        _isRevealed = State(initialValue: cached != nil || !revealsSmoothly)
+        _revealProgress = State(initialValue: instant ? 1.0 : 0.0)
+        _isRevealEffectActive = State(initialValue: !instant && hasRequest)
         _keepPlaceholderMounted = State(initialValue: cached == nil && hasRequest)
     }
 
@@ -766,27 +776,49 @@ private struct CachedImageRequestView<Placeholder: View, Content: View, Fallback
         return ImageCache.shared.image(forKey: primary.absoluteString)
     }
 
+    private var vignetteCornerRadius: CGFloat? {
+        guard !reduceMotion, case .vignetteMaterialize(let radius) = revealStyle else {
+            return nil
+        }
+        return radius
+    }
+
     var body: some View {
         let syncHit = synchronousCachedImage
         let displayImage = image ?? syncHit
         let isInstantSyncHit = (image == nil && syncHit != nil)
-        let visible = isInstantSyncHit ? true : isRevealed
-        let initialScale = CGFloat(PosterPlaceholderPolicy.initialRevealScale(
+        let effectiveProgress = isInstantSyncHit ? 1.0 : revealProgress
+        let initialScale = PosterPlaceholderPolicy.initialRevealScale(
             wasCachedInMemory: !revealsSmoothly || isInstantSyncHit,
             reduceMotion: reduceMotion
-        ))
+        )
+        let currentScale = CGFloat(1.0 + (initialScale - 1.0) * (1.0 - effectiveProgress))
+        let activeVignetteRadius = (isRevealEffectActive && !isInstantSyncHit) ? vignetteCornerRadius : nil
+        let usesVignetteShader = activeVignetteRadius != nil
 
         // IMPORTANT: Use a real persistent ZStack container (never transparent `Group`) so
         // `.task(id: identity)` is NOT cancelled when `image` switches from nil to loaded.
         ZStack {
             if let displayImage {
                 content(displayImage)
-                    .opacity(visible ? 1 : 0)
-                    .scaleEffect(visible ? 1.0 : initialScale)
+                    .modifier(
+                        PosterVignetteRevealModifier(
+                            progress: effectiveProgress,
+                            cornerRadius: activeVignetteRadius ?? 12,
+                            isActive: usesVignetteShader
+                        )
+                    )
+                    .opacity(usesVignetteShader ? 1.0 : effectiveProgress)
+                    .scaleEffect(currentScale)
                     .background {
                         if keepPlaceholderMounted && !isInstantSyncHit {
                             placeholder()
-                                .opacity(visible ? 0 : 1)
+                                .modifier(
+                                    PosterPlaceholderExitModifier(
+                                        revealProgress: effectiveProgress,
+                                        isVignetteMode: vignetteCornerRadius != nil
+                                    )
+                                )
                         }
                     }
             } else if isLoading {
@@ -797,8 +829,9 @@ private struct CachedImageRequestView<Placeholder: View, Content: View, Fallback
         }
         .task(id: identity) { await load() }
         .onAppear {
-            if image != nil && !isRevealed {
-                isRevealed = true
+            if image != nil && revealProgress < 0.999 {
+                revealProgress = 1.0
+                isRevealEffectActive = false
                 keepPlaceholderMounted = false
             }
         }
@@ -810,7 +843,8 @@ private struct CachedImageRequestView<Placeholder: View, Content: View, Fallback
     private func load() async {
         if image != nil {
             isLoading = false
-            isRevealed = true
+            revealProgress = 1.0
+            isRevealEffectActive = false
             keepPlaceholderMounted = false
             return
         }
@@ -818,6 +852,7 @@ private struct CachedImageRequestView<Placeholder: View, Content: View, Fallback
         let candidates = [identity.primary, identity.fallback].compactMap { $0 }
         guard !candidates.isEmpty else {
             isLoading = false
+            isRevealEffectActive = false
             keepPlaceholderMounted = false
             return
         }
@@ -828,7 +863,8 @@ private struct CachedImageRequestView<Placeholder: View, Content: View, Fallback
                     guard !Task.isCancelled else { return }
                     image = cached
                     isLoading = false
-                    isRevealed = true
+                    revealProgress = 1.0
+                    isRevealEffectActive = false
                     keepPlaceholderMounted = false
                     return
                 }
@@ -845,43 +881,59 @@ private struct CachedImageRequestView<Placeholder: View, Content: View, Fallback
                 allowRetry: true
             ) {
                 guard !Task.isCancelled else { return }
-                let duration = revealsSmoothly
-                    ? PosterPlaceholderPolicy.revealDuration(wasCachedInMemory: false, reduceMotion: reduceMotion)
-                    : 0.0
+                let isVignette = vignetteCornerRadius != nil
+                let duration: TimeInterval
+                if !revealsSmoothly {
+                    duration = 0.0
+                } else if isVignette {
+                    duration = PosterPlaceholderPolicy.materializeDuration(wasCachedInMemory: false, reduceMotion: reduceMotion)
+                } else {
+                    duration = PosterPlaceholderPolicy.revealDuration(wasCachedInMemory: false, reduceMotion: reduceMotion)
+                }
 
                 if duration > 0 {
                     await PosterRevealPacer.shared.paceReveal()
                     guard !Task.isCancelled else { return }
 
-                    // Mount decoded bitmap at opacity 0 while placeholder remains visible so
-                    // Core Animation binds the texture before the opacity/scale ramp begins.
+                    // Mount decoded bitmap at progress 0 while placeholder stays alive so
+                    // Core Animation binds the texture before the vignette reveal starts.
+                    isRevealEffectActive = true
+                    revealProgress = 0.0
                     image = loaded
                     isLoading = false
 
                     do {
                         try await Task.sleep(nanoseconds: 16_000_000)
                     } catch {
-                        // Never strand a loaded image invisible if cancelled during the frame yield.
-                        isRevealed = true
+                        // Never strand a loaded image invisible if cancelled during frame yield.
+                        revealProgress = 1.0
+                        isRevealEffectActive = false
                         keepPlaceholderMounted = false
                         return
                     }
                     guard !Task.isCancelled else {
-                        isRevealed = true
+                        revealProgress = 1.0
+                        isRevealEffectActive = false
                         keepPlaceholderMounted = false
                         return
                     }
 
-                    withAnimation(.timingCurve(0.22, 1.0, 0.36, 1.0, duration: duration)) {
-                        isRevealed = true
+                    let curve: Animation = isVignette
+                        ? .timingCurve(0.16, 1.0, 0.30, 1.0, duration: duration)
+                        : .timingCurve(0.22, 1.0, 0.36, 1.0, duration: duration)
+                    withAnimation(curve) {
+                        revealProgress = 1.0
                     }
 
                     try? await Task.sleep(nanoseconds: UInt64((duration + 0.06) * 1_000_000_000))
+                    // Detach both Metal reveal shader and placeholder TimelineView for 0% steady-state cost.
+                    isRevealEffectActive = false
                     keepPlaceholderMounted = false
                 } else {
                     image = loaded
                     isLoading = false
-                    isRevealed = true
+                    revealProgress = 1.0
+                    isRevealEffectActive = false
                     keepPlaceholderMounted = false
                 }
                 return
@@ -891,6 +943,7 @@ private struct CachedImageRequestView<Placeholder: View, Content: View, Fallback
         guard !Task.isCancelled else { return }
         image = nil
         isLoading = false
+        isRevealEffectActive = false
         keepPlaceholderMounted = false
     }
 }
@@ -902,6 +955,7 @@ extension AsyncCachedImage where Fallback == Placeholder {
         cachePolicy: URLRequest.CachePolicy = .returnCacheDataElseLoad,
         maxPixelSize: CGFloat = 1440,
         revealsSmoothly: Bool = true,
+        revealStyle: ImageRevealStyle = .fade,
         isExternalLoading: Binding<Bool>? = nil,
         @ViewBuilder placeholder: @escaping () -> Placeholder,
         @ViewBuilder content: @escaping (UIImage) -> Content
@@ -912,6 +966,7 @@ extension AsyncCachedImage where Fallback == Placeholder {
             cachePolicy: cachePolicy,
             maxPixelSize: maxPixelSize,
             revealsSmoothly: revealsSmoothly,
+            revealStyle: revealStyle,
             isExternalLoading: isExternalLoading,
             placeholder: placeholder,
             content: content,
@@ -925,6 +980,7 @@ extension AsyncCachedImage where Fallback == Placeholder {
         cachePolicy: URLRequest.CachePolicy = .returnCacheDataElseLoad,
         maxPixelSize: CGFloat = 1440,
         revealsSmoothly: Bool = true,
+        revealStyle: ImageRevealStyle = .fade,
         isExternalLoading: Binding<Bool>? = nil,
         @ViewBuilder placeholder: @escaping () -> Placeholder,
         @ViewBuilder content: @escaping (UIImage) -> Content
@@ -937,6 +993,7 @@ extension AsyncCachedImage where Fallback == Placeholder {
             cachePolicy: cachePolicy,
             maxPixelSize: maxPixelSize,
             revealsSmoothly: revealsSmoothly,
+            revealStyle: revealStyle,
             isExternalLoading: isExternalLoading,
             placeholder: placeholder,
             content: content,

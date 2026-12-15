@@ -789,7 +789,11 @@ private struct PersonPhotosSection: View {
                         Button {
                             onSelect(idx)
                         } label: {
-                            AsyncCachedImage(url: URL(string: photoUrl), maxPixelSize: 640) {
+                            AsyncCachedImage(
+                                url: URL(string: photoUrl),
+                                maxPixelSize: 640,
+                                revealStyle: .vignetteMaterialize(cornerRadius: 14)
+                            ) {
                                 PosterShimmerPlaceholder(cornerRadius: 14, seed: photoUrl)
                                     .frame(width: 120, height: 160)
                             } content: { img in
