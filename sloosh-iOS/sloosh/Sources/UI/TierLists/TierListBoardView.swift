@@ -624,7 +624,7 @@ private struct TierPosterTileView: View {
                     url: item.resolvedPosterURL.flatMap { URL(string: $0) },
                     maxPixelSize: 480,
                     placeholder: {
-                        PosterShimmerPlaceholder(cornerRadius: 0, seed: item.resolvedPosterURL)
+                        PosterShimmerPlaceholder(cornerRadius: 9, seed: item.resolvedPosterURL)
                     },
                     content: { image in
                         Image(uiImage: image)

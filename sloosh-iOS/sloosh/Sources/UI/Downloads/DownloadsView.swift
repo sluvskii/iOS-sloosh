@@ -21,7 +21,7 @@ private struct DownloadArtworkView: View {
                     .frame(maxWidth: .infinity, maxHeight: .infinity)
             } else if let remote = remoteUrl, let normalized = normalizeImageUrl(path: remote), let url = URL(string: normalized) {
                 AsyncCachedImage(url: url, maxPixelSize: 960) {
-                    PosterShimmerPlaceholder(cornerRadius: 0, seed: url.absoluteString)
+                    PosterShimmerPlaceholder(cornerRadius: 20, seed: url.absoluteString)
                 } content: { image in
                     Image(uiImage: image)
                         .resizable()

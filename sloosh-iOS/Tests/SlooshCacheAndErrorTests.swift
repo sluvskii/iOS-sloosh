@@ -324,8 +324,8 @@ struct SlooshCacheAndErrorTests {
         check(MoviesRepositoryCacheKeyPolicy.detailsKey(id: "kp_12345", type: "movie") == "movie_kp_12345", "KP ID preserves type isolation")
         check(MoviesRepositoryCacheKeyPolicy.detailsKey(id: "movie_550", type: nil) == "movie_550", "Nil type preserves prefixed ID as-is")
 
-        // 13. PosterPlaceholderPolicy & PosterRevealPacerPolicy: smooth reveal & 30fps hitch-free pacing
-        check(abs(PosterPlaceholderPolicy.frameIntervalSeconds - (1.0 / 30.0)) < 0.0001, "Poster wave ticks at 30fps to prevent 120Hz scroll churn")
+        // 13. PosterPlaceholderPolicy & PosterRevealPacerPolicy: smooth reveal & 45fps hitch-free pacing
+        check(abs(PosterPlaceholderPolicy.frameIntervalSeconds - (1.0 / 45.0)) < 0.0001, "Poster wave ticks at 45fps for liquid motion without 120Hz scroll churn")
         check(!PosterPlaceholderPolicy.isAnimationPaused(reduceMotion: false, isSceneActive: true, isLowPowerMode: false), "Active foreground scene runs halftone wave")
         check(PosterPlaceholderPolicy.isAnimationPaused(reduceMotion: true, isSceneActive: true, isLowPowerMode: false), "Reduce Motion pauses halftone wave")
         check(PosterPlaceholderPolicy.isAnimationPaused(reduceMotion: false, isSceneActive: false, isLowPowerMode: false), "Inactive scene pauses halftone wave")

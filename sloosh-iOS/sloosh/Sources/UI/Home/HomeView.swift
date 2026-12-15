@@ -748,7 +748,7 @@ struct RemotePosterView<Overlay: View>: View {
         AsyncCachedImage(
             url: url,
             fallbackUrl: fallbackUrl,
-            maxPixelSize: 720,
+            maxPixelSize: 800,
             isExternalLoading: $isLoading
         ) {
             PosterShimmerPlaceholder(cornerRadius: cornerRadius, seed: url?.absoluteString ?? fallbackUrl?.absoluteString)
@@ -1363,7 +1363,7 @@ class HomeViewModel: ObservableObject {
             if Task.isCancelled { break }
             if let items = cachedItems[key], !items.isEmpty {
                 let urls = items.prefix(posterLimit).compactMap { $0.displayPosterUrl(forLogoMode: false).flatMap(URL.init(string:)) }
-                if let task = ImageCache.prefetch(urls: urls) {
+                if let task = ImageCache.prefetch(urls: urls, maxPixelSize: 800) {
                     prefetchImageTasks.append(task)
                 }
             }

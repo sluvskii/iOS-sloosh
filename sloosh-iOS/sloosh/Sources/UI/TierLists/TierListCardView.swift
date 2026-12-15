@@ -103,7 +103,7 @@ struct TierListCardView: View {
                     url: URL(string: urlString),
                     maxPixelSize: 480,
                     placeholder: {
-                        PosterShimmerPlaceholder(cornerRadius: 0, seed: urlString)
+                        PosterShimmerPlaceholder(cornerRadius: 10, seed: urlString)
                     },
                     content: { image in
                         Image(uiImage: image)

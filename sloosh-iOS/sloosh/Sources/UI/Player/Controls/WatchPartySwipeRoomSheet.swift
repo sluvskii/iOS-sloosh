@@ -304,7 +304,7 @@ struct WatchPartySwipeRoomSheet: View {
         ZStack(alignment: .bottomLeading) {
             if let urlStr = card.posterUrl ?? card.backdropUrl, let url = URL(string: urlStr) {
                 AsyncCachedImage(url: url, maxPixelSize: 960) {
-                    PosterShimmerPlaceholder(cornerRadius: 0, seed: url.absoluteString)
+                    PosterShimmerPlaceholder(cornerRadius: 24, seed: url.absoluteString)
                 } content: { image in
                     Image(uiImage: image)
                         .resizable()

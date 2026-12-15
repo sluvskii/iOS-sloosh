@@ -1453,7 +1453,7 @@ private struct ContinueArtworkView: View {
 
     var body: some View {
         AsyncCachedImage(url: url, maxPixelSize: 960) {
-            PosterShimmerPlaceholder(cornerRadius: 0, seed: url?.absoluteString)
+            PosterShimmerPlaceholder(cornerRadius: 24, seed: url?.absoluteString)
         } content: { image in
             Image(uiImage: image)
                 .resizable()

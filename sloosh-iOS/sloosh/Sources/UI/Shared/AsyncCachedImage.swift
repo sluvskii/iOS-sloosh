@@ -506,7 +506,7 @@ public final class ImageCache: @unchecked Sendable {
     }
 
     @discardableResult
-    public static func prefetch(urls: [URL]) -> Task<Void, Never>? {
+    public static func prefetch(urls: [URL], maxPixelSize: CGFloat = 1440) -> Task<Void, Never>? {
         let policy = NetworkMonitor.currentAdaptivePolicySnapshot
         guard policy.allowsBackgroundPrefetch, policy.maxPrefetchItems > 0 else { return nil }
 
@@ -539,7 +539,7 @@ public final class ImageCache: @unchecked Sendable {
                                 url: url,
                                 resolveEffective: false,
                                 cachePolicy: .returnCacheDataElseLoad,
-                                maxPixelSize: 1440,
+                                maxPixelSize: maxPixelSize,
                                 allowRetry: false
                             )
                         }
@@ -776,7 +776,9 @@ private struct CachedImageRequestView<Placeholder: View, Content: View, Fallback
             reduceMotion: reduceMotion
         ))
 
-        Group {
+        // IMPORTANT: Use a real persistent ZStack container (never transparent `Group`) so
+        // `.task(id: identity)` is NOT cancelled when `image` switches from nil to loaded.
+        ZStack {
             if let displayImage {
                 content(displayImage)
                     .opacity(visible ? 1 : 0)
@@ -794,6 +796,12 @@ private struct CachedImageRequestView<Placeholder: View, Content: View, Fallback
             }
         }
         .task(id: identity) { await load() }
+        .onAppear {
+            if image != nil && !isRevealed {
+                isRevealed = true
+                keepPlaceholderMounted = false
+            }
+        }
         .onChange(of: isLoading, initial: true) { _, value in
             isExternalLoading?.wrappedValue = value
         }
@@ -850,15 +858,25 @@ private struct CachedImageRequestView<Placeholder: View, Content: View, Fallback
                     image = loaded
                     isLoading = false
 
-                    try? await Task.sleep(nanoseconds: 16_000_000)
-                    guard !Task.isCancelled else { return }
+                    do {
+                        try await Task.sleep(nanoseconds: 16_000_000)
+                    } catch {
+                        // Never strand a loaded image invisible if cancelled during the frame yield.
+                        isRevealed = true
+                        keepPlaceholderMounted = false
+                        return
+                    }
+                    guard !Task.isCancelled else {
+                        isRevealed = true
+                        keepPlaceholderMounted = false
+                        return
+                    }
 
                     withAnimation(.timingCurve(0.22, 1.0, 0.36, 1.0, duration: duration)) {
                         isRevealed = true
                     }
 
                     try? await Task.sleep(nanoseconds: UInt64((duration + 0.06) * 1_000_000_000))
-                    guard !Task.isCancelled else { return }
                     keepPlaceholderMounted = false
                 } else {
                     image = loaded

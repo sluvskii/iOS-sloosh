@@ -40,6 +40,7 @@ public struct PosterShimmerPlaceholder: View {
     public var body: some View {
         let darkFlag: Float = colorScheme == .dark ? 1.0 : 0.0
         let cardPhase = phase
+        let shaderCornerRadius = Float(max(0, cornerRadius))
 
         TimelineView(.animation(minimumInterval: PosterPlaceholderPolicy.frameIntervalSeconds, paused: isPaused)) { timeline in
             let elapsed: Float = isPaused
@@ -61,7 +62,8 @@ public struct PosterShimmerPlaceholder: View {
                         .float(elapsed),
                         .float2(proxy.size),
                         .float(darkFlag),
-                        .float(cardPhase)
+                        .float(cardPhase),
+                        .float(shaderCornerRadius)
                     )
                 )
             }

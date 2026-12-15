@@ -3,9 +3,9 @@ import Foundation
 // MARK: - Poster Loading Placeholder & Reveal Policy (Pure Foundation, CI-Testable)
 
 public enum PosterPlaceholderPolicy {
-    /// 30 fps keeps the organic luminous dot-wave silky smooth while cutting SwiftUI
-    /// TimelineView body churn by 4x compared to unthrottled 120Hz ProMotion redraws.
-    public static let frameIntervalSeconds: TimeInterval = 1.0 / 30.0
+    /// 45 fps keeps the fast-sweeping Gemini dot-wave liquid-smooth on 120Hz ProMotion
+    /// while still cutting SwiftUI TimelineView ticks by ~2.7x vs unthrottled 120Hz.
+    public static let frameIntervalSeconds: TimeInterval = 1.0 / 45.0
 
     /// Resting phase shown when Reduce Motion / Low Power pauses the wave.
     public static let staticRestingTime: TimeInterval = 1.85
