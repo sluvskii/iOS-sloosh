@@ -84,10 +84,12 @@ public struct PosterShimmerPlaceholder: View {
     }
 }
 
-/// Synchronized halftone-bar loading modifier for title & metadata skeleton pills under poster cards.
-/// Shares `PosterShimmerPlaceholder.referenceDate` and `seed` phase so poster + caption pulse as one unit.
+/// Identical Gemini 2D halftone dot-wave modifier masked to any text skeleton pill or UI shape.
+/// Shares `PosterShimmerPlaceholder.referenceDate` and `seed` phase; passing `yOffset: 0.86`
+/// lets caption bars below a poster card continue the exact same luminous wave seamlessly.
 struct PosterCaptionShimmerModifier: ViewModifier {
     var seed: String?
+    var yOffset: Float = 0.0
 
     @Environment(\.colorScheme) private var colorScheme
     @Environment(\.scenePhase) private var scenePhase
@@ -113,6 +115,7 @@ struct PosterCaptionShimmerModifier: ViewModifier {
     func body(content: Content) -> some View {
         let darkFlag: Float = colorScheme == .dark ? 1.0 : 0.0
         let cardPhase = phase
+        let offset = yOffset
 
         TimelineView(.animation(minimumInterval: PosterPlaceholderPolicy.frameIntervalSeconds, paused: isPaused)) { timeline in
             let elapsed: Float = isPaused
@@ -125,7 +128,8 @@ struct PosterCaptionShimmerModifier: ViewModifier {
                         .float(elapsed),
                         .float2(proxy.size),
                         .float(darkFlag),
-                        .float(cardPhase)
+                        .float(cardPhase),
+                        .float(offset)
                     )
                 )
             }
@@ -137,8 +141,8 @@ struct PosterCaptionShimmerModifier: ViewModifier {
 }
 
 public extension View {
-    func posterCaptionShimmer(seed: String? = nil) -> some View {
-        self.modifier(PosterCaptionShimmerModifier(seed: seed))
+    func posterCaptionShimmer(seed: String? = nil, yOffset: Float = 0.0) -> some View {
+        self.modifier(PosterCaptionShimmerModifier(seed: seed, yOffset: yOffset))
     }
 }
 

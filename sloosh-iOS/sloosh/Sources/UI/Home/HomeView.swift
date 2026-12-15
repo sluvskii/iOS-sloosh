@@ -1048,7 +1048,7 @@ struct MoviePosterCardPlaceholder: View {
                 CatalogCaptionSkeleton(isOverlay: false, useLogos: useLogosInCatalog, showsMetadata: showCatalogMetadata)
                     .padding(.horizontal, 4)
                     .padding(.bottom, 2)
-                    .posterCaptionShimmer(seed: cardSeed)
+                    .posterCaptionShimmer(seed: cardSeed, yOffset: 0.86)
             }
         case .overlay:
             PosterShimmerPlaceholder(cornerRadius: 12, seed: cardSeed)

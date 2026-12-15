@@ -1,9 +1,9 @@
 import SwiftUI
 import Combine
 
-struct ShimmerModifier: ViewModifier {
-    private static let referenceDate = Date()
-
+/// Gentle pearlescent text sheen for readable fallback titles while an image logo loads
+/// (keeps foreground text bright and legible instead of replacing it with a skeleton surface).
+struct TextShimmerModifier: ViewModifier {
     @Environment(\.scenePhase) private var scenePhase
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @State private var lowPowerMode = ProcessInfo.processInfo.isLowPowerModeEnabled
@@ -20,7 +20,7 @@ struct ShimmerModifier: ViewModifier {
         TimelineView(.animation(minimumInterval: PosterPlaceholderPolicy.frameIntervalSeconds, paused: isPaused)) { timeline in
             let elapsed = isPaused
                 ? PosterPlaceholderPolicy.staticRestingTime
-                : timeline.date.timeIntervalSince(Self.referenceDate)
+                : timeline.date.timeIntervalSince(PosterShimmerPlaceholder.referenceDate)
             content.visualEffect { content, proxy in
                 content.colorEffect(
                     ShaderLibrary.shimmerEffect(
@@ -37,7 +37,13 @@ struct ShimmerModifier: ViewModifier {
 }
 
 extension View {
+    /// Unified Gemini halftone dot-wave shimmer for all skeleton shapes & placeholders app-wide.
     func shimmer() -> some View {
-        self.modifier(ShimmerModifier())
+        self.modifier(PosterCaptionShimmerModifier(seed: "sloosh_skeleton", yOffset: 0.0))
+    }
+
+    /// Subtle pearlescent sheen for readable loading text (e.g. fallback title while logo loads).
+    func textShimmer() -> some View {
+        self.modifier(TextShimmerModifier())
     }
 }

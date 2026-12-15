@@ -37,6 +37,93 @@ static inline float roundedBoxSDF(float2 position, float2 halfSize, float radius
     return length(max(dVec, 0.0)) + min(max(dVec.x, dVec.y), 0.0) - r;
 }
 
+/// Shared Gemini halftone dot-matrix surface evaluator used identically by BOTH poster
+/// placeholders and text/UI skeletons so every loading element shares one exact visual language.
+static inline half3 shadeGeminiHalftoneSurface(
+    float2 position,
+    float2 halfSize,
+    float refScale,
+    float yOffsetNormalized,
+    float time,
+    float isDarkMode,
+    float phase,
+    float innerDepth
+) {
+    float pitch = clamp(refScale * 0.021, 2.35, 3.10);
+    constexpr float invSqrt2 = 0.70710678;
+    float2 rotPos = float2(
+        (position.x - position.y) * invSqrt2,
+        (position.x + position.y) * invSqrt2
+    );
+    float2 gridCoord = rotPos / pitch;
+    float2 cellIdx = floor(gridCoord);
+    float2 cellLocal = fract(gridCoord) - 0.5;
+    float distToCenter = length(cellLocal);
+
+    // Sample wave energy at quantized dot center for uniform pin-sharp circular dots
+    float2 cellRotCenter = (cellIdx + 0.5) * pitch;
+    float2 cellPos = float2(
+        (cellRotCenter.x + cellRotCenter.y) * invSqrt2,
+        (cellRotCenter.y - cellRotCenter.x) * invSqrt2
+    );
+    float2 p = (cellPos - halfSize) / refScale;
+    p.y += yOffsetNormalized;
+
+    // Lively, fluid ~4-second full-card sweep cadence
+    float u = time * 1.55 + phase;
+
+    // Optical RGB chromatic dispersion along the steep wavefront normal
+    float eR = evaluateGeminiWave(p, u, phase, -0.062);
+    float eG = evaluateGeminiWave(p, u, phase,  0.000);
+    float eB = evaluateGeminiWave(p, u, phase, +0.062);
+    float energy = (eR + eG + eB) * 0.333333;
+
+    // Micro-dots bloom cleanly inside the wave and vanish completely in the calm charcoal zone
+    float dotPresence = smoothstep(0.06, 0.20, energy);
+    float shapedEnergy = pow(max(energy, 0.0001), 0.78);
+    float radius = mix(0.06, 0.36, shapedEnergy) * dotPresence;
+    float aa = clamp(0.24 / pitch, 0.06, 0.09);
+    float dotMask = (1.0 - smoothstep(radius - aa, radius + aa, distToCenter)) * dotPresence;
+
+    // Amplify optical dispersion chroma (cool cyan/indigo front vs warm rose/peach edge)
+    // over a clean silver-pearl core
+    float chromaBoost = 1.65;
+    float3 dispersed = clamp(
+        float3(energy) + (float3(eR, eG, eB) - float3(energy)) * chromaBoost,
+        0.0,
+        1.0
+    );
+
+    float cellPhase = fract(sin(dot(cellIdx, float2(12.9898, 78.233))) * 43758.5453);
+    float hueArg = (p.x * 0.45 - p.y * 0.35) + u * 0.12 + cellPhase * 0.05;
+    float3 pearlTint = float3(
+        0.86 + 0.14 * cos(6.2831853 * (hueArg + 0.00)),
+        0.86 + 0.14 * cos(6.2831853 * (hueArg + 0.28)),
+        0.90 + 0.10 * cos(6.2831853 * (hueArg + 0.58))
+    );
+    float microSparkle = 0.94 + 0.06 * sin(u * 2.2 + cellPhase * 6.2831853);
+    float3 dotLight = dispersed * pearlTint * microSparkle;
+
+    float darkMix = clamp(isDarkMode, 0.0, 1.0);
+
+    // Dark Mode: clearly visible velvety matte charcoal + soft low aura + crisp luminous micro-dots
+    float3 darkBase = float3(0.122, 0.125, 0.135) * innerDepth;
+    float3 darkGlow = (0.036 * energy * energy) * (float3(0.90) + 0.25 * dotLight);
+    float3 darkColor = clamp(darkBase + darkGlow + dotLight * (0.58 * dotMask), 0.0, 1.0);
+
+    // Light Mode: refined architectural stone + airy sheen + crisp graphite/iridescent micro-dots
+    float3 lightBase = float3(0.885, 0.892, 0.908) * mix(0.95, 1.0, innerDepth);
+    float3 lightSheen = float3(0.055, 0.060, 0.072) * (energy * energy);
+    float3 lightDotInk = mix(float3(0.42, 0.46, 0.55), dispersed * 0.68, 0.35);
+    float3 lightColor = clamp(
+        mix(lightBase + lightSheen, lightDotInk, clamp(energy * dotMask * 0.46, 0.0, 0.50)),
+        0.0,
+        1.0
+    );
+
+    return half3(mix(lightColor, darkColor, darkMix));
+}
+
 /// Gemini-inspired fluid luminous wave through a crisp 45-degree micro-halftone
 /// dot matrix with optical RGB dispersion and full-footprint soft perimeter vignette.
 /// Zero loops, zero texture reads, premultiplied alpha output for SwiftUI `.colorEffect`.
@@ -68,150 +155,55 @@ static inline float roundedBoxSDF(float2 position, float2 halfSize, float radius
     float outerFeather = pow(max(edgeT, 0.0001), 0.62);
     float innerDepth = mix(0.80, 1.0, smoothstep(0.0, minDim * 0.16, insetPt));
 
-    // Ultra-fine crisp 45-degree diamond micro-halftone matrix
-    float pitch = clamp(minDim * 0.021, 2.35, 3.10);
-    constexpr float invSqrt2 = 0.70710678;
-    float2 rotPos = float2(
-        (position.x - position.y) * invSqrt2,
-        (position.x + position.y) * invSqrt2
-    );
-    float2 gridCoord = rotPos / pitch;
-    float2 cellIdx = floor(gridCoord);
-    float2 cellLocal = fract(gridCoord) - 0.5;
-    float distToCenter = length(cellLocal);
-
-    // Sample wave energy at quantized dot center for uniform pin-sharp circular dots
-    float2 cellRotCenter = (cellIdx + 0.5) * pitch;
-    float2 cellPos = float2(
-        (cellRotCenter.x + cellRotCenter.y) * invSqrt2,
-        (cellRotCenter.y - cellRotCenter.x) * invSqrt2
-    );
-    float2 p = (cellPos - halfSize) / minDim;
-
-    // Lively, fluid ~4-second full-card sweep cadence
-    float u = time * 1.55 + phase;
-
-    // Optical RGB chromatic dispersion along the steep wavefront normal
-    float eR = evaluateGeminiWave(p, u, phase, -0.062);
-    float eG = evaluateGeminiWave(p, u, phase,  0.000);
-    float eB = evaluateGeminiWave(p, u, phase, +0.062);
-    float energy = (eR + eG + eB) * 0.333333;
-
-    // Micro-dots bloom cleanly inside the wave and vanish completely in the calm charcoal zone
-    float dotPresence = smoothstep(0.06, 0.20, energy);
-    float shapedEnergy = pow(max(energy, 0.0001), 0.78);
-    float radius = mix(0.06, 0.36, shapedEnergy) * dotPresence;
-    float aa = clamp(0.24 / pitch, 0.06, 0.09);
-    float dotMask = (1.0 - smoothstep(radius - aa, radius + aa, distToCenter)) * dotPresence;
-
-    // Amplify optical dispersion chroma (cool cyan/indigo front vs warm rose/peach edge)
-    // over a clean silver-pearl core — zero garish rainbow or yellow-green cast
-    float chromaBoost = 1.65;
-    float3 dispersed = clamp(
-        float3(energy) + (float3(eR, eG, eB) - float3(energy)) * chromaBoost,
+    half3 finalRgb = shadeGeminiHalftoneSurface(
+        position,
+        halfSize,
+        minDim,
         0.0,
-        1.0
+        time,
+        isDarkMode,
+        phase,
+        innerDepth
     );
-
-    float cellPhase = fract(sin(dot(cellIdx, float2(12.9898, 78.233))) * 43758.5453);
-    float hueArg = (p.x * 0.45 - p.y * 0.35) + u * 0.12 + cellPhase * 0.05;
-    float3 pearlTint = float3(
-        0.86 + 0.14 * cos(6.2831853 * (hueArg + 0.00)),
-        0.86 + 0.14 * cos(6.2831853 * (hueArg + 0.28)),
-        0.90 + 0.10 * cos(6.2831853 * (hueArg + 0.58))
-    );
-    float microSparkle = 0.94 + 0.06 * sin(u * 2.2 + cellPhase * 6.2831853);
-    float3 dotLight = dispersed * pearlTint * microSparkle;
-
-    float darkMix = clamp(isDarkMode, 0.0, 1.0);
-
-    // Dark Mode: clearly visible velvety matte charcoal card + soft low aura + crisp luminous micro-dots
-    float3 darkBase = float3(0.122, 0.125, 0.135) * innerDepth;
-    float3 darkGlow = (0.036 * energy * energy) * (float3(0.90) + 0.25 * dotLight);
-    float3 darkColor = clamp(darkBase + darkGlow + dotLight * (0.58 * dotMask), 0.0, 1.0);
-
-    // Light Mode: refined architectural stone card + airy sheen + crisp graphite/iridescent micro-dots
-    float3 lightBase = float3(0.885, 0.892, 0.908) * mix(0.95, 1.0, innerDepth);
-    float3 lightSheen = float3(0.055, 0.060, 0.072) * (energy * energy);
-    float3 lightDotInk = mix(float3(0.42, 0.46, 0.55), dispersed * 0.68, 0.35);
-    float3 lightColor = clamp(
-        mix(lightBase + lightSheen, lightDotInk, clamp(energy * dotMask * 0.46, 0.0, 0.50)),
-        0.0,
-        1.0
-    );
-
-    half3 finalRgb = half3(mix(lightColor, darkColor, darkMix));
     half outAlpha = color.a * half(outerFeather);
     return half4(finalRgb * outAlpha, outAlpha);
 }
 
-/// Synchronized halftone-bar loading wave for title & metadata skeleton pills below poster cards.
-/// Shares the exact clock, phase, charcoal/stone palette and cool-pearl optical dispersion of
-/// `posterHalftoneWave` so poster + caption read as one cohesive card while loading.
+/// Exact same Gemini 2D halftone dot-wave & optical RGB dispersion masked cleanly to any
+/// text skeleton pill or UI skeleton shape. With `yOffsetNormalized > 0`, caption bars under a
+/// poster card continue the exact same luminous wave straight off the bottom edge of the poster.
 [[ stitchable ]] half4 posterCaptionWave(
     float2 position,
     half4 color,
     float time,
     float2 size,
     float isDarkMode,
-    float phase
+    float phase,
+    float yOffsetNormalized
 ) {
     if (color.a <= 0.001h || size.x <= 1.0 || size.y <= 1.0) {
         return half4(0.0h);
     }
 
-    float2 uv = position / size;
-    float u = time * 1.55 + phase;
+    float2 halfSize = 0.5 * size;
+    // Normalize wave scale to card/bar width rather than thin 12pt pill height so dots and wave
+    // match `posterHalftoneWave` 1:1 in physical size and cadence.
+    float refScale = clamp(max(size.x, size.y), 105.0, 260.0);
 
-    // Gentle synchronized sweep matching the card's ~4-second rhythm
-    float sweepCenter = 0.5 + 0.68 * sin(u * 1.02 + 0.35 * cos(u * 0.52));
-    float dR = (uv.x - sweepCenter) - 0.045;
-    float dG = (uv.x - sweepCenter);
-    float dB = (uv.x - sweepCenter) + 0.045;
-    float eR = exp(-dR * dR * 8.5);
-    float eG = exp(-dG * dG * 8.5);
-    float eB = exp(-dB * dB * 8.5);
-    float energy = (eR + eG + eB) * 0.333333;
+    // Preserve crisp anti-aliased pill silhouette without dimming the halftone wave on low-alpha fills.
+    float shapeMask = smoothstep(0.0, 0.035, float(color.a));
 
-    // Fine 45-degree micro-dot texture inside the glowing portion of the caption pill
-    constexpr float invSqrt2 = 0.70710678;
-    float pitch = 2.5;
-    float2 rotPos = float2(
-        (position.x - position.y) * invSqrt2,
-        (position.x + position.y) * invSqrt2
+    half3 finalRgb = shadeGeminiHalftoneSurface(
+        position,
+        halfSize,
+        refScale,
+        yOffsetNormalized,
+        time,
+        isDarkMode,
+        phase,
+        0.94
     );
-    float2 cellLocal = fract(rotPos / pitch) - 0.5;
-    float dist = length(cellLocal);
-    float dotMask = (1.0 - smoothstep(0.18, 0.34, dist)) * smoothstep(0.08, 0.25, energy);
-
-    float3 dispersed = clamp(
-        float3(energy) + (float3(eR, eG, eB) - float3(energy)) * 1.35,
-        0.0,
-        1.0
-    );
-
-    float darkMix = clamp(isDarkMode, 0.0, 1.0);
-    // Preserve relative contrast between title pill (higher input alpha) and metadata pill (lower input alpha)
-    float inputWeight = clamp(float(color.a) * 3.2, 0.55, 1.0);
-
-    float3 darkBase = float3(0.122, 0.126, 0.138) * inputWeight;
-    float3 darkColor = clamp(
-        darkBase + dispersed * (0.065 + 0.24 * dotMask) * inputWeight,
-        0.0,
-        1.0
-    );
-
-    float3 lightBase = float3(0.865, 0.872, 0.888) * mix(1.04, 1.0, inputWeight);
-    float3 lightColor = clamp(
-        mix(lightBase, float3(0.55, 0.58, 0.66), clamp(energy * (0.14 + 0.22 * dotMask), 0.0, 0.35)),
-        0.0,
-        1.0
-    );
-
-    // Subtle soft horizontal feather at pill ends so caption pills echo the card vignette
-    float endFeather = smoothstep(0.0, 2.5, position.x) * smoothstep(0.0, 2.5, size.x - position.x);
-    half outAlpha = half(clamp(float(color.a) > 0.01 ? mix(0.65, 1.0, inputWeight) : 0.0, 0.0, 1.0) * endFeather);
-    half3 finalRgb = half3(mix(lightColor, darkColor, darkMix));
+    half outAlpha = half(shapeMask);
     return half4(finalRgb * outAlpha, outAlpha);
 }
 

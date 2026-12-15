@@ -531,7 +531,7 @@ struct RemoteLogoView: View {
                 .lineLimit(isTopBar ? 1 : 2)
                 .multilineTextAlignment(alignment == .leading ? .leading : .center)
                 .padding(.horizontal, alignment == .center ? (isTopBar ? 0 : 16) : 0)
-                .shimmer()
+                .textShimmer()
                 .frame(maxWidth: isTopBar ? nil : 300, maxHeight: isTopBar ? 32 : 110, alignment: alignment)
                 .frame(maxWidth: .infinity, alignment: alignment)
         } content: { image in

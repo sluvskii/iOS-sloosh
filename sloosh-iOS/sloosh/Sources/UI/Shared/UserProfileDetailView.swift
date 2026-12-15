@@ -447,22 +447,22 @@ public struct UserProfileDetailView: View {
             if isLoadingClips {
                 // Skeleton loading state
                 LazyVGrid(columns: columns, spacing: gridSpacing) {
-                    ForEach(0..<6, id: \.self) { _ in
+                    ForEach(0..<6, id: \.self) { index in
+                        let seed = "profile_clip_skeleton_\(index)"
                         VStack(alignment: .leading, spacing: 6) {
-                            RoundedRectangle(cornerRadius: 12, style: .continuous)
-                                .fill(Color.white.opacity(0.06))
+                            PosterShimmerPlaceholder(cornerRadius: 12, seed: seed)
                                 .aspectRatio(2/3, contentMode: .fit)
-                                .shimmer()
 
-                            RoundedRectangle(cornerRadius: 4, style: .continuous)
-                                .fill(Color.white.opacity(0.06))
-                                .frame(height: 12)
-                                .shimmer()
+                            VStack(alignment: .leading, spacing: 6) {
+                                RoundedRectangle(cornerRadius: 5, style: .continuous)
+                                    .fill(Color.white.opacity(0.14))
+                                    .frame(height: 12)
 
-                            RoundedRectangle(cornerRadius: 4, style: .continuous)
-                                .fill(Color.white.opacity(0.04))
-                                .frame(width: 60, height: 10)
-                                .shimmer()
+                                RoundedRectangle(cornerRadius: 4, style: .continuous)
+                                    .fill(Color.white.opacity(0.10))
+                                    .frame(width: 60, height: 10)
+                            }
+                            .posterCaptionShimmer(seed: seed, yOffset: 0.86)
                         }
                     }
                 }
