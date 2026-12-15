@@ -101,7 +101,10 @@ struct TierListCardView: View {
             .overlay {
                 AsyncCachedImage(
                     url: URL(string: urlString),
-                    placeholder: { Color.clear },
+                    maxPixelSize: 480,
+                    placeholder: {
+                        PosterShimmerPlaceholder(cornerRadius: 0, seed: urlString)
+                    },
                     content: { image in
                         Image(uiImage: image)
                             .resizable()

@@ -149,14 +149,18 @@ public struct MovieSelectorSheet: View {
                     } label: {
                         VStack(alignment: .leading, spacing: 6) {
                             ZStack(alignment: .topLeading) {
-                                AsyncCachedImage(urlString: movie.displayPosterUrl ?? "") {
-                                    Rectangle()
-                                        .fill(Color.white.opacity(0.08))
+                                AsyncCachedImage(
+                                    url: movie.displayPosterUrl.flatMap { URL(string: $0) },
+                                    maxPixelSize: 640
+                                ) {
+                                    PosterShimmerPlaceholder(cornerRadius: 12, seed: movie.displayPosterUrl)
                                         .aspectRatio(2/3, contentMode: .fit)
                                 } content: { image in
                                     Image(uiImage: image)
                                         .resizable()
                                         .aspectRatio(2/3, contentMode: .fill)
+                                } fallback: {
+                                    FallbackPosterView(cornerRadius: 12)
                                 }
                                 .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
 
