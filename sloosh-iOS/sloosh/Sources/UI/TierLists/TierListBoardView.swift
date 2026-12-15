@@ -622,7 +622,10 @@ private struct TierPosterTileView: View {
             .overlay {
                 AsyncCachedImage(
                     url: item.resolvedPosterURL.flatMap { URL(string: $0) },
-                    placeholder: { Color.clear },
+                    maxPixelSize: 480,
+                    placeholder: {
+                        PosterShimmerPlaceholder(cornerRadius: 0, seed: item.resolvedPosterURL)
+                    },
                     content: { image in
                         Image(uiImage: image)
                             .resizable()

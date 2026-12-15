@@ -303,8 +303,8 @@ struct WatchPartySwipeRoomSheet: View {
     private func swipeCardView(card: WatchPartySwipeCard, isInteractive: Bool) -> some View {
         ZStack(alignment: .bottomLeading) {
             if let urlStr = card.posterUrl ?? card.backdropUrl, let url = URL(string: urlStr) {
-                AsyncCachedImage(url: url) {
-                    Rectangle().fill(Color.white.opacity(0.08))
+                AsyncCachedImage(url: url, maxPixelSize: 960) {
+                    PosterShimmerPlaceholder(cornerRadius: 0, seed: url.absoluteString)
                 } content: { image in
                     Image(uiImage: image)
                         .resizable()

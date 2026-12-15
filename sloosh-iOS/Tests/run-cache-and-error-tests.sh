@@ -7,6 +7,7 @@ swiftc -parse-as-library -target "$(uname -m)-apple-macosx15.0" \
   sloosh/Sources/Data/Repositories/SlooshDiskCache.swift \
   sloosh/Sources/Data/Network/UserFacingError.swift \
   sloosh/Sources/Data/Network/MoviesApiHostPolicy.swift \
+  sloosh/Sources/UI/Shared/PosterShimmerPolicy.swift \
   Tests/SlooshCacheAndErrorTests.swift \
   -o "$test_dir/cache-and-error-tests"
 "$test_dir/cache-and-error-tests"

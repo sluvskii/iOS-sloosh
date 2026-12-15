@@ -148,7 +148,8 @@ public final class ImageCache: @unchecked Sendable {
                     kCGImageSourceThumbnailMaxPixelSize: maxPixelSize
                 ]
                 if let cgImage = CGImageSourceCreateThumbnailAtIndex(source, 0, thumbOptions as CFDictionary) {
-                    return UIImage(cgImage: cgImage, scale: 1.0, orientation: .up)
+                    let decoded = UIImage(cgImage: cgImage, scale: 1.0, orientation: .up)
+                    return await decoded.byPreparingForDisplay() ?? decoded
                 }
             }
             guard let raw = UIImage(data: data) else { return nil }
@@ -188,17 +189,48 @@ public final class ImageCache: @unchecked Sendable {
     }
     public func clear() {
         cache.removeAllObjects()
+        Self.clearResolvedUrlMemo()
         failedLock.lock()
         failures.clear()
         failedLock.unlock()
     }
 
+    private static let resolvedUrlLock = NSLock()
+    private nonisolated(unsafe) static var resolvedUrlMemo: [String: URL] = [:]
+
+    public static func clearResolvedUrlMemo() {
+        resolvedUrlLock.lock()
+        resolvedUrlMemo.removeAll(keepingCapacity: true)
+        resolvedUrlLock.unlock()
+    }
+
     public static func resolveEffectiveUrl(_ targetUrl: URL?) -> URL? {
-        ImageProxyURLRewriter.rewrite(
+        guard let targetUrl else { return nil }
+        let activeBase = MoviesApi.activeImagesBaseURL
+        let isLowQuality = NetworkMonitor.currentAdaptivePolicySnapshot.effectiveLowQualityPosters
+        let memoKey = "\(targetUrl.absoluteString)|\(activeBase)|\(isLowQuality ? "1" : "0")"
+
+        resolvedUrlLock.lock()
+        if let cached = resolvedUrlMemo[memoKey] {
+            resolvedUrlLock.unlock()
+            return cached
+        }
+        resolvedUrlLock.unlock()
+
+        let rewritten = ImageProxyURLRewriter.rewrite(
             url: targetUrl,
-            activeImagesBaseURL: MoviesApi.activeImagesBaseURL,
-            isLowQuality: NetworkMonitor.currentAdaptivePolicySnapshot.effectiveLowQualityPosters
+            activeImagesBaseURL: activeBase,
+            isLowQuality: isLowQuality
         )
+        if let rewritten {
+            resolvedUrlLock.lock()
+            if resolvedUrlMemo.count >= 512 {
+                resolvedUrlMemo.removeAll(keepingCapacity: true)
+            }
+            resolvedUrlMemo[memoKey] = rewritten
+            resolvedUrlLock.unlock()
+        }
+        return rewritten
     }
 
     /// Joins an already-running download for `url` without starting a new network request.
@@ -518,15 +550,93 @@ public final class ImageCache: @unchecked Sendable {
     }
 }
 
+@MainActor
+private final class PosterRevealPacer {
+    static let shared = PosterRevealPacer()
+    private var policy = PosterRevealPacerPolicy()
+
+    func paceReveal() async {
+        let delay = policy.reserveRevealDelay(now: Date())
+        guard delay > 0.001 else { return }
+        try? await Task.sleep(nanoseconds: UInt64(delay * 1_000_000_000))
+    }
+}
+
+private enum ImageReloadSignal: Sendable {
+    case configOnly
+    case configAndRetry(skipFailed: Bool)
+    case retry(skipFailed: Bool)
+}
+
+/// Consolidates all 6 image-reload notifications into a single Combine publisher so every
+/// poster cell in a scrolling grid attaches 1 subscription instead of 6.
+@MainActor
+private final class ImageReloadSignalCenter {
+    static let shared = ImageReloadSignalCenter()
+    let publisher = PassthroughSubject<ImageReloadSignal, Never>()
+    private var cancellables: Set<AnyCancellable> = []
+
+    private init() {
+        let nc = NotificationCenter.default
+
+        nc.publisher(for: .posterQualityDidChange)
+            .receive(on: DispatchQueue.main)
+            .sink { [weak self] _ in
+                ImageCache.clearResolvedUrlMemo()
+                self?.publisher.send(.configOnly)
+            }
+            .store(in: &cancellables)
+
+        nc.publisher(for: .mediaArtworkOverridesDidChange)
+            .receive(on: DispatchQueue.main)
+            .sink { [weak self] _ in
+                self?.publisher.send(.configOnly)
+            }
+            .store(in: &cancellables)
+
+        nc.publisher(for: .imagesBaseURLDidChange)
+            .receive(on: DispatchQueue.main)
+            .sink { [weak self] _ in
+                ImageCache.clearResolvedUrlMemo()
+                self?.publisher.send(.configAndRetry(skipFailed: true))
+            }
+            .store(in: &cancellables)
+
+        nc.publisher(for: .networkGatewayDidRecover)
+            .receive(on: DispatchQueue.main)
+            .sink { [weak self] _ in
+                self?.publisher.send(.retry(skipFailed: true))
+            }
+            .store(in: &cancellables)
+
+        NetworkMonitor.shared.$reconnectGeneration
+            .dropFirst()
+            .receive(on: DispatchQueue.main)
+            .sink { [weak self] _ in
+                self?.publisher.send(.retry(skipFailed: false))
+            }
+            .store(in: &cancellables)
+
+        nc.publisher(for: UIApplication.didBecomeActiveNotification)
+            .receive(on: DispatchQueue.main)
+            .sink { [weak self] _ in
+                self?.publisher.send(.retry(skipFailed: true))
+            }
+            .store(in: &cancellables)
+    }
+}
+
 public struct AsyncCachedImage<Placeholder: View, Content: View, Fallback: View>: View {
     public let url: URL?
     public let fallbackUrl: URL?
     public let cachePolicy: URLRequest.CachePolicy
+    public let maxPixelSize: CGFloat
+    public let revealsSmoothly: Bool
     @ViewBuilder public let placeholder: () -> Placeholder
     @ViewBuilder public let content: (UIImage) -> Content
     @ViewBuilder public let fallback: () -> Fallback
     public var isExternalLoading: Binding<Bool>? = nil
-    
+
     @State private var revision = 0
     @State private var configRefreshTick = 0
 
@@ -534,6 +644,8 @@ public struct AsyncCachedImage<Placeholder: View, Content: View, Fallback: View>
         url: URL?,
         fallbackUrl: URL? = nil,
         cachePolicy: URLRequest.CachePolicy = .returnCacheDataElseLoad,
+        maxPixelSize: CGFloat = 1440,
+        revealsSmoothly: Bool = true,
         isExternalLoading: Binding<Bool>? = nil,
         @ViewBuilder placeholder: @escaping () -> Placeholder,
         @ViewBuilder content: @escaping (UIImage) -> Content,
@@ -542,6 +654,8 @@ public struct AsyncCachedImage<Placeholder: View, Content: View, Fallback: View>
         self.url = url
         self.fallbackUrl = fallbackUrl
         self.cachePolicy = cachePolicy
+        self.maxPixelSize = maxPixelSize
+        self.revealsSmoothly = revealsSmoothly
         self.isExternalLoading = isExternalLoading
         self.placeholder = placeholder
         self.content = content
@@ -552,32 +666,36 @@ public struct AsyncCachedImage<Placeholder: View, Content: View, Fallback: View>
         let _ = configRefreshTick
         let resolvedPrimary = ImageCache.resolveEffectiveUrl(url)
         let resolvedFallback = ImageCache.resolveEffectiveUrl(fallbackUrl)
-        let identity = ImageRequestIdentity(primary: resolvedPrimary,
-                                            fallback: resolvedFallback,
-                                            policy: cachePolicy.rawValue, revision: revision)
-        CachedImageRequestView(identity: identity, cachePolicy: cachePolicy,
-                               isExternalLoading: isExternalLoading,
-                               placeholder: placeholder, content: content, fallback: fallback)
-            .id(identity)
-            .onReceive(NotificationCenter.default.publisher(for: .posterQualityDidChange)) { _ in
+        let identity = ImageRequestIdentity(
+            primary: resolvedPrimary,
+            fallback: resolvedFallback,
+            policy: cachePolicy.rawValue,
+            revision: revision
+        )
+        CachedImageRequestView(
+            identity: identity,
+            cachePolicy: cachePolicy,
+            maxPixelSize: maxPixelSize,
+            revealsSmoothly: revealsSmoothly,
+            isExternalLoading: isExternalLoading,
+            placeholder: placeholder,
+            content: content,
+            fallback: fallback
+        )
+        .id(identity)
+        .onReceive(ImageReloadSignalCenter.shared.publisher) { signal in
+            switch signal {
+            case .configOnly:
                 configRefreshTick += 1
-            }
-            .onReceive(NotificationCenter.default.publisher(for: .mediaArtworkOverridesDidChange)) { _ in
+            case .configAndRetry(let skipFailed):
                 configRefreshTick += 1
+                let nextPrimary = ImageCache.resolveEffectiveUrl(url)
+                let nextFallback = ImageCache.resolveEffectiveUrl(fallbackUrl)
+                retryImageIfNeeded(primary: nextPrimary, fallback: nextFallback, skipFailed: skipFailed)
+            case .retry(let skipFailed):
+                retryImageIfNeeded(primary: resolvedPrimary, fallback: resolvedFallback, skipFailed: skipFailed)
             }
-            .onReceive(NotificationCenter.default.publisher(for: .imagesBaseURLDidChange)) { _ in
-                configRefreshTick += 1
-                retryImageIfNeeded(primary: resolvedPrimary, fallback: resolvedFallback, skipFailed: true)
-            }
-            .onReceive(NotificationCenter.default.publisher(for: .networkGatewayDidRecover)) { _ in
-                retryImageIfNeeded(primary: resolvedPrimary, fallback: resolvedFallback, skipFailed: true)
-            }
-            .onReceive(NetworkMonitor.shared.$reconnectGeneration.dropFirst()) { _ in
-                retryImageIfNeeded(primary: resolvedPrimary, fallback: resolvedFallback, skipFailed: false)
-            }
-            .onReceive(NotificationCenter.default.publisher(for: UIApplication.didBecomeActiveNotification)) { _ in
-                retryImageIfNeeded(primary: resolvedPrimary, fallback: resolvedFallback, skipFailed: true)
-            }
+        }
     }
 
     private func retryImageIfNeeded(primary: URL?, fallback: URL?, skipFailed: Bool) {
@@ -599,64 +717,163 @@ public struct AsyncCachedImage<Placeholder: View, Content: View, Fallback: View>
 private struct CachedImageRequestView<Placeholder: View, Content: View, Fallback: View>: View {
     let identity: ImageRequestIdentity
     let cachePolicy: URLRequest.CachePolicy
+    let maxPixelSize: CGFloat
+    let revealsSmoothly: Bool
     let isExternalLoading: Binding<Bool>?
     let placeholder: () -> Placeholder
     let content: (UIImage) -> Content
     let fallback: () -> Fallback
-    @State private var image: UIImage?
-    @State private var isLoading = true
 
-    init(identity: ImageRequestIdentity, cachePolicy: URLRequest.CachePolicy, isExternalLoading: Binding<Bool>?,
-         placeholder: @escaping () -> Placeholder, content: @escaping (UIImage) -> Content, fallback: @escaping () -> Fallback) {
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @State private var image: UIImage?
+    @State private var isLoading: Bool
+    @State private var isRevealed: Bool
+    @State private var keepPlaceholderMounted: Bool
+
+    init(
+        identity: ImageRequestIdentity,
+        cachePolicy: URLRequest.CachePolicy,
+        maxPixelSize: CGFloat,
+        revealsSmoothly: Bool,
+        isExternalLoading: Binding<Bool>?,
+        placeholder: @escaping () -> Placeholder,
+        content: @escaping (UIImage) -> Content,
+        fallback: @escaping () -> Fallback
+    ) {
         self.identity = identity
         self.cachePolicy = cachePolicy
+        self.maxPixelSize = maxPixelSize
+        self.revealsSmoothly = revealsSmoothly
         self.isExternalLoading = isExternalLoading
         self.placeholder = placeholder
         self.content = content
         self.fallback = fallback
         let permitsMemory = cachePolicy == .returnCacheDataElseLoad || cachePolicy == .returnCacheDataDontLoad || cachePolicy == .useProtocolCachePolicy
         let cached = permitsMemory ? identity.primary.flatMap { ImageCache.shared.image(forKey: $0.absoluteString) } : nil
+        let hasRequest = identity.primary != nil || identity.fallback != nil
         _image = State(initialValue: cached)
-        _isLoading = State(initialValue: cached == nil && (identity.primary != nil || identity.fallback != nil))
+        _isLoading = State(initialValue: cached == nil && hasRequest)
+        _isRevealed = State(initialValue: cached != nil || !revealsSmoothly)
+        _keepPlaceholderMounted = State(initialValue: cached == nil && hasRequest)
     }
 
     private var usesMemoryCache: Bool {
         cachePolicy == .returnCacheDataElseLoad || cachePolicy == .returnCacheDataDontLoad || cachePolicy == .useProtocolCachePolicy
     }
-    private var current: UIImage? {
-        if let image { return image }
-        guard usesMemoryCache, let primary = identity.primary else { return nil }
+
+    private var synchronousCachedImage: UIImage? {
+        guard image == nil, usesMemoryCache, let primary = identity.primary else { return nil }
         return ImageCache.shared.image(forKey: primary.absoluteString)
     }
+
     var body: some View {
+        let syncHit = synchronousCachedImage
+        let displayImage = image ?? syncHit
+        let isInstantSyncHit = (image == nil && syncHit != nil)
+        let visible = isInstantSyncHit ? true : isRevealed
+        let initialScale = CGFloat(PosterPlaceholderPolicy.initialRevealScale(
+            wasCachedInMemory: !revealsSmoothly || isInstantSyncHit,
+            reduceMotion: reduceMotion
+        ))
+
         Group {
-            if let image = current { content(image) }
-            else if isLoading { placeholder() }
-            else { fallback() }
+            if let displayImage {
+                content(displayImage)
+                    .opacity(visible ? 1 : 0)
+                    .scaleEffect(visible ? 1.0 : initialScale)
+                    .background {
+                        if keepPlaceholderMounted && !isInstantSyncHit {
+                            placeholder()
+                                .opacity(visible ? 0 : 1)
+                        }
+                    }
+            } else if isLoading {
+                placeholder()
+            } else {
+                fallback()
+            }
         }
         .task(id: identity) { await load() }
-        .onChange(of: isLoading, initial: true) { _, value in isExternalLoading?.wrappedValue = value }
+        .onChange(of: isLoading, initial: true) { _, value in
+            isExternalLoading?.wrappedValue = value
+        }
     }
 
     private func load() async {
-        for candidate in [identity.primary, identity.fallback].compactMap({ $0 }) {
+        if image != nil {
+            isLoading = false
+            isRevealed = true
+            keepPlaceholderMounted = false
+            return
+        }
+
+        let candidates = [identity.primary, identity.fallback].compactMap { $0 }
+        guard !candidates.isEmpty else {
+            isLoading = false
+            keepPlaceholderMounted = false
+            return
+        }
+
+        if usesMemoryCache {
+            for candidate in candidates {
+                if let cached = ImageCache.shared.image(forKey: candidate.absoluteString) {
+                    guard !Task.isCancelled else { return }
+                    image = cached
+                    isLoading = false
+                    isRevealed = true
+                    keepPlaceholderMounted = false
+                    return
+                }
+            }
+        }
+
+        for candidate in candidates {
             guard !Task.isCancelled else { return }
             if let loaded = await ImageCache.shared.loadImage(
                 url: candidate,
                 resolveEffective: false,
                 cachePolicy: cachePolicy,
-                maxPixelSize: 1440,
+                maxPixelSize: maxPixelSize,
                 allowRetry: true
             ) {
                 guard !Task.isCancelled else { return }
-                image = loaded
-                isLoading = false
+                let duration = revealsSmoothly
+                    ? PosterPlaceholderPolicy.revealDuration(wasCachedInMemory: false, reduceMotion: reduceMotion)
+                    : 0.0
+
+                if duration > 0 {
+                    await PosterRevealPacer.shared.paceReveal()
+                    guard !Task.isCancelled else { return }
+
+                    // Mount decoded bitmap at opacity 0 while placeholder remains visible so
+                    // Core Animation binds the texture before the opacity/scale ramp begins.
+                    image = loaded
+                    isLoading = false
+
+                    try? await Task.sleep(nanoseconds: 16_000_000)
+                    guard !Task.isCancelled else { return }
+
+                    withAnimation(.timingCurve(0.22, 1.0, 0.36, 1.0, duration: duration)) {
+                        isRevealed = true
+                    }
+
+                    try? await Task.sleep(nanoseconds: UInt64((duration + 0.06) * 1_000_000_000))
+                    guard !Task.isCancelled else { return }
+                    keepPlaceholderMounted = false
+                } else {
+                    image = loaded
+                    isLoading = false
+                    isRevealed = true
+                    keepPlaceholderMounted = false
+                }
                 return
             }
         }
+
         guard !Task.isCancelled else { return }
         image = nil
         isLoading = false
+        keepPlaceholderMounted = false
     }
 }
 
@@ -665,6 +882,8 @@ extension AsyncCachedImage where Fallback == Placeholder {
         url: URL?,
         fallbackUrl: URL? = nil,
         cachePolicy: URLRequest.CachePolicy = .returnCacheDataElseLoad,
+        maxPixelSize: CGFloat = 1440,
+        revealsSmoothly: Bool = true,
         isExternalLoading: Binding<Bool>? = nil,
         @ViewBuilder placeholder: @escaping () -> Placeholder,
         @ViewBuilder content: @escaping (UIImage) -> Content
@@ -673,6 +892,8 @@ extension AsyncCachedImage where Fallback == Placeholder {
             url: url,
             fallbackUrl: fallbackUrl,
             cachePolicy: cachePolicy,
+            maxPixelSize: maxPixelSize,
+            revealsSmoothly: revealsSmoothly,
             isExternalLoading: isExternalLoading,
             placeholder: placeholder,
             content: content,
@@ -684,6 +905,8 @@ extension AsyncCachedImage where Fallback == Placeholder {
         urlString: String?,
         fallbackUrlString: String? = nil,
         cachePolicy: URLRequest.CachePolicy = .returnCacheDataElseLoad,
+        maxPixelSize: CGFloat = 1440,
+        revealsSmoothly: Bool = true,
         isExternalLoading: Binding<Bool>? = nil,
         @ViewBuilder placeholder: @escaping () -> Placeholder,
         @ViewBuilder content: @escaping (UIImage) -> Content
@@ -694,6 +917,8 @@ extension AsyncCachedImage where Fallback == Placeholder {
             url: u,
             fallbackUrl: f,
             cachePolicy: cachePolicy,
+            maxPixelSize: maxPixelSize,
+            revealsSmoothly: revealsSmoothly,
             isExternalLoading: isExternalLoading,
             placeholder: placeholder,
             content: content,

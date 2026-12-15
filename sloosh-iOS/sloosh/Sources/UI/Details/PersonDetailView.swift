@@ -789,11 +789,9 @@ private struct PersonPhotosSection: View {
                         Button {
                             onSelect(idx)
                         } label: {
-                            AsyncCachedImage(url: URL(string: photoUrl)) {
-                                RoundedRectangle(cornerRadius: 14)
-                                    .fill(Color.white.opacity(0.08))
+                            AsyncCachedImage(url: URL(string: photoUrl), maxPixelSize: 640) {
+                                PosterShimmerPlaceholder(cornerRadius: 14, seed: photoUrl)
                                     .frame(width: 120, height: 160)
-                                    .shimmer()
                             } content: { img in
                                 Image(uiImage: img)
                                     .resizable()

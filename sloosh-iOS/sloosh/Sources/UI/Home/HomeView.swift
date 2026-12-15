@@ -745,17 +745,18 @@ struct RemotePosterView<Overlay: View>: View {
     }
     
     var body: some View {
-        AsyncCachedImage(url: url, fallbackUrl: fallbackUrl, isExternalLoading: $isLoading) {
-            Rectangle()
-                .fill(Color.gray.opacity(0.2))
+        AsyncCachedImage(
+            url: url,
+            fallbackUrl: fallbackUrl,
+            maxPixelSize: 720,
+            isExternalLoading: $isLoading
+        ) {
+            PosterShimmerPlaceholder(cornerRadius: cornerRadius, seed: url?.absoluteString ?? fallbackUrl?.absoluteString)
                 .aspectRatio(2/3, contentMode: .fill)
-                .clipShape(RoundedRectangle(cornerRadius: cornerRadius, style: .continuous))
-                .shimmer()
         } content: { image in
             Image(uiImage: image)
                 .resizable()
                 .aspectRatio(2/3, contentMode: .fill)
-                .clipShape(RoundedRectangle(cornerRadius: cornerRadius, style: .continuous))
         } fallback: {
             FallbackPosterView(cornerRadius: cornerRadius)
         }
@@ -1039,11 +1040,8 @@ struct MoviePosterCardPlaceholder: View {
         switch cardStyle {
         case .classic:
             VStack(alignment: .leading, spacing: 8) {
-                Rectangle()
-                    .fill(Color.gray.opacity(0.2))
+                PosterShimmerPlaceholder(cornerRadius: 12)
                     .aspectRatio(2/3, contentMode: .fill)
-                    .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
-                    .shimmer()
                 
                 CatalogCaptionSkeleton(isOverlay: false, useLogos: useLogosInCatalog, showsMetadata: showCatalogMetadata)
                     .padding(.horizontal, 4)
@@ -1051,11 +1049,8 @@ struct MoviePosterCardPlaceholder: View {
                     .shimmer()
             }
         case .overlay:
-            Rectangle()
-                .fill(Color.gray.opacity(0.2))
+            PosterShimmerPlaceholder(cornerRadius: 12)
                 .aspectRatio(2/3, contentMode: .fit)
-                .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
-                .shimmer()
         }
     }
 }

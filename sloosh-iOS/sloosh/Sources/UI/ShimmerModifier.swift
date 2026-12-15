@@ -1,19 +1,37 @@
 import SwiftUI
+import Combine
 
 struct ShimmerModifier: ViewModifier {
     private static let referenceDate = Date()
 
+    @Environment(\.scenePhase) private var scenePhase
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @State private var lowPowerMode = ProcessInfo.processInfo.isLowPowerModeEnabled
+
+    private var isPaused: Bool {
+        PosterPlaceholderPolicy.isAnimationPaused(
+            reduceMotion: reduceMotion,
+            isSceneActive: scenePhase == .active,
+            isLowPowerMode: lowPowerMode
+        )
+    }
+
     func body(content: Content) -> some View {
-        TimelineView(.animation) { timeline in
-            let date = timeline.date
+        TimelineView(.animation(minimumInterval: PosterPlaceholderPolicy.frameIntervalSeconds, paused: isPaused)) { timeline in
+            let elapsed = isPaused
+                ? PosterPlaceholderPolicy.staticRestingTime
+                : timeline.date.timeIntervalSince(Self.referenceDate)
             content.visualEffect { content, proxy in
                 content.colorEffect(
                     ShaderLibrary.shimmerEffect(
-                        .float(date.timeIntervalSince(Self.referenceDate)),
+                        .float(elapsed),
                         .float2(proxy.size)
                     )
                 )
             }
+        }
+        .onReceive(NetworkMonitor.shared.$isLowPowerMode.dropFirst().removeDuplicates()) { isLowPower in
+            lowPowerMode = isLowPower
         }
     }
 }

@@ -2535,11 +2535,9 @@ struct EpisodeDetailsSheet: View {
                         return nil
                     }()
                     
-                    AsyncCachedImage(url: previewUrl) {
-                        Rectangle()
-                            .fill(Color.gray.opacity(0.15))
+                    AsyncCachedImage(url: previewUrl, maxPixelSize: 960) {
+                        PosterShimmerPlaceholder(cornerRadius: 0, seed: previewUrl?.absoluteString)
                             .aspectRatio(16/9, contentMode: .fill)
-                            .shimmer()
                     } content: { image in
                         Image(uiImage: image)
                             .resizable()
@@ -3007,11 +3005,9 @@ struct EpisodeCellView: View {
                     .frame(width: 160, height: 90)
                 
                 // Preview Image
-                AsyncCachedImage(url: previewUrl) {
-                    RoundedRectangle(cornerRadius: 12)
-                        .fill(Color.gray.opacity(0.15))
+                AsyncCachedImage(url: previewUrl, maxPixelSize: 640) {
+                    PosterShimmerPlaceholder(cornerRadius: 12, seed: previewUrl?.absoluteString)
                         .frame(width: 160, height: 90)
-                        .shimmer()
                 } content: { image in
                     Image(uiImage: image)
                         .resizable()
@@ -3426,11 +3422,9 @@ struct InlineEpisodesSection: View {
     private var loadingView: some View {
         ScrollView(.horizontal, showsIndicators: false) {
             HStack(spacing: 12) {
-                ForEach(0..<4) { _ in
-                    RoundedRectangle(cornerRadius: 12)
-                        .fill(Color.gray.opacity(0.15))
+                ForEach(0..<4, id: \.self) { index in
+                    PosterShimmerPlaceholder(cornerRadius: 12, seed: "episode_skeleton_\(index)")
                         .frame(width: 160, height: 90)
-                        .shimmer()
                 }
             }
             .padding(.horizontal, horizontalPadding)
@@ -4367,11 +4361,9 @@ private struct TrailerCardView: View {
         VStack(alignment: .leading, spacing: 8) {
             ZStack(alignment: .center) {
                 if let url = trailer.thumbnailUrl {
-                    AsyncCachedImage(url: url) {
-                        Rectangle()
-                            .fill(Color.white.opacity(0.08))
+                    AsyncCachedImage(url: url, maxPixelSize: 720) {
+                        PosterShimmerPlaceholder(cornerRadius: 0, seed: url.absoluteString)
                             .frame(width: 220, height: 124)
-                            .shimmer()
                     } content: { image in
                         Image(uiImage: image)
                             .resizable()

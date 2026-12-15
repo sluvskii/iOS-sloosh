@@ -324,6 +324,38 @@ struct SlooshCacheAndErrorTests {
         check(MoviesRepositoryCacheKeyPolicy.detailsKey(id: "kp_12345", type: "movie") == "movie_kp_12345", "KP ID preserves type isolation")
         check(MoviesRepositoryCacheKeyPolicy.detailsKey(id: "movie_550", type: nil) == "movie_550", "Nil type preserves prefixed ID as-is")
 
+        // 13. PosterPlaceholderPolicy & PosterRevealPacerPolicy: smooth reveal & 30fps hitch-free pacing
+        check(abs(PosterPlaceholderPolicy.frameIntervalSeconds - (1.0 / 30.0)) < 0.0001, "Poster wave ticks at 30fps to prevent 120Hz scroll churn")
+        check(!PosterPlaceholderPolicy.isAnimationPaused(reduceMotion: false, isSceneActive: true, isLowPowerMode: false), "Active foreground scene runs halftone wave")
+        check(PosterPlaceholderPolicy.isAnimationPaused(reduceMotion: true, isSceneActive: true, isLowPowerMode: false), "Reduce Motion pauses halftone wave")
+        check(PosterPlaceholderPolicy.isAnimationPaused(reduceMotion: false, isSceneActive: false, isLowPowerMode: false), "Inactive scene pauses halftone wave")
+        check(PosterPlaceholderPolicy.isAnimationPaused(reduceMotion: false, isSceneActive: true, isLowPowerMode: true), "Low Power Mode pauses halftone wave")
+        check(PosterPlaceholderPolicy.revealDuration(wasCachedInMemory: true, reduceMotion: false) == 0.0, "RAM cache hits reveal immediately with 0ms duration")
+        check(PosterPlaceholderPolicy.revealDuration(wasCachedInMemory: false, reduceMotion: false) > 0.25, "Async network/disk loads smoothly crossfade")
+        check(PosterPlaceholderPolicy.revealDuration(wasCachedInMemory: false, reduceMotion: true) > 0.0 && PosterPlaceholderPolicy.revealDuration(wasCachedInMemory: false, reduceMotion: true) < PosterPlaceholderPolicy.revealDuration(wasCachedInMemory: false, reduceMotion: false), "Reduce Motion shortens async reveal duration")
+        check(PosterPlaceholderPolicy.initialRevealScale(wasCachedInMemory: true, reduceMotion: false) == 1.0, "RAM hits skip scale settle")
+        check(PosterPlaceholderPolicy.initialRevealScale(wasCachedInMemory: false, reduceMotion: true) == 1.0, "Reduce Motion skips scale settle")
+        check(PosterPlaceholderPolicy.initialRevealScale(wasCachedInMemory: false, reduceMotion: false) > 1.0, "Normal async reveal uses subtle optical settle scale")
+        let phaseA1 = PosterPlaceholderPolicy.phaseOffset(forSeed: "https://api.slooshapp.ru/poster/1.jpg")
+        let phaseA2 = PosterPlaceholderPolicy.phaseOffset(forSeed: "https://api.slooshapp.ru/poster/1.jpg")
+        let phaseB = PosterPlaceholderPolicy.phaseOffset(forSeed: "https://api.slooshapp.ru/poster/2.jpg")
+        check(phaseA1 == phaseA2, "Phase offset is deterministic for the same poster URL")
+        check(phaseA1 != phaseB, "Different posters receive distinct wave phases")
+        check(phaseA1 >= 0.0 && phaseA1 < 2.0 * Double.pi, "Phase offset stays within [0, 2pi)")
+        check(PosterPlaceholderPolicy.phaseOffset(forSeed: nil) == 0.0, "Nil seed returns zero phase")
+
+        var pacer = PosterRevealPacerPolicy(maxRevealsPerWindow: 2, windowDurationSeconds: 0.018)
+        let burstStart = Date(timeIntervalSince1970: 5_000)
+        check(pacer.reserveRevealDelay(now: burstStart) == 0.0, "First poster in burst reveals immediately")
+        check(pacer.reserveRevealDelay(now: burstStart.addingTimeInterval(0.002)) == 0.0, "Second poster in same window reveals immediately")
+        let thirdDelay = pacer.reserveRevealDelay(now: burstStart.addingTimeInterval(0.003))
+        let fifthDelay = pacer.reserveRevealDelay(now: burstStart.addingTimeInterval(0.004))
+        let sixthDelay = pacer.reserveRevealDelay(now: burstStart.addingTimeInterval(0.005))
+        check(thirdDelay > 0.0 && thirdDelay <= 0.020, "Third poster in burst is paced to next frame window")
+        check(fifthDelay >= thirdDelay, "Subsequent burst posters stay monotonic")
+        check(sixthDelay <= 0.14, "Burst pacer caps maximum stagger delay at 140ms")
+        check(pacer.reserveRevealDelay(now: burstStart.addingTimeInterval(0.050)) == 0.0, "Pacer resets to 0ms once frame window elapses")
+
         print("sloosh-cache-and-error: \(checks) checks passed")
     }
 }

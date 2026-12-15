@@ -99,9 +99,11 @@ public struct MediaMessageCardView: View {
                     // Постер фильма / момента (соотношение сторон 2:3)
                     ZStack(alignment: .topLeading) {
                         if let posterUrl = media.posterUrl, !posterUrl.isEmpty {
-                            AsyncCachedImage(urlString: posterUrl) {
-                                Rectangle()
-                                    .fill(Color.white.opacity(0.1))
+                            AsyncCachedImage(
+                                url: URL(string: posterUrl),
+                                maxPixelSize: 640
+                            ) {
+                                PosterShimmerPlaceholder(cornerRadius: 14, seed: posterUrl)
                                     .aspectRatio(2/3, contentMode: .fit)
                             } content: { image in
                                 Image(uiImage: image)
@@ -116,6 +118,10 @@ public struct MediaMessageCardView: View {
                                             }
                                         }
                                     }
+                            } fallback: {
+                                Rectangle()
+                                    .fill(Color.white.opacity(0.1))
+                                    .aspectRatio(2/3, contentMode: .fit)
                             }
                             .clipShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
                         } else {

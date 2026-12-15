@@ -1452,14 +1452,8 @@ private struct ContinueArtworkView: View {
     let url: URL?
 
     var body: some View {
-        AsyncCachedImage(url: url) {
-            Rectangle()
-                .fill(Color.gray.opacity(0.18))
-                .overlay {
-                    Rectangle()
-                        .fill(Color.gray.opacity(0.12))
-                        .shimmer()
-                }
+        AsyncCachedImage(url: url, maxPixelSize: 960) {
+            PosterShimmerPlaceholder(cornerRadius: 0, seed: url?.absoluteString)
         } content: { image in
             Image(uiImage: image)
                 .resizable()
