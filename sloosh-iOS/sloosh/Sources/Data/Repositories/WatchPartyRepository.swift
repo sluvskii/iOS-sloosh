@@ -59,7 +59,14 @@ public final class WatchPartyRepository: ObservableObject {
     private var lastProcessedPlaybackUpdatedAtMs: Int64 = 0
     private var lastProcessedWsPlaybackSeq: Int = 0
     private var swipeRoomLaunching: Bool = false
-    private var activeSwipeContextPartyId: String? = nil
+    private var pendingSwipeInvite: (peer: SlooshUser, party: WatchPartySession)?
+    private var activeSwipeContextPartyId: String? {
+        didSet {
+            if pendingSwipeInvite?.party.id != activeSwipeContextPartyId {
+                pendingSwipeInvite = nil
+            }
+        }
+    }
     private var lastHardSeekTime: Date = .distantPast
     private var lastDriftEvaluationTime: Date = .distantPast
     private var smoothedDrift: Double = 0.0
@@ -189,6 +196,7 @@ public final class WatchPartyRepository: ObservableObject {
                 if self.activeSwipeSession?.partyId == closedPartyId
                     || self.activeSwipeContextPartyId == closedPartyId
                     || self.pendingSwipeRoomPresentation?.partyId == closedPartyId {
+                    self.pendingSwipeInvite = nil
                     self.activeSwipeSession = nil
                     self.swipeRoomClosedMessage = "Комната выбора закрыта"
                 }
@@ -208,6 +216,7 @@ public final class WatchPartyRepository: ObservableObject {
                 if self.activeSwipeSession?.partyId == missingPartyId
                     || self.activeSwipeContextPartyId == missingPartyId
                     || self.pendingSwipeRoomPresentation?.partyId == missingPartyId {
+                    self.pendingSwipeInvite = nil
                     self.activeSwipeSession = nil
                     self.swipeRoomClosedMessage = "Комната выбора больше не активна"
                 }
@@ -231,6 +240,20 @@ public final class WatchPartyRepository: ObservableObject {
                     self.swipePeerVotedCount = 0
                 }
                 self.activeSwipeSession = swipeSession
+                // The chat invitation must not race the server's first deck fetch.
+                // Consume it once, even if a reconnect replays the same state.
+                if let invite = self.pendingSwipeInvite,
+                   invite.party.id == swipeSession.partyId,
+                   invite.party.hostUid == swipeSession.hostUid,
+                   swipeSession.hostUid == self.currentUserId {
+                    self.pendingSwipeInvite = nil
+                    Task { @MainActor [weak self] in
+                        guard self?.currentUserId == invite.party.hostUid else { return }
+                        _ = await MessengerRepository.shared.sendWatchPartyInvite(
+                            toPeerUser: invite.peer, party: invite.party, mode: "swipe"
+                        )
+                    }
+                }
                 if let launchedId = swipeSession.launchedPartyId, !launchedId.isEmpty,
                    self.activeSession == nil,
                    !self.swipeRoomLaunching,
@@ -469,14 +492,6 @@ public final class WatchPartyRepository: ObservableObject {
         activeSwipeContextPartyId = partyId
         swipeRoomClosedMessage = nil
         swipePeerVotedCount = 0
-        SlooshRealtimeClient.shared.connectIfNeeded()
-        SlooshRealtimeClient.shared.createSwipeRoom(
-            partyId: partyId,
-            guestUid: peer.id,
-            hostName: currentUserName,
-            category: category
-        )
-
         let chatId = MessengerRepository.shared.getOrCreateChatId(peerUserId: peer.id)
         let placeholderPlayback = WatchPartyPlayback(
             isPlaying: false,
@@ -496,9 +511,14 @@ public final class WatchPartyRepository: ObservableObject {
             title: "Подбор фильма",
             playback: placeholderPlayback
         )
-        Task {
-            _ = await MessengerRepository.shared.sendWatchPartyInvite(toPeerUser: peer, party: stubSession, mode: "swipe")
-        }
+        pendingSwipeInvite = (peer, stubSession)
+        SlooshRealtimeClient.shared.connectIfNeeded()
+        SlooshRealtimeClient.shared.createSwipeRoom(
+            partyId: partyId,
+            guestUid: peer.id,
+            hostName: currentUserName,
+            category: category
+        )
     }
 
     public func joinSwipeRoom(partyId: String) {
@@ -1055,6 +1075,11 @@ public final class WatchPartyRepository: ObservableObject {
         let myId = currentUserId
         let myName = currentUserName
         let nowMs = calibratedNowMs
+
+        if action == .pause {
+            scheduledPlayTask?.cancel()
+            scheduledPlayTask = nil
+        }
 
         let effectiveStartMs: Int64? = {
             if isPlaying && (action == .play || action == .seek) {
@@ -1634,6 +1659,8 @@ public final class WatchPartyRepository: ObservableObject {
         AppDiagnostics.shared.log("[WatchParty] processRemoteAction: type=\(action.actionType.rawValue), isPlaying=\(action.isPlaying), remotePos=\(action.positionSec), targetPos=\(targetPos), localTime=\(localTime)")
 
         if action.actionType == .pause && action.isPlaying == false {
+            scheduledPlayTask?.cancel()
+            scheduledPlayTask = nil
             showToast("\(action.lastActionByName) поставил(а) на паузу")
             onRemotePause?()
             // Always align to the exact paused frame if difference is noticeable (> 0.05s)

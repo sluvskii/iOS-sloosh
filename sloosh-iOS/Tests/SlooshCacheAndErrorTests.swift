@@ -15,6 +15,22 @@ struct SlooshCacheAndErrorTests {
             checks += 1
         }
 
+        let healthyProbe = MoviesApiHostHealthTracker.isHealthyProbeResponse
+        check(healthyProbe(Data(#"{"status":"ok","redis":"degraded"}"#.utf8)), "API is available without Redis")
+        check(!healthyProbe(Data("<html>Unavailable</html>".utf8)), "HTML must not end cooldown")
+        check(!healthyProbe(Data(#"{"status":"error"}"#.utf8)), "unhealthy API")
+        let failOver = MoviesApiHostHealthTracker.shouldFailOverAfterDecodeFailure
+        check(failOver("GET", Data("<html>Unavailable</html>".utf8)), "HTML gateway page on a read")
+        check(failOver("GET", Data("{".utf8)), "truncated JSON")
+        check(!failOver("GET", Data("{}".utf8)), "DTO mismatch does not penalize the host")
+        check(!failOver("POST", Data()), "never replay a write after decoding failure")
+        let recordFailure = MoviesApiHostHealthTracker.shouldRecordGatewayFailure
+        check(!recordFailure("GET", 502, 1), "primary retry still available")
+        check(recordFailure("GET", 503, 0), "exhausted gateway retries")
+        check(recordFailure("GET", 504, 0), "gateway timeout")
+        check(!recordFailure("GET", 500, 0), "endpoint error does not disable a host")
+        check(!recordFailure("POST", 502, 0), "write does not affect read routing")
+
         let tempBase = FileManager.default.temporaryDirectory
             .appendingPathComponent("sloosh_disk_cache_tests_\(UUID().uuidString)", isDirectory: true)
         defer { try? FileManager.default.removeItem(at: tempBase) }

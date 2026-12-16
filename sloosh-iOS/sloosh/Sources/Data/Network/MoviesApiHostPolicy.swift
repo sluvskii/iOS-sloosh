@@ -124,6 +124,23 @@ public struct MoviesApiHostHealthTracker: Sendable {
         return primary.isEmpty ? all : [primary]
     }
 
+    public static func isHealthyProbeResponse(_ data: Data) -> Bool {
+        guard let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else { return false }
+        return json["status"] as? String == "ok"
+    }
+
+    /// A valid JSON response that does not match one DTO is not a gateway outage.
+    /// Only run this extra parse after a decoding failure, never on a successful request.
+    public static func shouldFailOverAfterDecodeFailure(method: String, data: Data) -> Bool {
+        guard method == "GET" else { return false }
+        return (try? JSONSerialization.jsonObject(with: data, options: [.fragmentsAllowed])) == nil
+    }
+
+    /// Count exhausted gateway failures once per read, not once per attempt.
+    public static func shouldRecordGatewayFailure(method: String, status: Int, attemptsRemaining: Int) -> Bool {
+        method == "GET" && attemptsRemaining == 0 && (502...504).contains(status)
+    }
+
     public static func maxNetworkAttempts(isPrimary: Bool) -> Int {
         isPrimary ? 2 : 1
     }

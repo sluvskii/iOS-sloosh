@@ -255,8 +255,9 @@ class MoviesApi {
             var req = URLRequest(url: url, cachePolicy: .reloadIgnoringLocalAndRemoteCacheData, timeoutInterval: 5.0)
             req.httpMethod = "GET"
             do {
-                let (_, response) = try await URLSession.shared.data(for: req)
-                if let http = response as? HTTPURLResponse, (200...299).contains(http.statusCode) {
+                let (data, response) = try await URLSession.shared.data(for: req)
+                if let http = response as? HTTPURLResponse, (200...299).contains(http.statusCode),
+                   MoviesApiHostHealthTracker.isHealthyProbeResponse(data) {
                     MoviesApi.markHostHealthy(targetBase)
                     return
                 }
@@ -653,18 +654,35 @@ class MoviesApi {
                     
                     // 5xx — пробуем повторить
                     if !(200...299).contains(httpResponse.statusCode) {
+                        if MoviesApiHostHealthTracker.shouldRecordGatewayFailure(
+                            method: method, status: httpResponse.statusCode, attemptsRemaining: maxRetries - attempt - 1
+                        ) {
+                            MoviesApi.markHostFailed(currentBase, isPrimary: isPrimary)
+                        }
                         lastError = NetworkError.serverError(httpResponse.statusCode)
                         MoviesApi.logNetworkDiagnostic(host: currentBase, endpoint: endpoint, detail: "http_\(httpResponse.statusCode)")
                         continue
                     }
                     
+                    let decoded: T
+                    do {
+                        decoded = try self.decoder.decode(T.self, from: data)
+                    } catch {
+                        try Task.checkCancellation()
+                        guard MoviesApiHostHealthTracker.shouldFailOverAfterDecodeFailure(method: method, data: data) else {
+                            throw NetworkError.decodingError
+                        }
+                        lastError = NetworkError.decodingError
+                        MoviesApi.markHostFailed(currentBase, isPrimary: isPrimary)
+                        MoviesApi.logNetworkDiagnostic(host: currentBase, endpoint: endpoint, detail: "invalid_json")
+                        break
+                    }
                     // Успешный ответ! Отмечаем хост здоровым, но не перезаписываем primaryBase
                     // временным резервным зеркалом (его меняет только endpoint.json).
                     MoviesApi.markHostHealthy(currentBase)
                     if MoviesApiHostHealthTracker.shouldPersistActiveBase(succeededHost: currentBase, currentActiveBase: MoviesApi.activeBaseURL) {
                         MoviesApi.activeBaseURL = currentBase
                     }
-                    let decoded = try self.decoder.decode(T.self, from: data)
                     if isCatalogSearch, let envelope = decoded as? ApiEnvelope<MediaResponse>, let page = envelope.data {
                         AppDiagnostics.shared.log("[CatalogSearch] decoded trace=\(searchTrace) items=\(page.allItems.count) page=\(page.page ?? 1) pages=\(page.effectiveTotalPages) cursor=\(page.nextCursor != nil) corrected=\(page.query?.corrected == true)")
                     }

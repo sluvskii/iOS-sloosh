@@ -192,7 +192,7 @@ struct WatchPartySwipeRoomSheet: View {
 
             Spacer()
 
-            Text("\(min(locallyVotedIds.count + 1, max(1, session.deck.count)))/\(max(1, session.deck.count))")
+            Text("\(min(locallyVotedIds.count + 1, session.deck.count))/\(session.deck.count)")
                 .font(.system(size: 12, weight: .semibold).monospacedDigit())
                 .foregroundStyle(.white.opacity(0.85))
                 .padding(.horizontal, 10)
@@ -511,8 +511,8 @@ struct WatchPartySwipeRoomSheet: View {
     private func exhaustedDeckView(partyId: String) -> some View {
         AppEmptyStateView(
             icon: "film.stack",
-            title: "Список просмотрен",
-            description: "Совпадений пока нет — обновите список или смените категорию.",
+            title: session?.deck.isEmpty == true ? "Нет карточек в этой категории" : "Список просмотрен",
+            description: "Обновите список или смените категорию.",
             style: .compact,
             action: .init(label: "Обновить список", handler: {
                 SlooshHaptics.action()
