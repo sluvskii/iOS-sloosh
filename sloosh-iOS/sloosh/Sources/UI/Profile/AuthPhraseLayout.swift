@@ -11,7 +11,9 @@ enum AuthPhraseTypography {
     // Keep at least ~0.016 em between the closest strokes at every fitted size.
     static let tightPairs: [String: CGFloat] = [
         "КЛ": 0, "УТ": -0.008, "ДЛ": -0.008, "УЖ": -0.008,
-        "АЛ": -0.010, "КТ": -0.012, "ЕТ": -0.018, "КУ": -0.020
+        "АЛ": -0.010, "КТ": -0.012, "ЕТ": -0.018, "КУ": -0.020,
+        "ЖД": -0.006, "ЕЛ": -0.012, "КА": -0.014, "ЁТ": -0.018,
+        "ДА": -0.022, "ЕА": -0.026
     ]
 
     static let wordSpaceEm: CGFloat = 0.16

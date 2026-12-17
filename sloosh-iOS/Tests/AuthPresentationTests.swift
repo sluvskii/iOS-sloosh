@@ -113,7 +113,19 @@ struct AuthPresentationTests {
         check(AuthWordRevealPlan.visibility(of: 0, at: 0.17) > 0, "First word is already appearing")
 
         let copy = AuthPhraseCopy.phrases
-        check(copy.count == 6 && Set(copy).count == copy.count, "Keep six focused phrases, not another padded bank")
+        check(copy.count >= 20 && Set(copy).count == copy.count, "Keep a varied set of unique phrases")
+        var rotation = AuthPhraseRotation()
+        var lastIndex: Int?
+        for _ in 0..<10 {
+            var seen = Set<Int>()
+            for _ in copy.indices {
+                let index = rotation.current
+                check(index != lastIndex, "No immediate repeats across shuffled rounds")
+                check(copy.indices.contains(index) && seen.insert(index).inserted, "Each phrase appears once per round")
+                lastIndex = index
+                rotation.advance()
+            }
+        }
         check(!copy.contains { $0.hasPrefix("СЛУШ,") }, "Avoid the old direct-address prompts")
         check(AuthPhraseTypography.trackingEm < -0.018, "Tighten the auth hero independently of catalog titles")
         check(AuthPhraseTypography.tightPairs["КЛ"] == 0, "Keep the narrow pair in ВКЛЮЧИЛИ separated")

@@ -14,9 +14,8 @@ public struct CinematicAuthView: View {
 
     private let phrases = AuthPhraseCopy.phrases
 
-    // Choose once per screen instance; don't restart with the same slogan every
-    // time. State preserves this choice across redraws and accessibility changes.
-    @State private var phraseIndex = AuthPhraseCopy.phrases.indices.randomElement() ?? 0
+    @State private var rotation = AuthPhraseRotation()
+    private var phraseIndex: Int { rotation.current }
     @State private var revealElapsed: Double = 0
     @State private var outgoingPhraseIndex: Int?
     @State private var outgoingOpacity: Double = 0
@@ -258,7 +257,7 @@ public struct CinematicAuthView: View {
             withTransaction(transaction) {
                 outgoingPhraseIndex = phraseIndex
                 outgoingOpacity = 1
-                phraseIndex = (phraseIndex + 1) % phrases.count
+                rotation.advance()
                 revealElapsed = 0
             }
         }
