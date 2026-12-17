@@ -6,6 +6,8 @@ struct LaunchSplashView: View {
     @Binding var isPresented: Bool
     @Environment(\.colorScheme) private var colorScheme
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
+    @Environment(\.colorSchemeContrast) private var contrast
     @Environment(\.scenePhase) private var scenePhase
     @State private var clock = LaunchWaveClock()
     @State private var lowPower = ProcessInfo.processInfo.isLowPowerModeEnabled
@@ -28,21 +30,38 @@ struct LaunchSplashView: View {
             let entrance = still ? 1.0 : 1 - pow(max(0, 1 - time / 0.64), 3)
             ZStack {
                 dark ? Color.black : Color.white
-                Rectangle()
-                    .fill(Color.slooshAccent)
-                    .visualEffect { content, proxy in
-                        content.colorEffect(ShaderLibrary.launchWave(
-                            .float2(proxy.size), .float(progress), .float(dark ? 1 : 0)
+                GeometryReader { screen in
+                    let size = screen.size
+                    let scale = 0.92 + 0.08 * entrance
+                    let glass = !reduceTransparency && contrast != .increased
+                    Rectangle()
+                        .fill(Color.slooshAccent)
+                        .colorEffect(ShaderLibrary.launchWave(
+                            .float2(size), .float(progress), .float(dark ? 1 : 0)
                         ))
-                    }
-                Image("LogoText")
-                    .renderingMode(.template)
-                    .resizable()
-                    .scaledToFit()
-                    .foregroundStyle(Color.slooshAccent)
-                    .frame(maxWidth: 240, maxHeight: 64)
-                    .shadow(color: Color.slooshAccent.opacity(dark ? 0.32 : 0.12), radius: 16)
-                    .scaleEffect(CGFloat(0.92 + 0.08 * entrance))
+                        .overlay {
+                            Image("LogoText")
+                                .renderingMode(.template)
+                                .resizable()
+                                .scaledToFit()
+                                .foregroundStyle(Color.slooshAccent)
+                                .frame(maxWidth: 240, maxHeight: 64)
+                                // Transparent margins keep bevel samples inside the layer.
+                                .padding(7)
+                                .visualEffect { content, proxy in
+                                    content.layerEffect(
+                                        ShaderLibrary.launchGlass(
+                                            .float2(proxy.size), .float2(size), .float(progress),
+                                            .float(dark ? 1 : 0), .float(Float(scale))
+                                        ),
+                                        maxSampleOffset: CGSize(width: 6, height: 6),
+                                        isEnabled: glass
+                                    )
+                                }
+                                .shadow(color: Color.black.opacity(dark ? 0.65 : 0.18), radius: 5, y: 3)
+                                .scaleEffect(CGFloat(scale))
+                        }
+                }
                 VStack {
                     Spacer()
                     Text(version)
