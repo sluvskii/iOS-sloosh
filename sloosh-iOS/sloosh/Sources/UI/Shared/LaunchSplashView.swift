@@ -7,7 +7,7 @@ struct LaunchSplashView: View {
     @Environment(\.colorScheme) private var colorScheme
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @Environment(\.scenePhase) private var scenePhase
-    @State private var start = Date()
+    @State private var clock = LaunchWaveClock()
     @State private var lowPower = ProcessInfo.processInfo.isLowPowerModeEnabled
     @State private var fading = false
 
@@ -19,10 +19,11 @@ struct LaunchSplashView: View {
 
     var body: some View {
         let dark = colorScheme == .dark
-        let still = reduceMotion || lowPower || scenePhase != .active
+        let still = reduceMotion || lowPower
+        let running = !still && scenePhase == .active
         let version = appVersion
-        TimelineView(.animation(minimumInterval: PosterPlaceholderPolicy.frameIntervalSeconds, paused: still)) { tick in
-            let time = still ? 0.56 : max(0, tick.date.timeIntervalSince(start))
+        TimelineView(.animation(minimumInterval: 1.0 / 60.0, paused: !running)) { tick in
+            let time = still ? 0.56 : clock.elapsed(at: tick.date)
             let progress = Float(min(time / 1.65, 1))
             let entrance = still ? 1.0 : 1 - pow(max(0, 1 - time / 0.64), 3)
             ZStack {
@@ -54,6 +55,9 @@ struct LaunchSplashView: View {
         }
         .ignoresSafeArea()
         .opacity(fading ? 0 : 1)
+        .onChange(of: running, initial: true) { _, active in
+            clock.setRunning(active, at: Date())
+        }
         .onReceive(NetworkMonitor.shared.$isLowPowerMode) { lowPower = $0 }
         .task {
             do {

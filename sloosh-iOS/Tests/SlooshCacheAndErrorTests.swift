@@ -378,6 +378,18 @@ struct SlooshCacheAndErrorTests {
                   "Reduce Transparency strengthens skeleton silhouettes")
         }
 
+        var launchClock = LaunchWaveClock()
+        let activation = Date(timeIntervalSinceReferenceDate: 10)
+        check(launchClock.elapsed(at: activation) == 0, "Inactive launch holds the first wave frame")
+        launchClock.setRunning(true, at: activation)
+        check(launchClock.elapsed(at: activation) == 0, "Activation keeps the same wave position")
+        launchClock.setRunning(true, at: activation.addingTimeInterval(0.125))
+        launchClock.setRunning(false, at: activation.addingTimeInterval(0.25))
+        let resume = activation.addingTimeInterval(1)
+        check(launchClock.elapsed(at: resume) == 0.25, "Interruption freezes the wave without resetting it")
+        launchClock.setRunning(true, at: resume)
+        check(launchClock.elapsed(at: resume.addingTimeInterval(0.125)) == 0.375, "Resume excludes paused time")
+
         // 13. PosterPlaceholderPolicy & PosterRevealPacerPolicy: smooth reveal & 45fps hitch-free pacing
         check(abs(PosterPlaceholderPolicy.frameIntervalSeconds - (1.0 / 45.0)) < 0.0001, "Poster wave ticks at 45fps for liquid motion without 120Hz scroll churn")
         check(!PosterPlaceholderPolicy.isAnimationPaused(reduceMotion: false, isSceneActive: true, isLowPowerMode: false), "Active foreground scene runs halftone wave")

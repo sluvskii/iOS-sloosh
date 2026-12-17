@@ -2,6 +2,24 @@ import Foundation
 
 // MARK: - Poster Loading Placeholder & Reveal Policy (Pure Foundation, CI-Testable)
 
+/// iOS can render the splash before activation. Hold frame zero during launch
+/// and freeze the current frame during interruptions, without counting paused time.
+struct LaunchWaveClock {
+    private var start: Date?
+    private var accumulated: TimeInterval = 0
+
+    func elapsed(at date: Date) -> TimeInterval {
+        guard let start else { return accumulated }
+        return accumulated + max(0, date.timeIntervalSince(start))
+    }
+
+    mutating func setRunning(_ running: Bool, at date: Date) {
+        guard running != (start != nil) else { return }
+        accumulated = elapsed(at: date)
+        start = running ? date : nil
+    }
+}
+
 /// Only the resting fill varies. The moving dots retain their own opacity.
 public enum PosterWaveSurface: Sendable {
     case standard
