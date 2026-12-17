@@ -166,3 +166,31 @@ static inline float2 posterLattice(float2 point, float pitch) {
     float strength = alpha * edge * mix(0.65, 1.0, dark);
     return half4(float4(float3(color.rgb) * tint, float(color.a)) * strength);
 }
+
+// Slow, periodic counterpart to the launch wave. The two folds share one
+// warped lattice so their tails never produce a second interference pattern.
+[[ stitchable ]] half4 authWave(float2 position, half4 color, float2 size, float phase) {
+    if (size.x <= 1.0 || size.y <= 1.0) return half4(0.0h);
+    float2 uv = position / size;
+    float span = min(size.x, size.y);
+    float x = (position.x - 0.5 * size.x) / min(size.x, 1.5 * span);
+    float y = uv.y;
+    float bend = sin(5.2 * x + 2.4 * y - phase);
+    float curl = cos(3.6 * x - 5.0 * y + 2.0 * phase);
+    float ripple = sin(8.0 * x + 4.0 * y + phase);
+    float upper = y - 0.235 + 0.095 * bend + 0.036 * curl;
+    float lower = y - 0.655 - 0.080 * curl + 0.030 * ripple;
+    float crest = exp(-175.0 * upper * upper) + 0.74 * exp(-205.0 * lower * lower);
+    float haze = exp(-46.0 * upper * upper) + 0.65 * exp(-58.0 * lower * lower);
+    float2 flow = float2(curl + 0.3 * ripple, bend) * min(span, 540.0) * 0.027;
+    float2 grid = posterLattice(position + flow, clamp(span * 0.0105, 3.2, 5.2));
+    float radius = 0.065 + 0.235 * crest;
+    float dots = 1.0 - smoothstep(radius - 0.085, radius + 0.085, length(fract(grid) - 0.5));
+
+    // Reserve contrast for the wordmark, centered phrase and actions.
+    float margin = smoothstep(0.06, 0.18, y) * (1.0 - smoothstep(0.68, 0.81, y));
+    float quiet = smoothstep(0.07, 0.235, abs(y - 0.435) + 0.32 * x * x);
+    float alpha = margin * quiet * (0.65 * dots * crest + 0.115 * haze);
+    float3 tint = mix(float3(0.20, 0.74, 0.48), float3(1.0), min(crest, 1.0));
+    return half4(float4(float3(color.rgb) * tint, float(color.a)) * alpha);
+}

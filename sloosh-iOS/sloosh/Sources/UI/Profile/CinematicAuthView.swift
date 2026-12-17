@@ -74,7 +74,7 @@ public struct CinematicAuthView: View {
                     // Пояснительная подпись
                     Text("История просмотров и избранное сохранятся в вашем профиле")
                         .font(.system(size: 13, weight: .regular, design: .default))
-                        .foregroundStyle(Color.white.opacity(0.60))
+                        .foregroundStyle(Color.white.opacity(0.70))
                         .multilineTextAlignment(.center)
                         .lineSpacing(3)
                         .padding(.horizontal, 28)
@@ -84,7 +84,7 @@ public struct CinematicAuthView: View {
                     // Версия приложения
                     Text("Версия \(versionName)")
                         .font(.system(size: 11, weight: .regular, design: .default))
-                        .foregroundStyle(Color.white.opacity(0.35))
+                        .foregroundStyle(Color.white.opacity(0.45))
                         .padding(.top, 8)
                         .padding(.bottom, 12)
                         .modifier(AuthScreenEntrance(stage: .caption))
@@ -109,8 +109,10 @@ public struct CinematicAuthView: View {
                 .renderingMode(.template)
                 .resizable()
                 .scaledToFit()
-                .frame(height: 24)
+                .frame(height: 30)
                 .foregroundStyle(Color.slooshAccent)
+                .shadow(color: Color.slooshAccent.opacity(0.22), radius: 14)
+                .accessibilityLabel("sloosh")
 
             Spacer()
         }

@@ -76,6 +76,9 @@ struct AuthPresentationTests {
                 }
             }
         }
+        let waveStart = AuthBackgroundMotion.wavePhase(at: 0)
+        check(waveStart == AuthBackgroundMotion.wavePhase(at: 16), "Wave repeats after one full cycle")
+        check(abs(AuthBackgroundMotion.wavePhase(at: 4) - Float.pi / 2) < 0.00001, "Wave advances a quarter turn in four seconds")
         for time in stride(from: 0.0, through: 180, by: 0.5) {
             let lights = AuthBackgroundMotion.lights(at: time)
             check(lights.count == 5 && lights.filter(\.isRibbon).count == 2, "Fixed-cost native light field, no accumulating particles")

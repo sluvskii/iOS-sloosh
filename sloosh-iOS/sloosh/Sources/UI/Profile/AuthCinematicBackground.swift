@@ -15,7 +15,18 @@ struct AuthCinematicBackground: View {
 
     var body: some View {
         TimelineView(.animation(minimumInterval: 1.0 / 24, paused: isPaused)) { timeline in
-            AuthCinematicBackdrop(time: clock.time(at: timeline.date), accent: accent)
+            let time = clock.time(at: timeline.date)
+            let phase = AuthBackgroundMotion.wavePhase(at: time)
+            ZStack {
+                Color.black
+                AuthCinematicBackdrop(time: time, accent: accent)
+                    .opacity(0.42)
+                Rectangle()
+                    .fill(accent)
+                    .visualEffect { content, proxy in
+                        content.colorEffect(ShaderLibrary.authWave(.float2(proxy.size), .float(phase)))
+                    }
+            }
         }
         .onAppear { clock.setRunning(!isPaused, at: Date()) }
         .onChange(of: isPaused) { _, paused in clock.setRunning(!paused, at: Date()) }
@@ -101,6 +112,12 @@ enum AuthBackgroundMotion {
 
     static func isPaused(reduceMotion: Bool, isActive: Bool, lowPower: Bool) -> Bool {
         reduceMotion || !isActive || lowPower
+    }
+
+    // All shader harmonics complete whole turns at this boundary.
+    static func wavePhase(at time: TimeInterval) -> Float {
+        let period = 16.0
+        return Float(time.truncatingRemainder(dividingBy: period) * (2 * .pi / period))
     }
 
     static func lights(at time: TimeInterval) -> [Light] {
