@@ -1346,16 +1346,7 @@ private struct ContinueWatchingCard: View, Equatable {
 
     var body: some View {
         ZStack(alignment: .bottomLeading) {
-            LinearGradient(
-                colors: [
-                    .black.opacity(0.10),
-                    .black.opacity(0.28),
-                    .black.opacity(0.88)
-                ],
-                startPoint: .top,
-                endPoint: .bottom
-            )
-
+            Color.clear
             VStack(alignment: .leading, spacing: 12) {
                 Spacer(minLength: 0)
 
@@ -1436,6 +1427,7 @@ private struct ContinueWatchingCard: View, Equatable {
             ContinueArtworkView(url: imageURL)
         }
         .clipShape(RoundedRectangle(cornerRadius: 24, style: .continuous))
+        .contentShape(RoundedRectangle(cornerRadius: 24, style: .continuous))
         .shadow(color: .black.opacity(0.18), radius: 18, x: 0, y: 8)
     }
 
@@ -1451,6 +1443,18 @@ private struct ContinueWatchingCard: View, Equatable {
 private struct ContinueArtworkView: View {
     let url: URL?
 
+    private var shade: some View {
+        LinearGradient(
+            colors: [
+                .black.opacity(0.10),
+                .black.opacity(0.28),
+                .black.opacity(0.88)
+            ],
+            startPoint: .top,
+            endPoint: .bottom
+        )
+    }
+
     var body: some View {
         AsyncCachedImage(
             url: url,
@@ -1458,15 +1462,18 @@ private struct ContinueArtworkView: View {
             revealStyle: .vignetteMaterialize(cornerRadius: 24)
         ) {
             PosterShimmerPlaceholder(cornerRadius: 24, seed: url?.absoluteString)
+                .overlay { PosterLoadingCaptionShade(cornerRadius: 24) }
         } content: { image in
-            Image(uiImage: image)
-                .resizable()
-                .aspectRatio(contentMode: .fill)
-                .frame(maxWidth: .infinity, maxHeight: .infinity)
+            // Keep the reveal and gradient aligned to the card for portrait sources too.
+            Color.clear
+                .overlay { Image(uiImage: image).resizable().scaledToFill() }
+                .clipped()
+                .overlay(shade)
         } fallback: {
             ContinueArtworkPlaceholder()
+                .background(Color(UIColor.secondarySystemFill))
+                .overlay(shade)
         }
-        .background(Color(UIColor.secondarySystemFill))
     }
 }
 

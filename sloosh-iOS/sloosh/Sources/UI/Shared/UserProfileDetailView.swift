@@ -498,6 +498,10 @@ private struct AuthorMomentPosterCard: View {
     let cardStyle: CardStyle
     let onTap: () -> Void
 
+    @State private var isPosterLoading = true
+
+    private var showsWave: Bool { thumbnailURL != nil && isPosterLoading }
+
     private var thumbnailURL: URL? {
         if let path = clip.posterPath ?? clip.backdropPath {
             if path.hasPrefix("http://") || path.hasPrefix("https://") {
@@ -540,7 +544,8 @@ private struct AuthorMomentPosterCard: View {
                 AsyncCachedImage(
                     url: url,
                     maxPixelSize: 800,
-                    revealStyle: .vignetteMaterialize(cornerRadius: 12)
+                    revealStyle: .vignetteMaterialize(cornerRadius: 12),
+                    isExternalLoading: $isPosterLoading
                 ) {
                     PosterShimmerPlaceholder(cornerRadius: 12, seed: url.absoluteString)
                         .aspectRatio(2/3, contentMode: .fit)
@@ -591,13 +596,15 @@ private struct AuthorMomentPosterCard: View {
                 posterImageView
                     .aspectRatio(2/3, contentMode: .fill)
 
-                // Scrim at bottom of poster for views badge contrast
-                LinearGradient(
-                    colors: [.clear, .black.opacity(0.45)],
-                    startPoint: .center,
-                    endPoint: .bottom
-                )
-                .allowsHitTesting(false)
+                if !showsWave {
+                    // Scrim at bottom of poster for views badge contrast
+                    LinearGradient(
+                        colors: [.clear, .black.opacity(0.45)],
+                        startPoint: .center,
+                        endPoint: .bottom
+                    )
+                    .allowsHitTesting(false)
+                }
 
                 // Views badge at bottom-leading
                 viewsBadge
@@ -640,18 +647,22 @@ private struct AuthorMomentPosterCard: View {
                 Spacer()
             }
 
-            // Progressive blur and dark gradient at bottom of poster
-            VariableBlurView(
-                maxBlurRadius: 6,
-                direction: .blurredBottomClearTop,
-                tintColor: .black,
-                tintOpacity: 0.82,
-                style: .dark,
-                haloIntensity: 0
-            )
-            .frame(height: 72)
-            .frame(maxWidth: .infinity, alignment: .bottom)
-            .allowsHitTesting(false)
+            if showsWave {
+                PosterLoadingCaptionShade(cornerRadius: 12)
+            } else {
+                // Progressive blur and dark gradient at bottom of poster
+                VariableBlurView(
+                    maxBlurRadius: 6,
+                    direction: .blurredBottomClearTop,
+                    tintColor: .black,
+                    tintOpacity: 0.82,
+                    style: .dark,
+                    haloIntensity: 0
+                )
+                .frame(height: 72)
+                .frame(maxWidth: .infinity, alignment: .bottom)
+                .allowsHitTesting(false)
+            }
 
             // Metadata inside poster
             VStack(alignment: .leading, spacing: 2) {

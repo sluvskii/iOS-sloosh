@@ -617,7 +617,7 @@ private struct TierPosterTileView: View {
     var body: some View {
         let shape = RoundedRectangle(cornerRadius: 9, style: .continuous)
 
-        Color(UIColor.tertiarySystemFill)
+        Color.clear
             .frame(width: width, height: height)
             .overlay {
                 AsyncCachedImage(

@@ -5,7 +5,7 @@ import Combine
 public enum ImageRevealStyle: Equatable, Sendable {
     /// Smooth GPU opacity crossfade + subtle scale settle (logos, avatars, icons).
     case fade
-    /// Gemini-inspired squircle vignette bloom + 45-degree halftone crystallization into full-bleed artwork.
+    /// Gemini-inspired squircle vignette bloom + halftone crystallization into full-bleed artwork.
     case vignetteMaterialize(cornerRadius: CGFloat = 12)
 }
 
@@ -79,20 +79,36 @@ public struct PosterShimmerPlaceholder: View {
     private func surface(time: Float) -> some View {
         let dark: Float = colorScheme == .dark ? 1 : 0
         let fill = surfaceStyle.baseOpacity(dark: colorScheme == .dark, reduceTransparency: reduceTransparency)
-        let glass: Float = surfaceStyle == .glass ? 1 : 0
         let phase = seed.map { Float(PosterPlaceholderPolicy.phaseOffset(forSeed: $0)) } ?? fallbackPhase
         let radius = cornerRadius.isFinite ? Float(max(0, cornerRadius)) : Float.greatestFiniteMagnitude
         // Metal clamps the radius to half the short edge and feathers the silhouette.
         return Rectangle().fill(.white).visualEffect { content, proxy in
             content.colorEffect(ShaderLibrary.posterHalftoneWave(
                 .float(time), .float2(proxy.size), .float(dark), .float(phase), .float(radius),
-                .float(fill), .float(glass)
+                .float(fill)
             ))
         }
     }
 }
 
-/// Animatable single-pass Metal reveal: expands a soft squircle vignette + 45-degree halftone
+/// Preserve white caption contrast without painting a hard card under the wave.
+struct PosterLoadingCaptionShade: View {
+    let cornerRadius: CGFloat
+    @Environment(\.colorScheme) private var colorScheme
+
+    var body: some View {
+        if colorScheme == .light {
+            let radius = Float(cornerRadius)
+            LinearGradient(colors: [.clear, .black.opacity(0.76)], startPoint: .center, endPoint: .bottom)
+                .visualEffect { content, proxy in
+                    content.colorEffect(ShaderLibrary.posterCaptionFade(.float2(proxy.size), .float(radius)))
+                }
+                .allowsHitTesting(false)
+        }
+    }
+}
+
+/// Animatable single-pass Metal reveal: expands a soft squircle vignette + halftone
 /// crystallization frontier from the heart of the card outward into crisp full-bleed artwork,
 /// then detaches cleanly (`isActive == false`) for zero steady-state GPU cost.
 struct PosterVignetteRevealModifier: ViewModifier, Animatable {

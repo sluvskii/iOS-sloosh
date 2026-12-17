@@ -6,13 +6,11 @@ import Foundation
 public enum PosterWaveSurface: Sendable {
     case standard
     case backdrop
-    case glass
 
     func baseOpacity(dark: Bool, reduceTransparency: Bool) -> Float {
         switch self {
         case .backdrop: return 0
-        case .standard: return reduceTransparency ? 0.19 : (dark ? 0.105 : 0.085)
-        case .glass: return reduceTransparency ? 0.21 : (dark ? 0.075 : 0.065)
+        case .standard: return reduceTransparency ? 0.18 : (dark ? 0.078 : 0.068)
         }
     }
 }

@@ -372,11 +372,10 @@ struct SlooshCacheAndErrorTests {
                 check(PosterWaveSurface.backdrop.baseOpacity(dark: dark, reduceTransparency: reduced) == 0,
                       "Hero only paints the wave")
             }
-            let glass = PosterWaveSurface.glass.baseOpacity(dark: dark, reduceTransparency: false)
             let standard = PosterWaveSurface.standard.baseOpacity(dark: dark, reduceTransparency: false)
-            check(glass > 0 && glass < standard && standard < 0.15, "Tint preserves the underlying artwork")
-            check(PosterWaveSurface.glass.baseOpacity(dark: dark, reduceTransparency: true) > glass,
-                  "Reduce Transparency strengthens control silhouettes")
+            check(standard > 0 && standard < 0.10, "Shared skeleton tint preserves the underlying surface")
+            check(PosterWaveSurface.standard.baseOpacity(dark: dark, reduceTransparency: true) > standard,
+                  "Reduce Transparency strengthens skeleton silhouettes")
         }
 
         // 13. PosterPlaceholderPolicy & PosterRevealPacerPolicy: smooth reveal & 45fps hitch-free pacing

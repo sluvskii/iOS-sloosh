@@ -2964,14 +2964,15 @@ struct EpisodeCellView: View {
         return formatter.string(from: date)
     }
 
+    private var previewShade: some View {
+        LinearGradient(colors: [.clear, .black.opacity(0.35)], startPoint: .top, endPoint: .bottom)
+            .frame(height: 24)
+            .allowsHitTesting(false)
+    }
+
     var body: some View {
         VStack(alignment: .leading, spacing: 8) {
             ZStack {
-                // Background Card
-                RoundedRectangle(cornerRadius: 12)
-                    .fill(Color(UIColor.tertiarySystemFill))
-                    .frame(width: 160, height: 90)
-                
                 // Preview Image
                 AsyncCachedImage(
                     url: previewUrl,
@@ -2985,8 +2986,10 @@ struct EpisodeCellView: View {
                         .resizable()
                         .aspectRatio(contentMode: .fill)
                         .frame(width: 160, height: 90)
-                        .clipShape(RoundedRectangle(cornerRadius: 12))
                         .opacity(isAvailable ? 1.0 : 0.85)
+                        .background(Color(UIColor.tertiarySystemFill))
+                        .overlay(alignment: .bottom) { previewShade }
+                        .clipShape(RoundedRectangle(cornerRadius: 12))
                 } fallback: {
                     ZStack {
                         LinearGradient(
@@ -2999,22 +3002,10 @@ struct EpisodeCellView: View {
                             .foregroundColor(.white.opacity(0.35))
                     }
                     .frame(width: 160, height: 90)
+                    .overlay(alignment: .bottom) { previewShade }
                     .clipShape(RoundedRectangle(cornerRadius: 12))
                 }
                 .animation(.easeInOut(duration: 0.25), value: previewUrl)
-                
-                // Dark gradient overlay
-                VStack {
-                    Spacer()
-                    LinearGradient(
-                        gradient: Gradient(colors: [.clear, .black.opacity(0.35)]),
-                        startPoint: .top,
-                        endPoint: .bottom
-                    )
-                    .frame(height: 24)
-                }
-                .clipShape(RoundedRectangle(cornerRadius: 12))
-                .allowsHitTesting(false)
                 
                 // Progress Bar (Bottom Aligned, only if available)
                 if isAvailable, let progress = progressFractionState, progress > 0.02 {
@@ -3132,6 +3123,7 @@ struct EpisodeCellView: View {
                 }
             }
             .frame(width: 160, height: 90)
+            .contentShape(RoundedRectangle(cornerRadius: 12))
             .contextMenu {
                 if isAvailable {
                     Button {
@@ -4124,38 +4116,47 @@ private struct CrewSection: View {
     }
 }
 
+// Keep presentation chrome inside the resolved image and missing-photo states.
+// Neither a disk nor a stroke should sit underneath the loading vignette.
+private struct CreditPortrait: View {
+    let photo: String?
+
+    var body: some View {
+        AsyncCachedImage(url: photo.flatMap { URL(string: $0) }) {
+            PosterShimmerPlaceholder(cornerRadius: .infinity, seed: photo)
+        } content: { image in
+            Image(uiImage: image)
+                .resizable()
+                .scaledToFill()
+                .frame(width: 76, height: 76)
+                .clipShape(Circle())
+                .overlay(border)
+        } fallback: {
+            Circle()
+                .fill(Color.white.opacity(0.08))
+                .overlay {
+                    Image(systemName: "person.fill")
+                        .font(.system(size: 28))
+                        .foregroundStyle(Color.white.opacity(0.35))
+                }
+                .overlay(border)
+        }
+        .frame(width: 76, height: 76)
+        .contentShape(Circle())
+        .shadow(color: .black.opacity(0.25), radius: 6, x: 0, y: 3)
+    }
+
+    private var border: some View {
+        Circle().strokeBorder(Color.white.opacity(0.12), lineWidth: 1)
+    }
+}
+
 private struct CrewCardView: View {
     let member: CrewMemberDto
 
     var body: some View {
         VStack(spacing: 6) {
-            ZStack {
-                Circle()
-                    .fill(Color.white.opacity(0.08))
-                    .frame(width: 76, height: 76)
-
-                if let photo = member.photo, let url = URL(string: photo) {
-                    AsyncCachedImage(url: url) {
-                        PosterShimmerPlaceholder(cornerRadius: .infinity)
-                            .frame(width: 76, height: 76)
-                    } content: { image in
-                        Image(uiImage: image)
-                            .resizable()
-                            .aspectRatio(contentMode: .fill)
-                            .frame(width: 76, height: 76)
-                            .clipShape(Circle())
-                    } fallback: {
-                        placeholder
-                    }
-                } else {
-                    placeholder
-                }
-            }
-            .overlay(
-                Circle()
-                    .strokeBorder(Color.white.opacity(0.12), lineWidth: 1)
-            )
-            .shadow(color: .black.opacity(0.25), radius: 6, x: 0, y: 3)
+            CreditPortrait(photo: member.photo)
 
             VStack(spacing: 2) {
                 Text(member.name)
@@ -4179,13 +4180,6 @@ private struct CrewCardView: View {
             .frame(width: 76)
         }
         .frame(width: 76)
-    }
-
-    private var placeholder: some View {
-        Image(systemName: "person.fill")
-            .font(.system(size: 28))
-            .foregroundStyle(Color.white.opacity(0.35))
-            .frame(width: 76, height: 76)
     }
 }
 
@@ -4232,33 +4226,7 @@ private struct ActorCardView: View {
 
     var body: some View {
         VStack(spacing: 6) {
-            ZStack {
-                Circle()
-                    .fill(Color.white.opacity(0.08))
-                    .frame(width: 76, height: 76)
-
-                if let photo = actor.photo, let url = URL(string: photo) {
-                    AsyncCachedImage(url: url) {
-                        PosterShimmerPlaceholder(cornerRadius: .infinity)
-                            .frame(width: 76, height: 76)
-                    } content: { image in
-                        Image(uiImage: image)
-                            .resizable()
-                            .aspectRatio(contentMode: .fill)
-                            .frame(width: 76, height: 76)
-                            .clipShape(Circle())
-                    } fallback: {
-                        placeholder
-                    }
-                } else {
-                    placeholder
-                }
-            }
-            .overlay(
-                Circle()
-                    .strokeBorder(Color.white.opacity(0.12), lineWidth: 1)
-            )
-            .shadow(color: .black.opacity(0.25), radius: 6, x: 0, y: 3)
+            CreditPortrait(photo: actor.photo)
 
             VStack(spacing: 2) {
                 Text(actor.name)
@@ -4282,13 +4250,6 @@ private struct ActorCardView: View {
             .frame(width: 76)
         }
         .frame(width: 76)
-    }
-
-    private var placeholder: some View {
-        Image(systemName: "person.fill")
-            .font(.system(size: 28))
-            .foregroundStyle(Color.white.opacity(0.35))
-            .frame(width: 76, height: 76)
     }
 }
 
@@ -4342,19 +4303,13 @@ private struct TrailerCardView: View {
                             .aspectRatio(contentMode: .fill)
                             .frame(width: 220, height: 124)
                             .clipped()
+                            .overlay(thumbnailDecoration)
                     } fallback: {
                         fallbackThumbnail
                     }
                 } else {
                     fallbackThumbnail
                 }
-
-                // Subtle bottom gradient for readability
-                LinearGradient(
-                    colors: [.clear, .black.opacity(0.45)],
-                    startPoint: .center,
-                    endPoint: .bottom
-                )
 
                 // Centered Liquid Glass Play Badge
                 Image(systemName: "play.fill")
@@ -4367,10 +4322,7 @@ private struct TrailerCardView: View {
             }
             .frame(width: 220, height: 124)
             .clipShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
-            .overlay(
-                RoundedRectangle(cornerRadius: 14, style: .continuous)
-                    .strokeBorder(Color.white.opacity(0.12), lineWidth: 1)
-            )
+            .contentShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
             .shadow(color: Color.black.opacity(0.2), radius: 6, x: 0, y: 3)
 
             Text(trailer.name)
@@ -4382,6 +4334,14 @@ private struct TrailerCardView: View {
         }
     }
 
+    private var thumbnailDecoration: some View {
+        LinearGradient(colors: [.clear, .black.opacity(0.45)], startPoint: .center, endPoint: .bottom)
+            .overlay {
+                RoundedRectangle(cornerRadius: 14, style: .continuous)
+                    .strokeBorder(Color.white.opacity(0.12), lineWidth: 1)
+            }
+    }
+
     private var fallbackThumbnail: some View {
         ZStack {
             Rectangle()
@@ -4391,6 +4351,7 @@ private struct TrailerCardView: View {
                 .font(.system(size: 28))
                 .foregroundStyle(Color.white.opacity(0.35))
         }
+        .overlay(thumbnailDecoration)
     }
 }
 

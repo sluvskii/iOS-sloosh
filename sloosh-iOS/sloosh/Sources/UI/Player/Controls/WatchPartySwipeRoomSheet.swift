@@ -300,6 +300,14 @@ struct WatchPartySwipeRoomSheet: View {
         .frame(height: 440)
     }
 
+    private var swipeCardShade: some View {
+        LinearGradient(
+            colors: [.clear, .black.opacity(0.35), .black.opacity(0.92)],
+            startPoint: .center,
+            endPoint: .bottom
+        )
+    }
+
     private func swipeCardView(card: WatchPartySwipeCard, isInteractive: Bool) -> some View {
         ZStack(alignment: .bottomLeading) {
             if let urlStr = card.posterUrl ?? card.backdropUrl, let url = URL(string: urlStr) {
@@ -309,10 +317,12 @@ struct WatchPartySwipeRoomSheet: View {
                     revealStyle: .vignetteMaterialize(cornerRadius: 24)
                 ) {
                     PosterShimmerPlaceholder(cornerRadius: 24, seed: url.absoluteString)
+                        .overlay { PosterLoadingCaptionShade(cornerRadius: 24) }
                 } content: { image in
-                    Image(uiImage: image)
-                        .resizable()
-                        .aspectRatio(contentMode: .fill)
+                    Color.clear
+                        .overlay { Image(uiImage: image).resizable().scaledToFill() }
+                        .clipped()
+                        .overlay(swipeCardShade)
                 } fallback: {
                     Rectangle().fill(Color.white.opacity(0.08))
                         .overlay {
@@ -320,16 +330,12 @@ struct WatchPartySwipeRoomSheet: View {
                                 .font(.system(size: 36))
                                 .foregroundStyle(.white.opacity(0.4))
                         }
+                        .overlay(swipeCardShade)
                 }
             } else {
                 Rectangle().fill(Color.white.opacity(0.08))
+                    .overlay(swipeCardShade)
             }
-
-            LinearGradient(
-                colors: [.clear, .black.opacity(0.35), .black.opacity(0.92)],
-                startPoint: .center,
-                endPoint: .bottom
-            )
 
             VStack(alignment: .leading, spacing: 8) {
                 HStack(spacing: 8) {

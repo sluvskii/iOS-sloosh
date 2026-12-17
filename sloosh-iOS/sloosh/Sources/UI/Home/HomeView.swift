@@ -789,6 +789,7 @@ struct MoviePosterCard: View {
     @AppStorage("useLogosInCatalog") private var useLogosInCatalog: Bool = false
     @AppStorage("showCatalogMetadata") private var showCatalogMetadata = true
 
+    @State private var isOverlayPosterLoading = true
     @State private var fetchedPoster: (identity: CatalogArtworkIdentity, artwork: CatalogLogoRepository.Artwork)?
     @State private var artworkRevision = 0
     private var artworkIdentity: CatalogArtworkIdentity? {
@@ -859,22 +860,26 @@ struct MoviePosterCard: View {
     }
 
     private var overlayBody: some View {
-        RemotePosterView(url: posterURL, fallbackUrl: fallbackPosterURL, cornerRadius: 12) {
+        RemotePosterView(url: posterURL, fallbackUrl: fallbackPosterURL, cornerRadius: 12, isLoading: $isOverlayPosterLoading) {
             ZStack(alignment: .bottomLeading) {
-                // Progressive blur with dark tint at the bottom of the poster
-                VariableBlurView(
-                    maxBlurRadius: 4.5,
-                    direction: .blurredBottomClearTop,
-                    tintColor: .black,
-                    tintOpacity: 0.82,
-                    style: .dark,
-                    haloIntensity: 0,
-                    allowsDelayedHeals: false
-                )
-                .frame(height: 60)
-                .frame(maxWidth: .infinity, alignment: .bottom)
-                .allowsHitTesting(false)
-                
+                if isOverlayPosterLoading {
+                    PosterLoadingCaptionShade(cornerRadius: 12)
+                } else {
+                    // Progressive blur with dark tint at the bottom of the poster
+                    VariableBlurView(
+                        maxBlurRadius: 4.5,
+                        direction: .blurredBottomClearTop,
+                        tintColor: .black,
+                        tintOpacity: 0.82,
+                        style: .dark,
+                        haloIntensity: 0,
+                        allowsDelayedHeals: false
+                    )
+                    .frame(height: 60)
+                    .frame(maxWidth: .infinity, alignment: .bottom)
+                    .allowsHitTesting(false)
+                }
+
                 // Metadata inside the poster
                 MovieCardCaptionView(
                     movie: movie, isOverlay: true,

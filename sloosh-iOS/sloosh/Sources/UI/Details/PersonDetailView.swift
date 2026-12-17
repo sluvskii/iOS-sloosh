@@ -772,6 +772,11 @@ private struct PersonPhotosSection: View {
     let onSave: (String) -> Void
     let onShare: (String) -> Void
 
+    private var photoBorder: some View {
+        RoundedRectangle(cornerRadius: 14)
+            .strokeBorder(Color.white.opacity(0.12), lineWidth: 1)
+    }
+
     var body: some View {
         VStack(alignment: .leading, spacing: 12) {
             Text("Фотографии")
@@ -800,15 +805,14 @@ private struct PersonPhotosSection: View {
                                     .aspectRatio(contentMode: .fill)
                                     .frame(width: 120, height: 160)
                                     .clipShape(RoundedRectangle(cornerRadius: 14))
+                                    .overlay(photoBorder)
                             } fallback: {
                                 RoundedRectangle(cornerRadius: 14)
                                     .fill(Color.white.opacity(0.08))
                                     .frame(width: 120, height: 160)
+                                    .overlay(photoBorder)
                             }
-                            .overlay(
-                                RoundedRectangle(cornerRadius: 14)
-                                    .strokeBorder(Color.white.opacity(0.12), lineWidth: 1)
-                            )
+                            .contentShape(RoundedRectangle(cornerRadius: 14))
                             .matchedTransitionSource(id: "person_photo_\(idx)", in: namespace)
                         }
                         .buttonStyle(.plain)

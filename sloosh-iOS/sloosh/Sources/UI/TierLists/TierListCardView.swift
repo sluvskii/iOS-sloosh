@@ -97,7 +97,7 @@ struct TierListCardView: View {
 
     @ViewBuilder
     private func poster(_ urlString: String) -> some View {
-        Color(UIColor.tertiarySystemFill)
+        Color.clear
             .overlay {
                 AsyncCachedImage(
                     url: URL(string: urlString),
@@ -111,7 +111,7 @@ struct TierListCardView: View {
                             .resizable()
                             .aspectRatio(contentMode: .fill)
                     },
-                    fallback: { Color.clear }
+                    fallback: { Color(UIColor.tertiarySystemFill) }
                 )
             }
             .clipped()

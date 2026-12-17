@@ -23,9 +23,9 @@ private struct DownloadArtworkView: View {
                 AsyncCachedImage(
                     url: url,
                     maxPixelSize: 960,
-                    revealStyle: .vignetteMaterialize(cornerRadius: 20)
+                    revealStyle: .vignetteMaterialize(cornerRadius: 12)
                 ) {
-                    PosterShimmerPlaceholder(cornerRadius: 20, seed: url.absoluteString)
+                    PosterShimmerPlaceholder(cornerRadius: 12, seed: url.absoluteString)
                 } content: { image in
                     Image(uiImage: image)
                         .resizable()
@@ -38,7 +38,6 @@ private struct DownloadArtworkView: View {
                 DownloadArtworkPlaceholder()
             }
         }
-        .background(Color(UIColor.secondarySystemFill))
         .task(id: localUrl?.path) {
             guard let path = localUrl?.path else { return }
             let cacheKey = "local_poster:\(path)"
@@ -73,6 +72,7 @@ private struct DownloadArtworkPlaceholder: View {
                 .font(.system(size: 40, weight: .semibold))
                 .foregroundStyle(.secondary)
         }
+        .background(Color(UIColor.secondarySystemFill))
     }
 }
 
