@@ -725,9 +725,7 @@ struct PlayerClipTrimmerView: View {
             }
             // Мягкая индикация генерации кадров — только пока не готово ни одного кадра
             if session.frames.isEmpty {
-                Rectangle()
-                    .fill(Color.white.opacity(0.05))
-                    .shimmer()
+                PosterShimmerPlaceholder(cornerRadius: 0)
             }
         }
     }

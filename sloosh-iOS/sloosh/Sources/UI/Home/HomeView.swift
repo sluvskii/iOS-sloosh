@@ -1046,11 +1046,11 @@ struct MoviePosterCardPlaceholder: View {
                 PosterShimmerPlaceholder(cornerRadius: 12, seed: cardSeed)
                     .aspectRatio(2/3, contentMode: .fill)
                 
-                CatalogCaptionSkeleton(isOverlay: false, useLogos: useLogosInCatalog, showsMetadata: showCatalogMetadata)
+                CatalogCaptionSkeleton(isOverlay: false, useLogos: useLogosInCatalog, showsMetadata: showCatalogMetadata, shimmerSeed: cardSeed)
                     .padding(.horizontal, 4)
                     .padding(.bottom, 2)
-                    .posterCaptionShimmer(seed: cardSeed, yOffset: 0.86)
             }
+            .posterWaveGroup()
         case .overlay:
             PosterShimmerPlaceholder(cornerRadius: 12, seed: cardSeed)
                 .aspectRatio(2/3, contentMode: .fit)

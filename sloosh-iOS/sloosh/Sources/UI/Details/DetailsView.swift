@@ -1988,10 +1988,8 @@ private struct DetailsSkeletonView: View {
             Color.clear
                 .frame(height: max(120, baseHeight - topInset))
                 .overlay(alignment: .top) {
-                    Rectangle()
-                        .fill(Color.white.opacity(0.08))
+                    PosterShimmerPlaceholder(cornerRadius: 0)
                         .frame(height: baseHeight)
-                        .shimmer()
                         .mask(BackdropFadeMask())
                         .offset(y: -topInset)
                 }
@@ -1999,68 +1997,52 @@ private struct DetailsSkeletonView: View {
             VStack(alignment: .center, spacing: 12) {
                 // Page indicator placeholder
                 HStack(spacing: 5) {
-                    Capsule()
-                        .fill(Color.white.opacity(0.18))
+                    PosterShimmerPlaceholder(cornerRadius: .infinity)
                         .frame(width: 20, height: 3)
-                    Capsule()
-                        .fill(Color.white.opacity(0.08))
+                    PosterShimmerPlaceholder(cornerRadius: .infinity)
                         .frame(width: 14, height: 3)
-                    Capsule()
-                        .fill(Color.white.opacity(0.08))
+                    PosterShimmerPlaceholder(cornerRadius: .infinity)
                         .frame(width: 14, height: 3)
                 }
-                .shimmer()
                 .padding(.top, 2)
 
                 // Logo/Title placeholder
-                RoundedRectangle(cornerRadius: 8, style: .continuous)
-                    .fill(Color.white.opacity(0.12))
+                PosterShimmerPlaceholder(cornerRadius: 8)
                     .frame(width: 230, height: 36)
                     .padding(.bottom, 8)
-                    .shimmer()
                 
                 // Metadata row placeholder
                 HStack(spacing: 8) {
                     // Rating badge
-                    RoundedRectangle(cornerRadius: 6, style: .continuous)
-                        .fill(Color.white.opacity(0.14))
+                    PosterShimmerPlaceholder(cornerRadius: 6)
                         .frame(width: 32, height: 20)
 
                     // Age rating
-                    RoundedRectangle(cornerRadius: 4, style: .continuous)
-                        .fill(Color.white.opacity(0.09))
+                    PosterShimmerPlaceholder(cornerRadius: 4)
                         .frame(width: 26, height: 16)
 
                     // Year
-                    RoundedRectangle(cornerRadius: 4, style: .continuous)
-                        .fill(Color.white.opacity(0.09))
+                    PosterShimmerPlaceholder(cornerRadius: 4)
                         .frame(width: 38, height: 16)
 
                     // Country
-                    RoundedRectangle(cornerRadius: 4, style: .continuous)
-                        .fill(Color.white.opacity(0.09))
+                    PosterShimmerPlaceholder(cornerRadius: 4)
                         .frame(width: 64, height: 16)
 
                     // Duration
-                    RoundedRectangle(cornerRadius: 4, style: .continuous)
-                        .fill(Color.white.opacity(0.09))
+                    PosterShimmerPlaceholder(cornerRadius: 4)
                         .frame(width: 56, height: 16)
                 }
-                .shimmer()
                 
                 // Same circular action layout as the loaded hero.
                 HStack(spacing: DetailsHeroActionMetrics.spacing) {
-                    Circle()
-                        .fill(Color.white.opacity(0.1))
+                    PosterShimmerPlaceholder(cornerRadius: .infinity)
                         .frame(width: DetailsHeroActionMetrics.secondaryDiameter, height: DetailsHeroActionMetrics.secondaryDiameter)
-                    Circle()
-                        .fill(Color.white.opacity(0.16))
+                    PosterShimmerPlaceholder(cornerRadius: .infinity)
                         .frame(width: DetailsHeroActionMetrics.primaryDiameter, height: DetailsHeroActionMetrics.primaryDiameter)
-                    Circle()
-                        .fill(Color.white.opacity(0.1))
+                    PosterShimmerPlaceholder(cornerRadius: .infinity)
                         .frame(width: DetailsHeroActionMetrics.secondaryDiameter, height: DetailsHeroActionMetrics.secondaryDiameter)
                 }
-                .shimmer()
                 .padding(.top, 8)
                 .padding(.bottom, -4)
 
@@ -2068,47 +2050,36 @@ private struct DetailsSkeletonView: View {
                 VStack(alignment: .leading, spacing: 18) {
                     // Genres
                     VStack(alignment: .leading, spacing: 10) {
-                        RoundedRectangle(cornerRadius: 4, style: .continuous)
-                            .fill(Color.white.opacity(0.12))
+                        PosterShimmerPlaceholder(cornerRadius: 4)
                             .frame(width: 70, height: 20)
                         
                         HStack(spacing: 8) {
-                            Capsule()
-                                .fill(Color.white.opacity(0.09))
+                            PosterShimmerPlaceholder(cornerRadius: .infinity)
                                 .frame(width: 88, height: 32)
-                            Capsule()
-                                .fill(Color.white.opacity(0.09))
+                            PosterShimmerPlaceholder(cornerRadius: .infinity)
                                 .frame(width: 108, height: 32)
-                            Capsule()
-                                .fill(Color.white.opacity(0.09))
+                            PosterShimmerPlaceholder(cornerRadius: .infinity)
                                 .frame(width: 76, height: 32)
                             Spacer()
                         }
                     }
-                    .shimmer()
                     
                     // Description
                     VStack(alignment: .leading, spacing: 10) {
-                        RoundedRectangle(cornerRadius: 4, style: .continuous)
-                            .fill(Color.white.opacity(0.12))
+                        PosterShimmerPlaceholder(cornerRadius: 4)
                             .frame(width: 95, height: 20)
                         
                         VStack(alignment: .leading, spacing: 7) {
-                            RoundedRectangle(cornerRadius: 4, style: .continuous)
-                                .fill(Color.white.opacity(0.09))
+                            PosterShimmerPlaceholder(cornerRadius: 4)
                                 .frame(height: 15)
-                            RoundedRectangle(cornerRadius: 4, style: .continuous)
-                                .fill(Color.white.opacity(0.09))
+                            PosterShimmerPlaceholder(cornerRadius: 4)
                                 .frame(height: 15)
-                            RoundedRectangle(cornerRadius: 4, style: .continuous)
-                                .fill(Color.white.opacity(0.09))
+                            PosterShimmerPlaceholder(cornerRadius: 4)
                                 .frame(height: 15)
-                            RoundedRectangle(cornerRadius: 4, style: .continuous)
-                                .fill(Color.white.opacity(0.09))
+                            PosterShimmerPlaceholder(cornerRadius: 4)
                                 .frame(width: 220, height: 15)
                         }
                     }
-                    .shimmer()
                 }
                 .padding(.top, 20)
                 .padding(.horizontal)
@@ -2116,8 +2087,7 @@ private struct DetailsSkeletonView: View {
 
                 // Actors Section placeholder
                 VStack(alignment: .leading, spacing: 12) {
-                    RoundedRectangle(cornerRadius: 4, style: .continuous)
-                        .fill(Color.white.opacity(0.12))
+                    PosterShimmerPlaceholder(cornerRadius: 4)
                         .frame(width: 75, height: 18)
                         .padding(.horizontal, 16)
 
@@ -2125,14 +2095,11 @@ private struct DetailsSkeletonView: View {
                         HStack(spacing: 10) {
                             ForEach(0..<5) { _ in
                                 VStack(spacing: 6) {
-                                    Circle()
-                                        .fill(Color.white.opacity(0.09))
+                                    PosterShimmerPlaceholder(cornerRadius: .infinity)
                                         .frame(width: 76, height: 76)
-                                    RoundedRectangle(cornerRadius: 3, style: .continuous)
-                                        .fill(Color.white.opacity(0.08))
+                                    PosterShimmerPlaceholder(cornerRadius: 3)
                                         .frame(width: 62, height: 11)
-                                    RoundedRectangle(cornerRadius: 3, style: .continuous)
-                                        .fill(Color.white.opacity(0.06))
+                                    PosterShimmerPlaceholder(cornerRadius: 3)
                                         .frame(width: 46, height: 9)
                                 }
                             }
@@ -2140,29 +2107,25 @@ private struct DetailsSkeletonView: View {
                         .padding(.horizontal, 16)
                     }
                 }
-                .shimmer()
                 .padding(.top, 16)
                 .frame(maxWidth: .infinity, alignment: .leading)
 
                 // Similar Media placeholder
                 VStack(alignment: .leading, spacing: 12) {
-                    RoundedRectangle(cornerRadius: 4, style: .continuous)
-                        .fill(Color.white.opacity(0.12))
+                    PosterShimmerPlaceholder(cornerRadius: 4)
                         .frame(width: 140, height: 18)
                         .padding(.horizontal, 16)
 
                     ScrollView(.horizontal, showsIndicators: false) {
                         HStack(spacing: 14) {
                             ForEach(0..<4) { _ in
-                                RoundedRectangle(cornerRadius: 12, style: .continuous)
-                                    .fill(Color.white.opacity(0.08))
+                                PosterShimmerPlaceholder(cornerRadius: 12)
                                     .frame(width: 120, height: 180)
                             }
                         }
                         .padding(.horizontal, 16)
                     }
                 }
-                .shimmer()
                 .padding(.top, 16)
                 .frame(maxWidth: .infinity, alignment: .leading)
 
@@ -2172,6 +2135,7 @@ private struct DetailsSkeletonView: View {
             .frame(maxWidth: .infinity, alignment: .center)
             .offset(y: verticalSizeClass == .compact ? -60 : -25)
         }
+        .posterWaveGroup()
     }
 }
 
@@ -4172,10 +4136,8 @@ private struct CrewCardView: View {
 
                 if let photo = member.photo, let url = URL(string: photo) {
                     AsyncCachedImage(url: url) {
-                        Circle()
-                            .fill(Color.white.opacity(0.08))
+                        PosterShimmerPlaceholder(cornerRadius: .infinity)
                             .frame(width: 76, height: 76)
-                            .shimmer()
                     } content: { image in
                         Image(uiImage: image)
                             .resizable()
@@ -4277,10 +4239,8 @@ private struct ActorCardView: View {
 
                 if let photo = actor.photo, let url = URL(string: photo) {
                     AsyncCachedImage(url: url) {
-                        Circle()
-                            .fill(Color.white.opacity(0.08))
+                        PosterShimmerPlaceholder(cornerRadius: .infinity)
                             .frame(width: 76, height: 76)
-                            .shimmer()
                     } content: { image in
                         Image(uiImage: image)
                             .resizable()

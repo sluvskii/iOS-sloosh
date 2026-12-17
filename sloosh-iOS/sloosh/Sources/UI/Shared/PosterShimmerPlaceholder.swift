@@ -9,140 +9,80 @@ public enum ImageRevealStyle: Equatable, Sendable {
     case vignetteMaterialize(cornerRadius: CGFloat = 12)
 }
 
-/// Flagship Gemini-inspired Metal halftone dot-matrix light-wave loading surface for posters.
-/// - Single GPU `.colorEffect` pass (no extra CAMetalLayer/offscreen drawables).
-/// - Throttled to 45 fps and auto-paused on Reduce Motion, Low Power Mode, or inactive scenes.
-/// - Exact full card footprint with velvety perimeter vignette matching real poster dimensions 1:1.
-public struct PosterShimmerPlaceholder: View {
-    public var cornerRadius: CGFloat
-    public var seed: String?
+// A screen with many skeleton shapes shares one timeline and power-mode subscription.
+private struct PosterWaveTime: EnvironmentKey {
+    static let defaultValue: Float? = nil
+}
 
-    @Environment(\.colorScheme) private var colorScheme
+private extension EnvironmentValues {
+    var posterWaveTime: Float? {
+        get { self[PosterWaveTime.self] }
+        set { self[PosterWaveTime.self] = newValue }
+    }
+}
+
+private struct PosterWaveClock<Content: View>: View {
     @Environment(\.scenePhase) private var scenePhase
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @State private var lowPowerMode = ProcessInfo.processInfo.isLowPowerModeEnabled
-    @State private var fallbackPhase: Double = Double.random(in: 0..<(2.0 * Double.pi))
+    let content: (Float) -> Content
 
+    var body: some View {
+        let paused = PosterPlaceholderPolicy.isAnimationPaused(
+            reduceMotion: reduceMotion, isSceneActive: scenePhase == .active, isLowPowerMode: lowPowerMode
+        )
+        TimelineView(.animation(minimumInterval: PosterPlaceholderPolicy.frameIntervalSeconds, paused: paused)) { timeline in
+            let time = paused ? PosterPlaceholderPolicy.staticRestingTime
+                : timeline.date.timeIntervalSince(PosterShimmerPlaceholder.referenceDate)
+            content(Float(time))
+        }
+        .onReceive(NetworkMonitor.shared.$isLowPowerMode.removeDuplicates()) { lowPowerMode = $0 }
+    }
+}
+
+extension View {
+    func posterWaveGroup() -> some View {
+        PosterWaveClock { time in self.environment(\.posterWaveTime, time) }
+    }
+}
+
+/// Each shape has its own bounds and phase. An infinite radius denotes a capsule or circle.
+public struct PosterShimmerPlaceholder: View {
+    public var cornerRadius: CGFloat
+    public var seed: String?
     static let referenceDate = Date()
+
+    @Environment(\.colorScheme) private var colorScheme
+    @Environment(\.posterWaveTime) private var sharedTime
+    @State private var fallbackPhase = Float.random(in: 0..<(2 * Float.pi))
 
     public init(cornerRadius: CGFloat = 12, seed: String? = nil) {
         self.cornerRadius = cornerRadius
         self.seed = seed
     }
 
-    private var isPaused: Bool {
-        PosterPlaceholderPolicy.isAnimationPaused(
-            reduceMotion: reduceMotion,
-            isSceneActive: scenePhase == .active,
-            isLowPowerMode: lowPowerMode
-        )
-    }
-
-    private var phase: Float {
-        if let seed, !seed.isEmpty {
-            return Float(PosterPlaceholderPolicy.phaseOffset(forSeed: seed))
-        }
-        return Float(fallbackPhase)
-    }
-
     public var body: some View {
-        let darkFlag: Float = colorScheme == .dark ? 1.0 : 0.0
-        let cardPhase = phase
-        let shaderCornerRadius = Float(max(0, cornerRadius))
-
-        TimelineView(.animation(minimumInterval: PosterPlaceholderPolicy.frameIntervalSeconds, paused: isPaused)) { timeline in
-            let elapsed: Float = isPaused
-                ? Float(PosterPlaceholderPolicy.staticRestingTime)
-                : Float(timeline.date.timeIntervalSince(Self.referenceDate))
-
-            Group {
-                if cornerRadius > 0 {
-                    RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
-                        .fill(Color.white)
-                } else {
-                    Rectangle()
-                        .fill(Color.white)
-                }
+        Group {
+            if let sharedTime {
+                surface(time: sharedTime)
+            } else {
+                PosterWaveClock { time in surface(time: time) }
             }
-            .visualEffect { content, proxy in
-                content.colorEffect(
-                    ShaderLibrary.posterHalftoneWave(
-                        .float(elapsed),
-                        .float2(proxy.size),
-                        .float(darkFlag),
-                        .float(cardPhase),
-                        .float(shaderCornerRadius)
-                    )
-                )
-            }
-        }
-        .onReceive(NetworkMonitor.shared.$isLowPowerMode.dropFirst().removeDuplicates()) { isLowPower in
-            lowPowerMode = isLowPower
         }
         .allowsHitTesting(false)
         .accessibilityHidden(true)
     }
-}
 
-/// Identical Gemini 2D halftone dot-wave modifier masked to any text skeleton pill or UI shape.
-/// Shares `PosterShimmerPlaceholder.referenceDate` and `seed` phase; passing `yOffset: 0.86`
-/// lets caption bars below a poster card continue the exact same luminous wave seamlessly.
-struct PosterCaptionShimmerModifier: ViewModifier {
-    var seed: String?
-    var yOffset: Float = 0.0
-
-    @Environment(\.colorScheme) private var colorScheme
-    @Environment(\.scenePhase) private var scenePhase
-    @Environment(\.accessibilityReduceMotion) private var reduceMotion
-    @State private var lowPowerMode = ProcessInfo.processInfo.isLowPowerModeEnabled
-    @State private var fallbackPhase: Double = Double.random(in: 0..<(2.0 * Double.pi))
-
-    private var isPaused: Bool {
-        PosterPlaceholderPolicy.isAnimationPaused(
-            reduceMotion: reduceMotion,
-            isSceneActive: scenePhase == .active,
-            isLowPowerMode: lowPowerMode
-        )
-    }
-
-    private var phase: Float {
-        if let seed, !seed.isEmpty {
-            return Float(PosterPlaceholderPolicy.phaseOffset(forSeed: seed))
+    private func surface(time: Float) -> some View {
+        let dark: Float = colorScheme == .dark ? 1 : 0
+        let phase = seed.map { Float(PosterPlaceholderPolicy.phaseOffset(forSeed: $0)) } ?? fallbackPhase
+        let radius = cornerRadius.isFinite ? Float(max(0, cornerRadius)) : Float.greatestFiniteMagnitude
+        // Metal clamps the radius to half the short edge and feathers the silhouette.
+        return Rectangle().fill(.white).visualEffect { content, proxy in
+            content.colorEffect(ShaderLibrary.posterHalftoneWave(
+                .float(time), .float2(proxy.size), .float(dark), .float(phase), .float(radius)
+            ))
         }
-        return Float(fallbackPhase)
-    }
-
-    func body(content: Content) -> some View {
-        let darkFlag: Float = colorScheme == .dark ? 1.0 : 0.0
-        let cardPhase = phase
-        let offset = yOffset
-
-        TimelineView(.animation(minimumInterval: PosterPlaceholderPolicy.frameIntervalSeconds, paused: isPaused)) { timeline in
-            let elapsed: Float = isPaused
-                ? Float(PosterPlaceholderPolicy.staticRestingTime)
-                : Float(timeline.date.timeIntervalSince(PosterShimmerPlaceholder.referenceDate))
-
-            content.visualEffect { inner, proxy in
-                inner.colorEffect(
-                    ShaderLibrary.posterCaptionWave(
-                        .float(elapsed),
-                        .float2(proxy.size),
-                        .float(darkFlag),
-                        .float(cardPhase),
-                        .float(offset)
-                    )
-                )
-            }
-        }
-        .onReceive(NetworkMonitor.shared.$isLowPowerMode.dropFirst().removeDuplicates()) { isLowPower in
-            lowPowerMode = isLowPower
-        }
-    }
-}
-
-public extension View {
-    func posterCaptionShimmer(seed: String? = nil, yOffset: Float = 0.0) -> some View {
-        self.modifier(PosterCaptionShimmerModifier(seed: seed, yOffset: yOffset))
     }
 }
 

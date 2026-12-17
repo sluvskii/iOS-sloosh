@@ -451,10 +451,8 @@ private struct PersonHeroHeaderView: View {
 
     var body: some View {
         AsyncCachedImage(url: url) {
-            Rectangle()
-                .fill(Color.gray.opacity(0.18))
+            PosterShimmerPlaceholder(cornerRadius: 0)
                 .frame(width: width, height: height)
-                .shimmer()
         } content: { image in
             Image(uiImage: image)
                 .resizable()
@@ -1473,48 +1471,37 @@ private struct PersonSkeletonView: View {
             Color.clear
                 .frame(height: max(120, 380 - topInset))
                 .overlay(alignment: .top) {
-                    Rectangle()
-                        .fill(Color.gray.opacity(0.15))
+                    PosterShimmerPlaceholder(cornerRadius: 0)
                         .frame(height: 380)
-                        .shimmer()
                         .offset(y: -topInset)
                 }
 
             VStack(spacing: 8) {
-                RoundedRectangle(cornerRadius: 8)
-                    .fill(Color.gray.opacity(0.15))
+                PosterShimmerPlaceholder(cornerRadius: 8)
                     .frame(width: 200, height: 26)
-                    .shimmer()
 
-                RoundedRectangle(cornerRadius: 6)
-                    .fill(Color.gray.opacity(0.12))
+                PosterShimmerPlaceholder(cornerRadius: 6)
                     .frame(width: 140, height: 16)
-                    .shimmer()
             }
 
-            RoundedRectangle(cornerRadius: 18)
-                .fill(Color.gray.opacity(0.12))
+            PosterShimmerPlaceholder(cornerRadius: 18)
                 .frame(height: 120)
                 .padding(.horizontal, 16)
-                .shimmer()
 
             VStack(alignment: .leading, spacing: 12) {
-                RoundedRectangle(cornerRadius: 6)
-                    .fill(Color.gray.opacity(0.15))
+                PosterShimmerPlaceholder(cornerRadius: 6)
                     .frame(width: 130, height: 20)
-                    .shimmer()
 
                 HStack(spacing: 12) {
                     ForEach(0..<3, id: \.self) { _ in
-                        RoundedRectangle(cornerRadius: 12)
-                            .fill(Color.gray.opacity(0.12))
+                        PosterShimmerPlaceholder(cornerRadius: 12)
                             .frame(height: 170)
-                            .shimmer()
                     }
                 }
             }
             .padding(.horizontal, 16)
         }
+        .posterWaveGroup()
     }
 }
 

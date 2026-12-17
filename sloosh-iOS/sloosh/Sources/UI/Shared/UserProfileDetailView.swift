@@ -394,10 +394,8 @@ public struct UserProfileDetailView: View {
                 if isLoadingTierLists && authorTierLists.isEmpty {
                     LazyVGrid(columns: [GridItem(.adaptive(minimum: 150), spacing: 14)], spacing: 16) {
                         ForEach(0..<4, id: \.self) { _ in
-                            RoundedRectangle(cornerRadius: 12, style: .continuous)
-                                .fill(Color.white.opacity(0.06))
+                            PosterShimmerPlaceholder(cornerRadius: 12)
                                 .frame(height: 140)
-                                .shimmer()
                         }
                     }
                 } else {
@@ -454,16 +452,14 @@ public struct UserProfileDetailView: View {
                                 .aspectRatio(2/3, contentMode: .fit)
 
                             VStack(alignment: .leading, spacing: 6) {
-                                RoundedRectangle(cornerRadius: 5, style: .continuous)
-                                    .fill(Color.white.opacity(0.14))
+                                PosterShimmerPlaceholder(cornerRadius: 5, seed: seed)
                                     .frame(height: 12)
 
-                                RoundedRectangle(cornerRadius: 4, style: .continuous)
-                                    .fill(Color.white.opacity(0.10))
+                                PosterShimmerPlaceholder(cornerRadius: 4, seed: seed)
                                     .frame(width: 60, height: 10)
                             }
-                            .posterCaptionShimmer(seed: seed, yOffset: 0.86)
                         }
+                        .posterWaveGroup()
                     }
                 }
             } else if authorClips.isEmpty {

@@ -37,11 +37,6 @@ struct TextShimmerModifier: ViewModifier {
 }
 
 extension View {
-    /// Unified Gemini halftone dot-wave shimmer for all skeleton shapes & placeholders app-wide.
-    func shimmer() -> some View {
-        self.modifier(PosterCaptionShimmerModifier(seed: "sloosh_skeleton", yOffset: 0.0))
-    }
-
     /// Subtle pearlescent sheen for readable loading text (e.g. fallback title while logo loads).
     func textShimmer() -> some View {
         self.modifier(TextShimmerModifier())

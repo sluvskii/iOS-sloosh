@@ -37,19 +37,17 @@ static inline float roundedBoxSDF(float2 position, float2 halfSize, float radius
     return length(max(dVec, 0.0)) + min(max(dVec.x, dVec.y), 0.0) - r;
 }
 
-/// Shared Gemini halftone dot-matrix surface evaluator used identically by BOTH poster
-/// placeholders and text/UI skeletons so every loading element shares one exact visual language.
+/// Shared halftone surface for full posters and individual skeleton shapes.
 static inline half3 shadeGeminiHalftoneSurface(
     float2 position,
     float2 halfSize,
     float refScale,
-    float yOffsetNormalized,
     float time,
     float isDarkMode,
     float phase,
     float innerDepth
 ) {
-    float pitch = clamp(refScale * 0.021, 2.35, 3.10);
+    float pitch = clamp(refScale * 0.021, 2.35, 2.85);
     constexpr float invSqrt2 = 0.70710678;
     float2 rotPos = float2(
         (position.x - position.y) * invSqrt2,
@@ -67,7 +65,6 @@ static inline half3 shadeGeminiHalftoneSurface(
         (cellRotCenter.y - cellRotCenter.x) * invSqrt2
     );
     float2 p = (cellPos - halfSize) / refScale;
-    p.y += yOffsetNormalized;
 
     // Lively, fluid ~4-second full-card sweep cadence
     float u = time * 1.55 + phase;
@@ -111,15 +108,12 @@ static inline half3 shadeGeminiHalftoneSurface(
     float3 darkGlow = (0.036 * energy * energy) * (float3(0.90) + 0.25 * dotLight);
     float3 darkColor = clamp(darkBase + darkGlow + dotLight * (0.58 * dotMask), 0.0, 1.0);
 
-    // Light Mode: refined architectural stone + airy sheen + crisp graphite/iridescent micro-dots
-    float3 lightBase = float3(0.885, 0.892, 0.908) * mix(0.95, 1.0, innerDepth);
-    float3 lightSheen = float3(0.055, 0.060, 0.072) * (energy * energy);
-    float3 lightDotInk = mix(float3(0.42, 0.46, 0.55), dispersed * 0.68, 0.35);
-    float3 lightColor = clamp(
-        mix(lightBase + lightSheen, lightDotInk, clamp(energy * dotMask * 0.46, 0.0, 0.50)),
-        0.0,
-        1.0
-    );
+    // On paper, use darker ink at the crest so its contrast survives the white background.
+    float3 lightBase = mix(float3(0.825, 0.844, 0.882), float3(0.914, 0.924, 0.946), innerDepth);
+    float3 paper = lightBase + float3(0.048, 0.050, 0.044) * energy * energy;
+    float3 ink = float3(0.32, 0.36, 0.46) + 0.22 * (pearlTint - 0.85)
+               + 0.38 * (dispersed - float3(energy));
+    float3 lightColor = mix(paper, clamp(ink, 0.10, 0.78), dotMask * shapedEnergy * 0.91 * microSparkle);
 
     return half3(mix(lightColor, darkColor, darkMix));
 }
@@ -150,7 +144,9 @@ static inline half3 shadeGeminiHalftoneSurface(
         return half4(0.0h);
     }
     float insetPt = -sdf;
-    float vignetteWidth = clamp(minDim * 0.046, 4.2, 7.5);
+    // Keep the full poster wave visible in thin captions, small badges and wide backdrops.
+    float waveScale = clamp(max(minDim, max(size.x, size.y) * 0.48), 48.0, 190.0);
+    float vignetteWidth = min(minDim * 0.20, clamp(minDim * 0.046, 4.2, 7.5));
     float edgeT = smoothstep(0.0, vignetteWidth, insetPt);
     float outerFeather = pow(max(edgeT, 0.0001), 0.62);
     float innerDepth = mix(0.80, 1.0, smoothstep(0.0, minDim * 0.16, insetPt));
@@ -158,52 +154,13 @@ static inline half3 shadeGeminiHalftoneSurface(
     half3 finalRgb = shadeGeminiHalftoneSurface(
         position,
         halfSize,
-        minDim,
-        0.0,
+        waveScale,
         time,
         isDarkMode,
         phase,
         innerDepth
     );
     half outAlpha = color.a * half(outerFeather);
-    return half4(finalRgb * outAlpha, outAlpha);
-}
-
-/// Exact same Gemini 2D halftone dot-wave & optical RGB dispersion masked cleanly to any
-/// text skeleton pill or UI skeleton shape. With `yOffsetNormalized > 0`, caption bars under a
-/// poster card continue the exact same luminous wave straight off the bottom edge of the poster.
-[[ stitchable ]] half4 posterCaptionWave(
-    float2 position,
-    half4 color,
-    float time,
-    float2 size,
-    float isDarkMode,
-    float phase,
-    float yOffsetNormalized
-) {
-    if (color.a <= 0.001h || size.x <= 1.0 || size.y <= 1.0) {
-        return half4(0.0h);
-    }
-
-    float2 halfSize = 0.5 * size;
-    // Normalize wave scale to card/bar width rather than thin 12pt pill height so dots and wave
-    // match `posterHalftoneWave` 1:1 in physical size and cadence.
-    float refScale = clamp(max(size.x, size.y), 105.0, 260.0);
-
-    // Preserve crisp anti-aliased pill silhouette without dimming the halftone wave on low-alpha fills.
-    float shapeMask = smoothstep(0.0, 0.035, float(color.a));
-
-    half3 finalRgb = shadeGeminiHalftoneSurface(
-        position,
-        halfSize,
-        refScale,
-        yOffsetNormalized,
-        time,
-        isDarkMode,
-        phase,
-        0.94
-    );
-    half outAlpha = half(shapeMask);
     return half4(finalRgb * outAlpha, outAlpha);
 }
 

@@ -1273,13 +1273,12 @@ struct SourceSelectionSkeletonSection: View {
 
             FlowLayout(spacing: 8) {
                 ForEach(Array(chipWidths.enumerated()), id: \.offset) { _, width in
-                    Capsule()
-                        .fill(Color(UIColor.secondarySystemFill))
+                    PosterShimmerPlaceholder(cornerRadius: .infinity)
                         .frame(width: width, height: 32)
                 }
             }
+            .posterWaveGroup()
         }
-        .shimmer()
     }
 }
 

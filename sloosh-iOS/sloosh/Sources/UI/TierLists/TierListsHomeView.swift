@@ -344,16 +344,14 @@ struct TierListsHomeView: View {
             .frame(width: previewTotalWidth, height: previewPosterHeight)
 
             VStack(alignment: .leading, spacing: 6) {
-                RoundedRectangle(cornerRadius: 5, style: .continuous)
-                    .fill(Color.secondary.opacity(0.25))
+                PosterShimmerPlaceholder(cornerRadius: 5, seed: "tier_skeleton_0")
                     .frame(width: 140, height: 14)
-                RoundedRectangle(cornerRadius: 4, style: .continuous)
-                    .fill(Color.secondary.opacity(0.15))
+                PosterShimmerPlaceholder(cornerRadius: 4, seed: "tier_skeleton_0")
                     .frame(width: 90, height: 11)
             }
-            .posterCaptionShimmer(seed: "tier_skeleton_0")
             Spacer(minLength: 0)
         }
+        .posterWaveGroup()
         .padding(.vertical, 3)
     }
 
