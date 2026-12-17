@@ -8,10 +8,14 @@ static inline float roundedBoxSDF(float2 position, float2 halfSize, float radius
     return length(max(dVec, 0.0)) + min(max(dVec.x, dVec.y), 0.0) - r;
 }
 
-// The same distance field fades the substrate, diffuse light and dots together.
-// Scale down on thin labels so a readable core survives even on a 3 pt bar.
-static inline float posterFeather(float inset, float shortSide) {
-    float width = min(shortSide * 0.34, 4.5 + shortSide * 0.066);
+// A rounded box inset by d also loses d from its corner radius. The mask
+// reaches half opacity at 0.60 * width, so restore that much radius there.
+// Keep square backdrops square and let roundedBoxSDF cap circles and capsules.
+static inline float posterFeather(float2 position, float2 size, float cornerRadius) {
+    float shortSide = max(1.0, min(size.x, size.y));
+    float width = min(shortSide * 0.25, 3.0 + shortSide * 0.040);
+    float radius = min(cornerRadius, shortSide * 0.5);
+    float inset = -roundedBoxSDF(position, 0.5 * size, radius + min(radius, 0.60 * width));
     float edge = smoothstep(0.0, width, inset);
     return edge * mix(0.72, 1.0, smoothstep(0.0, width * 2.2, inset));
 }
@@ -38,11 +42,10 @@ static inline float2 posterLattice(float2 point, float pitch) {
     }
     float2 halfSize = size * 0.5;
     float shortSide = min(size.x, size.y);
-    float inset = -roundedBoxSDF(position, halfSize, cornerRadius);
-    if (inset <= 0.0) {
+    float feather = posterFeather(position, size, cornerRadius);
+    if (feather <= 0.0) {
         return half4(0.0h);
     }
-    float feather = posterFeather(inset, shortSide);
     float u = time * 1.22 + phase;
     float2 p = (position - halfSize) / size;
     float2 flow = float2(
@@ -87,8 +90,7 @@ static inline float2 posterLattice(float2 point, float pitch) {
 // White captions can require a scrim on light backgrounds. It must not
 // reintroduce a hard rectangle over the loading wave.
 [[ stitchable ]] half4 posterCaptionFade(float2 position, half4 color, float2 size, float cornerRadius) {
-    float inset = -roundedBoxSDF(position, 0.5 * size, cornerRadius);
-    return color * half(posterFeather(inset, max(1.0, min(size.x, size.y))));
+    return color * half(posterFeather(position, size, cornerRadius));
 }
 
 /// Gemini-inspired squircle vignette & halftone crystallization reveal for decoded posters.
@@ -134,7 +136,6 @@ static inline float2 posterLattice(float2 point, float pitch) {
     revealAlpha = mix(revealAlpha, 1.0, smoothstep(0.88, 1.0, progress));
 
     // Keep soft edges during the transition, then restore the original pixels.
-    float inset = -roundedBoxSDF(position, halfSize, cornerRadius);
-    float edge = mix(posterFeather(inset, minDim), 1.0, smoothstep(0.55, 1.0, progress));
+    float edge = mix(posterFeather(position, size, cornerRadius), 1.0, smoothstep(0.55, 1.0, progress));
     return color * half(revealAlpha * edge);
 }

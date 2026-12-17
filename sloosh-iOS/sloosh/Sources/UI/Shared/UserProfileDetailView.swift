@@ -395,7 +395,7 @@ public struct UserProfileDetailView: View {
                     LazyVGrid(columns: [GridItem(.adaptive(minimum: 150), spacing: 14)], spacing: 16) {
                         ForEach(0..<4, id: \.self) { _ in
                             PosterShimmerPlaceholder(cornerRadius: 12)
-                                .frame(height: 140)
+                                .frame(height: TierListCardView.coverHeight)
                         }
                     }
                 } else {
@@ -451,12 +451,14 @@ public struct UserProfileDetailView: View {
                             PosterShimmerPlaceholder(cornerRadius: 12, seed: seed)
                                 .aspectRatio(2/3, contentMode: .fit)
 
-                            VStack(alignment: .leading, spacing: 6) {
-                                PosterShimmerPlaceholder(cornerRadius: 5, seed: seed)
-                                    .frame(height: 12)
+                            if cardStyle == .classic {
+                                VStack(alignment: .leading, spacing: 6) {
+                                    PosterShimmerPlaceholder(cornerRadius: 5, seed: seed)
+                                        .frame(height: 12)
 
-                                PosterShimmerPlaceholder(cornerRadius: 4, seed: seed)
-                                    .frame(width: 60, height: 10)
+                                    PosterShimmerPlaceholder(cornerRadius: 4, seed: seed)
+                                        .frame(width: 60, height: 10)
+                                }
                             }
                         }
                         .posterWaveGroup()

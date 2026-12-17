@@ -1499,7 +1499,7 @@ private struct PersonSkeletonView: View {
                 HStack(spacing: 12) {
                     ForEach(0..<3, id: \.self) { _ in
                         PosterShimmerPlaceholder(cornerRadius: 12)
-                            .frame(height: 170)
+                            .aspectRatio(2/3, contentMode: .fit)
                     }
                 }
             }

@@ -9,7 +9,7 @@ struct TierListCardView: View {
     var badge: String?
     var likesCount: Int?
 
-    private let coverHeight: CGFloat = 142
+    static let coverHeight: CGFloat = 142
 
     var body: some View {
         VStack(alignment: .leading, spacing: 8) {
@@ -58,7 +58,7 @@ struct TierListCardView: View {
         Group {
             if posters.count >= 3 {
                 let columns = [GridItem(.flexible(), spacing: 2), GridItem(.flexible(), spacing: 2)]
-                let cellHeight = (coverHeight - 2) / 2
+                let cellHeight = (Self.coverHeight - 2) / 2
                 LazyVGrid(columns: columns, spacing: 2) {
                     ForEach(0..<4, id: \.self) { idx in
                         if idx < posters.count {
@@ -91,7 +91,7 @@ struct TierListCardView: View {
             }
         }
         .frame(maxWidth: .infinity)
-        .frame(height: coverHeight)
+        .frame(height: Self.coverHeight)
         .clipShape(RoundedRectangle(cornerRadius: 12, style: .continuous))
     }
 
