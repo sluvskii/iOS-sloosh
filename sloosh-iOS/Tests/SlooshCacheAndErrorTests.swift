@@ -31,6 +31,33 @@ struct SlooshCacheAndErrorTests {
         check(!recordFailure("GET", 500, 0), "endpoint error does not disable a host")
         check(!recordFailure("POST", 502, 0), "write does not affect read routing")
 
+        let loader = PosterMirrorLoader()
+        let fast = try? await loader.load(after: .seconds(2)) {
+            "primary"
+        } mirror: {
+            preconditionFailure("fast posters must not trigger another download")
+        }
+        check(fast == "primary", "fast primary wins")
+        let delayed = try? await loader.load(after: .milliseconds(5)) {
+            try await Task.sleep(for: .seconds(2))
+            return "primary"
+        } mirror: { "mirror" }
+        check(delayed == "mirror", "a delayed mirror can rescue a stalled poster")
+        let unavailable = try? await loader.load(after: .zero) {
+            try await Task.sleep(for: .milliseconds(30))
+            return "primary"
+        } mirror: { nil }
+        check(unavailable == "primary", "mirror failure does not interrupt the primary")
+        let cancelled = Task {
+            try await loader.load(after: .seconds(2)) {
+                try await Task.sleep(for: .seconds(2))
+                return "primary"
+            } mirror: { "mirror" }
+        }
+        cancelled.cancel()
+        let cancelledValue = try? await cancelled.value
+        check(cancelledValue == nil, "cancelled cells cannot publish a poster")
+
         let tempBase = FileManager.default.temporaryDirectory
             .appendingPathComponent("sloosh_disk_cache_tests_\(UUID().uuidString)", isDirectory: true)
         defer { try? FileManager.default.removeItem(at: tempBase) }

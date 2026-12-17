@@ -113,3 +113,38 @@ public struct PosterRevealPacerPolicy: Sendable {
         revealsInWindow = 0
     }
 }
+
+/// Give slow visible posters one extra route. Never queue speculative traffic.
+actor PosterMirrorLoader {
+    static let shared = PosterMirrorLoader()
+    private var active = 0
+
+    private func tryMirror<Value: Sendable>(
+        _ fetch: @Sendable () async -> Value?
+    ) async -> Value? {
+        guard active < 2, !Task.isCancelled else { return nil }
+        active += 1
+        defer { active -= 1 }
+        return await fetch()
+    }
+
+    nonisolated func load<Value: Sendable>(
+        after delay: Duration = .seconds(2),
+        primary: @escaping @Sendable () async throws -> Value,
+        mirror: @escaping @Sendable () async -> Value?
+    ) async throws -> Value {
+        try await withThrowingTaskGroup(of: Value?.self) { group in
+            defer { group.cancelAll() }
+            group.addTask { try await primary() }
+            group.addTask {
+                try await Task.sleep(for: delay)
+                return await self.tryMirror(mirror)
+            }
+            // A failed mirror must not cancel a working primary transfer.
+            for try await value in group {
+                if let value { return value }
+            }
+            throw CancellationError()
+        }
+    }
+}

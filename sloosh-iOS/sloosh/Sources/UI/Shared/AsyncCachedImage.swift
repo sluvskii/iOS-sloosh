@@ -44,6 +44,7 @@ public final class ImageCache: @unchecked Sendable {
         let id: UUID
         let task: Task<UIImage?, Never>
         var waiterCount: Int = 1
+        var posterWaiters = 0
 
         init(id: UUID, task: Task<UIImage?, Never>) {
             self.id = id
@@ -250,13 +251,14 @@ public final class ImageCache: @unchecked Sendable {
     }
 
     /// Coalesced image loader shared by `AsyncCachedImage`, UIKit carousels, and background prefetch.
-    /// Guarantees only one network request per effective URL + decode size at any time.
+    /// One shared load per URL and size, including any delayed mirror request.
     public func loadImage(
         url: URL,
         resolveEffective: Bool = true,
         cachePolicy: URLRequest.CachePolicy = .returnCacheDataElseLoad,
         maxPixelSize: CGFloat = 1440,
         allowRetry: Bool = true,
+        isCatalogPoster: Bool = false,
         storeInMemory: Bool = true
     ) async -> UIImage? {
         guard !Task.isCancelled else { return nil }
@@ -274,6 +276,7 @@ public final class ImageCache: @unchecked Sendable {
         let coalescingKey = Self.inFlightKey(url: effectiveUrl, maxPixelSize: maxPixelSize, cachePolicy: cachePolicy)
         let entry: InFlightLoadEntry = inFlightLock.withLock {
             if let existing = inFlightLoads[coalescingKey] {
+                if isCatalogPoster { existing.posterWaiters += 1 }
                 existing.waiterCount += 1
                 return existing
             }
@@ -289,6 +292,7 @@ public final class ImageCache: @unchecked Sendable {
                 }
                 return await self.performSingleLoad(
                     url: effectiveUrl,
+                    coalescingKey: coalescingKey,
                     cachePolicy: cachePolicy,
                     maxPixelSize: maxPixelSize,
                     allowRetry: allowRetry,
@@ -296,20 +300,22 @@ public final class ImageCache: @unchecked Sendable {
                 )
             }
             let created = InFlightLoadEntry(id: entryId, task: task)
+            created.posterWaiters = isCatalogPoster ? 1 : 0
             inFlightLoads[coalescingKey] = created
             return created
         }
 
-        return await awaitInFlightEntry(entry, forKey: coalescingKey)
+        return await awaitInFlightEntry(entry, forKey: coalescingKey, isCatalogPoster: isCatalogPoster)
     }
 
-    private func awaitInFlightEntry(_ entry: InFlightLoadEntry, forKey coalescingKey: String) async -> UIImage? {
+    private func awaitInFlightEntry(_ entry: InFlightLoadEntry, forKey coalescingKey: String, isCatalogPoster: Bool = false) async -> UIImage? {
         let releaseFlag = WaiterReleaseFlag()
         let releaseWaiter: @Sendable (Bool) -> Void = { [weak self] cancelled in
             guard let self else { return }
             self.inFlightLock.withLock {
                 guard !releaseFlag.didRelease else { return }
                 releaseFlag.didRelease = true
+                if isCatalogPoster { entry.posterWaiters -= 1 }
                 entry.waiterCount -= 1
                 if cancelled && entry.waiterCount <= 0 {
                     if self.inFlightLoads[coalescingKey] === entry {
@@ -334,6 +340,7 @@ public final class ImageCache: @unchecked Sendable {
 
     private func performSingleLoad(
         url: URL,
+        coalescingKey: String,
         cachePolicy: URLRequest.CachePolicy,
         maxPixelSize: CGFloat,
         allowRetry: Bool,
@@ -413,7 +420,38 @@ public final class ImageCache: @unchecked Sendable {
                     guard !Task.isCancelled else { return nil }
                 }
                 do {
-                    let (data, response) = try await Self.session.data(for: request, delegate: priorityDelegate)
+                    let data: Data
+                    let response: URLResponse
+                    var mirrorImage: UIImage?
+                    if candidateIndex == 0, attempt == 0, isPrimaryOrigin, hasNextCandidate,
+                       (!allowRetry || inFlightLock.withLock({ (inFlightLoads[coalescingKey]?.posterWaiters ?? 0) > 0 })),
+                       candidateURL.path.hasPrefix("/api/v1/images/tmdb/"),
+                       cachePolicy == .returnCacheDataElseLoad {
+                        let first = request
+                        let alternate = candidates[1]
+                        let result: (Data, URLResponse, UIImage?) = try await PosterMirrorLoader.shared.load {
+                            let (bytes, reply) = try await Self.session.data(for: first, delegate: priorityDelegate)
+                            return (bytes, reply, nil)
+                        } mirror: {
+                            // A visible cell can join a low-priority prefetch while it is running.
+                            let profile = NetworkMonitor.currentProfileSnapshot
+                            guard profile.isOnline, profile != .constrained,
+                                  self.inFlightLock.withLock({ (self.inFlightLoads[coalescingKey]?.posterWaiters ?? 0) > 0 })
+                            else { return nil }
+                            var backup = first
+                            backup.url = alternate
+                            backup.timeoutInterval = 4.5
+                            guard let (bytes, reply) = try? await Self.session.data(for: backup, delegate: Self.visiblePriorityDelegate),
+                                  (reply as? HTTPURLResponse)?.statusCode == 200,
+                                  !Task.isCancelled,
+                                  let image = await Self.decodeImage(from: bytes, maxPixelSize: maxPixelSize)
+                            else { return nil }
+                            return (bytes, reply, image)
+                        }
+                        (data, response, mirrorImage) = result
+                    } else {
+                        (data, response) = try await Self.session.data(for: request, delegate: priorityDelegate)
+                    }
                     guard !Task.isCancelled else { return nil }
                     if let http = response as? HTTPURLResponse, !(200..<300).contains(http.statusCode) {
                         if http.statusCode == 404 {
@@ -439,7 +477,13 @@ public final class ImageCache: @unchecked Sendable {
                         logNetworkFailure(host: candidateURL.host ?? "unknown", detail: "http_\(http.statusCode)")
                         break
                     }
-                    guard let prepared = await Self.decodeImage(from: data, maxPixelSize: maxPixelSize) else {
+                    let decoded: UIImage?
+                    if let mirrorImage {
+                        decoded = mirrorImage
+                    } else {
+                        decoded = await Self.decodeImage(from: data, maxPixelSize: maxPixelSize)
+                    }
+                    guard let prepared = decoded else {
                         guard !Task.isCancelled else { return nil }
                         if attempt + 1 < maxAttempts {
                             continue
@@ -452,14 +496,15 @@ public final class ImageCache: @unchecked Sendable {
                         break
                     }
                     guard !Task.isCancelled else { return nil }
-                    if usesGatewayFailover && !candidateOrigin.isEmpty {
-                        MoviesApi.markHostHealthy(candidateOrigin)
+                    let loadedOrigin = mirrorImage == nil ? candidateOrigin : ImageProxyURLRewriter.originString(for: candidates[1]) ?? ""
+                    if usesGatewayFailover && !loadedOrigin.isEmpty {
+                        MoviesApi.markHostHealthy(loadedOrigin)
                     }
                     if storeInMemory {
                         insertImage(prepared, forKey: key)
                     }
                     if cachePolicy != .reloadIgnoringLocalCacheData && data.count <= 4 * 1024 * 1024 {
-                        let needsCanonicalWrite = candidateURL != url
+                        let needsCanonicalWrite = mirrorImage != nil || candidateURL != url
                             || URLCache.shared.cachedResponse(for: primaryRequest) == nil
                         if needsCanonicalWrite {
                             let contentType = (response as? HTTPURLResponse)?.value(forHTTPHeaderField: "Content-Type") ?? "image/jpeg"
@@ -631,6 +676,7 @@ public struct AsyncCachedImage<Placeholder: View, Content: View, Fallback: View>
     public let fallbackUrl: URL?
     public let cachePolicy: URLRequest.CachePolicy
     public let maxPixelSize: CGFloat
+    private let isCatalogPoster: Bool
     public let revealsSmoothly: Bool
     public let revealStyle: ImageRevealStyle
     @ViewBuilder public let placeholder: () -> Placeholder
@@ -646,6 +692,7 @@ public struct AsyncCachedImage<Placeholder: View, Content: View, Fallback: View>
         fallbackUrl: URL? = nil,
         cachePolicy: URLRequest.CachePolicy = .returnCacheDataElseLoad,
         maxPixelSize: CGFloat = 1440,
+        isCatalogPoster: Bool = false,
         revealsSmoothly: Bool = true,
         revealStyle: ImageRevealStyle = .fade,
         isExternalLoading: Binding<Bool>? = nil,
@@ -657,6 +704,7 @@ public struct AsyncCachedImage<Placeholder: View, Content: View, Fallback: View>
         self.fallbackUrl = fallbackUrl
         self.cachePolicy = cachePolicy
         self.maxPixelSize = maxPixelSize
+        self.isCatalogPoster = isCatalogPoster
         self.revealsSmoothly = revealsSmoothly
         self.revealStyle = revealStyle
         self.isExternalLoading = isExternalLoading
@@ -673,7 +721,8 @@ public struct AsyncCachedImage<Placeholder: View, Content: View, Fallback: View>
             primary: resolvedPrimary,
             fallback: resolvedFallback,
             policy: cachePolicy.rawValue,
-            revision: revision
+            revision: revision,
+            isCatalogPoster: isCatalogPoster
         )
         CachedImageRequestView(
             identity: identity,
@@ -878,7 +927,8 @@ private struct CachedImageRequestView<Placeholder: View, Content: View, Fallback
                 resolveEffective: false,
                 cachePolicy: cachePolicy,
                 maxPixelSize: maxPixelSize,
-                allowRetry: true
+                allowRetry: true,
+                isCatalogPoster: identity.isCatalogPoster
             ) {
                 guard !Task.isCancelled else { return }
                 let isVignette = vignetteCornerRadius != nil

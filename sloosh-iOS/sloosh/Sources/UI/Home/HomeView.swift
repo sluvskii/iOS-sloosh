@@ -749,6 +749,7 @@ struct RemotePosterView<Overlay: View>: View {
             url: url,
             fallbackUrl: fallbackUrl,
             maxPixelSize: 800,
+            isCatalogPoster: true,
             revealStyle: .vignetteMaterialize(cornerRadius: cornerRadius),
             isExternalLoading: $isLoading
         ) {

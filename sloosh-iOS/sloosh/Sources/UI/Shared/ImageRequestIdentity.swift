@@ -7,6 +7,7 @@ struct ImageRequestIdentity: Hashable {
     let fallback: URL?
     let policy: UInt
     let revision: Int
+    var isCatalogPoster: Bool = false
 }
 
 struct ImageFailureBackoff {
