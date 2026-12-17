@@ -2,6 +2,21 @@ import Foundation
 
 // MARK: - Poster Loading Placeholder & Reveal Policy (Pure Foundation, CI-Testable)
 
+/// Only the resting fill varies. The moving dots retain their own opacity.
+public enum PosterWaveSurface: Sendable {
+    case standard
+    case backdrop
+    case glass
+
+    func baseOpacity(dark: Bool, reduceTransparency: Bool) -> Float {
+        switch self {
+        case .backdrop: return 0
+        case .standard: return reduceTransparency ? 0.19 : (dark ? 0.105 : 0.085)
+        case .glass: return reduceTransparency ? 0.21 : (dark ? 0.075 : 0.065)
+        }
+    }
+}
+
 public enum PosterPlaceholderPolicy {
     /// 45 fps keeps the fast-sweeping Gemini dot-wave liquid-smooth on 120Hz ProMotion
     /// while still cutting SwiftUI TimelineView ticks by ~2.7x vs unthrottled 120Hz.

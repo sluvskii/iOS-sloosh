@@ -451,7 +451,7 @@ private struct PersonHeroHeaderView: View {
 
     var body: some View {
         AsyncCachedImage(url: url) {
-            PosterShimmerPlaceholder(cornerRadius: 0)
+            PosterShimmerPlaceholder(cornerRadius: 0, surface: .backdrop)
                 .frame(width: width, height: height)
         } content: { image in
             Image(uiImage: image)
@@ -1471,7 +1471,7 @@ private struct PersonSkeletonView: View {
             Color.clear
                 .frame(height: max(120, 380 - topInset))
                 .overlay(alignment: .top) {
-                    PosterShimmerPlaceholder(cornerRadius: 0)
+                    PosterShimmerPlaceholder(cornerRadius: 0, surface: .backdrop)
                         .frame(height: 380)
                         .offset(y: -topInset)
                 }

@@ -50,13 +50,16 @@ extension View {
 public struct PosterShimmerPlaceholder: View {
     public var cornerRadius: CGFloat
     public var seed: String?
+    private let surfaceStyle: PosterWaveSurface
+    @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
     static let referenceDate = Date()
 
     @Environment(\.colorScheme) private var colorScheme
     @Environment(\.posterWaveTime) private var sharedTime
     @State private var fallbackPhase = Float.random(in: 0..<(2 * Float.pi))
 
-    public init(cornerRadius: CGFloat = 12, seed: String? = nil) {
+    public init(cornerRadius: CGFloat = 12, seed: String? = nil, surface: PosterWaveSurface = .standard) {
+        self.surfaceStyle = surface
         self.cornerRadius = cornerRadius
         self.seed = seed
     }
@@ -75,12 +78,15 @@ public struct PosterShimmerPlaceholder: View {
 
     private func surface(time: Float) -> some View {
         let dark: Float = colorScheme == .dark ? 1 : 0
+        let fill = surfaceStyle.baseOpacity(dark: colorScheme == .dark, reduceTransparency: reduceTransparency)
+        let glass: Float = surfaceStyle == .glass ? 1 : 0
         let phase = seed.map { Float(PosterPlaceholderPolicy.phaseOffset(forSeed: $0)) } ?? fallbackPhase
         let radius = cornerRadius.isFinite ? Float(max(0, cornerRadius)) : Float.greatestFiniteMagnitude
         // Metal clamps the radius to half the short edge and feathers the silhouette.
         return Rectangle().fill(.white).visualEffect { content, proxy in
             content.colorEffect(ShaderLibrary.posterHalftoneWave(
-                .float(time), .float2(proxy.size), .float(dark), .float(phase), .float(radius)
+                .float(time), .float2(proxy.size), .float(dark), .float(phase), .float(radius),
+                .float(fill), .float(glass)
             ))
         }
     }

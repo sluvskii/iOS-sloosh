@@ -367,6 +367,18 @@ struct SlooshCacheAndErrorTests {
         check(MoviesRepositoryCacheKeyPolicy.detailsKey(id: "kp_12345", type: "movie") == "movie_kp_12345", "KP ID preserves type isolation")
         check(MoviesRepositoryCacheKeyPolicy.detailsKey(id: "movie_550", type: nil) == "movie_550", "Nil type preserves prefixed ID as-is")
 
+        for dark in [false, true] {
+            for reduced in [false, true] {
+                check(PosterWaveSurface.backdrop.baseOpacity(dark: dark, reduceTransparency: reduced) == 0,
+                      "Hero only paints the wave")
+            }
+            let glass = PosterWaveSurface.glass.baseOpacity(dark: dark, reduceTransparency: false)
+            let standard = PosterWaveSurface.standard.baseOpacity(dark: dark, reduceTransparency: false)
+            check(glass > 0 && glass < standard && standard < 0.15, "Tint preserves the underlying artwork")
+            check(PosterWaveSurface.glass.baseOpacity(dark: dark, reduceTransparency: true) > glass,
+                  "Reduce Transparency strengthens control silhouettes")
+        }
+
         // 13. PosterPlaceholderPolicy & PosterRevealPacerPolicy: smooth reveal & 45fps hitch-free pacing
         check(abs(PosterPlaceholderPolicy.frameIntervalSeconds - (1.0 / 45.0)) < 0.0001, "Poster wave ticks at 45fps for liquid motion without 120Hz scroll churn")
         check(!PosterPlaceholderPolicy.isAnimationPaused(reduceMotion: false, isSceneActive: true, isLowPowerMode: false), "Active foreground scene runs halftone wave")

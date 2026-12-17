@@ -1988,7 +1988,7 @@ private struct DetailsSkeletonView: View {
             Color.clear
                 .frame(height: max(120, baseHeight - topInset))
                 .overlay(alignment: .top) {
-                    PosterShimmerPlaceholder(cornerRadius: 0)
+                    PosterShimmerPlaceholder(cornerRadius: 0, surface: .backdrop)
                         .frame(height: baseHeight)
                         .mask(BackdropFadeMask())
                         .offset(y: -topInset)

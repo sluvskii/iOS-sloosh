@@ -38,14 +38,15 @@ static inline float roundedBoxSDF(float2 position, float2 halfSize, float radius
 }
 
 /// Shared halftone surface for full posters and individual skeleton shapes.
-static inline half3 shadeGeminiHalftoneSurface(
+static inline float4 shadeGeminiHalftoneSurface(
     float2 position,
     float2 halfSize,
     float refScale,
     float time,
     float isDarkMode,
     float phase,
-    float innerDepth
+    float fillOpacity,
+    float rim
 ) {
     float pitch = clamp(refScale * 0.021, 2.35, 2.85);
     constexpr float invSqrt2 = 0.70710678;
@@ -103,19 +104,22 @@ static inline half3 shadeGeminiHalftoneSurface(
 
     float darkMix = clamp(isDarkMode, 0.0, 1.0);
 
-    // Dark Mode: clearly visible velvety matte charcoal + soft low aura + crisp luminous micro-dots
-    float3 darkBase = float3(0.122, 0.125, 0.135) * innerDepth;
-    float3 darkGlow = (0.036 * energy * energy) * (float3(0.90) + 0.25 * dotLight);
-    float3 darkColor = clamp(darkBase + darkGlow + dotLight * (0.58 * dotMask), 0.0, 1.0);
+    // Composite the tint and dots independently so glass keeps its underlying hue.
+    // Backdrops pass zero fill and therefore remain clear between dots.
+    float3 tint = mix(float3(0.10, 0.15, 0.24), float3(0.91, 0.95, 1.0), darkMix);
+    float baseAlpha = fillOpacity + rim * (1.0 - fillOpacity);
+    float3 ink = float3(0.20, 0.25, 0.36) + 0.24 * (pearlTint - 0.85)
+               + 0.42 * (dispersed - float3(energy));
+    float3 pearl = 0.22 * pearlTint + 0.78 * dotLight;
+    float3 pigment = clamp(mix(ink, pearl, darkMix), 0.0, 1.0);
+    float dotAlpha = dotMask * shapedEnergy * mix(0.74, 0.82, darkMix);
 
-    // On paper, use darker ink at the crest so its contrast survives the white background.
-    float3 lightBase = mix(float3(0.825, 0.844, 0.882), float3(0.914, 0.924, 0.946), innerDepth);
-    float3 paper = lightBase + float3(0.048, 0.050, 0.044) * energy * energy;
-    float3 ink = float3(0.32, 0.36, 0.46) + 0.22 * (pearlTint - 0.85)
-               + 0.38 * (dispersed - float3(energy));
-    float3 lightColor = mix(paper, clamp(ink, 0.10, 0.78), dotMask * shapedEnergy * 0.91 * microSparkle);
-
-    return half3(mix(lightColor, darkColor, darkMix));
+    // A soft opposite-tone fringe keeps the crest legible over mixed luminance.
+    float fringe = (1.0 - smoothstep(radius, radius + 0.17, distToCenter))
+                 * dotPresence * energy * (1.0 - dotMask) * 0.25;
+    float3 under = (1.0 - tint) * fringe + tint * baseAlpha * (1.0 - fringe);
+    float underAlpha = fringe + baseAlpha * (1.0 - fringe);
+    return float4(mix(under, pigment, dotAlpha), mix(underAlpha, 1.0, dotAlpha));
 }
 
 /// Gemini-inspired fluid luminous wave through a crisp 45-degree micro-halftone
@@ -128,7 +132,9 @@ static inline half3 shadeGeminiHalftoneSurface(
     float2 size,
     float isDarkMode,
     float phase,
-    float cornerRadius
+    float cornerRadius,
+    float fillOpacity,
+    float glass
 ) {
     if (color.a <= 0.001h || size.x <= 1.0 || size.y <= 1.0) {
         return half4(0.0h);
@@ -148,20 +154,22 @@ static inline half3 shadeGeminiHalftoneSurface(
     float waveScale = clamp(max(minDim, max(size.x, size.y) * 0.48), 48.0, 190.0);
     float vignetteWidth = min(minDim * 0.20, clamp(minDim * 0.046, 4.2, 7.5));
     float edgeT = smoothstep(0.0, vignetteWidth, insetPt);
-    float outerFeather = pow(max(edgeT, 0.0001), 0.62);
+    float outerFeather = mix(pow(max(edgeT, 0.0001), 0.62), smoothstep(0.0, 0.65, insetPt), glass);
+    float rim = glass * (1.0 - smoothstep(0.35, 1.2, insetPt))
+              * mix(0.045, 0.20, 1.0 - position.y / size.y);
     float innerDepth = mix(0.80, 1.0, smoothstep(0.0, minDim * 0.16, insetPt));
 
-    half3 finalRgb = shadeGeminiHalftoneSurface(
+    float4 wave = shadeGeminiHalftoneSurface(
         position,
         halfSize,
         waveScale,
         time,
         isDarkMode,
         phase,
-        innerDepth
+        fillOpacity * innerDepth,
+        rim
     );
-    half outAlpha = color.a * half(outerFeather);
-    return half4(finalRgb * outAlpha, outAlpha);
+    return half4(wave * (float(color.a) * outerFeather));
 }
 
 /// Gemini-inspired squircle vignette & 45-degree halftone crystallization reveal for decoded posters.

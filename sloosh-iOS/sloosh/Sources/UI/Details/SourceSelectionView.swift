@@ -1272,8 +1272,8 @@ struct SourceSelectionSkeletonSection: View {
                 .foregroundStyle(.primary)
 
             FlowLayout(spacing: 8) {
-                ForEach(Array(chipWidths.enumerated()), id: \.offset) { _, width in
-                    PosterShimmerPlaceholder(cornerRadius: .infinity)
+                ForEach(Array(chipWidths.enumerated()), id: \.offset) { index, width in
+                    PosterShimmerPlaceholder(cornerRadius: .infinity, seed: "\(title)-\(index)", surface: .glass)
                         .frame(width: width, height: 32)
                 }
             }
