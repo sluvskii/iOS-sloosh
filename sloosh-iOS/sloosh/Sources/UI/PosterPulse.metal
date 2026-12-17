@@ -1,5 +1,4 @@
 #include <metal_stdlib>
-#include <SwiftUI/SwiftUI_Metal.h>
 using namespace metal;
 
 static inline float roundedBoxSDF(float2 position, float2 halfSize, float radius) {
@@ -143,7 +142,7 @@ static inline float2 posterLattice(float2 point, float pitch) {
 
 // A single diagonal swell passes behind the wordmark during launch.
 // Reuse the poster lattice at screen scale and tint it with the app accent.
-static inline half4 launchField(float2 position, half4 color, float2 size, float progress, float dark, float lens) {
+[[ stitchable ]] half4 launchWave(float2 position, half4 color, float2 size, float progress, float dark) {
     if (size.x <= 1.0 || size.y <= 1.0) return half4(0.0h);
     float span = min(size.x, size.y);
     float2 center = position - 0.5 * size;
@@ -160,55 +159,12 @@ static inline half4 launchField(float2 position, half4 color, float2 size, float
     float radius = 0.10 + 0.20 * crest + 0.04 * tail;
     float dots = 1.0 - smoothstep(radius - 0.09, radius + 0.09, length(fract(grid) - 0.5));
     float2 logo = center / float2(min(118.0, span * 0.42), 36.0);
-    float space = mix(0.33 + 0.67 * smoothstep(0.78, 1.86, length(logo)), 1.0, lens);
+    float space = 0.55 + 0.45 * smoothstep(0.78, 1.86, length(logo));
     float edge = 1.0 - smoothstep(0.48, 1.08, length(p));
     float alpha = (crest * 0.68 + tail * 0.19) * dots * space + 0.12 * crest + 0.05 * tail;
     float3 tint = mix(float3(0.22, 0.80, 0.46), float3(1.0), crest);
     float strength = alpha * edge * mix(0.65, 1.0, dark);
     return half4(float4(float3(color.rgb) * tint, float(color.a)) * strength);
-}
-
-[[ stitchable ]] half4 launchWave(float2 position, half4 color, float2 size, float progress, float dark) {
-    return launchField(position, color, size, progress, dark, 0.0);
-}
-
-// Derive the lens normal from the actual wordmark alpha, including the counters.
-// Only the small logo layer needs these taps. No full-screen capture or blur.
-[[ stitchable ]] half4 launchGlass(float2 position, SwiftUI::Layer layer, float2 bounds,
-                                    float2 screen, float progress, float dark, float scale) {
-    half4 ink = layer.sample(position);
-    if (ink.a <= 0.001h) return half4(0.0h);
-    float2 normal = float2(0.0);
-    float rim = 0.0;
-    for (int i = 0; i < 8; ++i) {
-        float angle = float(i) * 0.7853981634;
-        float2 ray = float2(cos(angle), sin(angle));
-        float nearEdge = 1.0 - float(layer.sample(position + ray * 0.85).a);
-        float slope = nearEdge;
-        for (int j = 1; j <= 5; ++j) {
-            slope += 1.0 - float(layer.sample(position + ray * (0.85 + float(j))).a);
-        }
-        normal += ray * (slope / 6.0);
-        rim += nearEdge;
-    }
-    normal *= 0.38;
-    rim = saturate(rim * 0.5);
-    float2 local = (position - 0.5 * bounds) * scale;
-    float2 samplePoint = 0.5 * screen + local * 0.91 - normal * 5.5;
-    float3 accent = float3(ink.rgb) / float(ink.a);
-    float4 wave = float4(launchField(samplePoint, half4(half3(accent), 1.0h), screen, progress, dark, 1.0));
-    float3 transmitted = wave.rgb + (1.0 - dark) * (1.0 - wave.a);
-    float facing = dot(normal, float2(-0.45, -0.89));
-    float sweep = (local.x + local.y * 1.6) / 105.0 - mix(-1.9, 1.9, progress);
-    float sheen = exp(-sweep * sweep * 3.2);
-    float depth = saturate(0.5 + 0.44 * facing - local.y * 0.008);
-    float3 dye = mix(float3(0.08, 0.29, 0.07), accent, depth);
-    float3 body = mix(transmitted, dye, mix(0.79, 0.57, dark));
-    body *= mix(0.76, 1.0, dark);
-    body += accent * (0.20 * dark + 0.12 * sheen + 0.12 * abs(facing));
-    float gloss = rim * (0.24 + 0.56 * abs(facing)) + 0.22 * sheen + 0.20 * max(facing, 0.0);
-    float3 result = mix(saturate(body), float3(1.0), saturate(gloss));
-    return half4(half3(result) * ink.a, ink.a);
 }
 
 // Slow, periodic counterpart to the launch wave. The two folds share one

@@ -30,38 +30,26 @@ struct LaunchSplashView: View {
             let entrance = still ? 1.0 : 1 - pow(max(0, 1 - time / 0.64), 3)
             ZStack {
                 dark ? Color.black : Color.white
-                GeometryReader { screen in
-                    let size = screen.size
-                    let scale = 0.92 + 0.08 * entrance
-                    let glass = !reduceTransparency && contrast != .increased
-                    Rectangle()
-                        .fill(Color.slooshAccent)
-                        .colorEffect(ShaderLibrary.launchWave(
-                            .float2(size), .float(progress), .float(dark ? 1 : 0)
+                Rectangle()
+                    .fill(Color.slooshAccent)
+                    .visualEffect { content, proxy in
+                        content.colorEffect(ShaderLibrary.launchWave(
+                            .float2(proxy.size), .float(progress), .float(dark ? 1 : 0)
                         ))
-                        .overlay {
-                            Image("LogoText")
-                                .renderingMode(.template)
-                                .resizable()
-                                .scaledToFit()
-                                .foregroundStyle(Color.slooshAccent)
-                                .frame(maxWidth: 240, maxHeight: 64)
-                                // Transparent margins keep bevel samples inside the layer.
-                                .padding(7)
-                                .visualEffect { content, proxy in
-                                    content.layerEffect(
-                                        ShaderLibrary.launchGlass(
-                                            .float2(proxy.size), .float2(size), .float(progress),
-                                            .float(dark ? 1 : 0), .float(Float(scale))
-                                        ),
-                                        maxSampleOffset: CGSize(width: 6, height: 6),
-                                        isEnabled: glass
-                                    )
-                                }
-                                .shadow(color: Color.black.opacity(dark ? 0.65 : 0.18), radius: 5, y: 3)
-                                .scaleEffect(CGFloat(scale))
-                        }
+                    }
+                Group {
+                    if reduceTransparency || contrast == .increased {
+                        LaunchWordmark().fill(Color.slooshAccent)
+                    } else {
+                        Color.clear
+                            .glassEffect(.regular.tint(Color.slooshAccent.opacity(0.65)), in: LaunchWordmark())
+                    }
                 }
+                .aspectRatio(LaunchWordmark.aspect, contentMode: .fit)
+                .frame(maxWidth: 240, maxHeight: 64)
+                .scaleEffect(CGFloat(0.92 + 0.08 * entrance))
+                .accessibilityElement(children: .ignore)
+                .accessibilityLabel("sloosh")
                 VStack {
                     Spacer()
                     Text(version)

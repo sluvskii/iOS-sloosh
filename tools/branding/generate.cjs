@@ -29,10 +29,73 @@ async function output(relative, png) {
   console.log(`${check ? 'PASS' : 'Updated'} ${relative}`);
 }
 
+// SwiftUI glass needs a Shape. Convert the canonical absolute M/L/C contours
+// at build-tool time, reversing the five holes for nonzero winding.
+async function launchShape(svg, [, width, height]) {
+  const paths = [...svg.matchAll(/<path\b[^>]*\bd="([^"]+)"/g)];
+  assert.equal(paths.length, 1);
+  const contours = paths[0][1].trim().split(/(?=M)/);
+  assert.equal(contours.length, 6, 'Review winding if the wordmark changes');
+  const code = [];
+  const point = ([x, y]) => `.init(x: ${x}, y: ${y})`;
+  for (const [index, contour] of contours.entries()) {
+    const tokens = contour.trim().split(/[\s,]+/);
+    const readPoint = () => {
+      const pair = [Number(tokens.shift()), Number(tokens.shift())];
+      assert(pair.every(Number.isFinite), 'Expected absolute SVG coordinates');
+      return pair;
+    };
+    assert.equal(tokens.shift(), 'M');
+    const start = readPoint();
+    let from = start, command = 'L';
+    const edges = [];
+    while (tokens.length) {
+      if (['L', 'C'].includes(tokens[0])) command = tokens.shift();
+      const controls = command === 'C' ? [readPoint(), readPoint()] : [];
+      const to = readPoint();
+      edges.push({from, to, controls});
+      from = to;
+    }
+    assert.deepEqual(from, start);
+    code.push(`        path.move(to: ${point(start)})`);
+    for (const edge of index ? edges.reverse() : edges) {
+      const end = point(index ? edge.from : edge.to);
+      const [a, b] = index ? edge.controls.reverse() : edge.controls;
+      code.push(a
+        ? `        path.addCurve(to: ${end}, control1: ${point(a)}, control2: ${point(b)})`
+        : `        path.addLine(to: ${end})`);
+    }
+    code.push('        path.closeSubpath()');
+  }
+  const file = path.resolve(assets, '../../Sources/UI/Shared/LaunchWordmark.swift');
+  const source = `// Generated from LogoText by tools/branding/generate.cjs.
+import SwiftUI
+
+struct LaunchWordmark: Shape {
+    static let aspect: CGFloat = ${width} / ${height}
+
+    func path(in rect: CGRect) -> Path {
+        Self.outline.applying(CGAffineTransform(translationX: rect.minX, y: rect.minY)
+            .scaledBy(x: rect.width / ${width}, y: rect.height / ${height}))
+    }
+
+    private static let outline: Path = {
+        var path = Path()
+${code.join('\n')}
+        return path
+    }()
+}
+`;
+  if (check) assert.equal(await fs.readFile(file, 'utf8'), source, 'Regenerate LaunchWordmark from LogoText');
+  else await fs.writeFile(file, source);
+  console.log(`${check ? 'PASS' : 'Updated'} LaunchWordmark.swift`);
+}
+
 async function main() {
   const svg = await fs.readFile(path.join(assets, 'LogoText.imageset/sloosh.svg'), 'utf8');
   const viewBox = svg.match(/viewBox="0 0 ([\d.]+) ([\d.]+)"/);
   assert(viewBox, 'Canonical SVG must declare its aspect ratio');
+  await launchShape(svg, viewBox);
   for (const layout of layouts) {
     const contents = JSON.parse((await fs.readFile(path.join(assets, `${layout.name}.appiconset/Contents.json`), 'utf8')).replace(/^\uFEFF/, ''));
     assert.deepEqual(contents.images.map(x => x.filename).sort(), ['dark.png', 'light.png', 'tinted.png']);
