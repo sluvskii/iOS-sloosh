@@ -5,7 +5,15 @@ import CoreText
 /// point size. Font line-box padding never participates in optical spacing.
 enum AuthPhraseTypography {
     static let baseSize: CGFloat = 28
-    static let trackingEm: CGFloat = -0.018
+    static let trackingEm: CGFloat = -0.034
+
+    // Side bearings in the bundled condensed face are unusually narrow here.
+    // Keep at least ~0.016 em between the closest strokes at every fitted size.
+    static let tightPairs: [String: CGFloat] = [
+        "КЛ": 0, "УТ": -0.008, "ДЛ": -0.008, "УЖ": -0.008,
+        "АЛ": -0.010, "КТ": -0.012, "ЕТ": -0.018, "КУ": -0.020
+    ]
+
     static let wordSpaceEm: CGFloat = 0.16
     static let margin: CGFloat = 14
 }
@@ -87,7 +95,16 @@ struct AuthPhraseLayout {
                     attributed.append(NSAttributedString(string: "\u{FFFC}", attributes: attachment))
                     attributed.append(NSAttributedString(string: suffix, attributes: attributes))
                 } else {
+                    var offset = attributed.length
                     attributed.append(NSAttributedString(string: String(word), attributes: attributes))
+                    for (left, right) in zip(word, word.dropFirst()) {
+                        let length = left.utf16.count
+                        if let kern = AuthPhraseTypography.tightPairs[String(left) + String(right)] {
+                            attributed.addAttribute(NSAttributedString.Key(kCTKernAttributeName as String),
+                                                    value: size * kern, range: NSRange(location: offset, length: length))
+                        }
+                        offset += length
+                    }
                 }
             }
             let shaped = CTLineCreateWithAttributedString(attributed)

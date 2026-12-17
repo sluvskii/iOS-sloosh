@@ -114,7 +114,9 @@ struct AuthPresentationTests {
 
         let copy = AuthPhraseCopy.phrases
         check(copy.count == 6 && Set(copy).count == copy.count, "Keep six focused phrases, not another padded bank")
-        check(copy.contains("Слышь,\nой СЛУШ"), "Include the user's spoken brand wordplay")
+        check(!copy.contains { $0.hasPrefix("СЛУШ,") }, "Avoid the old direct-address prompts")
+        check(AuthPhraseTypography.trackingEm < -0.018, "Tighten the auth hero independently of catalog titles")
+        check(AuthPhraseTypography.tightPairs["КЛ"] == 0, "Keep the narrow pair in ВКЛЮЧИЛИ separated")
         check(copy.contains("Осталось десять минут.\nНичего не ясно"), "Preserve the explicitly liked phrase")
         for rejected in ["Когда второй сезон?\nПервый ещё идёт", "Комедия на вечер.\nЖизнь не предлагать", "Не помню название.\nНо помню сцену"] {
             check(!copy.contains(rejected), "Never restore the explicitly rejected copy")
