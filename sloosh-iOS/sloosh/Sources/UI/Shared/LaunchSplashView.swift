@@ -1,42 +1,15 @@
 import SwiftUI
-import UIKit
+import Combine
 
-/// Премиальный экран запуска (Splash Screen) в стиле iOS 26+ Liquid Glass:
-/// - Полная адаптация под Темную и Светлую темы без мерцаний
-/// - Гарантированная видимость с первого кадра (opacity: 1.0)
-/// - Атмосферный неоновый ореол фирменного цвета slooshAccent
-/// - Векторный логотип `LogoText` с адаптивной глубиной и мягкой тенью
-/// - Световой блик (shimmer), плавно скользящий по буквам логотипа
-/// - Аккуратная версия приложения внизу экрана (как в настройках)
-/// - Тактильный отклик (haptic feedback)
-/// - Мягкое растворение при переходе к контенту приложения
+/// The app loads behind this overlay. Its lifetime is independent of the animation clock.
 struct LaunchSplashView: View {
     @Binding var isPresented: Bool
-    
-    @AppStorage("appTheme") private var appTheme: AppTheme = .system
-    @Environment(\.colorScheme) private var systemColorScheme
-    
-    @State private var logoScale: CGFloat = 0.92
-    @State private var glowScale: CGFloat = 0.85
-    @State private var glowOpacity: Double = 0.65
-    @State private var shimmerOffset: CGFloat = -260
-    @State private var contentOpacity: Double = 1.0
-    @State private var versionOpacity: Double = 0.0
-    
-    private var isDark: Bool {
-        switch appTheme {
-        case .light:
-            return false
-        case .dark:
-            return true
-        case .system:
-            return systemColorScheme == .dark
-        }
-    }
-    
-    private var backgroundColor: Color {
-        isDark ? Color.black : Color(uiColor: .systemBackground)
-    }
+    @Environment(\.colorScheme) private var colorScheme
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @Environment(\.scenePhase) private var scenePhase
+    @State private var start = Date()
+    @State private var lowPower = ProcessInfo.processInfo.isLowPowerModeEnabled
+    @State private var fading = false
 
     private var appVersion: String {
         let version = Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "1.0"
@@ -45,115 +18,51 @@ struct LaunchSplashView: View {
     }
 
     var body: some View {
-        ZStack {
-            // Адаптивный фон под текущую тему (без мерцаний и скачков)
-            backgroundColor
-                .ignoresSafeArea()
-            
-            // Атмосферное неоновое свечение фирменного акцентного цвета
-            Circle()
-                .fill(
-                    RadialGradient(
-                        colors: [
-                            Color.slooshAccent.opacity(isDark ? 0.40 : 0.28),
-                            Color.slooshAccent.opacity(isDark ? 0.15 : 0.08),
-                            Color.clear
-                        ],
-                        center: .center,
-                        startRadius: 10,
-                        endRadius: isDark ? 180 : 160
-                    )
-                )
-                .frame(width: 320, height: 320)
-                .scaleEffect(glowScale)
-                .opacity(glowOpacity)
-                .blur(radius: isDark ? 40 : 32)
-            
-            // Центральный векторный логотип со скользящим световым лучом
+        let dark = colorScheme == .dark
+        let still = reduceMotion || lowPower || scenePhase != .active
+        let version = appVersion
+        TimelineView(.animation(minimumInterval: PosterPlaceholderPolicy.frameIntervalSeconds, paused: still)) { tick in
+            let time = still ? 0.56 : max(0, tick.date.timeIntervalSince(start))
+            let progress = Float(min(time / 1.65, 1))
+            let entrance = still ? 1.0 : 1 - pow(max(0, 1 - time / 0.64), 3)
             ZStack {
-                // Базовый логотип в фирменном акцентном цвете
-                Image("LogoText")
-                    .renderingMode(.template)
-                    .resizable()
-                    .scaledToFit()
-                    .foregroundColor(Color.slooshAccent)
-                    .frame(maxWidth: 240, maxHeight: 64)
-                    .shadow(
-                        color: Color.slooshAccent.opacity(isDark ? 0.50 : 0.28),
-                        radius: isDark ? 18 : 10,
-                        x: 0,
-                        y: isDark ? 0 : 3
-                    )
-                
-                // Бегущий луч света (Shimmer beam) по контуру букв
-                Image("LogoText")
-                    .renderingMode(.template)
-                    .resizable()
-                    .scaledToFit()
-                    .foregroundColor(.white)
-                    .frame(maxWidth: 240, maxHeight: 64)
-                    .mask {
-                        Rectangle()
-                            .fill(
-                                LinearGradient(
-                                    stops: [
-                                        .init(color: .clear, location: 0.0),
-                                        .init(color: .white.opacity(isDark ? 0.95 : 0.85), location: 0.5),
-                                        .init(color: .clear, location: 1.0)
-                                    ],
-                                    startPoint: .leading,
-                                    endPoint: .trailing
-                                )
-                            )
-                            .frame(width: 100, height: 80)
-                            .offset(x: shimmerOffset)
+                dark ? Color.black : Color.white
+                Rectangle()
+                    .fill(Color.slooshAccent)
+                    .visualEffect { content, proxy in
+                        content.colorEffect(ShaderLibrary.launchWave(
+                            .float2(proxy.size), .float(progress), .float(dark ? 1 : 0)
+                        ))
                     }
+                Image("LogoText")
+                    .renderingMode(.template)
+                    .resizable()
+                    .scaledToFit()
+                    .foregroundStyle(Color.slooshAccent)
+                    .frame(maxWidth: 240, maxHeight: 64)
+                    .shadow(color: Color.slooshAccent.opacity(dark ? 0.32 : 0.12), radius: 16)
+                    .scaleEffect(CGFloat(0.92 + 0.08 * entrance))
+                VStack {
+                    Spacer()
+                    Text(version)
+                        .font(.system(size: 13))
+                        .foregroundStyle(Color.primary.opacity(0.38))
+                        .padding(.bottom, 28)
+                }
+                .opacity(entrance)
             }
-            .scaleEffect(logoScale)
-            
-            // Аккуратная версия приложения снизу экрана (как в настройках)
-            VStack {
-                Spacer()
-                Text(appVersion)
-                    .font(.system(size: 13, weight: .regular, design: .default))
-                    .foregroundColor(isDark ? Color.white.opacity(0.38) : Color.black.opacity(0.35))
-                    .padding(.bottom, 28)
-            }
-            .opacity(versionOpacity)
         }
-        .opacity(contentOpacity)
         .ignoresSafeArea()
-        .onAppear {
-            runAnimationSequence()
-        }
-    }
-    
-    private func runAnimationSequence() {
-        // Фаза 1: Нежное пружинное раскрытие логотипа, сияния и версии
-        withAnimation(.spring(response: 0.6, dampingFraction: 0.7)) {
-            logoScale = 1.0
-            glowScale = 1.15
-            glowOpacity = isDark ? 0.85 : 0.75
-            versionOpacity = 1.0
-        }
-        
-        // Фаза 2: Скольжение светового луча по логотипу
-        DispatchQueue.main.asyncAfter(deadline: .now() + 0.25) {
-            withAnimation(.easeInOut(duration: 0.85)) {
-                shimmerOffset = 260
-            }
-        }
-        
-        // Фаза 3: Плавное растворение экрана заставки и переход в приложение
-        DispatchQueue.main.asyncAfter(deadline: .now() + 1.45) {
-            withAnimation(.easeInOut(duration: 0.4)) {
-                logoScale = 1.08
-                glowOpacity = 0.0
-                contentOpacity = 0.0
-            }
-            
-            DispatchQueue.main.asyncAfter(deadline: .now() + 0.42) {
+        .opacity(fading ? 0 : 1)
+        .onReceive(NetworkMonitor.shared.$isLowPowerMode) { lowPower = $0 }
+        .task {
+            do {
+                try await Task.sleep(for: .milliseconds(1450))
+                withAnimation(.easeInOut(duration: 0.4)) { fading = true }
+                try await Task.sleep(for: .milliseconds(420))
                 isPresented = false
+            } catch {
+                // A dismissed splash must not dismiss a subsequent presentation.
             }
         }
     }

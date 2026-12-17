@@ -139,3 +139,30 @@ static inline float2 posterLattice(float2 point, float pitch) {
     float edge = mix(posterFeather(position, size, cornerRadius), 1.0, smoothstep(0.55, 1.0, progress));
     return color * half(revealAlpha * edge);
 }
+
+// A single diagonal swell passes behind the wordmark during launch.
+// Reuse the poster lattice at screen scale and tint it with the app accent.
+[[ stitchable ]] half4 launchWave(float2 position, half4 color, float2 size, float progress, float dark) {
+    if (size.x <= 1.0 || size.y <= 1.0) return half4(0.0h);
+    float span = min(size.x, size.y);
+    float2 center = position - 0.5 * size;
+    float2 p = center / span;
+    float t = progress * 4.2;
+    float bend = sin(4.4 * p.x + 1.2 * p.y - t);
+    float curl = cos(4.8 * p.y + 2.0 * p.x + t);
+    float d = p.y * 0.86 - p.x * 0.46 + 0.13 * bend + 0.06 * curl
+            + mix(-0.74, 0.95, progress);
+    float crest = exp(-d * d * 11.0);
+    float tail = exp(-5.0 * (d - 0.38) * (d - 0.38));
+    float2 flow = float2(curl, bend) * min(span, 540.0) * 0.036;
+    float2 grid = posterLattice(position + flow, clamp(span * 0.0105, 3.2, 5.2));
+    float radius = 0.10 + 0.20 * crest + 0.04 * tail;
+    float dots = 1.0 - smoothstep(radius - 0.09, radius + 0.09, length(fract(grid) - 0.5));
+    float2 logo = center / float2(min(118.0, span * 0.42), 36.0);
+    float space = smoothstep(0.78, 1.86, length(logo));
+    float edge = 1.0 - smoothstep(0.48, 1.08, length(p));
+    float alpha = (crest * 0.68 + tail * 0.19) * dots * space + 0.12 * crest + 0.05 * tail;
+    float3 tint = mix(float3(0.22, 0.80, 0.46), float3(1.0), crest);
+    float strength = alpha * edge * mix(0.65, 1.0, dark);
+    return half4(float4(float3(color.rgb) * tint, float(color.a)) * strength);
+}
