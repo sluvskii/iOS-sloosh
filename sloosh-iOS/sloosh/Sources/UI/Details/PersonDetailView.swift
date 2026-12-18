@@ -9,6 +9,7 @@ struct PersonDetailView: View {
     @Namespace private var galleryNamespace
     @Namespace private var filmNamespace
     @State private var selected: PersonSection?
+    @State private var selectedPhoto: String?
     @State private var gallery: GallerySelection?
     @State private var showsTitle = false
     @State private var tint = Color.black
@@ -30,39 +31,37 @@ struct PersonDetailView: View {
         GeometryReader { geo in
             let inset = geo.safeAreaInsets.top
             let heroHeight = min(520, max(320, min(geo.size.width * 1.15, (geo.size.height + inset) * 0.58)))
-            ScrollViewReader { reader in
-                ScrollView {
-                    LazyVStack(spacing: 0, pinnedViews: [.sectionHeaders]) {
-                        if model.failed && model.profile == nil {
-                            AppEmptyStateView.networkError(message: "Не удалось загрузить данные") {
-                                Task { await model.loadDetails(force: true) }
-                            }
-                            .frame(minHeight: geo.size.height * 0.75)
+            ScrollView {
+                VStack(spacing: 0) {
+                    if model.failed && model.profile == nil {
+                        AppEmptyStateView.networkError(message: "Не удалось загрузить данные") {
+                            Task { await model.loadDetails(force: true) }
+                        }
+                        .frame(minHeight: geo.size.height * 0.75)
+                    } else {
+                        PersonHero(name: model.profile?.name ?? initialName,
+                                   alias: model.profile?.alias, role: model.profile?.role,
+                                   photos: photos, index: photoIndex(in: photos),
+                                   width: geo.size.width, height: heroHeight, inset: inset, tint: $tint,
+                                   namespace: galleryNamespace, open: openPortrait)
+                        if let profile = model.profile {
+                            profileSections(profile)
                         } else {
-                            PersonHero(name: model.profile?.name ?? initialName,
-                                       alias: model.profile?.alias, role: model.profile?.role,
-                                       photo: model.profile?.portrait ?? initialPhoto,
-                                       width: geo.size.width, height: heroHeight, inset: inset, tint: $tint,
-                                       namespace: galleryNamespace, open: openPortrait)
-                            if let profile = model.profile {
-                                profileSections(profile, reader: reader)
-                            } else {
-                                PersonLoadingView()
-                            }
+                            PersonLoadingView()
                         }
                     }
-                    .padding(.bottom, 32)
                 }
-                .scrollIndicators(.hidden)
-                .scrollDismissesKeyboard(.interactively)
-                .scrollEdgeEffectStyle(.soft, for: .top)
-                .onScrollGeometryChange(for: Bool.self) { scroll in
-                    scroll.contentOffset.y + scroll.contentInsets.top > heroHeight - inset - 48
-                } action: { _, collapsed in
-                    showsTitle = collapsed
-                }
-                .refreshable { await model.loadDetails(force: true) }
+                .padding(.bottom, 32)
             }
+            .scrollIndicators(.hidden)
+            .scrollDismissesKeyboard(.interactively)
+            .scrollEdgeEffectStyle(.soft, for: .top)
+            .onScrollGeometryChange(for: Bool.self) { scroll in
+                scroll.contentOffset.y + scroll.contentInsets.top > heroHeight - inset - 48
+            } action: { _, collapsed in
+                showsTitle = collapsed
+            }
+            .refreshable { await model.loadDetails(force: true) }
         }
         .background(tint.ignoresSafeArea())
         .autoRetryOnReconnect(when: model.failed && model.profile == nil) {
@@ -82,8 +81,8 @@ struct PersonDetailView: View {
             }
         }
         .fullScreenCover(item: $gallery) { selection in
-            PersonGalleryPresentation(selection: selection)
-                .navigationTransition(.zoom(sourceID: selection.source, in: galleryNamespace))
+            PersonPhotoGalleryView(photos: selection.photos, currentIndex: photoIndex(in: selection.photos))
+                .navigationTransition(.zoom(sourceID: "portrait", in: galleryNamespace))
                 .environment(\.colorScheme, .dark)
                 .preferredColorScheme(.dark)
         }
@@ -92,68 +91,49 @@ struct PersonDetailView: View {
         .preferredColorScheme(.dark)
     }
 
-    private func openPortrait() {
-        let photos = model.profile?.photos ?? PersonProfilePolicy.gallery(primary: initialPhoto, photos: [])
-        guard !photos.isEmpty else { return }
-        gallery = GallerySelection(photos: photos, index: 0, source: "portrait")
+    private var photos: [String] {
+        model.profile?.photos ?? PersonProfilePolicy.gallery(primary: initialPhoto, photos: [])
     }
 
-    private func profileSections(_ profile: PersonProfile, reader: ScrollViewProxy) -> some View {
+    // Keep the same portrait across refreshes even if its position changes.
+    private func photoIndex(in images: [String]) -> Binding<Int> {
+        Binding(get: {
+            selectedPhoto.flatMap { images.firstIndex(of: $0) } ?? 0
+        }, set: { index in
+            if images.indices.contains(index) { selectedPhoto = images[index] }
+        })
+    }
+
+    private func openPortrait() {
+        guard !photos.isEmpty else { return }
+        gallery = GallerySelection(photos: photos)
+    }
+
+    private func profileSections(_ profile: PersonProfile) -> some View {
         let tabs = profile.sections
         let current = selected.flatMap { tabs.contains($0) ? $0 : nil } ?? tabs[0]
-        return Section {
-            Group {
-                switch current {
-                case .works:
-                    PersonFilmographySection(works: profile.works, filters: $filters, namespace: filmNamespace)
-                case .about:
-                    PersonBioSection(profile: profile)
-                case .photos:
-                    PersonPhotoGrid(photos: profile.photos, namespace: galleryNamespace) { index in
-                        gallery = GallerySelection(photos: profile.photos, index: index, source: "photo-\(index)")
-                    }
-                }
-            }
-            .padding(.horizontal, 16)
-        } header: {
+        return VStack(spacing: 16) {
             if tabs.count > 1 {
-                Picker("Раздел", selection: Binding(get: { current }, set: { next in
-                    selected = next
-                    if showsTitle { reader.scrollTo("person-tabs", anchor: .top) }
-                })) {
+                Picker("Раздел", selection: Binding(get: { current }, set: { selected = $0 })) {
                     ForEach(tabs) { tab in Text(tab.rawValue).tag(tab) }
                 }
                 .pickerStyle(.segmented)
-                .padding(.horizontal, 16)
-                .padding(.vertical, 12)
-                .background(tint)
-                .id("person-tabs")
+            }
+            switch current {
+            case .works:
+                PersonFilmographySection(works: profile.works, filters: $filters, namespace: filmNamespace)
+            case .about:
+                PersonBioSection(profile: profile)
             }
         }
+        .padding(.horizontal, 16)
+        .padding(.top, 8)
     }
 }
 
-// Freeze the gallery while open, even if a background refresh changes photo order.
 private struct GallerySelection: Identifiable {
     let photos: [String]
-    let index: Int
-    let source: String
-    var id: String { source }
-}
-
-private struct PersonGalleryPresentation: View {
-    let selection: GallerySelection
-    @State private var index: Int
-    @Environment(\.dismiss) private var dismiss
-
-    init(selection: GallerySelection) {
-        self.selection = selection
-        _index = State(initialValue: selection.index)
-    }
-
-    var body: some View {
-        PersonPhotoGalleryView(photos: selection.photos, currentIndex: $index, onDismiss: { dismiss() })
-    }
+    let id = UUID()
 }
 
 private struct PersonLoadingView: View {

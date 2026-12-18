@@ -65,459 +65,169 @@ enum PersonPhotoActions {
 struct PersonPhotoGalleryView: View {
     let photos: [String]
     @Binding var currentIndex: Int
-    let onDismiss: () -> Void
-
-    @State private var showControls: Bool = true
-    @State private var isTransitionFinished: Bool = false
+    @Environment(\.dismiss) private var dismiss
+    @State private var showsControls = true
 
     var body: some View {
-        ZStack {
-            // Native UIKit Pager with edge-to-edge images and pinch-to-zoom
-            PhotoGalleryPagerRepresentable(
-                photos: photos,
-                currentIndex: $currentIndex,
-                onSingleTap: {
-                    withAnimation(.easeInOut(duration: 0.2)) {
-                        showControls.toggle()
-                    }
+        TabView(selection: $currentIndex) {
+            ForEach(Array(photos.enumerated()), id: \.element) { index, photo in
+                PortraitPage(photo: photo, isCurrent: currentIndex == index) {
+                    withAnimation(.easeOut(duration: 0.18)) { showsControls.toggle() }
                 }
-            )
-            .ignoresSafeArea()
-
-            // Floating Controls Overlay (aligned with standard screen navigation)
-            VStack(spacing: 0) {
-                // Top Bar
+                .tag(index)
+            }
+        }
+        .tabViewStyle(.page(indexDisplayMode: .never))
+        .ignoresSafeArea()
+        .background(Color.black.ignoresSafeArea())
+        .presentationBackground(.black)
+        .overlay(alignment: .top) {
+            if showsControls {
                 HStack {
-                    TelegramGlassIconButton(systemName: "chevron.left") {
-                        withAnimation(.easeOut(duration: 0.15)) {
-                            isTransitionFinished = false
-                        }
-                        onDismiss()
-                    }
-
+                    Button("Закрыть", systemImage: "xmark") { dismiss() }
+                        .labelStyle(.iconOnly)
+                        .buttonStyle(.glass)
+                        .buttonBorderShape(.circle)
+                        .controlSize(.large)
                     Spacer()
-
                     if photos.count > 1 {
                         Text("\(currentIndex + 1) из \(photos.count)")
-                            .font(.system(size: 13, weight: .semibold))
-                            .foregroundStyle(.white)
+                            .font(.subheadline.weight(.semibold))
+                            .monospacedDigit()
                             .padding(.horizontal, 14)
-                            .padding(.vertical, 6)
-                            .glassEffect(.regular, in: Capsule())
+                            .padding(.vertical, 7)
+                            .glassEffect(in: Capsule())
                     }
-
                     Spacer()
-
-                    TelegramGlassIconButton(systemName: "square.and.arrow.up") {
-                        PersonPhotoActions.sharePhotoUrl(photos[currentIndex])
+                    Menu {
+                        Button("Сохранить в Фото", systemImage: "photo.badge.arrow.down") {
+                            let photo = photos[currentIndex]
+                            Task { await PersonPhotoActions.savePhotoToLibrary(photo) }
+                        }
+                        Button("Поделиться", systemImage: "square.and.arrow.up") {
+                            PersonPhotoActions.sharePhotoUrl(photos[currentIndex])
+                        }
+                    } label: {
+                        Image(systemName: "ellipsis").frame(width: 44, height: 44)
+                            .glassEffect(.regular.interactive(), in: Circle())
                     }
+                    .accessibilityLabel("Действия с фото")
                 }
+                .foregroundStyle(.white)
                 .padding(.horizontal, 16)
-                .padding(.bottom, 8)
-
-                Spacer()
-
-                // Bottom Bar
-                Button {
-                    let photo = photos[currentIndex]
-                    Task { await PersonPhotoActions.savePhotoToLibrary(photo) }
-                } label: {
-                    HStack(spacing: 8) {
-                        Image(systemName: "arrow.down.circle.fill")
-                            .font(.system(size: 18, weight: .semibold))
-                        Text("Сохранить в Фото")
-                            .font(.system(size: 15, weight: .semibold))
-                    }
-                    .foregroundStyle(.white)
-                    .glassForeground()
-                    .padding(.horizontal, 22)
-                    .padding(.vertical, 12)
-                    .glassEffect(.regular.interactive(), in: Capsule())
-                    .shadow(color: .black.opacity(0.35), radius: 10, x: 0, y: 5)
-                }
-                .buttonStyle(.plain)
-                .padding(.bottom, 12)
-            }
-            .opacity((isTransitionFinished && showControls) ? 1.0 : 0.0)
-            .allowsHitTesting(isTransitionFinished && showControls)
-            .animation(.easeInOut(duration: 0.2), value: showControls)
-            .animation(.easeInOut(duration: 0.25), value: isTransitionFinished)
-        }
-        .environment(\.colorScheme, .dark)
-        .preferredColorScheme(.dark)
-        .statusBarHidden(!showControls)
-        .persistentSystemOverlays(showControls ? .visible : .hidden)
-        .presentationBackground(Color.black.opacity(isTransitionFinished ? 1.0 : 0.0))
-        .onAppear {
-            withAnimation(.easeIn(duration: 0.28).delay(0.06)) {
-                isTransitionFinished = true
+                .padding(.top, 6)
             }
         }
+        .statusBarHidden(!showsControls)
+        .persistentSystemOverlays(showsControls ? .visible : .hidden)
     }
 }
 
-// MARK: - Native UIKit Photo Pager Representable
+private struct PortraitPage: View {
+    let photo: String
+    let isCurrent: Bool
+    let toggleControls: () -> Void
+    @State private var retry = 0
 
-private struct PhotoGalleryPagerRepresentable: UIViewControllerRepresentable {
-    let photos: [String]
-    @Binding var currentIndex: Int
-    let onSingleTap: () -> Void
-
-    func makeCoordinator() -> Coordinator {
-        Coordinator(self)
-    }
-
-    func makeUIViewController(context: Context) -> PhotoGalleryContainerViewController {
-        let vc = PhotoGalleryContainerViewController(
-            photos: photos,
-            initialIndex: currentIndex
-        )
-        vc.onIndexChanged = { newIndex in
-            context.coordinator.parent.currentIndex = newIndex
+    var body: some View {
+        AsyncCachedImage(url: URL(string: photo), maxPixelSize: 2048, revealsSmoothly: false) {
+            ProgressView().tint(.white)
+        } content: { image in
+            ZoomablePortrait(image: image, isCurrent: isCurrent, toggleControls: toggleControls)
+        } fallback: {
+            VStack(spacing: 16) {
+                Text("Не удалось загрузить фото")
+                Button("Повторить") { retry += 1 }.buttonStyle(.glass)
+            }
         }
-        vc.onSingleTap = onSingleTap
-        return vc
-    }
-
-    func updateUIViewController(_ uiViewController: PhotoGalleryContainerViewController, context: Context) {
-        if uiViewController.currentIndex != currentIndex {
-            uiViewController.goTo(index: currentIndex, animated: true)
-        }
-    }
-
-    class Coordinator {
-        var parent: PhotoGalleryPagerRepresentable
-        init(_ parent: PhotoGalleryPagerRepresentable) {
-            self.parent = parent
-        }
+        .id(retry)
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
     }
 }
 
-// MARK: - Photo Gallery Container View Controller
+private struct ZoomablePortrait: UIViewRepresentable {
+    let image: UIImage
+    let isCurrent: Bool
+    let toggleControls: () -> Void
 
-private final class PhotoGalleryContainerViewController: UIViewController, UIPageViewControllerDataSource, UIPageViewControllerDelegate {
-    let photos: [String]
-    var currentIndex: Int
-    let initialIndex: Int
-
-    var onIndexChanged: ((Int) -> Void)?
-    var onSingleTap: (() -> Void)?
-
-    private var pageViewController: UIPageViewController?
-
-    init(photos: [String], initialIndex: Int) {
-        self.photos = photos
-        self.currentIndex = initialIndex
-        self.initialIndex = initialIndex
-        super.init(nibName: nil, bundle: nil)
+    func makeUIView(context: Context) -> PortraitScrollView {
+        PortraitScrollView(image: image)
     }
 
-    required init?(coder: NSCoder) {
-        fatalError("init(coder:) has not been implemented")
-    }
-
-    override func viewDidLoad() {
-        super.viewDidLoad()
-        view.backgroundColor = .clear
-
-        let pvc = UIPageViewController(
-            transitionStyle: .scroll,
-            navigationOrientation: .horizontal,
-            options: [.interPageSpacing: 20]
-        )
-        pvc.dataSource = self
-        pvc.delegate = self
-
-        addChild(pvc)
-        pvc.view.backgroundColor = .clear
-        pvc.view.translatesAutoresizingMaskIntoConstraints = false
-        view.addSubview(pvc.view)
-        NSLayoutConstraint.activate([
-            pvc.view.topAnchor.constraint(equalTo: view.topAnchor),
-            pvc.view.leadingAnchor.constraint(equalTo: view.leadingAnchor),
-            pvc.view.trailingAnchor.constraint(equalTo: view.trailingAnchor),
-            pvc.view.bottomAnchor.constraint(equalTo: view.bottomAnchor)
-        ])
-        pvc.didMove(toParent: self)
-        self.pageViewController = pvc
-
-        if photos.indices.contains(currentIndex) {
-            let initialVC = makePhotoPageVC(index: currentIndex)
-            pvc.setViewControllers([initialVC], direction: .forward, animated: false)
-        }
-    }
-
-    var currentPhotoVC: PhotoPageViewController? {
-        return pageViewController?.viewControllers?.first as? PhotoPageViewController
-    }
-
-    func goTo(index: Int, animated: Bool) {
-        guard photos.indices.contains(index) else { return }
-        guard isViewLoaded, let pvc = pageViewController else {
-            currentIndex = index
-            return
-        }
-        if let current = currentPhotoVC, current.pageIndex == index {
-            self.currentIndex = index
-            return
-        }
-        let direction: UIPageViewController.NavigationDirection = index >= currentIndex ? .forward : .reverse
-        currentIndex = index
-        let vc = makePhotoPageVC(index: index)
-        pvc.setViewControllers([vc], direction: direction, animated: animated)
-    }
-
-    private func makePhotoPageVC(index: Int) -> PhotoPageViewController {
-        let vc = PhotoPageViewController(photoUrl: photos[index], pageIndex: index)
-        vc.onSingleTap = { [weak self] in
-            self?.onSingleTap?()
-        }
-        return vc
-    }
-
-    // MARK: - UIPageViewControllerDataSource
-
-    func pageViewController(_ pageViewController: UIPageViewController, viewControllerBefore viewController: UIViewController) -> UIViewController? {
-        guard let current = viewController as? PhotoPageViewController else { return nil }
-        let targetIndex = current.pageIndex - 1
-        guard targetIndex >= 0, targetIndex < photos.count else { return nil }
-        return makePhotoPageVC(index: targetIndex)
-    }
-
-    func pageViewController(_ pageViewController: UIPageViewController, viewControllerAfter viewController: UIViewController) -> UIViewController? {
-        guard let current = viewController as? PhotoPageViewController else { return nil }
-        let targetIndex = current.pageIndex + 1
-        guard targetIndex >= 0, targetIndex < photos.count else { return nil }
-        return makePhotoPageVC(index: targetIndex)
-    }
-
-    // MARK: - UIPageViewControllerDelegate
-
-    func pageViewController(_ pageViewController: UIPageViewController, didFinishAnimating finished: Bool, previousViewControllers: [UIViewController], transitionCompleted completed: Bool) {
-        if completed, let current = pageViewController.viewControllers?.first as? PhotoPageViewController {
-            currentIndex = current.pageIndex
-            onIndexChanged?(current.pageIndex)
-        }
+    func updateUIView(_ view: PortraitScrollView, context: Context) {
+        view.toggleControls = toggleControls
+        if !isCurrent { view.setZoomScale(1, animated: false) }
     }
 }
 
-// MARK: - Photo Page View Controller (Zoomable & Padded Edge-to-Edge)
+private final class PortraitScrollView: UIScrollView, UIScrollViewDelegate {
+    private let portrait: UIImageView
+    private var fittedBounds = CGSize.zero
+    var toggleControls: (() -> Void)?
 
-private final class PhotoPageViewController: UIViewController, UIScrollViewDelegate {
-    let photoUrl: String
-    let pageIndex: Int
-    var onSingleTap: (() -> Void)?
+    init(image: UIImage) {
+        portrait = UIImageView(image: image)
+        super.init(frame: .zero)
+        delegate = self
+        maximumZoomScale = 4
+        showsVerticalScrollIndicator = false
+        showsHorizontalScrollIndicator = false
+        contentInsetAdjustmentBehavior = .never
+        panGestureRecognizer.isEnabled = false
+        addSubview(portrait)
 
-    let scrollView = UIScrollView()
-    let imageView = UIImageView()
-    private let spinner = UIActivityIndicatorView(style: .large)
-    private var loadTask: Task<Void, Never>?
-
-    var isZoomed: Bool {
-        return scrollView.zoomScale > 1.05
+        let double = UITapGestureRecognizer(target: self, action: #selector(zoomAtTap(_:)))
+        double.numberOfTapsRequired = 2
+        let single = UITapGestureRecognizer(target: self, action: #selector(toggle))
+        single.require(toFail: double)
+        addGestureRecognizer(single)
+        addGestureRecognizer(double)
     }
 
-    init(photoUrl: String, pageIndex: Int) {
-        self.photoUrl = photoUrl
-        self.pageIndex = pageIndex
-        super.init(nibName: nil, bundle: nil)
+    required init?(coder: NSCoder) { nil }
+
+    override func layoutSubviews() {
+        super.layoutSubviews()
+        // Panning also triggers layout. Only refit on actual viewport changes.
+        let size = bounds.size
+        guard size != fittedBounds, size.width > 0, size.height > 0,
+              let original = portrait.image?.size, original.width > 0, original.height > 0 else { return }
+        fittedBounds = size
+        setZoomScale(1, animated: false)
+        let ratio = min(size.width / original.width, size.height / original.height)
+        let fit = CGSize(width: original.width * ratio, height: original.height * ratio)
+        portrait.frame = CGRect(origin: .zero, size: fit)
+        contentSize = fit
+        centerPortrait()
+        contentOffset = CGPoint(x: -contentInset.left, y: -contentInset.top)
     }
 
-    required init?(coder: NSCoder) {
-        fatalError("init(coder:) has not been implemented")
+    private func centerPortrait() {
+        let x = max(0, (bounds.width - portrait.frame.width) / 2)
+        let y = max(0, (bounds.height - portrait.frame.height) / 2)
+        contentInset = UIEdgeInsets(top: y, left: x, bottom: y, right: x)
     }
 
-    override func viewDidLoad() {
-        super.viewDidLoad()
-        view.backgroundColor = .clear
-
-        // True edge-to-edge full-screen scroll view
-        scrollView.frame = view.bounds
-        scrollView.autoresizingMask = [.flexibleWidth, .flexibleHeight]
-        scrollView.delegate = self
-        scrollView.minimumZoomScale = 1.0
-        scrollView.maximumZoomScale = 4.0
-        scrollView.bouncesZoom = true
-        scrollView.alwaysBounceVertical = false
-        scrollView.alwaysBounceHorizontal = false
-        scrollView.showsVerticalScrollIndicator = false
-        scrollView.showsHorizontalScrollIndicator = false
-        scrollView.contentInsetAdjustmentBehavior = .never
-        scrollView.backgroundColor = .clear
-        view.addSubview(scrollView)
-
-        imageView.contentMode = .scaleAspectFit
-        imageView.clipsToBounds = true
-        scrollView.addSubview(imageView)
-
-        spinner.color = .white
-        spinner.hidesWhenStopped = true
-        spinner.translatesAutoresizingMaskIntoConstraints = false
-        view.addSubview(spinner)
-        NSLayoutConstraint.activate([
-            spinner.centerXAnchor.constraint(equalTo: view.centerXAnchor),
-            spinner.centerYAnchor.constraint(equalTo: view.centerYAnchor)
-        ])
-
-        setupGestures()
-        loadImage()
-    }
-
-    override func viewDidLayoutSubviews() {
-        super.viewDidLayoutSubviews()
-        if scrollView.zoomScale <= 1.01 {
-            updateImageLayout()
-        }
-    }
-
-    override func viewDidDisappear(_ animated: Bool) {
-        super.viewDidDisappear(animated)
-        if scrollView.zoomScale > 1.0 {
-            scrollView.zoomScale = 1.0
-            centerImage()
-            scrollView.panGestureRecognizer.isEnabled = false
-        }
-    }
-
-    deinit {
-        loadTask?.cancel()
-    }
-
-    private func setupGestures() {
-        let doubleTap = UITapGestureRecognizer(target: self, action: #selector(handleDoubleTap(_:)))
-        doubleTap.numberOfTapsRequired = 2
-
-        let singleTap = UITapGestureRecognizer(target: self, action: #selector(handleSingleTap(_:)))
-        singleTap.numberOfTapsRequired = 1
-        singleTap.require(toFail: doubleTap)
-
-        view.addGestureRecognizer(doubleTap)
-        view.addGestureRecognizer(singleTap)
-    }
-
-    @objc private func handleSingleTap(_ gesture: UITapGestureRecognizer) {
-        onSingleTap?()
-    }
-
-    @objc private func handleDoubleTap(_ gesture: UITapGestureRecognizer) {
-        if scrollView.zoomScale > 1.05 {
-            scrollView.setZoomScale(1.0, animated: true)
-            scrollView.panGestureRecognizer.isEnabled = false
-        } else {
-            scrollView.panGestureRecognizer.isEnabled = true
-            let touchPoint = gesture.location(in: imageView)
-            let targetScale: CGFloat = 2.5
-            let targetW = scrollView.bounds.width / targetScale
-            let targetH = scrollView.bounds.height / targetScale
-            let zoomRect = CGRect(
-                x: touchPoint.x - targetW / 2,
-                y: touchPoint.y - targetH / 2,
-                width: targetW,
-                height: targetH
-            )
-            scrollView.zoom(to: zoomRect, animated: true)
-        }
-    }
-
-    // MARK: - UIScrollViewDelegate
-
-    func viewForZooming(in scrollView: UIScrollView) -> UIView? {
-        return imageView
-    }
+    func viewForZooming(in scrollView: UIScrollView) -> UIView? { portrait }
 
     func scrollViewDidZoom(_ scrollView: UIScrollView) {
-        centerImage()
+        centerPortrait()
+        // At fit scale the outer pager owns horizontal swipes.
+        panGestureRecognizer.isEnabled = zoomScale > 1
     }
 
-    func scrollViewWillBeginZooming(_ scrollView: UIScrollView, with view: UIView?) {
-        scrollView.panGestureRecognizer.isEnabled = true
-    }
+    @objc private func toggle() { toggleControls?() }
 
-    func scrollViewDidEndZooming(_ scrollView: UIScrollView, with view: UIView?, atScale scale: CGFloat) {
-        if scale <= 1.01 {
-            scrollView.zoomScale = 1.0
-            centerImage()
-            scrollView.panGestureRecognizer.isEnabled = false
-        } else {
-            scrollView.panGestureRecognizer.isEnabled = true
-        }
-    }
-
-    private func centerImage() {
-        let boundsSize = scrollView.bounds.size
-        var frameToCenter = imageView.frame
-
-        if frameToCenter.size.width < boundsSize.width {
-            frameToCenter.origin.x = (boundsSize.width - frameToCenter.size.width) / 2
-        } else {
-            frameToCenter.origin.x = 0
-        }
-
-        if frameToCenter.size.height < boundsSize.height {
-            frameToCenter.origin.y = (boundsSize.height - frameToCenter.size.height) / 2
-        } else {
-            frameToCenter.origin.y = 0
-        }
-
-        imageView.frame = frameToCenter
-    }
-
-    func updateImageLayout() {
-        guard let image = imageView.image else { return }
-        let boundsSize = view.bounds.size
-        guard boundsSize.width > 0, boundsSize.height > 0 else { return }
-
-        let imgSize = image.size
-        guard imgSize.width > 0, imgSize.height > 0 else { return }
-
-        let savedTransform = imageView.transform
-        imageView.transform = .identity
-
-        scrollView.zoomScale = 1.0
-        let scale = min(boundsSize.width / imgSize.width, boundsSize.height / imgSize.height)
-        let fitW = imgSize.width * scale
-        let fitH = imgSize.height * scale
-
-        imageView.frame = CGRect(x: 0, y: 0, width: fitW, height: fitH)
-        scrollView.contentSize = CGSize(width: fitW, height: fitH)
-        centerImage()
-        scrollView.panGestureRecognizer.isEnabled = false
-
-        imageView.transform = savedTransform
-    }
-
-    private func resolveEffectiveUrl(_ targetUrl: URL) -> URL {
-        return ImageCache.resolveEffectiveUrl(targetUrl) ?? targetUrl
-    }
-
-    private func loadImage() {
-        guard let url = URL(string: photoUrl) else { return }
-        let effectiveUrl = resolveEffectiveUrl(url)
-
-        if let cached = ImageCache.shared.image(forKey: effectiveUrl.absoluteString) {
-            imageView.image = cached
-            updateImageLayout()
+    @objc private func zoomAtTap(_ tap: UITapGestureRecognizer) {
+        if zoomScale > 1 {
+            setZoomScale(1, animated: true)
             return
         }
-
-        spinner.startAnimating()
-        loadTask?.cancel()
-        loadTask = Task { [weak self] in
-            let img = await ImageCache.shared.loadImage(
-                url: effectiveUrl,
-                resolveEffective: false,
-                cachePolicy: .returnCacheDataElseLoad,
-                maxPixelSize: 1440,
-                allowRetry: true
-            )
-            guard !Task.isCancelled else { return }
-            await MainActor.run {
-                self?.spinner.stopAnimating()
-                if let img {
-                    self?.imageView.image = img
-                    self?.updateImageLayout()
-                }
-            }
-        }
+        let point = tap.location(in: portrait)
+        guard portrait.bounds.contains(point) else { return }
+        let width = bounds.width / 2.5
+        let height = bounds.height / 2.5
+        zoom(to: CGRect(x: point.x - width / 2, y: point.y - height / 2,
+                        width: width, height: height), animated: true)
     }
 }

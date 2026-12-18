@@ -28,10 +28,17 @@ struct PersonProfileTests {
         check(bio.bio == "Текст." && bio.awards == "Награда", "Structured fields win without duplicated prose")
         check(bio.projects == "B: C" && bio.fact == "D", "Keep punctuation and legacy fields")
         check(PersonBiography(text: nil, awards: nil, projects: nil, fact: "Факт").fact == "Факт", "Metadata without bio")
-        check(PersonSection.available(works: false, about: true, photos: false) == [.about], "Only biography")
-        check(PersonSection.available(works: false, about: false, photos: true) == [.photos], "Only photos")
-        check(PersonSection.available(works: false, about: false, photos: false) == [.works], "Safe empty state")
-        check(PersonSection.available(works: true, about: true, photos: true) == [.works, .about, .photos], "Filmography first")
+        check(PersonSection.available(works: false, about: true) == [.about], "Only biography")
+        check(PersonSection.available(works: true, about: false) == [.works], "Only works")
+        check(PersonSection.available(works: false, about: false) == [.works], "Safe empty state")
+        check(PersonSection.available(works: true, about: true) == [.works, .about], "Filmography first")
+        for count in [1, 8, 9, 15, 50] {
+            check((0..<count).allSatisfy { index in
+                let start = PersonProfilePolicy.indicatorStart(index: index, count: count)
+                let end = start + min(8, count)
+                return start >= 0 && end <= count && (start..<end).contains(index)
+            }, "Current portrait stays inside indicator window")
+        }
         let years = [2024, 2019, nil, 2024]
         let scores = [8.2, 8.2, 6, 9.1]
         func order(_ mode: PersonOrder) -> [Int] {

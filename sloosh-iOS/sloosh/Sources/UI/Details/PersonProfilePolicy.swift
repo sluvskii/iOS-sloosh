@@ -3,15 +3,13 @@ import Foundation
 enum PersonSection: String, CaseIterable, Identifiable {
     case works = "Работы"
     case about = "О персоне"
-    case photos = "Фото"
     var id: Self { self }
 
-    static func available(works: Bool, about: Bool, photos: Bool) -> [Self] {
+    static func available(works: Bool, about: Bool) -> [Self] {
         let options = allCases.filter {
             switch $0 {
             case .works: return works
             case .about: return about
-            case .photos: return photos
             }
         }
         return options.isEmpty ? [.works] : options
@@ -35,6 +33,10 @@ enum PersonOrder: String, CaseIterable {
 }
 
 enum PersonProfilePolicy {
+    static func indicatorStart(index: Int, count: Int) -> Int {
+        min(max(0, index - 3), max(0, count - 8))
+    }
+
     static func clean(_ value: String?) -> String? {
         guard let value = value?.trimmingCharacters(in: .whitespacesAndNewlines), !value.isEmpty else { return nil }
         return value
