@@ -39,7 +39,7 @@ public final class ClipDownloader: ObservableObject {
                     throw NSError(domain: "sloosh.clip", code: -1, userInfo: [NSLocalizedDescriptionKey: "Не удалось получить видеопоток"])
                 }
 
-                AppDiagnostics.shared.log("[ClipDownloader] Starting download for clip=\(clip.id), start=\(clip.startTime), end=\(clip.endTime), url=\(playbackInfo.url)")
+                AppDiagnostics.shared.log("[ClipDownloader] Starting download for clip=\(clip.id), start=\(clip.startTime), end=\(clip.endTime)")
 
                 let fm = FileManager.default
                 let cleanTitle = clip.title
@@ -51,13 +51,12 @@ public final class ClipDownloader: ObservableObject {
                 try? fm.removeItem(at: outputUrl)
 
                 // Выбираем лучший URL: отдаём предпочтение 1080p -> 720p -> url
-                let targetUrl = playbackInfo.qualityUrls["1080p"]
-                    ?? playbackInfo.qualityUrls["720p"]
-                    ?? playbackInfo.url
-
+                let quality = playbackInfo.qualityUrls["1080p"] != nil ? "1080p" : "720p"
+                let route = try await ClipStreamRoute(playbackInfo, quality: quality)
+                defer { route.close() }
                 try await downloadAndTrimClip(
-                    targetUrl: targetUrl,
-                    headers: playbackInfo.headers,
+                    targetUrl: route.url,
+                    headers: route.headers,
                     clip: clip,
                     outputUrl: outputUrl
                 )

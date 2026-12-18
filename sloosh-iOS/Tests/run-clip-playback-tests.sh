@@ -9,3 +9,9 @@ swiftc -parse-as-library \
   Tests/ClipPlaybackPolicyTests.swift \
   -o "$test_dir/clip-playback-tests"
 "$test_dir/clip-playback-tests"
+
+swiftc -parse-as-library \
+  sloosh/Sources/UI/Shared/ClipPlaybackPolicy.swift \
+  Tests/ClipStreamPolicyTests.swift \
+  -o "$test_dir/clip-stream-tests"
+"$test_dir/clip-stream-tests"

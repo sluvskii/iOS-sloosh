@@ -3,654 +3,6 @@ import UIKit
 import AVKit
 import Combine
 
-// MARK: - In-Memory Session Progress Store for Clips (Current session only)
-
-@MainActor
-final class ClipSessionProgressStore {
-    static let shared = ClipSessionProgressStore()
-    private var positions: [String: Double] = [:]
-
-    private init() {}
-
-    func savePosition(_ seconds: Double, for clipId: String) {
-        positions[clipId] = seconds
-    }
-
-    func getPosition(for clipId: String) -> Double? {
-        return positions[clipId]
-    }
-
-    func clearPosition(for clipId: String) {
-        positions.removeValue(forKey: clipId)
-    }
-
-    func clearAll() {
-        positions.removeAll()
-    }
-}
-
-// MARK: - Isolated Clip Progress Observer (Prevents full-feed re-renders during playback)
-
-@MainActor
-final class ClipProgressObserver: ObservableObject {
-    @Published var progress: Double = 0.0
-}
-
-// MARK: - Dedicated Playback Coordinator for Feed
-
-@MainActor
-final class ClipPlaybackCoordinator: ObservableObject {
-    @Published var activePlayer: AVPlayer?
-    @Published var isVideoReady: Bool = false
-    @Published var isResolving: Bool = false
-    @Published var isPlaying: Bool = false
-    let progressObserver = ClipProgressObserver()
-    var clipProgress: Double {
-        get { progressObserver.progress }
-        set { progressObserver.progress = newValue }
-    }
-    @Published var isScrubbing: Bool = false
-    @Published var isFastForwarding: Bool = false
-    @Published var hasError: Bool = false
-    @Published var availableQualities: [String] = ["Авто", "1080p", "720p", "480p", "360p"]
-    @Published var currentQuality: String = UserDefaults.standard.string(forKey: "sloosh_moments_quality") ?? "Авто"
-    @Published var playbackSpeed: Float = 1.0
-    var onClipEnded: (() -> Void)?
-
-    var speedLabel: String {
-        if playbackSpeed == 1.0 {
-            return "1.0x"
-        } else if playbackSpeed == Float(Int(playbackSpeed)) {
-            return "\(Int(playbackSpeed)).0x"
-        } else {
-            return String(format: "%.2gx", playbackSpeed)
-        }
-    }
-
-    private var currentClipId: String?
-    private var currentClip: MovieClip?
-    private var currentQualityUrls: [String: URL] = [:]
-    private var currentHeaders: [String: String] = [:]
-    private var currentPlayingUrl: URL?
-    private var timeObserver: Any?
-    private var playerStatusObserver: NSKeyValueObservation?
-    private var playerTimeStatusObserver: NSKeyValueObservation?
-    private var resolvePlaybackTask: Task<Void, Never>?
-    private var didPerformInitialSeek: Bool = false
-    private var targetStartSec: Double = 0.0
-    private var retryCount: Int = 0
-    private(set) var wasUserPaused: Bool = false
-
-    // Background Prewarming Task for Next Clips Stream Resolution
-    private var prewarmTask: Task<Void, Never>?
-
-    private var session = ClipPlaybackSession()
-    private var canPlay: Bool {
-        session.isEnabled && PlaybackFocus.shared.ownsMoment(self)
-    }
-
-    func setPlaybackEnabled(_ enabled: Bool) {
-        if enabled {
-            guard PlaybackFocus.shared.claimMoment(self) else { return }
-            session.setEnabled(true)
-        } else {
-            session.setEnabled(false)
-            cleanup()
-            onClipEnded = nil
-            PlaybackFocus.shared.releaseMoment(self)
-        }
-    }
-
-    init() {
-        let savedQuality = UserDefaults.standard.string(forKey: "sloosh_moments_quality") ?? "Авто"
-        // Сохранённое когда-то качество выше 1080p сбрасываем — iPhone его не воспроизводит
-        let savedHeight = Int(savedQuality.replacingOccurrences(of: "p", with: "")) ?? 0
-        let resolvedQuality = (savedQuality != "Авто" && savedHeight > 1080) ? "Авто" : savedQuality
-        self.currentQuality = resolvedQuality
-        if resolvedQuality != savedQuality {
-            UserDefaults.standard.set(resolvedQuality, forKey: "sloosh_moments_quality")
-        }
-    }
-
-    func setupPlayer(for clip: MovieClip, allClips: [MovieClip] = [], isRetry: Bool = false, preserveUserPause: Bool = false) {
-
-        guard canPlay else { return }
-        cleanup()
-        let generation = session.generation
-        currentClip = clip
-        currentClipId = clip.id
-        isResolving = true
-        isVideoReady = false
-        hasError = false
-        isScrubbing = false
-        isFastForwarding = false
-        didPerformInitialSeek = false
-        if !isRetry {
-            retryCount = 0
-            if !preserveUserPause { wasUserPaused = false }
-        }
-        isPlaying = !wasUserPaused
-
-        // Restore in-session playback position if user returned to this clip
-        let savedSec = ClipSessionProgressStore.shared.getPosition(for: clip.id)
-        if let savedSec, savedSec > (clip.startTime + 0.5), savedSec < (clip.endTime - 0.75) {
-            targetStartSec = savedSec
-            AppDiagnostics.shared.log("[ClipPlayback] Resuming clip=\(clip.id) from saved session time=\(savedSec)s (startTime was \(clip.startTime)s)")
-        } else {
-            targetStartSec = clip.startTime
-        }
-
-        // Initialize progressObserver immediately so the scrubber bar matches restored progress
-        let clipDur = max(1.0, clip.endTime - clip.startTime)
-        let elapsed = max(0.0, targetStartSec - clip.startTime)
-        clipProgress = min(1.0, max(0.0, elapsed / clipDur))
-
-        AppDiagnostics.shared.log("[ClipPlayback] setupPlayer clip=\(clip.id) title=\(clip.title) targetStartSec=\(targetStartSec)")
-
-        resolvePlaybackTask = Task { [weak self] in
-            guard let self else { return }
-            let playbackInfo = await ClipStreamResolver.shared.resolveClip(for: clip)
-            guard !Task.isCancelled, self.canPlay, self.session.accepts(generation) else { return }
-            guard let playbackInfo else {
-                self.isResolving = false
-                self.hasError = true
-                AppDiagnostics.shared.log("[ClipPlayback] Failed to resolve clip=\(clip.id)")
-                return
-            }
-            guard !Task.isCancelled, self.currentClipId == clip.id else { return }
-            self.currentQualityUrls = playbackInfo.qualityUrls
-            self.currentHeaders = playbackInfo.headers
-            self.currentPlayingUrl = playbackInfo.url
-
-            // Обновляем доступные качества из полученных потоков
-            if !playbackInfo.qualityUrls.isEmpty {
-                let sortedKeys = playbackInfo.qualityUrls.keys.sorted {
-                    let h1 = Int($0.replacingOccurrences(of: "p", with: "")) ?? 0
-                    let h2 = Int($1.replacingOccurrences(of: "p", with: "")) ?? 0
-                    return h1 > h2
-                }
-                // Качества выше 1080p с балансира приходят в кодеке, который iPhone
-                // не воспроизводит — в меню их не показываем вовсе
-                let cappedKeys = sortedKeys.filter { key in
-                    (Int(key.replacingOccurrences(of: "p", with: "")) ?? 0) <= 1080
-                }
-                self.availableQualities = ["Авто"] + cappedKeys
-            }
-
-            let asset = AVURLAsset(url: playbackInfo.url, options: ["AVURLAssetHTTPHeaderFieldsKey": playbackInfo.headers])
-            let item = AVPlayerItem(asset: asset)
-            item.preferredForwardBufferDuration = 10.0
-            self.applyQuality(self.currentQuality, to: item)
-
-            if playbackInfo.qualityUrls.isEmpty {
-                Task { [weak self] in
-                    await self?.fetchMasterPlaylistQualities(url: playbackInfo.url, headers: playbackInfo.headers)
-                }
-            }
-
-            try? AVAudioSession.sharedInstance().setCategory(.playback, mode: .moviePlayback)
-            try? AVAudioSession.sharedInstance().setActive(true)
-
-            let player = AVPlayer(playerItem: item)
-            player.actionAtItemEnd = .none
-            player.automaticallyWaitsToMinimizeStalling = true
-            self.activePlayer = player
-            if !self.isPlaying {
-                player.pause()
-            }
-
-            self.attachPlayerObservers(player: player, item: item, clip: clip)
-            self.prewarmNext(after: clip, in: allClips)
-        }
-    }
-
-    private func attachPlayerObservers(player: AVPlayer, item: AVPlayerItem?, clip: MovieClip) {
-        guard let item else { return }
-        let generation = session.generation
-        playerStatusObserver?.invalidate()
-        playerStatusObserver = item.observe(\.status, options: [.new, .initial]) { [weak self, weak player] observedItem, _ in
-            Task { @MainActor [weak self] in
-                guard let self, let player, self.isCurrent(player, item: observedItem, generation: generation) else { return }
-                if observedItem.status == .readyToPlay {
-                    self.isResolving = false
-                    self.hasError = false
-                    AppDiagnostics.shared.log("[ClipPlayback] readyToPlay clip=\(clip.id)")
-
-                    if !self.didPerformInitialSeek {
-                        self.didPerformInitialSeek = true
-                        let seekSec = self.targetStartSec
-                        if seekSec > 0.5 {
-                            let sTime = CMTime(seconds: seekSec, preferredTimescale: 600)
-                            player.seek(to: sTime, toleranceBefore: .zero, toleranceAfter: .zero) { [weak self, weak player] finished in
-                                Task { @MainActor in
-                                    guard let self, let player, finished,
-                                          self.isCurrent(player, item: item, generation: generation) else { return }
-                                    self.isVideoReady = true
-                                    guard self.isPlaying, !self.wasUserPaused else { return }
-                                    self.playWithCurrentSpeed()
-                                }
-                            }
-                        } else {
-                            self.isVideoReady = true
-                            guard self.isPlaying, !self.wasUserPaused else { return }
-                            self.playWithCurrentSpeed()
-                        }
-                    } else {
-                        self.isVideoReady = true
-                        guard self.isPlaying, !self.wasUserPaused else { return }
-                        self.playWithCurrentSpeed()
-                    }
-                } else if observedItem.status == .failed {
-                    let errorDesc = String(describing: observedItem.error)
-                    AppDiagnostics.shared.log("[ClipPlayback] AVPlayerItem failed for clip=\(clip.id): \(errorDesc)")
-
-                    let isUnsupportedFormat = errorDesc.contains("-11848") || errorDesc.contains("-15517")
-                    if isUnsupportedFormat && !self.currentQualityUrls.isEmpty {
-                        if let fallback = self.currentQualityUrls.first(where: { $0.value != self.currentPlayingUrl }) {
-                            AppDiagnostics.shared.log("[ClipPlayback] Unsupported format detected, falling back to quality=\(fallback.key)")
-                            self.switchStream(to: fallback.value, qualityKey: fallback.key)
-                            return
-                        }
-                    }
-
-                    if self.retryCount < 2 {
-                        self.retryCount += 1
-                        ClipStreamResolver.shared.invalidate(clipId: clip.id)
-                        self.setupPlayer(for: clip, isRetry: true)
-                    } else {
-                        self.isResolving = false
-                        self.hasError = true
-                    }
-                }
-            }
-        }
-
-        playerTimeStatusObserver?.invalidate()
-        playerTimeStatusObserver = player.observe(\.timeControlStatus, options: [.new]) { [weak self] observedPlayer, _ in
-            Task { @MainActor [weak self] in
-                guard let self, self.canPlay, self.session.accepts(generation), self.activePlayer === observedPlayer else { return }
-                if observedPlayer.timeControlStatus == .playing {
-                    self.isVideoReady = true
-                    self.isResolving = false
-                    self.hasError = false
-                }
-            }
-        }
-
-        if let oldObserver = timeObserver {
-            player.removeTimeObserver(oldObserver)
-            timeObserver = nil
-        }
-        let interval = CMTime(seconds: 0.1, preferredTimescale: 600)
-        self.timeObserver = player.addPeriodicTimeObserver(forInterval: interval, queue: .main) { [weak self, weak player] time in
-            guard let self, let player, self.canPlay, self.session.accepts(generation), self.activePlayer === player, self.isPlaying, !self.isScrubbing else { return }
-            let currentSec = CMTimeGetSeconds(time)
-            guard currentSec.isFinite else { return }
-
-            let clipDur = max(1.0, clip.endTime - clip.startTime)
-            let elapsed = max(0.0, currentSec - clip.startTime)
-            self.clipProgress = min(1.0, max(0.0, elapsed / clipDur))
-
-            // Keep session position fresh in memory
-            if currentSec > (clip.startTime + 0.5) && currentSec < (clip.endTime - 0.75) {
-                ClipSessionProgressStore.shared.savePosition(currentSec, for: clip.id)
-            }
-
-            // Loop back to start or auto-advance when video reaches or exceeds clip.endTime
-            if currentSec >= clip.endTime {
-                ClipSessionProgressStore.shared.clearPosition(for: clip.id)
-                if let onClipEnded = self.onClipEnded {
-                    onClipEnded()
-                } else {
-                    self.seekToStart(for: clip)
-                }
-            }
-        }
-    }
-
-    private func prewarmNext(after currentClip: MovieClip, in allClips: [MovieClip]) {
-        guard !allClips.isEmpty, let currentIndex = allClips.firstIndex(where: { $0.id == currentClip.id }) else { return }
-        let nextIndex = currentIndex + 1
-        let nextNextIndex = currentIndex + 2
-        let prevIndex = currentIndex - 1
-
-        let nextClip = (nextIndex < allClips.count) ? allClips[nextIndex] : nil
-        let nextNextClip = (nextNextIndex < allClips.count) ? allClips[nextNextIndex] : nil
-        let prevClip = (prevIndex >= 0) ? allClips[prevIndex] : nil
-
-        prewarmTask?.cancel()
-        prewarmTask = Task { [weak self] in
-            guard let self else { return }
-
-            // 1. Pre-resolve stream for next clip into RAM cache and warm up network
-            if let nextClip {
-                if let playbackInfo = await ClipStreamResolver.shared.resolveClip(for: nextClip) {
-                    guard !Task.isCancelled else { return }
-                    var req = URLRequest(url: playbackInfo.url)
-                    for (k, v) in playbackInfo.headers { req.setValue(v, forHTTPHeaderField: k) }
-                    _ = try? await URLSession.shared.data(for: req)
-                    AppDiagnostics.shared.log("[ClipPlayback] ⚡️ Stream pre-warmed for next clip=\(nextClip.id) title=\(nextClip.title)")
-                }
-            }
-
-            // 2. Pre-resolve stream URLs for nextNextClip and prevClip into memory cache
-            if let nextNextClip, !Task.isCancelled {
-                _ = await ClipStreamResolver.shared.resolveClip(for: nextNextClip)
-            }
-            if let prevClip, !Task.isCancelled {
-                _ = await ClipStreamResolver.shared.resolveClip(for: prevClip)
-            }
-        }
-    }
-
-    private func isCurrent(_ player: AVPlayer, item: AVPlayerItem?, generation: UUID) -> Bool {
-        canPlay && session.accepts(generation) && activePlayer === player && player.currentItem === item
-    }
-
-    private func seekAndResume(player: AVPlayer, to time: CMTime, completesScrubbing: Bool = false) {
-        let generation = session.generation
-        let item = player.currentItem
-        player.seek(to: time, toleranceBefore: .zero, toleranceAfter: .zero) { [weak self, weak player] finished in
-            Task { @MainActor in
-                guard let self, let player, finished,
-                      self.isCurrent(player, item: item, generation: generation) else { return }
-                if completesScrubbing { self.isScrubbing = false }
-                if self.isPlaying && !self.wasUserPaused { self.playWithCurrentSpeed() }
-            }
-        }
-    }
-
-    func seekToStart(for clip: MovieClip) {
-        guard canPlay, let player = activePlayer else { return }
-        ClipSessionProgressStore.shared.clearPosition(for: clip.id)
-        targetStartSec = clip.startTime
-        seekAndResume(player: player, to: CMTime(seconds: clip.startTime, preferredTimescale: 600))
-    }
-
-    func playWithCurrentSpeed() {
-        guard canPlay, !wasUserPaused, let player = activePlayer else { return }
-        player.rate = isFastForwarding ? 2.0 : playbackSpeed
-        isPlaying = true
-    }
-
-    func setQuality(_ quality: String) {
-        // Выше 1080p не переключаемся: кодек с балансира не поддерживается iPhone
-        if quality != "Авто", (Int(quality.replacingOccurrences(of: "p", with: "")) ?? 0) > 1080 {
-            return
-        }
-        currentQuality = quality
-        UserDefaults.standard.set(quality, forKey: "sloosh_moments_quality")
-        ToastManager.shared.show(title: "Качество: \(quality)", icon: "gearshape.fill", iconColor: .white)
-
-        // Если для выбранного качества есть отдельный URL (например, 1080p или 720p), переключаем поток с сохранением таймкода
-        if let targetUrl = currentQualityUrls[quality], targetUrl != currentPlayingUrl {
-            switchStream(to: targetUrl, qualityKey: quality)
-            return
-        }
-
-        applyQuality(quality, to: activePlayer?.currentItem)
-    }
-
-    private func switchStream(to newUrl: URL, qualityKey: String) {
-        guard canPlay, let player = activePlayer, let clip = currentClip else { return }
-        let currentTime = player.currentTime()
-        let generation = session.generation
-
-        currentPlayingUrl = newUrl
-        let asset = AVURLAsset(url: newUrl, options: ["AVURLAssetHTTPHeaderFieldsKey": currentHeaders])
-        let item = AVPlayerItem(asset: asset)
-        item.preferredForwardBufferDuration = 10.0
-        applyQuality(qualityKey, to: item)
-
-        playerStatusObserver?.invalidate()
-        playerStatusObserver = item.observe(\.status, options: [.new]) { [weak self, weak player] observedItem, _ in
-            Task { @MainActor [weak self] in
-                guard let self, let player, self.currentClipId == clip.id,
-                      self.isCurrent(player, item: observedItem, generation: generation) else { return }
-                if observedItem.status == .readyToPlay {
-                    self.isVideoReady = true
-                    self.seekAndResume(player: player, to: currentTime)
-                } else if observedItem.status == .failed {
-                    AppDiagnostics.shared.log("[ClipPlayback] Quality switch failed for quality=\(qualityKey): \(String(describing: observedItem.error))")
-                }
-            }
-        }
-
-        player.replaceCurrentItem(with: item)
-    }
-
-    func applyQuality(_ quality: String, to item: AVPlayerItem?) {
-        guard let item else { return }
-        switch quality {
-        case "2160p", "4K":
-            item.preferredMaximumResolution = CGSize(width: 3840, height: 2160)
-            item.preferredPeakBitRate = 0
-        case "1440p":
-            item.preferredMaximumResolution = CGSize(width: 2560, height: 1440)
-            item.preferredPeakBitRate = 0
-        case "1080p":
-            item.preferredMaximumResolution = CGSize(width: 1920, height: 1080)
-            item.preferredPeakBitRate = 0
-        case "720p":
-            item.preferredMaximumResolution = CGSize(width: 1280, height: 720)
-            item.preferredPeakBitRate = 4_500_000
-        case "480p":
-            item.preferredMaximumResolution = CGSize(width: 854, height: 480)
-            item.preferredPeakBitRate = 2_000_000
-        case "360p":
-            item.preferredMaximumResolution = CGSize(width: 640, height: 360)
-            item.preferredPeakBitRate = 1_000_000
-        default: // "Авто" or unparsed
-            if quality.hasSuffix("p"), let h = Int(quality.replacingOccurrences(of: "p", with: "")) {
-                let w = Int(Double(h) * (16.0 / 9.0))
-                item.preferredMaximumResolution = CGSize(width: w, height: h)
-                item.preferredPeakBitRate = 0
-            } else {
-                item.preferredMaximumResolution = .zero
-                item.preferredPeakBitRate = 0
-            }
-        }
-    }
-
-    func setSpeed(_ speed: Float) {
-        playbackSpeed = speed
-        if canPlay && isPlaying && !isFastForwarding {
-            activePlayer?.rate = speed
-        }
-        let label = speed == 1.0 ? "1.0x (Обычная)" : (speed == Float(Int(speed)) ? "\(Int(speed)).0x" : String(format: "%.2gx", speed))
-        ToastManager.shared.show(title: "Скорость: \(label)", icon: "gauge.with.needle.fill", iconColor: .white)
-    }
-
-    func fetchMasterPlaylistQualities(url: URL, headers: [String: String]) async {
-        guard canPlay else { return }
-        let generation = session.generation
-        guard url.path.hasSuffix(".m3u8") || url.absoluteString.contains(".m3u8") else { return }
-        var request = URLRequest(url: url)
-        for (k, v) in headers {
-            request.setValue(v, forHTTPHeaderField: k)
-        }
-        request.timeoutInterval = 4.0
-        guard let (data, _) = try? await URLSession.shared.data(for: request),
-              let text = String(data: data, encoding: .utf8) else {
-            return
-        }
-        guard canPlay, session.accepts(generation), !Task.isCancelled else { return }
-        let regex = try? NSRegularExpression(pattern: "RESOLUTION=\\d+x(\\d+)", options: [])
-        let matches = regex?.matches(in: text, range: NSRange(text.startIndex..., in: text)) ?? []
-        var heights: Set<Int> = []
-        for match in matches {
-            if match.numberOfRanges > 1,
-               let range = Range(match.range(at: 1), in: text),
-               let h = Int(text[range]) {
-                heights.insert(h)
-            }
-        }
-        // Выше 1080p не предлагаем: кодек таких дорожек с балансира не поддерживается iPhone
-        let cappedHeights = heights.filter { $0 <= 1080 }
-        if !cappedHeights.isEmpty {
-            let sortedHeights = cappedHeights.sorted(by: >)
-            var list = ["Авто"]
-            for h in sortedHeights {
-                list.append("\(h)p")
-            }
-            await MainActor.run {
-                self.availableQualities = list
-            }
-        }
-    }
-
-    func beginScrubbing() {
-        isScrubbing = true
-        activePlayer?.pause()
-    }
-
-    func scrubToProgress(_ progress: Double, for clip: MovieClip) {
-        guard let player = activePlayer else { return }
-        let clipDur = max(1.0, clip.endTime - clip.startTime)
-        let targetSec = clip.startTime + (clipDur * max(0.0, min(1.0, progress)))
-        let time = CMTime(seconds: targetSec, preferredTimescale: 600)
-        clipProgress = progress
-        player.seek(to: time, toleranceBefore: CMTime(seconds: 0.15, preferredTimescale: 600), toleranceAfter: CMTime(seconds: 0.15, preferredTimescale: 600))
-    }
-
-    func endScrubbing(at progress: Double, for clip: MovieClip) {
-        guard let player = activePlayer else {
-            isScrubbing = false
-            return
-        }
-        let clipDur = max(1.0, clip.endTime - clip.startTime)
-        let targetSec = clip.startTime + (clipDur * max(0.0, min(1.0, progress)))
-        let time = CMTime(seconds: targetSec, preferredTimescale: 600)
-        clipProgress = progress
-        if targetSec > (clip.startTime + 0.5) && targetSec < (clip.endTime - 0.75) {
-            ClipSessionProgressStore.shared.savePosition(targetSec, for: clip.id)
-        }
-        seekAndResume(player: player, to: time, completesScrubbing: true)
-    }
-
-    func seekToProgress(_ progress: Double, for clip: MovieClip) {
-        endScrubbing(at: progress, for: clip)
-    }
-
-    func togglePlayPause() {
-        guard canPlay else { return }
-        guard let player = activePlayer else { return }
-        if isPlaying {
-            player.pause()
-            isPlaying = false
-            wasUserPaused = true
-        } else {
-            wasUserPaused = false
-            isPlaying = true
-            if isVideoReady { playWithCurrentSpeed() }
-        }
-    }
-
-    func startFastForward() {
-        guard canPlay, let player = activePlayer, isPlaying else { return }
-        isFastForwarding = true
-        player.rate = 2.0
-    }
-
-    func stopFastForward() {
-        guard let player = activePlayer else {
-            isFastForwarding = false
-            return
-        }
-        isFastForwarding = false
-        if canPlay && isPlaying {
-            player.rate = playbackSpeed
-        } else {
-            player.pause()
-        }
-    }
-
-    func saveCurrentSessionPosition() {
-        guard let clip = currentClip,
-              let player = activePlayer else { return }
-        let currentSec = CMTimeGetSeconds(player.currentTime())
-        guard currentSec.isFinite else { return }
-        if currentSec > (clip.startTime + 0.5) && currentSec < (clip.endTime - 0.75) {
-            ClipSessionProgressStore.shared.savePosition(currentSec, for: clip.id)
-            AppDiagnostics.shared.log("[ClipSessionProgress] Saved session progress for clip=\(clip.id): \(currentSec)s")
-        } else if currentSec >= (clip.endTime - 0.75) {
-            ClipSessionProgressStore.shared.clearPosition(for: clip.id)
-        }
-    }
-
-    func pause(userInitiated: Bool = false) {
-        saveCurrentSessionPosition()
-        activePlayer?.pause()
-        isPlaying = false
-        isFastForwarding = false
-        if userInitiated {
-            wasUserPaused = true
-        }
-    }
-
-    func resume(for clip: MovieClip?, allClips: [MovieClip] = []) {
-        guard canPlay, let clip else { return }
-        wasUserPaused = false
-        if activePlayer == nil || currentClipId != clip.id {
-            setupPlayer(for: clip, allClips: allClips)
-        } else {
-            isPlaying = true
-            if isVideoReady { playWithCurrentSpeed() }
-        }
-    }
-
-    func resumeIfAppropriate(for clip: MovieClip?, allClips: [MovieClip] = []) {
-        guard canPlay, let clip else { return }
-        // onAppear, .task and eligibility changes can all arrive in one frame.
-        // Do not cancel/restart an in-flight resolution of this same moment.
-        if currentClipId == clip.id && isResolving { return }
-        if activePlayer == nil || currentClipId != clip.id {
-            setupPlayer(for: clip, allClips: allClips, preserveUserPause: true)
-        } else if !wasUserPaused {
-            resume(for: clip, allClips: allClips)
-        }
-    }
-
-    func cleanupActivePlayerOnly() {
-        session.invalidate()
-        isPlaying = false
-        saveCurrentSessionPosition()
-        resolvePlaybackTask?.cancel()
-        resolvePlaybackTask = nil
-        playerStatusObserver?.invalidate()
-        playerStatusObserver = nil
-        playerTimeStatusObserver?.invalidate()
-        playerTimeStatusObserver = nil
-
-        if let observer = timeObserver, let player = activePlayer {
-            player.removeTimeObserver(observer)
-            timeObserver = nil
-        }
-        activePlayer?.pause()
-        activePlayer?.cancelPendingPrerolls()
-        activePlayer?.currentItem?.cancelPendingSeeks()
-        activePlayer?.replaceCurrentItem(with: nil)
-        activePlayer = nil
-    }
-
-    func cleanup() {
-        cleanupActivePlayerOnly()
-
-        prewarmTask?.cancel()
-        prewarmTask = nil
-
-        isVideoReady = false
-        isResolving = false
-        hasError = false
-        clipProgress = 0.0
-        isFastForwarding = false
-        didPerformInitialSeek = false
-        currentQualityUrls = [:]
-        currentHeaders = [:]
-        currentPlayingUrl = nil
-    }
-}
-
 // MARK: - Video Scale Mode for Clips
 
 public enum ClipScalingMode: String, CaseIterable {
@@ -709,6 +61,9 @@ public struct ClipsFeedView: View {
     private func updatePlaybackEligibility() {
         playback.setPlaybackEnabled(allowsPlayback)
         if allowsPlayback {
+            if !isModal, customClips == nil, let id = currentVisibleClip?.id {
+                playback.progress.select(id)
+            }
             setupPlaybackCallbacks()
             ensurePlaybackStarted()
         }
@@ -828,7 +183,10 @@ public struct ClipsFeedView: View {
         // Non-modal callers must explicitly supply selection. A modal owns its
         // own visible screen, independent of the tab behind it.
         self.isSelected = isSelected ?? isModal
-        let startingId = initialClipId ?? customClips?.first?.id ?? ClipsRepository.shared.clips.first?.id
+        let feed = ClipsRepository.shared.clips
+        let saved = isModal || customClips != nil ? nil : ClipSessionProgressStore.shared.feedID
+        let restored = saved.flatMap { id in feed.isEmpty || feed.contains(where: { $0.id == id }) ? id : nil }
+        let startingId = initialClipId ?? customClips?.first?.id ?? restored ?? feed.first?.id
         _currentClipId = State(initialValue: startingId)
         _settledClipId = State(initialValue: startingId)
     }
@@ -958,6 +316,11 @@ public struct ClipsFeedView: View {
             PlayerView(config: config)
                 .preferredColorScheme(.dark)
                 .environment(\.colorScheme, .dark)
+        }
+        .onChange(of: settledClipId, initial: true) { _, id in
+            if !isModal, customClips == nil, allowsPlayback, let id {
+                playback.progress.select(id)
+            }
         }
         .onChange(of: allowsPlayback) { _, _ in
             updatePlaybackEligibility()
@@ -1145,7 +508,7 @@ public struct ClipsFeedView: View {
                             preferredSource = source
                             ToastManager.shared.show(title: "Источник: \(source.settingsTitle)", icon: "server.rack", iconColor: .white)
                             ClipStreamResolver.shared.clearCache()
-                            playback.setupPlayer(for: clip, allClips: activeClips, isRetry: true)
+                            playback.setupPlayer(for: clip, allClips: activeClips, preserveUserPause: true)
                         }
                     } label: {
                         HStack {
@@ -1378,9 +741,8 @@ public struct ClipsFeedView: View {
         // Нативный прогрессивный блюр у нижнего края — тот же `.soft` scroll edge
         // effect, что на экране деталей: видео плавно «растворяется» под таб-баром.
         .scrollEdgeEffectStyle(.soft, for: .bottom)
-        .onScrollPhaseChange { oldPhase, newPhase in
+        .onScrollPhaseChange { _, newPhase in
             scrollPhase = newPhase
-            AppDiagnostics.shared.log("[ClipsFeedView] Scroll phase changed from \(oldPhase) to \(newPhase)")
             if newPhase == .idle {
                 handleClipSettled()
             }
@@ -1399,6 +761,11 @@ public struct ClipsFeedView: View {
         .ignoresSafeArea()
         .refreshable {
             await clipsRepo.fetchFeed(forceRefresh: true)
+            if activeClips.isEmpty {
+                playback.cleanup()
+            } else {
+                ensurePlaybackStarted()
+            }
         }
         .onChange(of: currentClipId) { oldId, newId in
             AppDiagnostics.shared.log("[ClipsFeedView] currentClipId changed from \(String(describing: oldId)) to \(String(describing: newId)) (phase: \(scrollPhase))")
@@ -1421,7 +788,7 @@ public struct ClipsFeedView: View {
     /// остаётся идеально резкой, а пустой слот в карточке сохраняет геометрию пагинга.
     private func feedViewProgressBar(bottomSafeArea: CGFloat) -> some View {
         ZStack(alignment: .bottom) {
-            if let clip = currentVisibleClip {
+            if let clip = currentVisibleClip, !playback.hasError {
                 ClipProgressBarView(
                     progressObserver: playback.progressObserver,
                     clip: clip,
@@ -1430,6 +797,7 @@ public struct ClipsFeedView: View {
                     isVideoReady: playback.isVideoReady,
                     isScrubbing: $isScrubbing
                 )
+                .allowsHitTesting(playback.isVideoReady)
                 .padding(.horizontal, 16)
                 .frame(height: ClipBottomLayout.scrubberHeight)
                 .padding(.bottom, ClipBottomLayout.scrubberBottomInset(bottomSafeArea: bottomSafeArea))
@@ -1484,6 +852,10 @@ public struct ClipsFeedView: View {
         guard let activeId = settledClipId ?? currentClipId,
               let currentIndex = activeClips.firstIndex(where: { $0.id == activeId }) else { return }
         let nextClip: MovieClip
+        if activeClips.count == 1, let only = activeClips.first {
+            playback.seekToStart(for: only)
+            return
+        }
         if currentIndex + 1 < activeClips.count {
             nextClip = activeClips[currentIndex + 1]
         } else if let first = activeClips.first {
@@ -1553,6 +925,29 @@ public struct ClipsFeedView: View {
 
     // MARK: - Video Card Container
 
+    @ViewBuilder
+    private func momentBackdrop(_ clip: MovieClip, width: CGFloat, height: CGFloat) -> some View {
+        if let path = clip.backdropPath ?? clip.posterPath, let url = resolveImageUrl(path: path) {
+            AsyncCachedImage(url: url, maxPixelSize: 640) {
+                PosterShimmerPlaceholder(cornerRadius: 38, seed: path, surface: .backdrop)
+            } content: { image in
+                Image(uiImage: image)
+                    .resizable()
+                    .scaledToFill()
+                    .frame(width: width, height: height)
+                    .clipped()
+                    .blur(radius: 36, opaque: true)
+                    .overlay(LinearGradient(colors: [.black.opacity(0.65), .black.opacity(0.38), .black.opacity(0.78)],
+                                            startPoint: .top, endPoint: .bottom))
+            } fallback: {
+                Color.black
+            }
+            .frame(width: width, height: height)
+            .clipped()
+            .allowsHitTesting(false)
+        }
+    }
+
     private func videoCardContainer(_ clip: MovieClip, width: CGFloat, height: CGFloat, isCurrent: Bool) -> some View {
         let isCommentsOpen = (showCommentsForClip != nil)
         let isOverlayHidden = isScrubbing || playback.isFastForwarding || isCommentsOpen || isInterfaceHidden
@@ -1561,43 +956,26 @@ public struct ClipsFeedView: View {
         let commentsShift: CGFloat = isCommentsOpen ? -(height * 0.28) : 0.0
 
         return ZStack {
-            // 1. Sharp Video Player Layer (Single Dedicated AVPlayerLayer, always attached to hardware compositor)
-            if isCurrent, let player = playback.activePlayer {
-                VideoLayerView(
-                    player: player,
-                    videoGravity: effectiveVideoGravity
-                )
-                .frame(width: width, height: height)
-                .offset(y: commentsShift)
-                .clipped()
-                .animation(.spring(response: 0.38, dampingFraction: 0.82), value: isCommentsOpen)
+            // Keep the artwork visible on incoming pages and behind letterboxed video.
+            if !isCurrent || !playback.isVideoReady || effectiveScaleMode == .fit {
+                momentBackdrop(clip, width: width, height: height)
             }
 
-            // 2. Initial Poster Placeholder (fades out smoothly when video is ready to play)
-            if !playback.isVideoReady {
-                if let backdrop = clip.backdropPath ?? clip.posterPath, let url = resolveImageUrl(path: backdrop) {
-                    AsyncCachedImage(url: url) {
-                        Color.black
-                    } content: { img in
-                        Image(uiImage: img)
-                            .resizable()
-                            .aspectRatio(contentMode: .fill)
-                            .frame(width: width, height: height)
-                            .clipped()
-                            .scaleEffect(1.25)
-                            .saturation(1.4)
-                            .blur(radius: 28)
-                            .overlay(Color.black.opacity(0.42))
-                    } fallback: {
-                        Color.black
-                    }
+            if isCurrent, let player = playback.activePlayer {
+                VideoLayerView(player: player, videoGravity: effectiveVideoGravity)
                     .frame(width: width, height: height)
+                    .offset(y: commentsShift)
                     .clipped()
+                    .opacity(playback.isVideoReady ? 1 : 0)
+                    .animation(.easeOut(duration: 0.18), value: playback.isVideoReady)
+                    .animation(.spring(response: 0.38, dampingFraction: 0.82), value: isCommentsOpen)
+            }
+            if isCurrent && playback.isBuffering && !playback.hasError {
+                ProgressView()
+                    .tint(.white)
+                    .accessibilityLabel("Загрузка момента")
+                    .offset(y: commentsShift)
                     .allowsHitTesting(false)
-                    .transition(.opacity)
-                } else {
-                    Color.black
-                }
             }
 
             // 3. Unified Touch & Gesture Interaction Surface: Tap for Play/Pause, Vertical Drag for Scrolling, Hold for 2x Acceleration
@@ -1666,7 +1044,7 @@ public struct ClipsFeedView: View {
             }
 
             // 9. Playback Error & Retry Indicator
-            if isCurrent && playback.hasError && !isOverlayHidden {
+            if isCurrent && playback.hasError && !isCommentsOpen {
                 Button {
                     playback.setupPlayer(for: clip, allClips: activeClips, isRetry: false)
                 } label: {

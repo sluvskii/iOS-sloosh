@@ -6,7 +6,12 @@ public struct ResolvedClipPlayback: Sendable {
     public let headers: [String: String]
     public let qualityUrls: [String: URL]
 
-    public init(url: URL, headers: [String: String], qualityUrls: [String: URL] = [:]) {
+    let backupVoices: [String]?
+    let preferredVoice: String?
+
+    public init(url: URL, headers: [String: String], qualityUrls: [String: URL] = [:], backupVoices: [String]? = nil, preferredVoice: String? = nil) {
+        self.backupVoices = backupVoices
+        self.preferredVoice = preferredVoice
         self.url = url
         self.headers = headers
         self.qualityUrls = qualityUrls
@@ -23,51 +28,46 @@ public final class ClipStreamResolver {
 
     private init() {}
 
-    /// Invalidate cache for a specific clip ID
     public func invalidate(clipId: String) {
-        cache = cache.filter { !$0.key.hasPrefix(clipId) }
-        activeTasks = activeTasks.filter { !$0.key.hasPrefix(clipId) }
+        let prefix = clipId + "_"
+        cache = cache.filter { !$0.key.hasPrefix(prefix) }
+        for key in Array(activeTasks.keys) where key.hasPrefix(prefix) {
+            activeTasks.removeValue(forKey: key)?.cancel()
+        }
     }
 
-    /// Clear all cached streams and ongoing resolution tasks
     public func clearCache() {
         cache.removeAll()
+        activeTasks.values.forEach { $0.cancel() }
         activeTasks.removeAll()
     }
 
-    /// Resolves fresh authorized playback stream for a MovieClip without proxy collision
-    public func resolveClip(for clip: MovieClip) async -> ResolvedClipPlayback? {
-        let now = Date()
-        let sourceRaw = UserDefaults.standard.string(forKey: "preferredStreamSource") ?? MediaStreamSource.source1.rawValue
-        let source = MediaStreamSource(rawValue: sourceRaw) ?? .source1
-        let cacheKey = "\(clip.id)_\(source.rawValue)"
-
-        // 1. Check in-memory cache
-        if let cached = cache[cacheKey], cached.expiresAt > now {
-            return cached.playback
-        }
-
-        // 2. Inflight task deduplication
-        if let existing = activeTasks[cacheKey] {
-            return await existing.value
-        }
-
-        let task = Task<ResolvedClipPlayback?, Never> { @MainActor in
-            defer { activeTasks.removeValue(forKey: cacheKey) }
-            return await doResolve(clip: clip, source: source)
-        }
-        activeTasks[cacheKey] = task
-        let result = await task.value
-        if let result {
-            cache[cacheKey] = (playback: result, expiresAt: Date().addingTimeInterval(cacheTtl))
-        }
-        return result
+    static var source: MediaStreamSource {
+        MediaStreamSource(rawValue: UserDefaults.standard.string(forKey: "preferredStreamSource") ?? "") ?? .source1
     }
 
-    /// Resolves direct stream URL (for backward compatibility)
-    public func resolveStreamUrl(for clip: MovieClip) async -> URL? {
-        let resolved = await resolveClip(for: clip)
-        return resolved?.url
+    public func resolveClip(for clip: MovieClip) async -> ResolvedClipPlayback? {
+        let source = Self.source
+        let key = "\(clip.id)_\(source.rawValue)"
+        if let cached = cache[key], cached.expiresAt > Date() { return cached.playback }
+        if let existing = activeTasks[key] { return await existing.value }
+
+        let task = Task<ResolvedClipPlayback?, Never> { @MainActor in
+            let result = await self.doResolve(clip: clip, source: source)
+            // An invalidated task must never remove or overwrite its replacement.
+            guard !Task.isCancelled else { return nil }
+            self.activeTasks.removeValue(forKey: key)
+            if let result {
+                self.cache = self.cache.filter { $0.value.expiresAt > Date() }
+                if self.cache.count >= 32, let oldest = self.cache.min(by: { $0.value.expiresAt < $1.value.expiresAt }) {
+                    self.cache.removeValue(forKey: oldest.key)
+                }
+                self.cache[key] = (result, Date().addingTimeInterval(self.cacheTtl))
+            }
+            return result
+        }
+        activeTasks[key] = task
+        return await task.value
     }
 
     private func doResolve(clip: MovieClip, source: MediaStreamSource) async -> ResolvedClipPlayback? {
@@ -83,10 +83,12 @@ public final class ClipStreamResolver {
                     let res = collaps.apiResult
                     var streamUrlString: String? = nil
                     var matchedVoice: String? = nil
+                    var voices: [String] = []
 
                     if let season = clip.season, let episode = clip.episode {
                         if let sObj = res.seasons.first(where: { $0.season == season }),
                            let epObj = sObj.episodes.first(where: { $0.episode == episode }) {
+                            voices = epObj.translations.map(\.name)
                             if let trName = clip.translationName,
                                let tr = epObj.translations.first(where: { allohaTranslationNamesMatch($0.name, trName, exactOnly: false) }) {
                                 streamUrlString = tr.streamUrl
@@ -97,6 +99,7 @@ public final class ClipStreamResolver {
                             }
                         }
                     } else if let movie = res.movie {
+                        voices = movie.translations.map(\.name)
                         if let trName = clip.translationName,
                            let tr = movie.translations.first(where: { allohaTranslationNamesMatch($0.name, trName, exactOnly: false) }) {
                             streamUrlString = tr.streamUrl
@@ -109,12 +112,14 @@ public final class ClipStreamResolver {
 
                     if let streamUrlString, let url = URL(string: streamUrlString) {
                         AppDiagnostics.shared.log("[ClipStreamResolver] Resolved via Source 2 (Collaps) clip=\(clip.id) voice=\(matchedVoice ?? "default")")
-                        return ResolvedClipPlayback(url: url, headers: CollapsRepository.streamHeaders)
+                        return ResolvedClipPlayback(url: url, headers: CollapsRepository.streamHeaders,
+                                                    backupVoices: voices, preferredVoice: matchedVoice)
                     }
                 }
             }
         }
 
+        guard !Task.isCancelled else { return nil }
         // Branch 2: Source 1 (Alloha)
         _ = await AllohaRepository.shared.ensureTokensLoaded()
         var targetIframe: String? = nil
@@ -187,34 +192,21 @@ public final class ClipStreamResolver {
                     if lowerLabel.contains("av1") || lowerLabel.contains("av01") || lowerUrl.contains("av1") || lowerUrl.contains("av01") {
                         continue
                     }
+                    guard qualityHeight(label) <= 1080 else { continue }
                     if let url = URL(string: rawUrl.trimmingCharacters(in: .whitespacesAndNewlines)) {
                         qualityMap[label] = url
                     }
                 }
 
-                // Выбираем лучший URL: учитываем предпочтение пользователя, иначе 1080p / максимальное
-                let savedQuality = UserDefaults.standard.string(forKey: "sloosh_moments_quality") ?? "Авто"
-                var chosenUrl: URL? = nil
-
-                if savedQuality != "Авто", let preferredUrl = qualityMap[savedQuality] {
-                    chosenUrl = preferredUrl
-                }
-
-                if chosenUrl == nil {
-                    let sortedKeys = qualityMap.keys.sorted { qualityHeight($0) > qualityHeight($1) }
-                    if let best = sortedKeys.first(where: { qualityHeight($0) <= 1080 }),
-                       let bestUrl = qualityMap[best] {
-                        chosenUrl = bestUrl
-                    }
-                }
-
-                if chosenUrl == nil, let fallback = URL(string: resolvedUrlString) {
-                    let lowerFallback = fallback.absoluteString.lowercased()
-                    if !lowerFallback.contains("av1") && !lowerFallback.contains("av01") {
-                        chosenUrl = fallback
-                    } else if let nonAv1 = qualityMap.values.first {
-                        chosenUrl = nonAv1
-                    }
+                // Cache the master separately from the user's current quality.
+                // Auto must keep adaptive bitrate instead of pinning the largest rendition.
+                let master = URL(string: resolvedUrlString)
+                let chosenUrl: URL?
+                if let master, master.host != nil, !resolvedUrlString.lowercased().contains("av01"),
+                   !resolvedUrlString.lowercased().contains("av1") {
+                    chosenUrl = master
+                } else {
+                    chosenUrl = qualityMap["720p"] ?? qualityMap["480p"] ?? qualityMap.values.first
                 }
 
                 if let chosenUrl {
@@ -238,6 +230,10 @@ public final class ClipStreamResolver {
             let realUrl = extractRealUrl(from: directUrl)
             if let host = realUrl.host?.lowercased(), host != "127.0.0.1" && host != "localhost" {
                 AppDiagnostics.shared.log("[ClipStreamResolver] Using direct streamUrl for clip=\(clip.id)")
+                if ClipStreamPolicy.needsInspection(realUrl, backup: source == .source2) {
+                    return ResolvedClipPlayback(url: realUrl, headers: CollapsRepository.streamHeaders,
+                                                backupVoices: [], preferredVoice: clip.translationName)
+                }
                 return ResolvedClipPlayback(url: realUrl, headers: ["Referer": "https://api.alloha.tv/"])
             }
         }
@@ -280,5 +276,37 @@ public final class ClipStreamResolver {
         if clean == "4k" || clean == "2160p" || clean == "2160" { return 2160 }
         if clean == "2k" || clean == "1440p" || clean == "1440" { return 1440 }
         return Int(clean.replacingOccurrences(of: "p", with: "")) ?? 0
+    }
+}
+
+/// Holds the isolated HLS listener for exactly as long as its consumer.
+/// A failed inspection route must not fall through to the raw backup URL.
+@MainActor
+final class ClipStreamRoute {
+    let url: URL
+    let headers: [String: String]
+    private var proxy: HlsProxyServer?
+
+    init(_ info: ResolvedClipPlayback, quality: String) async throws {
+        let remote = info.qualityUrls[quality] ?? info.url
+        guard let scheme = remote.scheme?.lowercased(), ["https", "http"].contains(scheme),
+              remote.host != nil else { throw URLError(.badURL) }
+        if ClipStreamPolicy.needsInspection(remote, backup: info.backupVoices != nil) {
+            let (listener, local) = try await HlsProxyServer.clipProxy(
+                for: remote, headers: info.headers, voices: info.backupVoices ?? [],
+                preferredVoice: info.preferredVoice
+            )
+            proxy = listener
+            url = local
+            headers = [:]
+        } else {
+            url = remote
+            headers = info.headers
+        }
+    }
+
+    func close() {
+        proxy?.finishClip()
+        proxy = nil
     }
 }

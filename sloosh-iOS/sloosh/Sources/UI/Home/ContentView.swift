@@ -106,6 +106,7 @@ struct ContentView: View {
                     }
                     Tab(value: .clips) {
                         ClipsFeedView(isSelected: selectedTab == .clips)
+                            .id(authRepo.currentUser?.id)
                     } label: {
                         tabLabel("Моменты", systemImage: "sparkles.tv.fill")
                     }

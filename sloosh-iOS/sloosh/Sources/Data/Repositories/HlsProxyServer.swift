@@ -10,6 +10,40 @@ import UIKit
 
 class HlsProxyServer {
     static let shared = HlsProxyServer()
+
+    // A clip may be downloaded, onscreen, or prebuffered concurrently. Never change
+    // the movie player's headers, voice selection, or segment inspection baselines.
+    @MainActor
+    static func clipProxy(for url: URL, headers: [String: String], voices: [String],
+                          preferredVoice: String?) async throws -> (HlsProxyServer, URL) {
+        let proxy = HlsProxyServer()
+        proxy.port = .any
+        proxy.start(headers: headers, voices: voices, mediaId: "moment",
+                    preferredVoiceName: preferredVoice, isCollaps: true)
+        do {
+            // Do not hand AVFoundation a socket that is still starting.
+            for _ in 0..<100 {
+                try Task.checkCancellation()
+                if proxy.stateLock.withLock({ proxy.isListenerAlive && proxy.port != .any }),
+                   let local = URL(string: proxy.proxyUrl(url.absoluteString, baseUrl: url)) {
+                    proxy.updateMasterUrl(url.absoluteString)
+                    return (proxy, local)
+                }
+                try await Task.sleep(nanoseconds: 20_000_000)
+            }
+            throw URLError(.cannotConnectToHost)
+        } catch {
+            proxy.finishClip()
+            throw error
+        }
+    }
+
+    func finishClip() {
+        guard self !== Self.shared else { return }
+        stop()
+        session.invalidateAndCancel()
+        failoverSession.invalidateAndCancel()
+    }
     private var listener: NWListener?
     private var isListenerAlive = false // надёжный флаг: false если .failed/.cancelled
     private let queue = DispatchQueue(label: "com.sloosh.ios.hlsproxy", attributes: .concurrent)
@@ -331,17 +365,20 @@ class HlsProxyServer {
             newListener.newConnectionHandler = { [weak self] connection in
                 self?.handleConnection(connection)
             }
-            newListener.stateUpdateHandler = { [weak self] state in
-                guard let self = self else { return }
+            newListener.stateUpdateHandler = { [weak self, weak newListener] state in
+                guard let self, let newListener else { return }
                 // Игнорируем события от уже заменённого листенера: иначе запоздавший
                 // .cancelled старого объекта обнулит только что поднятый новый.
                 let isCurrent = self.stateLock.withLock { self.listener === newListener }
                 guard isCurrent else { return }
                 switch state {
                 case .ready:
+                    self.stateLock.withLock {
+                        if self.port == .any, let bound = newListener.port { self.port = bound }
+                        self.isListenerAlive = true
+                    }
                     print("HlsProxyServer listener ready")
                     AppDiagnostics.shared.log("HlsProxyServer: listener ready on port \(self.port.rawValue)")
-                    self.stateLock.withLock { self.isListenerAlive = true }
                 case .waiting(let error):
                     print("HlsProxyServer listener waiting: \(error)")
                     AppDiagnostics.shared.log("HlsProxyServer: listener waiting (\(error))")
