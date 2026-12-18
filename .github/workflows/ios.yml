@@ -99,6 +99,9 @@ jobs:
       - name: Test glass foreground appearance and rendering
         run: bash sloosh-iOS/Tests/run-glass-foreground-tests.sh
 
+      - name: Test person profile and filmography
+        run: bash sloosh-iOS/Tests/run-person-profile-tests.sh
+
       - name: Test poster quality
         run: bash sloosh-iOS/Tests/run-poster-quality-tests.sh
 

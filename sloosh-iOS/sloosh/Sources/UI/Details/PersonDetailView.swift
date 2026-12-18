@@ -1,1584 +1,173 @@
 import SwiftUI
-import Combine
-import Photos
-import UIKit
 
 struct PersonDetailView: View {
-    let personId: Int
-    let initialName: String?
-    let navigationTransitionID: String?
-    let navigationTransitionNamespace: Namespace.ID?
+    private let initialName: String?
+    private let initialPhoto: String?
+    private let navigationTransitionID: String?
+    private let navigationTransitionNamespace: Namespace.ID?
+    @StateObject private var model: PersonDetailViewModel
+    @Namespace private var galleryNamespace
+    @Namespace private var filmNamespace
+    @State private var selected: PersonSection?
+    @State private var gallery: GallerySelection?
+    @State private var showsTitle = false
+    @State private var tint = Color.black
+    @State private var filters = PersonFilmFilters()
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
-    @StateObject private var viewModel: PersonDetailViewModel
-    @State private var dominantColor: UIColor? = nil
-    @State private var isTitleAtTop: Bool = false
-    @State private var showPhotoGallery: Bool = false
-    @State private var selectedPhotoIndex: Int = 0
-    @Namespace private var photoGalleryNamespace
-    @Namespace private var filmographyTransitionNamespace
-    @Environment(\.dismiss) private var dismiss
-
-    private func openPhotoGallery(at index: Int) {
-        selectedPhotoIndex = index
-        showPhotoGallery = true
-    }
-
-    let initialPhoto: String?
-
-    init(
-        personId: Int,
-        initialName: String? = nil,
-        initialPhoto: String? = nil,
-        navigationTransitionID: String? = nil,
-        navigationTransitionNamespace: Namespace.ID? = nil
-    ) {
-        self.personId = personId
+    init(personId: Int, initialName: String? = nil, initialPhoto: String? = nil,
+         navigationTransitionID: String? = nil, navigationTransitionNamespace: Namespace.ID? = nil) {
         self.initialName = initialName
         self.initialPhoto = initialPhoto
         self.navigationTransitionID = navigationTransitionID
         self.navigationTransitionNamespace = navigationTransitionNamespace
-        _viewModel = StateObject(wrappedValue: PersonDetailViewModel(personId: personId))
-
-        if let initialPhoto, let url = URL(string: initialPhoto) {
-            let key = url.absoluteString
-            if let cached = Self.dominantColorCache.object(forKey: key as NSString) {
-                _dominantColor = State(initialValue: cached)
-            }
-        }
-    }
-
-    private var personBaseBackgroundColor: UIColor {
-        UIColor.systemBackground.resolvedColor(with: UITraitCollection(userInterfaceStyle: .dark))
-    }
-
-    private var effectiveBackgroundColor: Color {
-        let background = personBaseBackgroundColor
-        if let dominant = dominantColor {
-            return Color(dominant.blended(with: background, fraction: 0.35))
-        } else {
-            return Color(background)
-        }
-    }
-
-    private var allPhotos: [String] {
-        var list: [String] = []
-        if let primary = viewModel.details?.photo, !primary.isEmpty {
-            list.append(primary)
-        }
-        if let additional = viewModel.details?.photos {
-            for p in additional {
-                if !list.contains(p) && !p.isEmpty {
-                    list.append(p)
-                }
-            }
-        }
-        return list
-    }
-
-    private static let dominantColorCache: NSCache<NSString, UIColor> = {
-        let cache = NSCache<NSString, UIColor>()
-        cache.countLimit = 64
-        return cache
-    }()
-
-    private func preloadDominantColor(from photoUrl: String?) async {
-        guard let photoUrl, let url = URL(string: photoUrl) else { return }
-        let key = url.absoluteString
-
-        // 1. Проверяем ограниченный кеш уже вычисленных цветов
-        if let cachedColor = Self.dominantColorCache.object(forKey: key as NSString) {
-            await MainActor.run {
-                withAnimation(.easeInOut(duration: 0.35)) {
-                    self.dominantColor = cachedColor
-                }
-            }
-            return
-        }
-
-        // 2. Проверяем наличие UIImage в оперативной памяти (мгновенно, без сети!)
-        let effectiveUrl = ImageCache.resolveEffectiveUrl(url)
-        if let ramImage = ImageCache.shared.image(forKey: key) ?? effectiveUrl.flatMap({ ImageCache.shared.image(forKey: $0.absoluteString) }) {
-            let color = await Task.detached(priority: .utility) { ramImage.averageColor }.value
-            if let color {
-                Self.dominantColorCache.setObject(color, forKey: key as NSString)
-                await MainActor.run {
-                    withAnimation(.easeInOut(duration: 0.35)) {
-                        self.dominantColor = color
-                    }
-                }
-                return
-            }
-        }
-
-        // 3. Присоединяемся к уже идущей загрузке hero-фото в ImageCache (0 лишних HTTP-запросов)
-        if let effectiveUrl,
-           let inFlightImage = await ImageCache.shared.existingInFlightImage(for: effectiveUrl, maxPixelSize: 1440) {
-            guard !Task.isCancelled else { return }
-            let color = await Task.detached(priority: .utility) { inFlightImage.averageColor }.value
-            if let color {
-                Self.dominantColorCache.setObject(color, forKey: key as NSString)
-                await MainActor.run {
-                    withAnimation(.easeInOut(duration: 0.35)) {
-                        self.dominantColor = color
-                    }
-                }
-                return
-            }
-        }
-
-        // 4. Иначе загружаем миниатюру w300 через ImageCache (без загрязнения RAM-кэша)
-        let sampleUrl = ImageProxyURLRewriter.colorSampleURL(
-            from: url,
-            activeImagesBaseURL: MoviesApi.activeImagesBaseURL
-        ) ?? effectiveUrl ?? url
-        guard let sampleImage = await ImageCache.shared.loadImage(
-            url: sampleUrl,
-            resolveEffective: false,
-            cachePolicy: .returnCacheDataElseLoad,
-            maxPixelSize: 64,
-            allowRetry: false,
-            storeInMemory: false
-        ) else {
-            return
-        }
-        guard !Task.isCancelled else { return }
-        let color = await Task.detached(priority: .utility) { sampleImage.averageColor }.value
-
-        if let color, !Task.isCancelled {
-            Self.dominantColorCache.setObject(color, forKey: key as NSString)
-            await MainActor.run {
-                withAnimation(.easeInOut(duration: 0.35)) {
-                    self.dominantColor = color
-                }
-            }
-        }
-    }
-
-    private func savePhotoToLibrary(_ urlString: String) async {
-        guard let rawUrl = URL(string: urlString) else { return }
-        let effectiveUrl = ImageCache.resolveEffectiveUrl(rawUrl) ?? rawUrl
-        do {
-            let image: UIImage
-            if let cached = ImageCache.shared.image(forKey: effectiveUrl.absoluteString) {
-                image = cached
-            } else {
-                var request = URLRequest(url: effectiveUrl, cachePolicy: .returnCacheDataElseLoad)
-                request.setValue("Mozilla/5.0 (iPhone; CPU iPhone OS 18_0 like Mac OS X) AppleWebKit/605.1.15", forHTTPHeaderField: "User-Agent")
-                let (data, _) = try await ImageCache.session.data(for: request)
-                guard let decoded = UIImage(data: data) else {
-                    ToastManager.shared.show(title: "Не удалось загрузить фото", icon: "xmark.circle")
-                    return
-                }
-                image = decoded
-            }
-            let status = await PHPhotoLibrary.requestAuthorization(for: .addOnly)
-            guard status == .authorized || status == .limited else {
-                ToastManager.shared.show(title: "Нет доступа к Фото", icon: "lock")
-                return
-            }
-            try await PHPhotoLibrary.shared().performChanges {
-                PHAssetChangeRequest.creationRequestForAsset(from: image)
-            }
-            ToastManager.shared.show(title: "Сохранено в Фото", icon: "checkmark.circle.fill")
-        } catch {
-            ToastManager.shared.show(title: "Ошибка при сохранении", icon: "xmark.circle")
-        }
-    }
-
-    private func sharePhotoUrl(_ urlString: String) {
-        guard let rawUrl = URL(string: urlString) else { return }
-        let effectiveUrl = ImageCache.resolveEffectiveUrl(rawUrl) ?? rawUrl
-        var items: [Any] = []
-        if let cached = ImageCache.shared.image(forKey: effectiveUrl.absoluteString) {
-            items.append(cached)
-        } else if let data = URLCache.shared.cachedResponse(for: URLRequest(url: effectiveUrl))?.data,
-           let img = UIImage(data: data) {
-            items.append(img)
-        } else {
-            items.append(effectiveUrl)
-        }
-        let av = UIActivityViewController(activityItems: items, applicationActivities: nil)
-        if let windowScene = UIApplication.shared.connectedScenes
-            .compactMap({ $0 as? UIWindowScene }).first,
-           let rootVC = windowScene.windows.first(where: { $0.isKeyWindow })?.rootViewController {
-            var topVC = rootVC
-            while let presented = topVC.presentedViewController { topVC = presented }
-            av.popoverPresentationController?.sourceView = topVC.view
-            topVC.present(av, animated: true)
-        }
+        _model = StateObject(wrappedValue: PersonDetailViewModel(
+            personId: personId, initialName: initialName, initialPhoto: initialPhoto
+        ))
     }
 
     var body: some View {
-        GeometryReader { outerGeometry in
-            let topInset = outerGeometry.safeAreaInsets.top
-
-            ScrollView {
-                VStack(spacing: 0) {
-                    if viewModel.isLoading && viewModel.details == nil {
-                        PersonSkeletonView(topInset: topInset)
-                            .transition(.opacity)
-                    } else if let details = viewModel.details {
-                        personContent(details: details, topInset: topInset)
-                            .transition(.opacity)
-                    } else if let error = viewModel.errorMessage {
-                        AppEmptyStateView.networkError(message: error) {
-                            Task { await viewModel.loadDetails(force: true) }
+        GeometryReader { geo in
+            let inset = geo.safeAreaInsets.top
+            let heroHeight = min(520, max(320, min(geo.size.width * 1.15, (geo.size.height + inset) * 0.58)))
+            ScrollViewReader { reader in
+                ScrollView {
+                    LazyVStack(spacing: 0, pinnedViews: [.sectionHeaders]) {
+                        if model.failed && model.profile == nil {
+                            AppEmptyStateView.networkError(message: "Не удалось загрузить данные") {
+                                Task { await model.loadDetails(force: true) }
+                            }
+                            .frame(minHeight: geo.size.height * 0.75)
+                        } else {
+                            PersonHero(name: model.profile?.name ?? initialName,
+                                       alias: model.profile?.alias, role: model.profile?.role,
+                                       photo: model.profile?.portrait ?? initialPhoto,
+                                       width: geo.size.width, height: heroHeight, inset: inset, tint: $tint,
+                                       namespace: galleryNamespace, open: openPortrait)
+                            if let profile = model.profile {
+                                profileSections(profile, reader: reader)
+                            } else {
+                                PersonLoadingView()
+                            }
                         }
-                        .padding(.top, 100)
                     }
+                    .padding(.bottom, 32)
                 }
-            }
-            .scrollIndicators(.hidden)
-            .scrollEdgeEffectStyle(.soft, for: .all)
-            .background {
-                effectiveBackgroundColor
-                    .animation(.easeInOut(duration: 0.4), value: effectiveBackgroundColor)
-                    .ignoresSafeArea()
+                .scrollIndicators(.hidden)
+                .scrollDismissesKeyboard(.interactively)
+                .scrollEdgeEffectStyle(.soft, for: .top)
+                .onScrollGeometryChange(for: Bool.self) { scroll in
+                    scroll.contentOffset.y + scroll.contentInsets.top > heroHeight - inset - 48
+                } action: { _, collapsed in
+                    showsTitle = collapsed
+                }
+                .refreshable { await model.loadDetails(force: true) }
             }
         }
-        .geometryGroup()
-        .autoRetryOnReconnect(when: viewModel.details == nil && viewModel.errorMessage != nil) {
-            await viewModel.loadDetails(force: true)
+        .background(tint.ignoresSafeArea())
+        .autoRetryOnReconnect(when: model.failed && model.profile == nil) {
+            await model.loadDetails(force: true)
         }
         .optionalZoomNavigationTransition(sourceID: navigationTransitionID, in: navigationTransitionNamespace)
         .navigationTitle("")
         .navigationBarTitleDisplayMode(.inline)
         .toolbar {
             ToolbarItem(placement: .principal) {
-                Text(viewModel.details?.name ?? initialName ?? "")
+                Text(model.profile?.name ?? initialName ?? "")
                     .font(.headline)
-                    .backdropForeground()
                     .lineLimit(1)
-                    .opacity(isTitleAtTop ? 1.0 : 0.0)
-                    .scaleEffect(isTitleAtTop ? 1.0 : 0.92, anchor: .center)
-                    .blur(radius: isTitleAtTop ? 0 : 6)
-                    .animation(.easeInOut(duration: 0.25), value: isTitleAtTop)
-                    .allowsHitTesting(false)
+                    .opacity(showsTitle ? 1 : 0)
+                    .accessibilityHidden(!showsTitle)
+                    .animation(reduceMotion ? nil : .easeOut(duration: 0.18), value: showsTitle)
             }
         }
-        .fullScreenCover(isPresented: $showPhotoGallery) {
-            PersonPhotoGalleryView(
-                photos: allPhotos,
-                currentIndex: $selectedPhotoIndex,
-                onDismiss: {
-                    showPhotoGallery = false
-                }
-            )
-            .navigationTransition(.zoom(sourceID: "person_photo_\(selectedPhotoIndex)", in: photoGalleryNamespace))
-            .environment(\.colorScheme, .dark)
-            .preferredColorScheme(.dark)
+        .fullScreenCover(item: $gallery) { selection in
+            PersonGalleryPresentation(selection: selection)
+                .navigationTransition(.zoom(sourceID: selection.source, in: galleryNamespace))
+                .environment(\.colorScheme, .dark)
+                .preferredColorScheme(.dark)
         }
-        .task {
-            let initialPhotoUrl = initialPhoto ?? viewModel.details?.photo
-            async let detailsTask: Void = viewModel.loadDetails()
-            if let initialPhotoUrl {
-                await preloadDominantColor(from: initialPhotoUrl)
-            }
-            await detailsTask
-            if let photo = viewModel.details?.photo, photo != initialPhotoUrl {
-                await preloadDominantColor(from: photo)
-            }
-        }
-        .refreshable {
-            await viewModel.loadDetails(force: true)
-            if let photo = viewModel.details?.photo {
-                await preloadDominantColor(from: photo)
-            }
-        }
+        .task { await model.loadDetails() }
         .environment(\.colorScheme, .dark)
         .preferredColorScheme(.dark)
     }
 
-    // MARK: - Person Content
-
-    @ViewBuilder
-    private func personContent(details: PersonDetailsDto, topInset: CGFloat) -> some View {
-        let baseHeight: CGFloat = 430
-        let triggerY = max(72, topInset - 12)
-
-        // Stretchy Parallax Hero Header (edge-to-edge top, softly fading downward)
-        GeometryReader { geometry in
-            let minY = geometry.frame(in: .global).minY
-            let pullDown = max(0, minY - topInset)
-            let height = baseHeight + pullDown
-            let offset = -topInset - pullDown
-
-            PersonHeroHeaderView(
-                url: URL(string: details.photo ?? ""),
-                width: geometry.size.width,
-                height: height
-            )
-            .offset(y: offset)
-            .contentShape(Rectangle())
-            .matchedTransitionSource(id: "person_photo_0", in: photoGalleryNamespace)
-            .onTapGesture {
-                if !allPhotos.isEmpty {
-                    openPhotoGallery(at: 0)
-                }
-            }
-            .contextMenu {
-                if !allPhotos.isEmpty {
-                    Button {
-                        openPhotoGallery(at: 0)
-                    } label: {
-                        Label("Открыть фото", systemImage: "arrow.up.left.and.arrow.down.right")
-                    }
-                }
-                if let photo = details.photo {
-                    Button {
-                        Task { await savePhotoToLibrary(photo) }
-                    } label: {
-                        Label("Сохранить в Фото", systemImage: "photo.badge.arrow.down")
-                    }
-                    Button {
-                        sharePhotoUrl(photo)
-                    } label: {
-                        Label("Поделиться", systemImage: "square.and.arrow.up")
-                    }
-                }
-            }
-        }
-        .frame(height: max(140, baseHeight - topInset))
-
-        // Information stack
-        VStack(spacing: 20) {
-            // Main name & original name (smoothly fades away when top bar title appears)
-            VStack(spacing: 6) {
-                Text(details.name)
-                    .font(.title.weight(.semibold))
-                    .backdropForeground()
-                    .multilineTextAlignment(.center)
-                    .padding(.horizontal, 20)
-                    .opacity(isTitleAtTop ? 0 : 1)
-                    .blur(radius: isTitleAtTop ? 8 : 0)
-                    .scaleEffect(isTitleAtTop ? 0.92 : 1.0)
-                    .animation(.spring(response: 0.35, dampingFraction: 0.8), value: isTitleAtTop)
-
-                if let originalName = details.originalName, !originalName.isEmpty, originalName.lowercased() != details.name.lowercased() {
-                    Text(originalName)
-                        .font(.system(size: 15, weight: .medium))
-                        .backdropForeground(opacity: 0.65)
-                        .opacity(isTitleAtTop ? 0 : 1)
-                        .blur(radius: isTitleAtTop ? 6 : 0)
-                        .scaleEffect(isTitleAtTop ? 0.92 : 1.0)
-                        .animation(.spring(response: 0.35, dampingFraction: 0.8), value: isTitleAtTop)
-                }
-            }
-            .background(
-                GeometryReader { geo in
-                    Color.clear
-                        .onChange(of: geo.frame(in: .global).midY) { _, midY in
-                            guard midY != 0 else { return }
-                            let isAtTop = midY < triggerY
-                            if isTitleAtTop != isAtTop {
-                                withAnimation(.easeInOut(duration: 0.25)) {
-                                    isTitleAtTop = isAtTop
-                                }
-                            }
-                        }
-                        .onAppear {
-                            let midY = geo.frame(in: .global).midY
-                            if midY != 0 {
-                                isTitleAtTop = midY < triggerY
-                            }
-                        }
-                }
-            )
-
-            // Minimalist typography-driven metadata section (NO icons)
-            PersonMetadataSection(details: details)
-
-            // Parsed biography & separated sections (Awards, Projects, Facts)
-            let parsedBio = ParsedBiography.parse(from: details.biography, details: details)
-
-            if !parsedBio.bio.isEmpty {
-                PersonBiographySection(biography: parsedBio.bio)
-                    .padding(.horizontal, 16)
-            }
-
-            if let awards = parsedBio.awards, !awards.isEmpty {
-                PersonExtraInfoBlock(title: "Главные награды", content: awards)
-                    .padding(.horizontal, 16)
-            }
-
-            if let keyProjects = parsedBio.keyProjects, !keyProjects.isEmpty {
-                PersonExtraInfoBlock(title: "Главные проекты", content: keyProjects)
-                    .padding(.horizontal, 16)
-            }
-
-            if let fact = parsedBio.interestingFact, !fact.isEmpty {
-                PersonExtraInfoBlock(title: "Интересный факт", content: fact)
-                    .padding(.horizontal, 16)
-            }
-
-            // Additional Photos (if present)
-            if let photos = details.photos, photos.count > 1 {
-                PersonPhotosSection(
-                    photos: photos,
-                    allPhotos: allPhotos,
-                    namespace: photoGalleryNamespace,
-                    onSelect: { idx in
-                        openPhotoGallery(at: idx)
-                    },
-                    onSave: { url in
-                        Task { await savePhotoToLibrary(url) }
-                    },
-                    onShare: { url in
-                        sharePhotoUrl(url)
-                    }
-                )
-            }
-
-            // Filmography
-            PersonFilmographySection(
-                viewModel: viewModel,
-                details: details,
-                namespace: filmographyTransitionNamespace
-            )
-                .padding(.top, 4)
-                .padding(.bottom, 36)
-        }
-        .offset(y: -40)
-    }
-}
-
-// MARK: - Hero Header View
-
-private struct PersonHeroHeaderView: View {
-    let url: URL?
-    let width: CGFloat
-    let height: CGFloat
-
-    var body: some View {
-        AsyncCachedImage(url: url) {
-            PosterShimmerPlaceholder(cornerRadius: 0, surface: .backdrop)
-                .frame(width: width, height: height)
-        } content: { image in
-            Image(uiImage: image)
-                .resizable()
-                .aspectRatio(contentMode: .fill)
-                .frame(width: width, height: height, alignment: .top)
-                .clipped()
-        } fallback: {
-            ZStack {
-                Rectangle().fill(Color.gray.opacity(0.15))
-                Image(systemName: "person.fill")
-                    .font(.system(size: 80))
-                    .foregroundStyle(Color.white.opacity(0.3))
-            }
-            .frame(width: width, height: height)
-        }
-        .mask(
-            LinearGradient(
-                gradient: Gradient(stops: [
-                    .init(color: .clear, location: 0.0),
-                    .init(color: .black.opacity(0.4), location: 0.06),
-                    .init(color: .black.opacity(0.85), location: 0.12),
-                    .init(color: .black, location: 0.18),
-                    .init(color: .black, location: 0.35),
-                    .init(color: .black.opacity(0.8), location: 0.50),
-                    .init(color: .black.opacity(0.45), location: 0.68),
-                    .init(color: .black.opacity(0.2), location: 0.82),
-                    .init(color: .black.opacity(0.06), location: 0.93),
-                    .init(color: .clear, location: 1.0)
-                ]),
-                startPoint: .top,
-                endPoint: .bottom
-            )
-        )
-    }
-}
-
-// MARK: - Metadata Section (Clean, typography-first, NO icons)
-
-private struct PersonMetadataSection: View {
-    let details: PersonDetailsDto
-
-    var body: some View {
-        VStack(spacing: 12) {
-            if let birth = details.formattedBirthdayWithAge {
-                metadataRow(label: "Дата рождения", value: birth)
-            }
-            if let place = details.placeOfBirth, !place.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-                metadataRow(label: "Место рождения", value: place)
-            }
-            if let death = details.deathday, !death.isEmpty {
-                metadataRow(label: "Дата смерти", value: death)
-            }
-            let legitimateFilmography = details.filmography?.filter { !isTalkShowOrReality($0) } ?? []
-            if !legitimateFilmography.isEmpty {
-                metadataRow(label: "Карьера", value: "\(legitimateFilmography.count) \(declinedProjects(legitimateFilmography.count))")
-            }
-        }
-        .padding(.horizontal, 18)
-        .padding(.vertical, 16)
-        .frame(maxWidth: .infinity, alignment: .leading)
-        .background(
-            RoundedRectangle(cornerRadius: 18, style: .continuous)
-                .fill(Color.white.opacity(0.04))
-        )
-        .glassEffect(.regular, in: RoundedRectangle(cornerRadius: 18, style: .continuous))
-        .padding(.horizontal, 16)
+    private func openPortrait() {
+        let photos = model.profile?.photos ?? PersonProfilePolicy.gallery(primary: initialPhoto, photos: [])
+        guard !photos.isEmpty else { return }
+        gallery = GallerySelection(photos: photos, index: 0, source: "portrait")
     }
 
-    private func metadataRow(label: String, value: String) -> some View {
-        HStack(alignment: .firstTextBaseline) {
-            Text(label)
-                .font(.system(size: 14, weight: .regular))
-                .foregroundStyle(.secondary)
-            Spacer(minLength: 16)
-            Text(value)
-                .font(.system(size: 14, weight: .medium))
-                .foregroundStyle(.primary)
-                .multilineTextAlignment(.trailing)
-        }
-    }
-
-    private func declinedProjects(_ count: Int) -> String {
-        let lastTwo = count % 100
-        let last = count % 10
-        if lastTwo >= 11 && lastTwo <= 19 { return "работ" }
-        if last == 1 { return "работа" }
-        if last >= 2 && last <= 4 { return "работы" }
-        return "работ"
-    }
-}
-
-// MARK: - Biography Section
-
-private struct PersonBiographySection: View {
-    let biography: String
-    @State private var isExpanded: Bool = false
-    @State private var canExpand: Bool = false
-    @State private var fullHeight: CGFloat = 0
-    @State private var visibleHeight: CGFloat = 0
-
-    var body: some View {
-        VStack(alignment: .leading, spacing: 10) {
-            Text("Биография")
-                .detailHeading()
-                .backdropForeground()
-
-            ZStack(alignment: .bottomLeading) {
-                Text(biography)
-                    .font(.system(size: 15, weight: .regular))
-                    .lineSpacing(2)
-                    .lineLimit(isExpanded ? nil : 5)
-                    .frame(maxWidth: .infinity, alignment: .leading)
-                    .background(
-                        GeometryReader { geo in
-                            Color.clear
-                                .onAppear {
-                                    visibleHeight = geo.size.height
-                                    checkTruncation()
-                                }
-                                .onChange(of: geo.size.height) { _, newHeight in
-                                    visibleHeight = newHeight
-                                    checkTruncation()
-                                }
-                        }
-                    )
-                    .mask(
-                        Group {
-                            if canExpand && !isExpanded {
-                                LinearGradient(
-                                    gradient: Gradient(stops: [
-                                        .init(color: .black, location: 0.0),
-                                        .init(color: .black, location: 0.5),
-                                        .init(color: .clear, location: 1.0)
-                                    ]),
-                                    startPoint: .top,
-                                    endPoint: .bottom
-                                )
-                            } else {
-                                Color.black
-                            }
-                        }
-                    )
-                    .backdropForeground(opacity: 0.85)
-            }
-            .background(
-                Text(biography)
-                    .font(.system(size: 15, weight: .regular))
-                    .lineSpacing(2)
-                    .lineLimit(nil)
-                    .frame(maxWidth: .infinity, alignment: .leading)
-                    .fixedSize(horizontal: false, vertical: true)
-                    .opacity(0)
-                    .allowsHitTesting(false)
-                    .background(
-                        GeometryReader { geo in
-                            Color.clear
-                                .onAppear {
-                                    fullHeight = geo.size.height
-                                    checkTruncation()
-                                }
-                                .onChange(of: geo.size.height) { _, newHeight in
-                                    fullHeight = newHeight
-                                    checkTruncation()
-                                }
-                        }
-                    )
-            )
-            .animation(.spring(response: 0.35, dampingFraction: 0.8), value: isExpanded)
-
-            if canExpand {
-                Button {
-                    withAnimation(.spring(response: 0.4, dampingFraction: 0.8)) {
-                        isExpanded.toggle()
-                    }
-                } label: {
-                    HStack(spacing: 6) {
-                        Text(isExpanded ? "Свернуть" : "Читать далее")
-                        Image(systemName: "chevron.down")
-                            .font(.system(size: 11, weight: .heavy))
-                            .rotationEffect(.degrees(isExpanded ? 180 : 0))
-                    }
-                    .font(.system(size: 13, weight: .bold))
-                    .foregroundColor(.white)
-                    .glassForeground()
-                    .padding(.horizontal, 20)
-                    .padding(.vertical, 10)
-                    .glassEffect(.regular.interactive(), in: .capsule)
-                    .shadow(color: .black.opacity(0.15), radius: 8, x: 0, y: 4)
-                }
-                .buttonStyle(.plain)
-                .frame(maxWidth: .infinity, alignment: .center)
-                .padding(.top, isExpanded ? 10 : -20)
-                .zIndex(1)
-            }
-        }
-    }
-
-    private func checkTruncation() {
-        if !isExpanded {
-            canExpand = fullHeight > visibleHeight + 2
-        }
-    }
-}
-
-// MARK: - Extra Info Block (Awards, Key Projects, Facts)
-
-private struct PersonExtraInfoBlock: View {
-    let title: String
-    let content: String
-
-    var body: some View {
-        VStack(alignment: .leading, spacing: 10) {
-            Text(title)
-                .detailHeading()
-                .backdropForeground()
-
-            Text(content)
-                .font(.system(size: 15, weight: .regular))
-                .backdropForeground(opacity: 0.85)
-                .lineSpacing(2)
-                .frame(maxWidth: .infinity, alignment: .leading)
-                .padding(.horizontal, 16)
-                .padding(.vertical, 14)
-                .background(
-                    RoundedRectangle(cornerRadius: 16, style: .continuous)
-                        .fill(Color.white.opacity(0.04))
-                )
-                .glassEffect(.regular, in: RoundedRectangle(cornerRadius: 16, style: .continuous))
-        }
-    }
-}
-
-// MARK: - Biography Parser & Sanitizer
-
-private struct ParsedBiography {
-    let bio: String
-    let awards: String?
-    let keyProjects: String?
-    let interestingFact: String?
-
-    static func parse(from raw: String?, details: PersonDetailsDto) -> ParsedBiography {
-        var awards = details.awards
-        var keyProjects = details.keyProjects
-        var interestingFact = details.interestingFact
-
-        guard let text = raw, !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
-            return ParsedBiography(bio: "", awards: awards, keyProjects: keyProjects, interestingFact: interestingFact)
-        }
-
-        // Remove emojis and pictographs
-        var cleaned = text.unicodeScalars
-            .filter { scalar in
-                let v = scalar.value
-                if v >= 0x1F300 && v <= 0x1FAFF { return false }
-                if v >= 0x2600 && v <= 0x27BF { return false }
-                if v == 0x2B50 || v == 0xFE0F { return false }
-                return true
-            }
-            .map { String($0) }
-            .joined()
-            .trimmingCharacters(in: .whitespacesAndNewlines)
-
-        // If not already separated on backend, parse via regex
-        if awards == nil {
-            if let match = cleaned.range(of: #"(?:^|\n)\s*Главные награды\s*:\s*([\s\S]*?)(?=(?:\n\s*(?:Главные проекты|Интересн))|$)"#, options: .regularExpression) {
-                let sub = String(cleaned[match])
-                let parts = sub.components(separatedBy: ":")
-                if parts.count > 1 {
-                    awards = parts.dropFirst().joined(separator: ":").trimmingCharacters(in: .whitespacesAndNewlines)
-                }
-                cleaned.removeSubrange(match)
-            }
-        }
-
-        if keyProjects == nil {
-            if let match = cleaned.range(of: #"(?:^|\n)\s*Главные проекты\s*:\s*([\s\S]*?)(?=(?:\n\s*(?:Главные награды|Интересн))|$)"#, options: .regularExpression) {
-                let sub = String(cleaned[match])
-                let parts = sub.components(separatedBy: ":")
-                if parts.count > 1 {
-                    keyProjects = parts.dropFirst().joined(separator: ":").trimmingCharacters(in: .whitespacesAndNewlines)
-                }
-                cleaned.removeSubrange(match)
-            }
-        }
-
-        if interestingFact == nil {
-            if let match = cleaned.range(of: #"(?:^|\n)\s*Интересны[ей]\s+факты?\s*:\s*([\s\S]*?)(?=(?:\n\s*(?:Главные награды|Главные проекты))|$)"#, options: .regularExpression) {
-                let sub = String(cleaned[match])
-                let parts = sub.components(separatedBy: ":")
-                if parts.count > 1 {
-                    interestingFact = parts.dropFirst().joined(separator: ":").trimmingCharacters(in: .whitespacesAndNewlines)
-                }
-                cleaned.removeSubrange(match)
-            }
-        }
-
-        let finalBio = cleaned
-            .replacingOccurrences(of: #"\n\s*\n+"#, with: "\n\n", options: .regularExpression)
-            .trimmingCharacters(in: .whitespacesAndNewlines)
-
-        return ParsedBiography(
-            bio: finalBio,
-            awards: awards,
-            keyProjects: keyProjects,
-            interestingFact: interestingFact
-        )
-    }
-}
-
-// MARK: - Photos Section
-
-private struct PersonPhotosSection: View {
-    let photos: [String]
-    let allPhotos: [String]
-    let namespace: Namespace.ID
-    let onSelect: (Int) -> Void
-    let onSave: (String) -> Void
-    let onShare: (String) -> Void
-
-    private var photoBorder: some View {
-        RoundedRectangle(cornerRadius: 14)
-            .strokeBorder(Color.white.opacity(0.12), lineWidth: 1)
-    }
-
-    var body: some View {
-        VStack(alignment: .leading, spacing: 12) {
-            Text("Фотографии")
-                .detailHeading()
-                .backdropForeground()
-                .padding(.horizontal, 16)
-
-            ScrollView(.horizontal, showsIndicators: false) {
-                LazyHStack(spacing: 12) {
-                    ForEach(photos, id: \.self) { photoUrl in
-                        let idx = allPhotos.firstIndex(of: photoUrl) ?? 0
-
-                        Button {
-                            onSelect(idx)
-                        } label: {
-                            AsyncCachedImage(
-                                url: URL(string: photoUrl),
-                                maxPixelSize: 640,
-                                revealStyle: .vignetteMaterialize(cornerRadius: 14)
-                            ) {
-                                PosterShimmerPlaceholder(cornerRadius: 14, seed: photoUrl)
-                                    .frame(width: 120, height: 160)
-                            } content: { img in
-                                Image(uiImage: img)
-                                    .resizable()
-                                    .aspectRatio(contentMode: .fill)
-                                    .frame(width: 120, height: 160)
-                                    .clipShape(RoundedRectangle(cornerRadius: 14))
-                                    .overlay(photoBorder)
-                            } fallback: {
-                                RoundedRectangle(cornerRadius: 14)
-                                    .fill(Color.white.opacity(0.08))
-                                    .frame(width: 120, height: 160)
-                                    .overlay(photoBorder)
-                            }
-                            .contentShape(RoundedRectangle(cornerRadius: 14))
-                            .matchedTransitionSource(id: "person_photo_\(idx)", in: namespace)
-                        }
-                        .buttonStyle(.plain)
-                        .contextMenu {
-                            Button {
-                                onSelect(idx)
-                            } label: {
-                                Label("Открыть фото", systemImage: "arrow.up.left.and.arrow.down.right")
-                            }
-                            Button {
-                                onSave(photoUrl)
-                            } label: {
-                                Label("Сохранить в Фото", systemImage: "photo.badge.arrow.down")
-                            }
-                            Button {
-                                onShare(photoUrl)
-                            } label: {
-                                Label("Поделиться", systemImage: "square.and.arrow.up")
-                            }
-                        }
-                    }
-                }
-                .padding(.horizontal, 16)
-            }
-        }
-    }
-}
-
-// MARK: - Full-Screen Photo Gallery Viewer
-
-struct PersonPhotoGalleryView: View {
-    let photos: [String]
-    @Binding var currentIndex: Int
-    let onDismiss: () -> Void
-
-    @State private var showControls: Bool = true
-    @State private var isTransitionFinished: Bool = false
-
-    var body: some View {
-        ZStack {
-            // Native UIKit Pager with edge-to-edge images and pinch-to-zoom
-            PhotoGalleryPagerRepresentable(
-                photos: photos,
-                currentIndex: $currentIndex,
-                onSingleTap: {
-                    withAnimation(.easeInOut(duration: 0.2)) {
-                        showControls.toggle()
-                    }
-                }
-            )
-            .ignoresSafeArea()
-
-            // Floating Controls Overlay (aligned with standard screen navigation)
-            VStack(spacing: 0) {
-                // Top Bar
-                HStack {
-                    TelegramGlassIconButton(systemName: "chevron.left") {
-                        withAnimation(.easeOut(duration: 0.15)) {
-                            isTransitionFinished = false
-                        }
-                        onDismiss()
-                    }
-
-                    Spacer()
-
-                    if photos.count > 1 {
-                        Text("\(currentIndex + 1) из \(photos.count)")
-                            .font(.system(size: 13, weight: .semibold))
-                            .foregroundStyle(.white)
-                            .padding(.horizontal, 14)
-                            .padding(.vertical, 6)
-                            .glassEffect(.regular, in: Capsule())
-                    }
-
-                    Spacer()
-
-                    TelegramGlassIconButton(systemName: "square.and.arrow.up") {
-                        sharePhoto(at: currentIndex)
-                    }
-                }
-                .padding(.horizontal, 16)
-                .padding(.bottom, 8)
-
-                Spacer()
-
-                // Bottom Bar
-                Button {
-                    Task { await savePhoto(at: currentIndex) }
-                } label: {
-                    HStack(spacing: 8) {
-                        Image(systemName: "arrow.down.circle.fill")
-                            .font(.system(size: 18, weight: .semibold))
-                        Text("Сохранить в Фото")
-                            .font(.system(size: 15, weight: .semibold))
-                    }
-                    .foregroundStyle(.white)
-                    .glassForeground()
-                    .padding(.horizontal, 22)
-                    .padding(.vertical, 12)
-                    .glassEffect(.regular.interactive(), in: Capsule())
-                    .shadow(color: .black.opacity(0.35), radius: 10, x: 0, y: 5)
-                }
-                .buttonStyle(.plain)
-                .padding(.bottom, 12)
-            }
-            .opacity((isTransitionFinished && showControls) ? 1.0 : 0.0)
-            .allowsHitTesting(isTransitionFinished && showControls)
-            .animation(.easeInOut(duration: 0.2), value: showControls)
-            .animation(.easeInOut(duration: 0.25), value: isTransitionFinished)
-        }
-        .environment(\.colorScheme, .dark)
-        .preferredColorScheme(.dark)
-        .statusBarHidden(!showControls)
-        .persistentSystemOverlays(showControls ? .visible : .hidden)
-        .presentationBackground(Color.black.opacity(isTransitionFinished ? 1.0 : 0.0))
-        .onAppear {
-            withAnimation(.easeIn(duration: 0.28).delay(0.06)) {
-                isTransitionFinished = true
-            }
-        }
-    }
-
-    private func savePhoto(at index: Int) async {
-        guard photos.indices.contains(index), let url = URL(string: photos[index]) else { return }
-        let effectiveUrl = resolveEffectiveUrl(url)
-        do {
-            let image: UIImage
-            if let cached = ImageCache.shared.image(forKey: effectiveUrl.absoluteString) {
-                image = cached
-            } else {
-                var request = URLRequest(url: effectiveUrl, cachePolicy: .returnCacheDataElseLoad)
-                request.setValue("Mozilla/5.0 (iPhone; CPU iPhone OS 18_0 like Mac OS X) AppleWebKit/605.1.15", forHTTPHeaderField: "User-Agent")
-                let (data, _) = try await ImageCache.session.data(for: request)
-                guard let decoded = UIImage(data: data) else {
-                    ToastManager.shared.show(title: "Не удалось загрузить фото", icon: "xmark.circle")
-                    return
-                }
-                image = decoded
-            }
-            let status = await PHPhotoLibrary.requestAuthorization(for: .addOnly)
-            guard status == .authorized || status == .limited else {
-                ToastManager.shared.show(title: "Нет доступа к Фото", icon: "lock")
-                return
-            }
-            try await PHPhotoLibrary.shared().performChanges {
-                PHAssetChangeRequest.creationRequestForAsset(from: image)
-            }
-            ToastManager.shared.show(title: "Сохранено в Фото", icon: "checkmark.circle.fill")
-        } catch {
-            ToastManager.shared.show(title: "Ошибка: фото не сохранено", icon: "xmark.circle")
-        }
-    }
-
-    private func sharePhoto(at index: Int) {
-        guard photos.indices.contains(index), let url = URL(string: photos[index]) else { return }
-        let effectiveUrl = resolveEffectiveUrl(url)
-        var items: [Any] = []
-        if let cached = ImageCache.shared.image(forKey: effectiveUrl.absoluteString) {
-            items.append(cached)
-        } else if let data = URLCache.shared.cachedResponse(for: URLRequest(url: effectiveUrl))?.data,
-                  let img = UIImage(data: data) {
-            items.append(img)
-        } else {
-            items.append(effectiveUrl)
-        }
-        let av = UIActivityViewController(activityItems: items, applicationActivities: nil)
-        if let windowScene = UIApplication.shared.connectedScenes
-            .compactMap({ $0 as? UIWindowScene }).first,
-           let rootVC = windowScene.windows.first(where: { $0.isKeyWindow })?.rootViewController {
-            var topVC = rootVC
-            while let presented = topVC.presentedViewController { topVC = presented }
-            av.popoverPresentationController?.sourceView = topVC.view
-            topVC.present(av, animated: true)
-        }
-    }
-
-    private func resolveEffectiveUrl(_ targetUrl: URL) -> URL {
-        return ImageCache.resolveEffectiveUrl(targetUrl) ?? targetUrl
-    }
-}
-
-// MARK: - Native UIKit Photo Pager Representable
-
-private struct PhotoGalleryPagerRepresentable: UIViewControllerRepresentable {
-    let photos: [String]
-    @Binding var currentIndex: Int
-    let onSingleTap: () -> Void
-
-    func makeCoordinator() -> Coordinator {
-        Coordinator(self)
-    }
-
-    func makeUIViewController(context: Context) -> PhotoGalleryContainerViewController {
-        let vc = PhotoGalleryContainerViewController(
-            photos: photos,
-            initialIndex: currentIndex
-        )
-        vc.onIndexChanged = { newIndex in
-            context.coordinator.parent.currentIndex = newIndex
-        }
-        vc.onSingleTap = onSingleTap
-        return vc
-    }
-
-    func updateUIViewController(_ uiViewController: PhotoGalleryContainerViewController, context: Context) {
-        if uiViewController.currentIndex != currentIndex {
-            uiViewController.goTo(index: currentIndex, animated: true)
-        }
-    }
-
-    class Coordinator {
-        var parent: PhotoGalleryPagerRepresentable
-        init(_ parent: PhotoGalleryPagerRepresentable) {
-            self.parent = parent
-        }
-    }
-}
-
-// MARK: - Photo Gallery Container View Controller
-
-private final class PhotoGalleryContainerViewController: UIViewController, UIPageViewControllerDataSource, UIPageViewControllerDelegate {
-    let photos: [String]
-    var currentIndex: Int
-    let initialIndex: Int
-
-    var onIndexChanged: ((Int) -> Void)?
-    var onSingleTap: (() -> Void)?
-
-    private var pageViewController: UIPageViewController?
-
-    init(photos: [String], initialIndex: Int) {
-        self.photos = photos
-        self.currentIndex = initialIndex
-        self.initialIndex = initialIndex
-        super.init(nibName: nil, bundle: nil)
-    }
-
-    required init?(coder: NSCoder) {
-        fatalError("init(coder:) has not been implemented")
-    }
-
-    override func viewDidLoad() {
-        super.viewDidLoad()
-        view.backgroundColor = .clear
-
-        let pvc = UIPageViewController(
-            transitionStyle: .scroll,
-            navigationOrientation: .horizontal,
-            options: [.interPageSpacing: 20]
-        )
-        pvc.dataSource = self
-        pvc.delegate = self
-
-        addChild(pvc)
-        pvc.view.backgroundColor = .clear
-        pvc.view.translatesAutoresizingMaskIntoConstraints = false
-        view.addSubview(pvc.view)
-        NSLayoutConstraint.activate([
-            pvc.view.topAnchor.constraint(equalTo: view.topAnchor),
-            pvc.view.leadingAnchor.constraint(equalTo: view.leadingAnchor),
-            pvc.view.trailingAnchor.constraint(equalTo: view.trailingAnchor),
-            pvc.view.bottomAnchor.constraint(equalTo: view.bottomAnchor)
-        ])
-        pvc.didMove(toParent: self)
-        self.pageViewController = pvc
-
-        if photos.indices.contains(currentIndex) {
-            let initialVC = makePhotoPageVC(index: currentIndex)
-            pvc.setViewControllers([initialVC], direction: .forward, animated: false)
-        }
-    }
-
-    var currentPhotoVC: PhotoPageViewController? {
-        return pageViewController?.viewControllers?.first as? PhotoPageViewController
-    }
-
-    func goTo(index: Int, animated: Bool) {
-        guard photos.indices.contains(index) else { return }
-        guard isViewLoaded, let pvc = pageViewController else {
-            currentIndex = index
-            return
-        }
-        if let current = currentPhotoVC, current.pageIndex == index {
-            self.currentIndex = index
-            return
-        }
-        let direction: UIPageViewController.NavigationDirection = index >= currentIndex ? .forward : .reverse
-        currentIndex = index
-        let vc = makePhotoPageVC(index: index)
-        pvc.setViewControllers([vc], direction: direction, animated: animated)
-    }
-
-    private func makePhotoPageVC(index: Int) -> PhotoPageViewController {
-        let vc = PhotoPageViewController(photoUrl: photos[index], pageIndex: index)
-        vc.onSingleTap = { [weak self] in
-            self?.onSingleTap?()
-        }
-        return vc
-    }
-
-    // MARK: - UIPageViewControllerDataSource
-
-    func pageViewController(_ pageViewController: UIPageViewController, viewControllerBefore viewController: UIViewController) -> UIViewController? {
-        guard let current = viewController as? PhotoPageViewController else { return nil }
-        let targetIndex = current.pageIndex - 1
-        guard targetIndex >= 0, targetIndex < photos.count else { return nil }
-        return makePhotoPageVC(index: targetIndex)
-    }
-
-    func pageViewController(_ pageViewController: UIPageViewController, viewControllerAfter viewController: UIViewController) -> UIViewController? {
-        guard let current = viewController as? PhotoPageViewController else { return nil }
-        let targetIndex = current.pageIndex + 1
-        guard targetIndex >= 0, targetIndex < photos.count else { return nil }
-        return makePhotoPageVC(index: targetIndex)
-    }
-
-    // MARK: - UIPageViewControllerDelegate
-
-    func pageViewController(_ pageViewController: UIPageViewController, didFinishAnimating finished: Bool, previousViewControllers: [UIViewController], transitionCompleted completed: Bool) {
-        if completed, let current = pageViewController.viewControllers?.first as? PhotoPageViewController {
-            currentIndex = current.pageIndex
-            onIndexChanged?(current.pageIndex)
-        }
-    }
-}
-
-// MARK: - Photo Page View Controller (Zoomable & Padded Edge-to-Edge)
-
-private final class PhotoPageViewController: UIViewController, UIScrollViewDelegate {
-    let photoUrl: String
-    let pageIndex: Int
-    var onSingleTap: (() -> Void)?
-
-    let scrollView = UIScrollView()
-    let imageView = UIImageView()
-    private let spinner = UIActivityIndicatorView(style: .large)
-    private var loadTask: Task<Void, Never>?
-
-    var isZoomed: Bool {
-        return scrollView.zoomScale > 1.05
-    }
-
-    init(photoUrl: String, pageIndex: Int) {
-        self.photoUrl = photoUrl
-        self.pageIndex = pageIndex
-        super.init(nibName: nil, bundle: nil)
-    }
-
-    required init?(coder: NSCoder) {
-        fatalError("init(coder:) has not been implemented")
-    }
-
-    override func viewDidLoad() {
-        super.viewDidLoad()
-        view.backgroundColor = .clear
-
-        // True edge-to-edge full-screen scroll view
-        scrollView.frame = view.bounds
-        scrollView.autoresizingMask = [.flexibleWidth, .flexibleHeight]
-        scrollView.delegate = self
-        scrollView.minimumZoomScale = 1.0
-        scrollView.maximumZoomScale = 4.0
-        scrollView.bouncesZoom = true
-        scrollView.alwaysBounceVertical = false
-        scrollView.alwaysBounceHorizontal = false
-        scrollView.showsVerticalScrollIndicator = false
-        scrollView.showsHorizontalScrollIndicator = false
-        scrollView.contentInsetAdjustmentBehavior = .never
-        scrollView.backgroundColor = .clear
-        view.addSubview(scrollView)
-
-        imageView.contentMode = .scaleAspectFit
-        imageView.clipsToBounds = true
-        scrollView.addSubview(imageView)
-
-        spinner.color = .white
-        spinner.hidesWhenStopped = true
-        spinner.translatesAutoresizingMaskIntoConstraints = false
-        view.addSubview(spinner)
-        NSLayoutConstraint.activate([
-            spinner.centerXAnchor.constraint(equalTo: view.centerXAnchor),
-            spinner.centerYAnchor.constraint(equalTo: view.centerYAnchor)
-        ])
-
-        setupGestures()
-        loadImage()
-    }
-
-    override func viewDidLayoutSubviews() {
-        super.viewDidLayoutSubviews()
-        if scrollView.zoomScale <= 1.01 {
-            updateImageLayout()
-        }
-    }
-
-    override func viewDidDisappear(_ animated: Bool) {
-        super.viewDidDisappear(animated)
-        if scrollView.zoomScale > 1.0 {
-            scrollView.zoomScale = 1.0
-            centerImage()
-            scrollView.panGestureRecognizer.isEnabled = false
-        }
-    }
-
-    deinit {
-        loadTask?.cancel()
-    }
-
-    private func setupGestures() {
-        let doubleTap = UITapGestureRecognizer(target: self, action: #selector(handleDoubleTap(_:)))
-        doubleTap.numberOfTapsRequired = 2
-
-        let singleTap = UITapGestureRecognizer(target: self, action: #selector(handleSingleTap(_:)))
-        singleTap.numberOfTapsRequired = 1
-        singleTap.require(toFail: doubleTap)
-
-        view.addGestureRecognizer(doubleTap)
-        view.addGestureRecognizer(singleTap)
-    }
-
-    @objc private func handleSingleTap(_ gesture: UITapGestureRecognizer) {
-        onSingleTap?()
-    }
-
-    @objc private func handleDoubleTap(_ gesture: UITapGestureRecognizer) {
-        if scrollView.zoomScale > 1.05 {
-            scrollView.setZoomScale(1.0, animated: true)
-            scrollView.panGestureRecognizer.isEnabled = false
-        } else {
-            scrollView.panGestureRecognizer.isEnabled = true
-            let touchPoint = gesture.location(in: imageView)
-            let targetScale: CGFloat = 2.5
-            let targetW = scrollView.bounds.width / targetScale
-            let targetH = scrollView.bounds.height / targetScale
-            let zoomRect = CGRect(
-                x: touchPoint.x - targetW / 2,
-                y: touchPoint.y - targetH / 2,
-                width: targetW,
-                height: targetH
-            )
-            scrollView.zoom(to: zoomRect, animated: true)
-        }
-    }
-
-    // MARK: - UIScrollViewDelegate
-
-    func viewForZooming(in scrollView: UIScrollView) -> UIView? {
-        return imageView
-    }
-
-    func scrollViewDidZoom(_ scrollView: UIScrollView) {
-        centerImage()
-    }
-
-    func scrollViewWillBeginZooming(_ scrollView: UIScrollView, with view: UIView?) {
-        scrollView.panGestureRecognizer.isEnabled = true
-    }
-
-    func scrollViewDidEndZooming(_ scrollView: UIScrollView, with view: UIView?, atScale scale: CGFloat) {
-        if scale <= 1.01 {
-            scrollView.zoomScale = 1.0
-            centerImage()
-            scrollView.panGestureRecognizer.isEnabled = false
-        } else {
-            scrollView.panGestureRecognizer.isEnabled = true
-        }
-    }
-
-    private func centerImage() {
-        let boundsSize = scrollView.bounds.size
-        var frameToCenter = imageView.frame
-
-        if frameToCenter.size.width < boundsSize.width {
-            frameToCenter.origin.x = (boundsSize.width - frameToCenter.size.width) / 2
-        } else {
-            frameToCenter.origin.x = 0
-        }
-
-        if frameToCenter.size.height < boundsSize.height {
-            frameToCenter.origin.y = (boundsSize.height - frameToCenter.size.height) / 2
-        } else {
-            frameToCenter.origin.y = 0
-        }
-
-        imageView.frame = frameToCenter
-    }
-
-    func updateImageLayout() {
-        guard let image = imageView.image else { return }
-        let boundsSize = view.bounds.size
-        guard boundsSize.width > 0, boundsSize.height > 0 else { return }
-
-        let imgSize = image.size
-        guard imgSize.width > 0, imgSize.height > 0 else { return }
-
-        let savedTransform = imageView.transform
-        imageView.transform = .identity
-
-        scrollView.zoomScale = 1.0
-        let scale = min(boundsSize.width / imgSize.width, boundsSize.height / imgSize.height)
-        let fitW = imgSize.width * scale
-        let fitH = imgSize.height * scale
-
-        imageView.frame = CGRect(x: 0, y: 0, width: fitW, height: fitH)
-        scrollView.contentSize = CGSize(width: fitW, height: fitH)
-        centerImage()
-        scrollView.panGestureRecognizer.isEnabled = false
-
-        imageView.transform = savedTransform
-    }
-
-    private func resolveEffectiveUrl(_ targetUrl: URL) -> URL {
-        return ImageCache.resolveEffectiveUrl(targetUrl) ?? targetUrl
-    }
-
-    private func loadImage() {
-        guard let url = URL(string: photoUrl) else { return }
-        let effectiveUrl = resolveEffectiveUrl(url)
-
-        if let cached = ImageCache.shared.image(forKey: effectiveUrl.absoluteString) {
-            imageView.image = cached
-            updateImageLayout()
-            return
-        }
-
-        spinner.startAnimating()
-        loadTask?.cancel()
-        loadTask = Task { [weak self] in
-            let img = await ImageCache.shared.loadImage(
-                url: effectiveUrl,
-                resolveEffective: false,
-                cachePolicy: .returnCacheDataElseLoad,
-                maxPixelSize: 1440,
-                allowRetry: true
-            )
-            guard !Task.isCancelled else { return }
-            await MainActor.run {
-                self?.spinner.stopAnimating()
-                if let img {
-                    self?.imageView.image = img
-                    self?.updateImageLayout()
-                }
-            }
-        }
-    }
-}
-
-// MARK: - Filmography Section
-
-private struct PersonFilmographySection: View {
-    @ObservedObject var viewModel: PersonDetailViewModel
-    let details: PersonDetailsDto
-    let namespace: Namespace.ID
-
-    private let columns = [
-        GridItem(.flexible(), spacing: 12),
-        GridItem(.flexible(), spacing: 12),
-        GridItem(.flexible(), spacing: 12)
-    ]
-
-    var body: some View {
-        VStack(alignment: .leading, spacing: 16) {
-            // Header with tabs
-            VStack(alignment: .leading, spacing: 12) {
-                Text("Фильмография")
-                    .detailHeading()
-                    .backdropForeground()
-
-                HStack(spacing: 8) {
-                    ForEach(PersonDetailViewModel.FilmographyTab.allCases) { tab in
-                        let count: Int = {
-                            let items = details.filmography?.filter { !isTalkShowOrReality($0) } ?? []
-                            switch tab {
-                            case .all: return items.count
-                            case .movies: return items.filter { $0.type == "movie" }.count
-                            case .series: return items.filter { $0.type == "tv" }.count
-                            }
-                        }()
-
-                        if count > 0 || tab == .all {
-                            Button {
-                                withAnimation(.spring(response: 0.35, dampingFraction: 0.8)) {
-                                    viewModel.selectedFilmographyTab = tab
-                                }
-                            } label: {
-                                HStack(spacing: 4) {
-                                    Text(tab.rawValue)
-                                        .font(.system(size: 13, weight: .semibold))
-                                    Text("\(count)")
-                                        .font(.system(size: 11, weight: .bold))
-                                        .foregroundStyle(viewModel.selectedFilmographyTab == tab ? Color.black.opacity(0.75) : Color.secondary)
-                                }
-                                .padding(.horizontal, 14)
-                                .padding(.vertical, 8)
-                                .background(
-                                    Capsule()
-                                        .fill(viewModel.selectedFilmographyTab == tab ? Color.white : Color.clear)
-                                )
-                                .foregroundStyle(viewModel.selectedFilmographyTab == tab ? Color.black : Color.white)
-                                .glassEffect(viewModel.selectedFilmographyTab == tab ? .regular : .regular.interactive(), in: Capsule())
-                            }
-                            .buttonStyle(.plain)
-                        }
+    private func profileSections(_ profile: PersonProfile, reader: ScrollViewProxy) -> some View {
+        let tabs = profile.sections
+        let current = selected.flatMap { tabs.contains($0) ? $0 : nil } ?? tabs[0]
+        return Section {
+            Group {
+                switch current {
+                case .works:
+                    PersonFilmographySection(works: profile.works, filters: $filters, namespace: filmNamespace)
+                case .about:
+                    PersonBioSection(profile: profile)
+                case .photos:
+                    PersonPhotoGrid(photos: profile.photos, namespace: galleryNamespace) { index in
+                        gallery = GallerySelection(photos: profile.photos, index: index, source: "photo-\(index)")
                     }
                 }
             }
             .padding(.horizontal, 16)
-
-            // Grid
-            let items = viewModel.filteredFilmography
-            if items.isEmpty {
-                Text("Нет доступных фильмов")
-                    .font(.system(size: 14))
-                    .foregroundStyle(.secondary)
-                    .padding(.horizontal, 16)
-                    .padding(.vertical, 20)
-            } else {
-                LazyVGrid(columns: columns, spacing: 16) {
-                    ForEach(items, id: \.artworkIdentifier) { movie in
-                        let transitionID = "filmography_\(movie.id)"
-                        NavigationLink(
-                            destination: DetailsView(
-                                movieId: movie.id,
-                                mediaType: movie.type,
-                                navigationTransitionID: transitionID,
-                                navigationTransitionNamespace: namespace
-                            )
-                        ) {
-                            MoviePosterCard(movie: movie)
-                                .cardZoomTransitionSource(id: transitionID, in: namespace, cornerRadius: 12)
-                        }
-                        .buttonStyle(.cardPress)
-                        .contextMenu {
-                            NavigationLink(
-                                destination: DetailsView(
-                                    movieId: movie.id,
-                                    mediaType: movie.type,
-                                    navigationTransitionID: transitionID,
-                                    navigationTransitionNamespace: namespace
-                                )
-                            ) {
-                                Label("Подробнее", systemImage: "info.circle")
-                            }
-                        }
-                    }
+        } header: {
+            if tabs.count > 1 {
+                Picker("Раздел", selection: Binding(get: { current }, set: { next in
+                    selected = next
+                    if showsTitle { reader.scrollTo("person-tabs", anchor: .top) }
+                })) {
+                    ForEach(tabs) { tab in Text(tab.rawValue).tag(tab) }
                 }
+                .pickerStyle(.segmented)
                 .padding(.horizontal, 16)
+                .padding(.vertical, 12)
+                .background(tint)
+                .id("person-tabs")
             }
         }
     }
 }
 
-// MARK: - Skeleton View
+// Freeze the gallery while open, even if a background refresh changes photo order.
+private struct GallerySelection: Identifiable {
+    let photos: [String]
+    let index: Int
+    let source: String
+    var id: String { source }
+}
 
-private struct PersonSkeletonView: View {
-    var topInset: CGFloat = 0
+private struct PersonGalleryPresentation: View {
+    let selection: GallerySelection
+    @State private var index: Int
+    @Environment(\.dismiss) private var dismiss
+
+    init(selection: GallerySelection) {
+        self.selection = selection
+        _index = State(initialValue: selection.index)
+    }
 
     var body: some View {
-        VStack(spacing: 20) {
-            Color.clear
-                .frame(height: max(120, 380 - topInset))
-                .overlay(alignment: .top) {
-                    PosterShimmerPlaceholder(cornerRadius: 0, surface: .backdrop)
-                        .frame(height: 380)
-                        .offset(y: -topInset)
-                }
+        PersonPhotoGalleryView(photos: selection.photos, currentIndex: $index, onDismiss: { dismiss() })
+    }
+}
 
-            VStack(spacing: 8) {
-                PosterShimmerPlaceholder(cornerRadius: 8)
-                    .frame(width: 200, height: 26)
-
-                PosterShimmerPlaceholder(cornerRadius: 6)
-                    .frame(width: 140, height: 16)
-            }
-
-            PosterShimmerPlaceholder(cornerRadius: 18)
-                .frame(height: 120)
-                .padding(.horizontal, 16)
-
-            VStack(alignment: .leading, spacing: 12) {
-                PosterShimmerPlaceholder(cornerRadius: 6)
-                    .frame(width: 130, height: 20)
-
-                HStack(spacing: 12) {
-                    ForEach(0..<3, id: \.self) { _ in
-                        PosterShimmerPlaceholder(cornerRadius: 12)
-                            .aspectRatio(2/3, contentMode: .fit)
-                    }
+private struct PersonLoadingView: View {
+    var body: some View {
+        VStack(spacing: 18) {
+            PosterShimmerPlaceholder(cornerRadius: 16).frame(height: 32)
+            HStack(spacing: 12) {
+                ForEach(0..<3, id: \.self) { _ in
+                    PosterShimmerPlaceholder(cornerRadius: 12).aspectRatio(2/3, contentMode: .fit)
                 }
             }
-            .padding(.horizontal, 16)
         }
+        .padding(16)
         .posterWaveGroup()
+        .accessibilityLabel("Загрузка данных")
     }
 }
-
-// MARK: - View Model
-
-@MainActor
-final class PersonDetailViewModel: ObservableObject {
-    @Published var details: PersonDetailsDto? = nil
-    @Published var isLoading: Bool = true
-    @Published var errorMessage: String? = nil
-    @Published var selectedFilmographyTab: FilmographyTab = .all
-
-    enum FilmographyTab: String, CaseIterable, Identifiable {
-        case all = "Все"
-        case movies = "Фильмы"
-        case series = "Сериалы"
-
-        var id: String { rawValue }
-    }
-
-    let personId: Int
-    private var personRefreshCancellable: AnyCancellable?
-
-    init(personId: Int) {
-        self.personId = personId
-        if let cached = MoviesRepository.shared.getCachedPersonDetails(id: personId) {
-            self.details = cached
-            self.isLoading = false
-        }
-        personRefreshCancellable = MoviesRepository.shared.personDidRefresh
-            .receive(on: DispatchQueue.main)
-            .sink { [weak self] update in
-                guard let self, update.id == self.personId else { return }
-                self.details = update.details
-                self.isLoading = false
-            }
-    }
-
-    func loadDetails(force: Bool = false) async {
-        if !force && details != nil {
-            if !MoviesRepository.shared.isPersonFresh(id: personId) {
-                _ = try? await MoviesRepository.shared.getPersonDetails(id: personId, force: false)
-            }
-            return
-        }
-        if details == nil {
-            isLoading = true
-        }
-        errorMessage = nil
-        do {
-            let result = try await MoviesRepository.shared.getPersonDetails(id: personId, force: force)
-            if let result {
-                self.details = result
-            }
-            self.isLoading = false
-        } catch {
-            if self.details == nil {
-                self.errorMessage = "Не удалось загрузить данные"
-            }
-            self.isLoading = false
-        }
-    }
-
-    var filteredFilmography: [MediaDto] {
-        guard let list = details?.filmography?.filter({ !isTalkShowOrReality($0) }) else { return [] }
-        switch selectedFilmographyTab {
-        case .all:
-            return list
-        case .movies:
-            return list.filter { $0.type == "movie" }
-        case .series:
-            return list.filter { $0.type == "tv" }
-        }
-    }
-}
-
