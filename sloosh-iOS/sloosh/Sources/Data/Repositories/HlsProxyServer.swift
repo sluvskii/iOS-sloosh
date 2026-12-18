@@ -40,9 +40,8 @@ class HlsProxyServer {
 
     func finishClip() {
         guard self !== Self.shared else { return }
+        transport.close()
         stop()
-        session.invalidateAndCancel()
-        failoverSession.invalidateAndCancel()
     }
     private var listener: NWListener?
     private var isListenerAlive = false // надёжный флаг: false если .failed/.cancelled
@@ -179,9 +178,7 @@ class HlsProxyServer {
 
     // We use a custom delegate to bypass SSL issues like in Android's buildTrustingClient.
     // Eager `let` initialization guarantees thread safety across concurrent NWConnection queues.
-    private let session: URLSession
-    /// Isolated uncached session for failover segment retries (avoids reusing a poisoned socket/worker).
-    private let failoverSession: URLSession
+    private let transport: HlsProxyTransport
 
     private init() {
         let primaryConfig = URLSessionConfiguration.ephemeral
@@ -191,7 +188,7 @@ class HlsProxyServer {
         primaryConfig.waitsForConnectivity = true
         primaryConfig.urlCache = URLCache(memoryCapacity: 64 * 1024 * 1024, diskCapacity: 0, diskPath: nil)
         primaryConfig.requestCachePolicy = .useProtocolCachePolicy
-        self.session = URLSession(configuration: primaryConfig, delegate: sessionDelegate, delegateQueue: nil)
+        let primary = URLSession(configuration: primaryConfig, delegate: sessionDelegate, delegateQueue: nil)
 
         let failoverConfig = URLSessionConfiguration.ephemeral
         failoverConfig.httpMaximumConnectionsPerHost = 6
@@ -200,7 +197,8 @@ class HlsProxyServer {
         failoverConfig.waitsForConnectivity = true
         failoverConfig.urlCache = nil
         failoverConfig.requestCachePolicy = .reloadIgnoringLocalCacheData
-        self.failoverSession = URLSession(configuration: failoverConfig, delegate: sessionDelegate, delegateQueue: nil)
+        let fallback = URLSession(configuration: failoverConfig, delegate: sessionDelegate, delegateQueue: nil)
+        transport = HlsProxyTransport(primary: primary, fallback: fallback)
 
         let savedFps = UserDefaults.standard
             .stringArray(forKey: Self.persistedAudioAdFingerprintsKey)?
@@ -596,7 +594,7 @@ class HlsProxyServer {
         }
         listenerToCancel?.cancel()
         sessionDelegate.cancelAllActiveStreams()
-        session.configuration.urlCache?.removeAllCachedResponses()
+        transport.clearCache()
         playlistCacheLock.withLock {
             self.playlistCache.removeAll()
         }
@@ -885,12 +883,12 @@ class HlsProxyServer {
 
                 var (data, response): (Data, URLResponse) = try await {
                     do {
-                        return try await self.session.data(for: request)
+                        return try await self.transport.data(for: request)
                     } catch {
                         guard !Task.isCancelled else { throw error }
                         AppDiagnostics.shared.log("HlsProxyServer playlist fetch failed: \(error), retrying on failover session in 350ms...")
                         try? await Task.sleep(nanoseconds: 350_000_000)
-                        return try await self.failoverSession.data(for: buildPlaylistRetryRequest(from: nil))
+                        return try await self.transport.data(for: buildPlaylistRetryRequest(from: nil), fallback: true)
                     }
                 }()
                 guard !Task.isCancelled else { return }
@@ -899,7 +897,7 @@ class HlsProxyServer {
                     AppDiagnostics.shared.log("HlsProxyServer playlist HTTP \(firstHttp.statusCode) for \(realUrl.path), retrying on failover session in 350ms...")
                     try? await Task.sleep(nanoseconds: 350_000_000)
                     guard !Task.isCancelled else { return }
-                    if let retried = try? await self.failoverSession.data(for: buildPlaylistRetryRequest(from: nil)) {
+                    if let retried = try? await self.transport.data(for: buildPlaylistRetryRequest(from: nil), fallback: true) {
                         data = retried.0
                         response = retried.1
                     }
@@ -914,7 +912,7 @@ class HlsProxyServer {
                         expectedGeneration: requestGeneration
                     ) {
                         let retryRequest = buildPlaylistRetryRequest(from: refreshedHeaders)
-                        if let retried = try? await self.failoverSession.data(for: retryRequest) {
+                        if let retried = try? await self.transport.data(for: retryRequest, fallback: true) {
                             data = retried.0
                             response = retried.1
                         }
@@ -1044,11 +1042,11 @@ class HlsProxyServer {
                 if isSub {
                     let (data, response): (Data, URLResponse) = await {
                         do {
-                            return try await self.session.data(for: request)
+                            return try await self.transport.data(for: request)
                         } catch {
                             guard !Task.isCancelled else { return (Data(), HTTPURLResponse()) }
                             try? await Task.sleep(nanoseconds: 400_000_000)
-                            if let result = try? await self.session.data(for: request) {
+                            if let result = try? await self.transport.data(for: request) {
                                 return result
                             }
                             return (Data(), HTTPURLResponse())
@@ -1323,8 +1321,7 @@ class HlsProxyServer {
         let streamContext = ProxyStreamContext(
             connection: connection,
             realUrl: realUrl,
-            primarySession: self.session,
-            failoverSession: self.failoverSession,
+            transport: transport,
             sessionDelegate: self.sessionDelegate,
             inspectionMode: inspectMode,
             initialAttempt: plan.initial,
@@ -1478,8 +1475,9 @@ class HlsProxyServer {
             onTransferActivity: recordTransferActivity
         )
 
-        streamContext.start()
-
+        // Direct edge requests have no URLSession task, but must be cancelled
+        // alongside normal transfers when a clip is discarded.
+        sessionDelegate.track(streamContext)
         connection.stateUpdateHandler = { state in
             switch state {
             case .cancelled, .failed:
@@ -1488,6 +1486,7 @@ class HlsProxyServer {
                 break
             }
         }
+        streamContext.start()
     }
 
     private static func buildAttemptPlan(
@@ -2266,8 +2265,7 @@ final class ProxyStreamContext: @unchecked Sendable {
 
     let connection: NWConnection
     let realUrl: URL
-    private let primarySession: URLSession
-    private let failoverSession: URLSession
+    private let transport: HlsProxyTransport
     private weak var sessionDelegate: ProxyTrustAllSessionDelegate?
     private let inspectionMode: ProxySegmentInspectionMode
     private let initialAttempt: ProxySegmentAttempt
@@ -2316,8 +2314,7 @@ final class ProxyStreamContext: @unchecked Sendable {
     init(
         connection: NWConnection,
         realUrl: URL,
-        primarySession: URLSession,
-        failoverSession: URLSession,
+        transport: HlsProxyTransport,
         sessionDelegate: ProxyTrustAllSessionDelegate,
         inspectionMode: ProxySegmentInspectionMode,
         initialAttempt: ProxySegmentAttempt,
@@ -2346,8 +2343,7 @@ final class ProxyStreamContext: @unchecked Sendable {
     ) {
         self.connection = connection
         self.realUrl = realUrl
-        self.primarySession = primarySession
-        self.failoverSession = failoverSession
+        self.transport = transport
         self.sessionDelegate = sessionDelegate
         self.inspectionMode = inspectionMode
         self.initialAttempt = initialAttempt
@@ -2375,7 +2371,8 @@ final class ProxyStreamContext: @unchecked Sendable {
         self.onTransferActivity = onTransferActivity
     }
 
-    private func buildHandle(for attempt: ProxySegmentAttempt) -> (handle: ActiveHandle, edgeHash: String?) {
+    private func buildHandle(for attempt: ProxySegmentAttempt) -> (handle: ActiveHandle, edgeHash: String?)? {
+        guard transport.isOpen else { return nil }
         var req = attempt.request
         if attempt.useFailoverSession, inspectionMode == .none, let freshHeaders = latestHeadersProvider?() {
             for (k, v) in freshHeaders {
@@ -2402,8 +2399,7 @@ final class ProxyStreamContext: @unchecked Sendable {
             )
             return (.directEdge(edgeTask, targetKey: attempt.targetKey, host: host, directIp: directIp, stripRefererOrigin: attempt.stripRefererOrigin), edgeHash)
         } else {
-            let sess = attempt.useFailoverSession ? failoverSession : primarySession
-            let task = sess.dataTask(with: req)
+            guard let task = transport.segmentTask(for: req, fallback: attempt.useFailoverSession) else { return nil }
             return (.urlSession(task, targetKey: attempt.targetKey, host: host, directIp: nil, stripRefererOrigin: attempt.stripRefererOrigin), edgeHash)
         }
     }
@@ -2420,7 +2416,11 @@ final class ProxyStreamContext: @unchecked Sendable {
     }
 
     func start() {
-        let built = buildHandle(for: initialAttempt)
+        guard let built = buildHandle(for: initialAttempt) else {
+            finishVideoInspectionOnce()
+            connection.cancel()
+            return
+        }
         let handle = built.handle
         let canStart = lock.withLock { () -> Bool in
             guard !isCancelled else { return false }
@@ -2430,13 +2430,14 @@ final class ProxyStreamContext: @unchecked Sendable {
             return true
         }
         guard canStart else {
+            handle.cancel()
             finishVideoInspectionOnce()
             return
         }
         if case .urlSession(let task, _, _, _, _) = handle {
             sessionDelegate?.register(task: task, context: self)
         }
-        handle.resume()
+        resumeIfStillActive(handle: handle)
     }
 
     func cancel() {
@@ -2463,12 +2464,15 @@ final class ProxyStreamContext: @unchecked Sendable {
 
     private func resumeIfStillActive(handle: ActiveHandle) {
         let shouldResume = lock.withLock {
-            !isCancelled && activeTaskId == handle.taskId
+            transport.isOpen && !isCancelled && activeTaskId == handle.taskId
         }
         if shouldResume {
             handle.resume()
-        } else if case .urlSession(let task, _, _, _, _) = handle {
-            sessionDelegate?.unregister(task: task)
+        } else {
+            if case .urlSession(let task, _, _, _, _) = handle {
+                sessionDelegate?.unregister(task: task)
+            }
+            handle.cancel()
         }
     }
 
@@ -2480,7 +2484,7 @@ final class ProxyStreamContext: @unchecked Sendable {
             }
             let nextAttempt = fallbackAttempts[fallbackIndex]
             fallbackIndex += 1
-            let built = buildHandle(for: nextAttempt)
+            guard let built = buildHandle(for: nextAttempt) else { return .unavailable }
             let newHandle = built.handle
             let oldHandle = activeHandle
             activeHandle = newHandle
@@ -2509,7 +2513,7 @@ final class ProxyStreamContext: @unchecked Sendable {
                     self?.resumeIfStillActive(handle: newHandle)
                 }
             } else {
-                newHandle.resume()
+                resumeIfStillActive(handle: newHandle)
             }
             return true
         case .unavailable:
@@ -2572,7 +2576,11 @@ final class ProxyStreamContext: @unchecked Sendable {
             stripRefererOrigin: false,
             delayMs: 0
         )
-        let built = buildHandle(for: retryAttempt)
+        guard let built = buildHandle(for: retryAttempt) else {
+            finishVideoInspectionOnce()
+            connection.cancel()
+            return
+        }
         let newHandle = built.handle
         let canLaunch: Bool = lock.withLock {
             guard !isCancelled, !hasSentHeaders else { return false }
@@ -2590,7 +2598,7 @@ final class ProxyStreamContext: @unchecked Sendable {
         if case .urlSession(let task, _, _, _, _) = newHandle {
             sessionDelegate?.register(task: task, context: self)
         }
-        newHandle.resume()
+        resumeIfStillActive(handle: newHandle)
     }
 
     func didReceiveResponse(
@@ -3005,6 +3013,7 @@ final class ProxyStreamContext: @unchecked Sendable {
         stripRefererOrigin: Bool,
         completion: @escaping @Sendable (HlsSegmentVerdict?) -> Void
     ) {
+        guard transport.isOpen else { connection.cancel(); return }
         var baseReq = URLRequest(url: videoUrl)
         for (k, v) in (initialAttempt.request.allHTTPHeaderFields ?? [:]) {
             baseReq.setValue(v, forHTTPHeaderField: k)
@@ -3053,8 +3062,11 @@ final class ProxyStreamContext: @unchecked Sendable {
         if let directIp, !directIp.isEmpty {
             DirectEdgeRequestTask.fetchPrefix(request: probeReq, directIp: directIp, maxBytes: 65_536, completion: evaluateProbe)
         } else {
-            let task = failoverSession.dataTask(with: probeReq) { data, resp, _ in
+            guard let task = transport.probeTask(for: probeReq, completion: { data, resp, _ in
                 evaluateProbe(data, resp as? HTTPURLResponse)
+            }) else {
+                connection.cancel()
+                return
             }
             task.resume()
         }
@@ -3284,6 +3296,12 @@ final class ProxyTrustAllSessionDelegate: NSObject, URLSessionDelegate, URLSessi
     /// and failover `URLSession`s sharing this delegate can never collide.
     private var streamContexts: [ObjectIdentifier: ProxyStreamContext] = [:]
 
+    private let activeContexts = NSHashTable<ProxyStreamContext>(options: [.weakMemory, .objectPointerPersonality])
+
+    func track(_ context: ProxyStreamContext) {
+        contextsLock.withLock { activeContexts.add(context) }
+    }
+
     func register(task: URLSessionTask, context: ProxyStreamContext) {
         let key = ObjectIdentifier(task)
         contextsLock.withLock {
@@ -3300,7 +3318,8 @@ final class ProxyTrustAllSessionDelegate: NSObject, URLSessionDelegate, URLSessi
 
     func cancelAllActiveStreams() {
         let active: [ProxyStreamContext] = contextsLock.withLock {
-            let values = Array(streamContexts.values)
+            let values = activeContexts.allObjects
+            activeContexts.removeAllObjects()
             streamContexts.removeAll()
             return values
         }

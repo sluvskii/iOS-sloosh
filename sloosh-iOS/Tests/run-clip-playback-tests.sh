@@ -15,3 +15,9 @@ swiftc -parse-as-library \
   Tests/ClipStreamPolicyTests.swift \
   -o "$test_dir/clip-stream-tests"
 "$test_dir/clip-stream-tests"
+
+swiftc -parse-as-library \
+  sloosh/Sources/Data/Repositories/HlsProxyTransport.swift \
+  Tests/HlsProxyTransportTests.swift \
+  -o "$test_dir/proxy-transport-tests"
+"$test_dir/proxy-transport-tests"
