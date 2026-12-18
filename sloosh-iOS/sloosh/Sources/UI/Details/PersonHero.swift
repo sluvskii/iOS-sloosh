@@ -19,7 +19,7 @@ struct PersonHero: View {
             GeometryReader { geo in
                 let pull = reduceMotion ? 0 : max(0, geo.frame(in: .named("personViewport")).minY)
                 carousel(width: geo.size.width, height: height + pull)
-                    .mask(BackdropFadeMask())
+                    .modifier(BackdropFade())
                     .matchedTransitionSource(id: "portrait", in: namespace)
                     .offset(y: -inset - pull)
             }

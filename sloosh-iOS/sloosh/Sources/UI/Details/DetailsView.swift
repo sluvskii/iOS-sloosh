@@ -3,24 +3,49 @@ import Combine
 import Photos
 import ImageIO
 
-struct BackdropFadeMask: View {
-    var body: some View {
-        LinearGradient(
-            stops: [
-                .init(color: .clear, location: 0.0),
-                .init(color: .black.opacity(0.4), location: 0.06),
-                .init(color: .black.opacity(0.85), location: 0.12),
-                .init(color: .black, location: 0.18),
-                .init(color: .black, location: 0.35),
-                .init(color: .black.opacity(0.80), location: 0.50),
-                .init(color: .black.opacity(0.45), location: 0.68),
-                .init(color: .black.opacity(0.20), location: 0.82),
-                .init(color: .black.opacity(0.06), location: 0.93),
-                .init(color: .clear, location: 1.0)
-            ],
-            startPoint: .top,
-            endPoint: .bottom
-        )
+// The pager, single-image fallback and loading state share one edge treatment.
+// Keep the blur outside the slides so it stays still during horizontal paging.
+struct BackdropFade: ViewModifier {
+    @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
+
+    private static let fade = LinearGradient(stops: [
+        .init(color: .clear, location: 0),
+        .init(color: .black.opacity(0.40), location: 0.06),
+        .init(color: .black.opacity(0.85), location: 0.12),
+        .init(color: .black, location: 0.18),
+        .init(color: .black, location: 0.32),
+        .init(color: .black.opacity(0.96), location: 0.41),
+        .init(color: .black.opacity(0.84), location: 0.50),
+        .init(color: .black.opacity(0.64), location: 0.59),
+        .init(color: .black.opacity(0.40), location: 0.68),
+        .init(color: .black.opacity(0.18), location: 0.77),
+        .init(color: .black.opacity(0.05), location: 0.86),
+        .init(color: .black.opacity(0.008), location: 0.93),
+        .init(color: .clear, location: 0.98)
+    ], startPoint: .top, endPoint: .bottom)
+
+    func body(content: Content) -> some View {
+        content
+            .overlay(alignment: .bottom) {
+                if !reduceTransparency {
+                    GeometryReader { proxy in
+                        Rectangle()
+                            .fill(.thinMaterial)
+                            .mask(LinearGradient(stops: [
+                                .init(color: .clear, location: 0),
+                                .init(color: .black.opacity(0.08), location: 0.20),
+                                .init(color: .black.opacity(0.48), location: 0.46),
+                                .init(color: .black.opacity(0.92), location: 0.70),
+                                .init(color: .black, location: 1)
+                            ], startPoint: .top, endPoint: .bottom))
+                            .frame(height: proxy.size.height * 0.52)
+                            .frame(maxHeight: .infinity, alignment: .bottom)
+                    }
+                    .allowsHitTesting(false)
+                    .accessibilityHidden(true)
+                }
+            }
+            .mask(Self.fade)
     }
 }
 
@@ -84,7 +109,7 @@ struct BackdropCarouselView: View {
         }
         .id("\(posterQuality)|\(urls.joined(separator: "|"))|\(fallbackUrl?.absoluteString ?? "")")
         .frame(width: width, height: height)
-        .mask(BackdropFadeMask())
+        .modifier(BackdropFade())
     }
 }
 
@@ -1992,7 +2017,7 @@ private struct DetailsSkeletonView: View {
                 .overlay(alignment: .top) {
                     PosterShimmerPlaceholder(cornerRadius: 0, surface: .backdrop)
                         .frame(height: baseHeight)
-                        .mask(BackdropFadeMask())
+                        .modifier(BackdropFade())
                         .offset(y: -topInset)
                 }
             

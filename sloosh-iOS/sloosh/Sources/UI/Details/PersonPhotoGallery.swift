@@ -69,15 +69,9 @@ struct PersonPhotoGalleryView: View {
     @State private var showsControls = true
 
     var body: some View {
-        TabView(selection: $currentIndex) {
-            ForEach(Array(photos.enumerated()), id: \.element) { index, photo in
-                PortraitPage(photo: photo, isCurrent: currentIndex == index) {
-                    withAnimation(.easeOut(duration: 0.18)) { showsControls.toggle() }
-                }
-                .tag(index)
-            }
+        PortraitPager(photos: photos, currentIndex: $currentIndex) {
+            withAnimation(.easeOut(duration: 0.18)) { showsControls.toggle() }
         }
-        .tabViewStyle(.page(indexDisplayMode: .never))
         .ignoresSafeArea()
         .background(Color.black.ignoresSafeArea())
         .presentationBackground(.black)
@@ -123,53 +117,127 @@ struct PersonPhotoGalleryView: View {
     }
 }
 
-private struct PortraitPage: View {
-    let photo: String
-    let isCurrent: Bool
+// The snapshot is immutable while presented. The pager owns swipes and only
+// publishes a selection after a completed transition, including interactive ones.
+private struct PortraitPager: UIViewControllerRepresentable {
+    let photos: [String]
+    @Binding var currentIndex: Int
     let toggleControls: () -> Void
-    @State private var retry = 0
 
-    @State private var image: UIImage?
-    @State private var failed = false
+    func makeCoordinator() -> Coordinator { Coordinator(self) }
 
-    var body: some View {
-        // Keep the UIKit scroll view out of the poster shader's render pass.
-        Group {
-            if let image {
-                ZoomablePortrait(image: image, isCurrent: isCurrent, toggleControls: toggleControls)
-            } else if failed {
-                VStack(spacing: 16) {
-                    Text("Не удалось загрузить фото")
-                    Button("Повторить") { retry += 1 }.buttonStyle(.glass)
-                }
-            } else {
-                ProgressView().tint(.white)
+    func makeUIViewController(context: Context) -> UIPageViewController {
+        let pager = UIPageViewController(transitionStyle: .scroll, navigationOrientation: .horizontal,
+                                         options: [.interPageSpacing: 12])
+        pager.view.backgroundColor = .black
+        pager.dataSource = context.coordinator
+        pager.delegate = context.coordinator
+        if let page = context.coordinator.page(currentIndex) {
+            pager.setViewControllers([page], direction: .forward, animated: false)
+        }
+        return pager
+    }
+
+    func updateUIViewController(_ pager: UIPageViewController, context: Context) {
+        context.coordinator.parent = self
+    }
+
+    @MainActor
+    final class Coordinator: NSObject, UIPageViewControllerDataSource, UIPageViewControllerDelegate {
+        var parent: PortraitPager
+        init(_ parent: PortraitPager) { self.parent = parent }
+
+        func page(_ index: Int) -> PortraitPage? {
+            guard parent.photos.indices.contains(index) else { return nil }
+            return PortraitPage(index: index, photo: parent.photos[index]) { [weak self] in
+                self?.parent.toggleControls()
             }
         }
-        .frame(maxWidth: .infinity, maxHeight: .infinity)
-        .task(id: retry) {
-            guard image == nil, let url = URL(string: photo) else { return }
-            failed = false
-            let loaded = await ImageCache.shared.loadImage(url: url, maxPixelSize: 2048)
-            guard !Task.isCancelled else { return }
-            image = loaded
-            failed = loaded == nil
+
+        func pageViewController(_ pager: UIPageViewController,
+                                viewControllerBefore controller: UIViewController) -> UIViewController? {
+            guard let current = controller as? PortraitPage else { return nil }
+            return page(current.index - 1)
+        }
+
+        func pageViewController(_ pager: UIPageViewController,
+                                viewControllerAfter controller: UIViewController) -> UIViewController? {
+            guard let current = controller as? PortraitPage else { return nil }
+            return page(current.index + 1)
+        }
+
+        func pageViewController(_ pager: UIPageViewController, didFinishAnimating finished: Bool,
+                                previousViewControllers: [UIViewController], transitionCompleted completed: Bool) {
+            if completed, let page = pager.viewControllers?.first as? PortraitPage {
+                parent.currentIndex = page.index
+            }
         }
     }
 }
 
-private struct ZoomablePortrait: UIViewRepresentable {
-    let image: UIImage
-    let isCurrent: Bool
-    let toggleControls: () -> Void
+private final class PortraitPage: UIViewController {
+    let index: Int
+    private let photo: String
+    private let toggleControls: () -> Void
+    private let spinner = UIActivityIndicatorView(style: .large)
+    private let retry = UIButton(type: .system)
+    private var zoomView: PortraitScrollView?
+    private var loadTask: Task<Void, Never>?
 
-    func makeUIView(context: Context) -> PortraitScrollView {
-        PortraitScrollView(image: image)
+    init(index: Int, photo: String, toggleControls: @escaping () -> Void) {
+        self.index = index
+        self.photo = photo
+        self.toggleControls = toggleControls
+        super.init(nibName: nil, bundle: nil)
     }
 
-    func updateUIView(_ view: PortraitScrollView, context: Context) {
-        view.toggleControls = toggleControls
-        if !isCurrent { view.setZoomScale(1, animated: false) }
+    required init?(coder: NSCoder) { nil }
+    deinit { loadTask?.cancel() }
+
+    override func viewDidLoad() {
+        super.viewDidLoad()
+        view.backgroundColor = .black
+        retry.configuration = .glass()
+        retry.setTitle("Повторить загрузку фото", for: .normal)
+        retry.addTarget(self, action: #selector(loadPhoto), for: .touchUpInside)
+        for control in [spinner, retry] as [UIView] {
+            control.translatesAutoresizingMaskIntoConstraints = false
+            view.addSubview(control)
+            NSLayoutConstraint.activate([
+                control.centerXAnchor.constraint(equalTo: view.centerXAnchor),
+                control.centerYAnchor.constraint(equalTo: view.centerYAnchor)
+            ])
+        }
+        loadPhoto()
+    }
+
+    @objc private func loadPhoto() {
+        retry.isHidden = true
+        spinner.startAnimating()
+        let url = URL(string: photo)
+        loadTask = Task { [weak self] in
+            var image: UIImage?
+            if let url { image = await ImageCache.shared.loadImage(url: url, maxPixelSize: 2048) }
+            guard !Task.isCancelled, let self else { return }
+            spinner.stopAnimating()
+            guard let image else {
+                retry.isHidden = false
+                return
+            }
+            // Only the floating controls respect the safe area. The photo must
+            // extend behind the status bar and home indicator at every scale.
+            let scroll = PortraitScrollView(image: image)
+            scroll.toggleControls = toggleControls
+            scroll.frame = view.bounds
+            scroll.autoresizingMask = [.flexibleWidth, .flexibleHeight]
+            view.addSubview(scroll)
+            zoomView = scroll
+        }
+    }
+
+    override func viewDidDisappear(_ animated: Bool) {
+        super.viewDidDisappear(animated)
+        zoomView?.setZoomScale(1, animated: false)
     }
 }
 
@@ -186,6 +254,7 @@ private final class PortraitScrollView: UIScrollView, UIScrollViewDelegate {
         showsVerticalScrollIndicator = false
         showsHorizontalScrollIndicator = false
         contentInsetAdjustmentBehavior = .never
+        scrollsToTop = false
         panGestureRecognizer.isEnabled = false
         addSubview(portrait)
 
