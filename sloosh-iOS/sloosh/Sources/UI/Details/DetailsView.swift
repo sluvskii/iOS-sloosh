@@ -4104,8 +4104,10 @@ private struct CrewSection: View {
                                 navigationTransitionNamespace: namespace
                             )
                         ) {
-                            CrewCardView(member: member)
-                                .optionalCardZoomTransitionSource(id: transitionID, in: namespace, cornerRadius: 14)
+                            CreditCardView(
+                                name: member.name, role: member.role, photo: member.photo,
+                                transitionID: transitionID, namespace: namespace
+                            )
                         }
                         .buttonStyle(.plain)
                     }
@@ -4113,73 +4115,6 @@ private struct CrewSection: View {
                 .padding(.horizontal)
             }
         }
-    }
-}
-
-// Keep presentation chrome inside the resolved image and missing-photo states.
-// Neither a disk nor a stroke should sit underneath the loading vignette.
-private struct CreditPortrait: View {
-    let photo: String?
-
-    var body: some View {
-        AsyncCachedImage(url: photo.flatMap { URL(string: $0) }) {
-            PosterShimmerPlaceholder(cornerRadius: .infinity, seed: photo)
-        } content: { image in
-            Image(uiImage: image)
-                .resizable()
-                .scaledToFill()
-                .frame(width: 76, height: 76)
-                .clipShape(Circle())
-                .overlay(border)
-        } fallback: {
-            Circle()
-                .fill(Color.white.opacity(0.08))
-                .overlay {
-                    Image(systemName: "person.fill")
-                        .font(.system(size: 28))
-                        .foregroundStyle(Color.white.opacity(0.35))
-                }
-                .overlay(border)
-        }
-        .frame(width: 76, height: 76)
-        .contentShape(Circle())
-        .shadow(color: .black.opacity(0.25), radius: 6, x: 0, y: 3)
-    }
-
-    private var border: some View {
-        Circle().strokeBorder(Color.white.opacity(0.12), lineWidth: 1)
-    }
-}
-
-private struct CrewCardView: View {
-    let member: CrewMemberDto
-
-    var body: some View {
-        VStack(spacing: 6) {
-            CreditPortrait(photo: member.photo)
-
-            VStack(spacing: 2) {
-                Text(member.name)
-                    .font(.system(size: 12.5, weight: .semibold))
-                    .foregroundStyle(.primary)
-                    .lineLimit(2)
-                    .allowsTightening(true)
-                    .minimumScaleFactor(0.85)
-                    .multilineTextAlignment(.center)
-
-                if let role = member.role, !role.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-                    Text(role)
-                        .font(.system(size: 11, weight: .regular))
-                        .foregroundStyle(.secondary)
-                        .lineLimit(2)
-                        .allowsTightening(true)
-                        .minimumScaleFactor(0.85)
-                        .multilineTextAlignment(.center)
-                }
-            }
-            .frame(width: 76)
-        }
-        .frame(width: 76)
     }
 }
 
@@ -4209,8 +4144,10 @@ private struct ActorsSection: View {
                                 navigationTransitionNamespace: namespace
                             )
                         ) {
-                            ActorCardView(actor: actor)
-                                .optionalCardZoomTransitionSource(id: transitionID, in: namespace, cornerRadius: 14)
+                            CreditCardView(
+                                name: actor.name, role: actor.character, photo: actor.photo,
+                                transitionID: transitionID, namespace: namespace
+                            )
                         }
                         .buttonStyle(.plain)
                     }
@@ -4221,35 +4158,64 @@ private struct ActorsSection: View {
     }
 }
 
-private struct ActorCardView: View {
-    let actor: CastMemberDto
+private struct CreditCardView: View {
+    let name: String
+    let role: String?
+    let photo: String?
+    let transitionID: String
+    let namespace: Namespace.ID?
+
+    @ScaledMetric(relativeTo: .footnote) private var captionWidth: CGFloat = 96
+    private let diameter: CGFloat = 80
 
     var body: some View {
-        VStack(spacing: 6) {
-            CreditPortrait(photo: actor.photo)
+        VStack(spacing: 8) {
+            // Only the portrait participates in the rounded zoom snapshot.
+            portrait
+                .optionalCardZoomTransitionSource(id: transitionID, in: namespace, cornerRadius: diameter / 2)
+                .accessibilityHidden(true)
 
-            VStack(spacing: 2) {
-                Text(actor.name)
-                    .font(.system(size: 12.5, weight: .semibold))
+            VStack(spacing: 3) {
+                Text(name)
+                    .font(.footnote.weight(.semibold))
                     .foregroundStyle(.primary)
-                    .lineLimit(2)
-                    .allowsTightening(true)
-                    .minimumScaleFactor(0.85)
-                    .multilineTextAlignment(.center)
+                    .lineLimit(2, reservesSpace: true)
 
-                if let character = actor.character, !character.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-                    Text(character)
-                        .font(.system(size: 11, weight: .regular))
-                        .foregroundStyle(.secondary)
-                        .lineLimit(2)
-                        .allowsTightening(true)
-                        .minimumScaleFactor(0.85)
-                        .multilineTextAlignment(.center)
-                }
+                Text(role?.trimmingCharacters(in: .whitespacesAndNewlines) ?? "")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                    .lineLimit(2, reservesSpace: true)
             }
-            .frame(width: 76)
+            .multilineTextAlignment(.center)
+            .allowsTightening(true)
+            .minimumScaleFactor(0.85)
+            .frame(width: max(diameter, captionWidth))
+            .fixedSize(horizontal: false, vertical: true)
         }
-        .frame(width: 76)
+        .padding(.bottom, 3)
+        .contentShape(Rectangle())
+        .accessibilityElement(children: .combine)
+    }
+
+    private var portrait: some View {
+        AsyncCachedImage(url: photo.flatMap { URL(string: $0) }) {
+            PosterShimmerPlaceholder(cornerRadius: .infinity, seed: photo)
+        } content: { image in
+            Image(uiImage: image)
+                .resizable()
+                .scaledToFill()
+                .frame(width: diameter, height: diameter)
+                .clipShape(Circle())
+        } fallback: {
+            Circle()
+                .fill(Color.white.opacity(0.08))
+                .overlay {
+                    Image(systemName: "person.fill")
+                        .font(.system(size: 28))
+                        .foregroundStyle(Color.white.opacity(0.35))
+                }
+        }
+        .frame(width: diameter, height: diameter)
     }
 }
 
