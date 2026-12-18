@@ -39,10 +39,10 @@ struct LaunchSplashView: View {
                     }
                 Group {
                     if reduceTransparency || contrast == .increased {
-                        LaunchWordmark().fill(Color.slooshAccent)
+                        LaunchWordmark().fill(Color.primary)
                     } else {
                         Color.clear
-                            .glassEffect(.regular.tint(Color.slooshAccent.opacity(0.65)), in: LaunchWordmark())
+                            .glassEffect(.clear, in: LaunchWordmark())
                     }
                 }
                 .aspectRatio(LaunchWordmark.aspect, contentMode: .fit)
