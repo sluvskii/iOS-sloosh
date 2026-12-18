@@ -194,3 +194,22 @@ static inline float2 posterLattice(float2 point, float pitch) {
     float3 tint = mix(float3(0.20, 0.74, 0.48), float3(1.0), min(crest, 1.0));
     return half4(float4(float3(color.rgb) * tint, float(color.a)) * alpha);
 }
+
+// Keep a continuous, readable title underneath the moving halftone crest.
+// A color effect preserves glyph coverage, including antialiased edges.
+[[ stitchable ]] half4 detailTitleWave(float2 position, half4 color, float2 size, float time) {
+    if (color.a <= 0.001h || min(size.x, size.y) < 1.0) return color;
+    float2 uv = position / size;
+    float t = time * 2.8;
+    float bend = sin(4.0 * uv.y + t) + 0.5 * sin(7.0 * uv.x - t);
+    float phase = 0.62 * uv.x + 0.08 * uv.y + 0.035 * bend - time * 0.53;
+    float d = fract(phase + 0.5) - 0.5;
+    float crest = exp(-48.0 * d * d);
+    float2 flow = float2(bend, cos(t + uv.x * 4.0)) * min(1.6, size.y * 0.03);
+    float2 cell = fract(posterLattice(position + flow, clamp(size.y * 0.04, 1.7, 2.65))) - 0.5;
+    float dots = 1.0 - smoothstep(0.18, 0.38, length(cell));
+    float3 glint = mix(float3(0.60, 0.94, 1.0), float3(0.79, 1.0, 0.38), smoothstep(-0.17, 0.15, d));
+    float3 base = float3(color.rgb) * (0.74 + 0.16 * crest);
+    float3 ink = mix(base, glint * float(color.a), crest * (0.28 + 0.72 * dots));
+    return half4(half3(ink), color.a);
+}

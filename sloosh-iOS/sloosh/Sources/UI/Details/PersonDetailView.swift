@@ -246,7 +246,8 @@ struct PersonDetailView: View {
         .toolbar {
             ToolbarItem(placement: .principal) {
                 Text(viewModel.details?.name ?? initialName ?? "")
-                    .font(.system(size: 17, weight: .semibold))
+                    .font(.custom(CatalogFallbackTitleStyle.postScriptName, size: 19, relativeTo: .headline))
+                    .textCase(.uppercase)
                     .backdropForeground()
                     .lineLimit(1)
                     .opacity(isTitleAtTop ? 1.0 : 0.0)
@@ -345,7 +346,8 @@ struct PersonDetailView: View {
             // Main name & original name (smoothly fades away when top bar title appears)
             VStack(spacing: 6) {
                 Text(details.name)
-                    .font(.system(size: 28, weight: .bold))
+                    .font(.custom(CatalogFallbackTitleStyle.postScriptName, size: 30, relativeTo: .title))
+                    .textCase(.uppercase)
                     .backdropForeground()
                     .multilineTextAlignment(.center)
                     .padding(.horizontal, 20)
@@ -556,13 +558,13 @@ private struct PersonBiographySection: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 10) {
             Text("Биография")
-                .font(.system(size: 18, weight: .bold))
+                .detailHeading()
                 .backdropForeground()
 
             ZStack(alignment: .bottomLeading) {
                 Text(biography)
                     .font(.system(size: 15, weight: .regular))
-                    .lineSpacing(4)
+                    .lineSpacing(2)
                     .lineLimit(isExpanded ? nil : 5)
                     .frame(maxWidth: .infinity, alignment: .leading)
                     .background(
@@ -600,7 +602,7 @@ private struct PersonBiographySection: View {
             .background(
                 Text(biography)
                     .font(.system(size: 15, weight: .regular))
-                    .lineSpacing(4)
+                    .lineSpacing(2)
                     .lineLimit(nil)
                     .frame(maxWidth: .infinity, alignment: .leading)
                     .fixedSize(horizontal: false, vertical: true)
@@ -666,13 +668,13 @@ private struct PersonExtraInfoBlock: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 10) {
             Text(title)
-                .font(.system(size: 18, weight: .bold))
+                .detailHeading()
                 .backdropForeground()
 
             Text(content)
                 .font(.system(size: 15, weight: .regular))
                 .backdropForeground(opacity: 0.85)
-                .lineSpacing(4)
+                .lineSpacing(2)
                 .frame(maxWidth: .infinity, alignment: .leading)
                 .padding(.horizontal, 16)
                 .padding(.vertical, 14)
@@ -780,7 +782,7 @@ private struct PersonPhotosSection: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 12) {
             Text("Фотографии")
-                .font(.system(size: 18, weight: .bold))
+                .detailHeading()
                 .backdropForeground()
                 .padding(.horizontal, 16)
 
@@ -1378,7 +1380,7 @@ private struct PersonFilmographySection: View {
             // Header with tabs
             VStack(alignment: .leading, spacing: 12) {
                 Text("Фильмография")
-                    .font(.system(size: 18, weight: .bold))
+                    .detailHeading()
                     .backdropForeground()
 
                 HStack(spacing: 8) {
@@ -1442,6 +1444,7 @@ private struct PersonFilmographySection: View {
                             )
                         ) {
                             MoviePosterCard(movie: movie)
+                                .environment(\.usesDetailTitles, true)
                                 .cardZoomTransitionSource(id: transitionID, in: namespace, cornerRadius: 12)
                         }
                         .buttonStyle(.cardPress)

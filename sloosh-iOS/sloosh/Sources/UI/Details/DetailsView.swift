@@ -523,17 +523,26 @@ struct RemoteLogoView: View {
     var alignment: Alignment = .center
     var isTopBar: Bool = false
     
+    private func title(loading: Bool) -> some View {
+        Text(CatalogFallbackTitleStyle.displayTitle(fallbackTitle))
+            .font(.custom(CatalogFallbackTitleStyle.postScriptName, size: isTopBar ? 19 : 34,
+                          relativeTo: isTopBar ? .headline : .largeTitle).leading(.tight))
+            .tracking(isTopBar ? -0.2 : -0.45)
+            .foregroundStyle(.white)
+            .lineLimit(isTopBar ? 1 : 2)
+            .minimumScaleFactor(0.7)
+            .multilineTextAlignment(alignment == .leading ? .leading : .center)
+            .detailLogoLoading(loading)
+            .shadow(color: .black.opacity(0.55), radius: 5, y: 2)
+            .padding(.horizontal, alignment == .center && !isTopBar ? 16 : 0)
+            .frame(maxWidth: isTopBar ? nil : 300, maxHeight: isTopBar ? 32 : 110, alignment: alignment)
+            .frame(maxWidth: .infinity, alignment: alignment)
+            .accessibilityLabel(fallbackTitle)
+    }
+
     var body: some View {
         AsyncCachedImage(url: url) {
-            Text(fallbackTitle)
-                .font(.system(size: isTopBar ? 17 : 30, weight: isTopBar ? .bold : .heavy))
-                .backdropForeground()
-                .lineLimit(isTopBar ? 1 : 2)
-                .multilineTextAlignment(alignment == .leading ? .leading : .center)
-                .padding(.horizontal, alignment == .center ? (isTopBar ? 0 : 16) : 0)
-                .textShimmer()
-                .frame(maxWidth: isTopBar ? nil : 300, maxHeight: isTopBar ? 32 : 110, alignment: alignment)
-                .frame(maxWidth: .infinity, alignment: alignment)
+            title(loading: true)
         } content: { image in
             Image(uiImage: image)
                 .resizable()
@@ -542,16 +551,9 @@ struct RemoteLogoView: View {
                 .padding(.horizontal, alignment == .center ? (isTopBar ? 0 : 16) : 0)
                 .shadow(color: .black.opacity(isTopBar ? 0.0 : 0.35), radius: 8, x: 0, y: 4)
                 .frame(maxWidth: .infinity, alignment: alignment)
+                .accessibilityLabel(fallbackTitle)
         } fallback: {
-            Text(fallbackTitle)
-                .font(.system(size: isTopBar ? 17 : 30, weight: isTopBar ? .bold : .heavy))
-                .backdropForeground()
-                .lineLimit(isTopBar ? 1 : 2)
-                .multilineTextAlignment(alignment == .leading ? .leading : .center)
-                .padding(.horizontal, alignment == .center ? (isTopBar ? 0 : 16) : 0)
-                .frame(maxWidth: isTopBar ? nil : 300, maxHeight: isTopBar ? 32 : 110, alignment: alignment)
-                .frame(maxWidth: .infinity, alignment: alignment)
-                .shadow(color: .black.opacity(0.8), radius: 6, x: 0, y: 3)
+            title(loading: false)
         }
         .id(url?.absoluteString ?? fallbackTitle)
         .frame(maxWidth: .infinity, alignment: alignment)
@@ -941,7 +943,7 @@ struct DetailsView: View {
                 ToolbarItem(placement: .principal) {
                     if let details = viewModel.details {
                         RemoteLogoView(
-                            url: URL(string: details.displayLogoUrl ?? ""),
+                            url: details.displayLogoUrl.flatMap { $0.isEmpty ? nil : URL(string: $0) },
                             fallbackTitle: details.title ?? details.originalTitle ?? "Без названия",
                             alignment: .center,
                             isTopBar: true
@@ -1650,7 +1652,7 @@ struct DetailsView: View {
                             )
 
                             RemoteLogoView(
-                                url: URL(string: details.displayLogoUrl ?? ""),
+                                url: details.displayLogoUrl.flatMap { $0.isEmpty ? nil : URL(string: $0) },
                                 fallbackTitle: details.title ?? details.originalTitle ?? "Без названия",
                                 alignment: .center
                             )
@@ -1682,7 +1684,7 @@ struct DetailsView: View {
 
                         if showOriginalTitle, let originalTitle = details.originalTitle, !originalTitle.isEmpty, originalTitle != details.title {
                             Text(originalTitle)
-                                .font(.system(size: 16, weight: .medium))
+                                .font(.custom(CatalogFallbackTitleStyle.postScriptName, size: 17, relativeTo: .body))
                                 .backdropForeground(opacity: 0.65)
                                 .multilineTextAlignment(.center)
                                 .padding(.horizontal)
@@ -1701,31 +1703,31 @@ struct DetailsView: View {
 
                         if let cast = details.cast, !cast.isEmpty {
                             ActorsSection(cast: cast, namespace: actorTransitionNamespace)
-                                .padding(.top, 16)
+                                .padding(.top, 6)
                         }
 
                         if let crew = details.crew, !crew.isEmpty {
                             CrewSection(crew: crew, namespace: crewTransitionNamespace)
-                                .padding(.top, 16)
+                                .padding(.top, 6)
                         }
 
                         if let trailers = details.trailers, !trailers.isEmpty {
                             TrailersSection(trailers: trailers) { trailer in
                                 selectedTrailer = trailer
                             }
-                            .padding(.top, 16)
+                            .padding(.top, 6)
                         }
 
                         if details.type == "tv" {
                             InlineEpisodesSection(viewModel: viewModel, details: details) { season, episode in
                                 handleEpisodeSelection(details: details, season: season, episode: episode)
                             }
-                            .padding(.top, 16)
+                            .padding(.top, 6)
                         }
 
                         if !details.commentsMediaKey.isEmpty {
                             MediaCommentsSection(mediaKey: details.commentsMediaKey)
-                                .padding(.top, 16)
+                                .padding(.top, 6)
                         }
 
                         if let collection = viewModel.movieCollection ?? details.collection {
@@ -1833,7 +1835,7 @@ struct DetailsView: View {
                                 )
 
                                 RemoteLogoView(
-                                    url: URL(string: details.displayLogoUrl ?? ""),
+                                    url: details.displayLogoUrl.flatMap { $0.isEmpty ? nil : URL(string: $0) },
                                     fallbackTitle: details.title ?? details.originalTitle ?? "Без названия",
                                     alignment: .center
                                 )
@@ -1865,7 +1867,7 @@ struct DetailsView: View {
 
                                 if showOriginalTitle, let originalTitle = details.originalTitle, !originalTitle.isEmpty, originalTitle != details.title {
                                     Text(originalTitle)
-                                        .font(.system(size: 16, weight: .medium))
+                                        .font(.custom(CatalogFallbackTitleStyle.postScriptName, size: 17, relativeTo: .body))
                                         .backdropForeground(opacity: 0.65)
                                         .multilineTextAlignment(.center)
                                         .padding(.horizontal)
@@ -2199,7 +2201,7 @@ private struct DetailsInfoSection: View {
             if !genres.isEmpty {
                 VStack(alignment: .leading, spacing: 10) {
                     Text("Жанры")
-                        .font(.system(size: 18, weight: .bold))
+                        .detailHeading()
                         .backdropForeground()
 
                     FlowLayout(spacing: 8) {
@@ -2225,7 +2227,7 @@ private struct DetailsInfoSection: View {
             if !companies.isEmpty || !networks.isEmpty {
                 VStack(alignment: .leading, spacing: 10) {
                     Text(details.type == "tv" && !networks.isEmpty ? "Платформа" : "Студия")
-                        .font(.system(size: 18, weight: .bold))
+                        .detailHeading()
                         .backdropForeground()
 
                     FlowLayout(spacing: 8) {
@@ -2262,7 +2264,7 @@ private struct DetailsInfoSection: View {
             } else if let brand = details.identifiedStudio ?? studio {
                 VStack(alignment: .leading, spacing: 10) {
                     Text(brand.isNetwork ? "Платформа" : "Студия")
-                        .font(.system(size: 18, weight: .bold))
+                        .detailHeading()
                         .backdropForeground()
 
                     FlowLayout(spacing: 8) {
@@ -2284,7 +2286,7 @@ private struct DetailsInfoSection: View {
             if budget != nil || revenue != nil {
                 VStack(alignment: .leading, spacing: 10) {
                     Text(budget != nil && revenue != nil ? "Бюджет и сборы" : (budget != nil ? "Бюджет" : "Сборы"))
-                        .font(.system(size: 18, weight: .bold))
+                        .detailHeading()
                         .backdropForeground()
 
                     HStack(spacing: 8) {
@@ -2318,13 +2320,13 @@ private struct DetailsInfoSection: View {
             if let description = details.description, !description.isEmpty {
                 VStack(alignment: .leading, spacing: 10) {
                     Text("Описание")
-                        .font(.system(size: 18, weight: .bold))
+                        .detailHeading()
                         .backdropForeground()
 
                     ZStack(alignment: .bottomLeading) {
                         Text(description)
                             .font(.system(size: 15, weight: .regular))
-                            .lineSpacing(4)
+                            .lineSpacing(2)
                             .lineLimit(isDescriptionExpanded ? nil : 4)
                             .frame(maxWidth: .infinity, alignment: .leading)
                             .background(
@@ -2362,7 +2364,7 @@ private struct DetailsInfoSection: View {
                     .background(
                         Text(description)
                             .font(.system(size: 15, weight: .regular))
-                            .lineSpacing(4)
+                            .lineSpacing(2)
                             .lineLimit(nil)
                             .frame(maxWidth: .infinity, alignment: .leading)
                             .fixedSize(horizontal: false, vertical: true)
@@ -2582,7 +2584,7 @@ struct EpisodeDetailsSheet: View {
                                 Text(overview)
                                     .font(.system(size: 15))
                                     .foregroundColor(.primary.opacity(0.85))
-                                    .lineSpacing(4)
+                                    .lineSpacing(2)
                             }
                         } else {
                             Text("Описание для этой серии отсутствует.")
@@ -3315,7 +3317,7 @@ struct InlineEpisodesSection: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 18) {
             Text("Сезоны и серии")
-                .font(.system(size: 18, weight: .bold))
+                .detailHeading()
                 .backdropForeground()
                 .padding(.horizontal, horizontalPadding)
 
@@ -4085,14 +4087,14 @@ private struct CrewSection: View {
     var namespace: Namespace.ID? = nil
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 12) {
+        VStack(alignment: .leading, spacing: 8) {
             Text("Создатели")
-                .font(.system(size: 18, weight: .bold))
+                .detailHeading()
                 .backdropForeground()
                 .padding(.horizontal)
 
             ScrollView(.horizontal, showsIndicators: false) {
-                LazyHStack(alignment: .top, spacing: 10) {
+                HStack(alignment: .top, spacing: 10) {
                     ForEach(crew) { member in
                         let transitionID = "crew_\(member.id)"
                         NavigationLink(
@@ -4125,14 +4127,14 @@ private struct ActorsSection: View {
     var namespace: Namespace.ID? = nil
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 12) {
+        VStack(alignment: .leading, spacing: 8) {
             Text("Актёры")
-                .font(.system(size: 18, weight: .bold))
+                .detailHeading()
                 .backdropForeground()
                 .padding(.horizontal)
 
             ScrollView(.horizontal, showsIndicators: false) {
-                LazyHStack(alignment: .top, spacing: 10) {
+                HStack(alignment: .top, spacing: 10) {
                     ForEach(cast) { actor in
                         let transitionID = "actor_\(actor.id)"
                         NavigationLink(
@@ -4168,44 +4170,39 @@ private struct CreditCardView: View {
     @ScaledMetric(relativeTo: .footnote) private var captionWidth: CGFloat = 96
     private let diameter: CGFloat = 80
 
+    @State private var hasBeenVisible = false
+
     var body: some View {
-        VStack(spacing: 8) {
-            // Only the portrait participates in the rounded zoom snapshot.
-            portrait
+        VStack(spacing: 5) {
+            // Measure actual captions across the row without fetching offscreen photos.
+            Color.clear
+                .frame(width: diameter, height: diameter)
+                .overlay {
+                    if hasBeenVisible { portrait }
+                }
+                .onScrollVisibilityChange(threshold: 0.01) { visible in
+                    if visible { hasBeenVisible = true }
+                }
                 .optionalCardZoomTransitionSource(id: transitionID, in: namespace, cornerRadius: diameter / 2)
                 .accessibilityHidden(true)
 
-            // LazyHStack can size the row from a short first card. Keep space
-            // for taller neighbours below the caption, never between its lines.
-            ZStack(alignment: .top) {
-                VStack(spacing: 2) {
-                    Text(" ").font(.footnote.weight(.semibold))
-                    Text(" ").font(.caption)
+            VStack(spacing: 1) {
+                Text(name)
+                    .font(.footnote.weight(.semibold).leading(.tight))
+                    .foregroundStyle(.primary)
+                if let role = role?.trimmingCharacters(in: .whitespacesAndNewlines), !role.isEmpty {
+                    Text(role)
+                        .font(.caption.leading(.tight))
+                        .foregroundStyle(.secondary)
                 }
-                .lineLimit(2, reservesSpace: true)
-                .hidden()
-                .accessibilityHidden(true)
-
-                VStack(spacing: 2) {
-                    Text(name)
-                        .font(.footnote.weight(.semibold))
-                        .foregroundStyle(.primary)
-
-                    if let role = role?.trimmingCharacters(in: .whitespacesAndNewlines), !role.isEmpty {
-                        Text(role)
-                            .font(.caption)
-                            .foregroundStyle(.secondary)
-                    }
-                }
-                .lineLimit(2)
             }
+            .lineLimit(2)
             .multilineTextAlignment(.center)
             .allowsTightening(true)
             .minimumScaleFactor(0.85)
             .frame(width: max(diameter, captionWidth))
             .fixedSize(horizontal: false, vertical: true)
         }
-        .padding(.bottom, 3)
         .contentShape(Rectangle())
         .accessibilityElement(children: .combine)
     }
@@ -4241,7 +4238,7 @@ private struct TrailersSection: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 12) {
             Text("Трейлеры")
-                .font(.system(size: 18, weight: .bold))
+                .detailHeading()
                 .backdropForeground()
                 .padding(.horizontal)
 
@@ -4345,7 +4342,7 @@ private struct FranchiseCollectionSection: View {
             VStack(alignment: .leading, spacing: 12) {
                 VStack(alignment: .leading, spacing: 4) {
                     Text("Все части франшизы")
-                        .font(.system(size: 18, weight: .bold))
+                        .detailHeading()
                         .backdropForeground()
                     if let name = collection.name, !name.isEmpty {
                         Text(name)
@@ -4360,6 +4357,7 @@ private struct FranchiseCollectionSection: View {
                         ForEach(parts) { part in
                             NavigationLink(destination: DetailsView(movieId: part.id, mediaType: "movie", navigationTransitionID: nil, navigationTransitionNamespace: nil)) {
                                 MoviePosterCard(movie: part)
+                                    .environment(\.usesDetailTitles, true)
                                     .frame(width: 120)
                             }
                             .buttonStyle(.cardPress)
@@ -4396,7 +4394,7 @@ private struct RelatedStudioSection: View {
             VStack(alignment: .leading, spacing: 12) {
                 HStack(spacing: 8) {
                     Text("Другие релизы")
-                        .font(.system(size: 18, weight: .bold))
+                        .detailHeading()
                         .backdropForeground()
                     if let label = response.label, !label.isEmpty {
                         NavigationLink(destination: StudioCatalogView(studioId: brand?.id ?? label, studioName: label)) {
@@ -4419,6 +4417,7 @@ private struct RelatedStudioSection: View {
                         ForEach(items, id: \.artworkIdentifier) { movie in
                             NavigationLink(destination: DetailsView(movieId: movie.id, mediaType: movie.type, navigationTransitionID: nil, navigationTransitionNamespace: nil, initialStudio: brand)) {
                                 MoviePosterCard(movie: movie)
+                                    .environment(\.usesDetailTitles, true)
                                     .frame(width: 120)
                             }
                             .buttonStyle(.cardPress)
@@ -4454,7 +4453,7 @@ private struct SimilarMediaSection: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 12) {
             Text(title)
-                .font(.system(size: 18, weight: .bold))
+                .detailHeading()
                 .backdropForeground()
                 .padding(.horizontal)
 
@@ -4463,6 +4462,7 @@ private struct SimilarMediaSection: View {
                     ForEach(items, id: \.artworkIdentifier) { item in
                         NavigationLink(destination: DetailsView(movieId: item.id, mediaType: item.type, navigationTransitionID: nil, navigationTransitionNamespace: nil)) {
                             MoviePosterCard(movie: item)
+                                .environment(\.usesDetailTitles, true)
                                 .frame(width: 120)
                         }
                         .buttonStyle(.cardPress)

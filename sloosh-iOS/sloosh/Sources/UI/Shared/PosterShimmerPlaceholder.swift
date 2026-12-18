@@ -21,7 +21,7 @@ private extension EnvironmentValues {
     }
 }
 
-private struct PosterWaveClock<Content: View>: View {
+struct PosterWaveClock<Content: View>: View {
     @Environment(\.scenePhase) private var scenePhase
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @State private var lowPowerMode = ProcessInfo.processInfo.isLowPowerModeEnabled

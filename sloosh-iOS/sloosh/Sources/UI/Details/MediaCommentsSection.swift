@@ -71,7 +71,7 @@ struct MediaCommentsSection: View {
     private var header: some View {
         HStack(alignment: .center, spacing: 6) {
             Text("Комментарии")
-                .font(.system(size: 18, weight: .bold))
+                .detailHeading()
                 .foregroundStyle(.primary)
 
             if !comments.isEmpty {
