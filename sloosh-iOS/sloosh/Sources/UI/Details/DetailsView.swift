@@ -4175,16 +4175,29 @@ private struct CreditCardView: View {
                 .optionalCardZoomTransitionSource(id: transitionID, in: namespace, cornerRadius: diameter / 2)
                 .accessibilityHidden(true)
 
-            VStack(spacing: 3) {
-                Text(name)
-                    .font(.footnote.weight(.semibold))
-                    .foregroundStyle(.primary)
-                    .lineLimit(2, reservesSpace: true)
+            // LazyHStack can size the row from a short first card. Keep space
+            // for taller neighbours below the caption, never between its lines.
+            ZStack(alignment: .top) {
+                VStack(spacing: 2) {
+                    Text(" ").font(.footnote.weight(.semibold))
+                    Text(" ").font(.caption)
+                }
+                .lineLimit(2, reservesSpace: true)
+                .hidden()
+                .accessibilityHidden(true)
 
-                Text(role?.trimmingCharacters(in: .whitespacesAndNewlines) ?? "")
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
-                    .lineLimit(2, reservesSpace: true)
+                VStack(spacing: 2) {
+                    Text(name)
+                        .font(.footnote.weight(.semibold))
+                        .foregroundStyle(.primary)
+
+                    if let role = role?.trimmingCharacters(in: .whitespacesAndNewlines), !role.isEmpty {
+                        Text(role)
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                    }
+                }
+                .lineLimit(2)
             }
             .multilineTextAlignment(.center)
             .allowsTightening(true)
