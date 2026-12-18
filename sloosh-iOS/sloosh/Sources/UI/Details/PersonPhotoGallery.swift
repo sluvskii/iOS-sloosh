@@ -129,19 +129,32 @@ private struct PortraitPage: View {
     let toggleControls: () -> Void
     @State private var retry = 0
 
+    @State private var image: UIImage?
+    @State private var failed = false
+
     var body: some View {
-        AsyncCachedImage(url: URL(string: photo), maxPixelSize: 2048, revealsSmoothly: false) {
-            ProgressView().tint(.white)
-        } content: { image in
-            ZoomablePortrait(image: image, isCurrent: isCurrent, toggleControls: toggleControls)
-        } fallback: {
-            VStack(spacing: 16) {
-                Text("Не удалось загрузить фото")
-                Button("Повторить") { retry += 1 }.buttonStyle(.glass)
+        // Keep the UIKit scroll view out of the poster shader's render pass.
+        Group {
+            if let image {
+                ZoomablePortrait(image: image, isCurrent: isCurrent, toggleControls: toggleControls)
+            } else if failed {
+                VStack(spacing: 16) {
+                    Text("Не удалось загрузить фото")
+                    Button("Повторить") { retry += 1 }.buttonStyle(.glass)
+                }
+            } else {
+                ProgressView().tint(.white)
             }
         }
-        .id(retry)
         .frame(maxWidth: .infinity, maxHeight: .infinity)
+        .task(id: retry) {
+            guard image == nil, let url = URL(string: photo) else { return }
+            failed = false
+            let loaded = await ImageCache.shared.loadImage(url: url, maxPixelSize: 2048)
+            guard !Task.isCancelled else { return }
+            image = loaded
+            failed = loaded == nil
+        }
     }
 }
 

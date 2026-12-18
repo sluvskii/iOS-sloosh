@@ -6,18 +6,31 @@ struct PersonHero: View {
     let role: String?
     let photos: [String]
     @Binding var index: Int
-    let width: CGFloat
     let height: CGFloat
     let inset: CGFloat
     @Binding var tint: Color
+    @Binding var showsTitle: Bool
     let namespace: Namespace.ID
     let open: () -> Void
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
-    private var wide: Bool { width > height * 1.35 }
-
     var body: some View {
-        VStack(alignment: wide ? .leading : .center, spacing: 5) {
+        VStack(spacing: 0) {
+            GeometryReader { geo in
+                let pull = reduceMotion ? 0 : max(0, geo.frame(in: .named("personViewport")).minY)
+                carousel(width: geo.size.width, height: height + pull)
+                    .mask(BackdropFadeMask())
+                    .matchedTransitionSource(id: "portrait", in: namespace)
+                    .offset(y: -inset - pull)
+            }
+            .frame(height: max(120, height - inset))
+
+            caption
+        }
+    }
+
+    private var caption: some View {
+        VStack(spacing: 5) {
             if photos.count > 1 {
                 let start = PersonProfilePolicy.indicatorStart(index: index, count: photos.count)
                 BackdropPageIndicator(count: min(8, photos.count), selectedIndex: Binding(
@@ -37,6 +50,11 @@ struct PersonHero: View {
                     .tracking(-0.65)
                     .fixedSize(horizontal: false, vertical: true)
                     .accessibilityAddTraits(.isHeader)
+                    .onGeometryChange(for: Bool.self) { proxy in
+                        proxy.frame(in: .named("personViewport")).midY < 0
+                    } action: { collapsed in
+                        showsTitle = collapsed
+                    }
             } else {
                 PosterShimmerPlaceholder(cornerRadius: 8).frame(width: 210, height: 34)
             }
@@ -46,78 +64,63 @@ struct PersonHero: View {
                     .foregroundStyle(.white.opacity(0.72))
             }
         }
-        .multilineTextAlignment(wide ? .leading : .center)
+        .multilineTextAlignment(.center)
         .padding(.horizontal, 18)
         .padding(.bottom, 12)
-        .padding(.trailing, wide ? height * 0.74 : 0)
-        .frame(maxWidth: .infinity, minHeight: height - inset, alignment: wide ? .bottomLeading : .bottom)
-        .background {
-            GeometryReader { geo in
-                let pull = reduceMotion ? 0 : max(0, geo.frame(in: .global).minY - inset)
-                let h = geo.size.height + inset + pull
-                let w = geo.size.width
-                Group {
-                    if photos.isEmpty {
-                        Image(systemName: "person.fill")
-                            .font(.system(size: 86))
-                            .foregroundStyle(.tertiary)
-                    } else {
-                        TabView(selection: $index) {
-                            ForEach(Array(photos.enumerated()), id: \.element) { position, photo in
-                                Button(action: open) {
-                                    portrait(photo, width: w, height: h)
-                                        .contentShape(Rectangle())
-                                }
-                                .buttonStyle(.plain)
-                                .accessibilityLabel("Открыть фото \(position + 1) из \(photos.count)")
-                                .contextMenu { PersonPhotoMenu(photo: photo, open: open) }
-                                .tag(position)
-                            }
+        .frame(maxWidth: .infinity)
+    }
+
+    private func carousel(width w: CGFloat, height h: CGFloat) -> some View {
+        Group {
+            if photos.isEmpty {
+                Image(systemName: "person.fill")
+                    .font(.system(size: 86))
+                    .foregroundStyle(.tertiary)
+            } else {
+                TabView(selection: $index) {
+                    ForEach(Array(photos.enumerated()), id: \.element) { position, photo in
+                        Button(action: open) {
+                            portrait(photo, width: w, height: h)
+                                .contentShape(Rectangle())
                         }
-                        .tabViewStyle(.page(indexDisplayMode: .never))
+                        .buttonStyle(.plain)
+                        .accessibilityLabel("Открыть фото \(position + 1) из \(photos.count)")
+                        .contextMenu { PersonPhotoMenu(photo: photo, open: open) }
+                        .tag(position)
                     }
                 }
-                .frame(width: w, height: h)
-                .overlay {
-                    LinearGradient(stops: [
-                        .init(color: .black.opacity(0.18), location: 0),
-                        .init(color: .clear, location: 0.26),
-                        .init(color: .clear, location: 0.42),
-                        .init(color: tint.opacity(0.82), location: 0.77),
-                        .init(color: tint, location: 1)
-                    ], startPoint: .top, endPoint: .bottom)
-                    .allowsHitTesting(false)
-                }
-                .matchedTransitionSource(id: "portrait", in: namespace)
-                .offset(y: -inset - pull)
+                .tabViewStyle(.page(indexDisplayMode: .never))
             }
         }
+        .frame(width: w, height: h)
     }
 
     private func portrait(_ photo: String, width: CGFloat, height: CGFloat) -> some View {
-        AsyncCachedImage(url: URL(string: photo), maxPixelSize: 2048) {
+        // A landscape viewport would otherwise crop a portrait to a strip across the eyes.
+        let imageWidth = min(width, height * 0.96)
+        return AsyncCachedImage(url: URL(string: photo), maxPixelSize: 2048) {
             PosterShimmerPlaceholder(cornerRadius: 0, seed: photo, surface: .backdrop)
         } content: { image in
             Image(uiImage: image)
                 .resizable()
                 .scaledToFill()
-                .frame(width: wide ? height * 0.88 : width, height: height, alignment: .top)
+                .frame(width: imageWidth, height: height)
                 .clipped()
                 .mask {
-                    if wide {
-                        LinearGradient(colors: [.clear, .black, .black, .black], startPoint: .leading, endPoint: .trailing)
+                    if imageWidth < width {
+                        LinearGradient(colors: [.clear, .black, .black, .black, .black, .clear],
+                                       startPoint: .leading, endPoint: .trailing)
                     } else {
                         Color.black
                     }
                 }
-                .frame(width: width, height: height, alignment: .trailing)
                 .task(id: photos.indices.contains(index) && photos[index] == photo) {
                     guard photos.indices.contains(index), photos[index] == photo else { return }
                     // Reuse the decoded portrait instead of requesting a second thumbnail.
                     let average = await Task.detached(priority: .utility) { image.averageColor }.value
                     guard !Task.isCancelled, let average else { return }
                     withAnimation(reduceMotion ? nil : .easeInOut(duration: 0.35)) {
-                        tint = Color(average.blended(with: .black, fraction: 0.16))
+                        tint = Color(average.blended(with: .black, fraction: 0.35))
                     }
                 }
         } fallback: {

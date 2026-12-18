@@ -42,7 +42,8 @@ struct PersonDetailView: View {
                         PersonHero(name: model.profile?.name ?? initialName,
                                    alias: model.profile?.alias, role: model.profile?.role,
                                    photos: photos, index: photoIndex(in: photos),
-                                   width: geo.size.width, height: heroHeight, inset: inset, tint: $tint,
+                                   height: heroHeight, inset: inset, tint: $tint,
+                                   showsTitle: $showsTitle,
                                    namespace: galleryNamespace, open: openPortrait)
                         if let profile = model.profile {
                             profileSections(profile)
@@ -56,11 +57,7 @@ struct PersonDetailView: View {
             .scrollIndicators(.hidden)
             .scrollDismissesKeyboard(.interactively)
             .scrollEdgeEffectStyle(.soft, for: .top)
-            .onScrollGeometryChange(for: Bool.self) { scroll in
-                scroll.contentOffset.y + scroll.contentInsets.top > heroHeight - inset - 48
-            } action: { _, collapsed in
-                showsTitle = collapsed
-            }
+            .coordinateSpace(name: "personViewport")
             .refreshable { await model.loadDetails(force: true) }
         }
         .background(tint.ignoresSafeArea())
