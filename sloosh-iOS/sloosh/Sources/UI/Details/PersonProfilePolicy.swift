@@ -15,6 +15,14 @@ struct PersonHeaderLayout {
         captionTop = imageHeight * 0.80
     }
 
+    // A small feather also hides the boundary between two full-width pages.
+    // Leave at least the central 56% of the portrait fully sharp.
+    static func edgeFraction(imageLength: CGFloat, viewportLength: CGFloat) -> CGFloat {
+        guard imageLength > 0 else { return 0 }
+        let margin = max(0, viewportLength - imageLength) / 2
+        return min(0.22, (min(20, imageLength * 0.075) + margin) / imageLength)
+    }
+
     static func fittedImage(_ source: CGSize, in bounds: CGSize) -> CGSize {
         guard source.width > 0, source.height > 0, bounds.width > 0, bounds.height > 0 else { return .zero }
         let scale = min(bounds.width / source.width, bounds.height / source.height)

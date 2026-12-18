@@ -11,6 +11,12 @@ struct PersonProfileTests {
             precondition(value, message)
             count += 1
         }
+        let narrow = PersonHeaderLayout.edgeFraction(imageLength: 300, viewportLength: 300)
+        let normal = PersonHeaderLayout.edgeFraction(imageLength: 300, viewportLength: 390)
+        let wide = PersonHeaderLayout.edgeFraction(imageLength: 300, viewportLength: 1024)
+        check(narrow > 0 && narrow < normal, "Full-width slides retain a soft boundary")
+        check(normal > 0.14 && normal <= wide && wide <= 0.22, "Wider margins soften without blurring the center")
+        check(PersonHeaderLayout.edgeFraction(imageLength: 0, viewportLength: 390) == 0, "Empty image is safe")
         let phone = PersonHeaderLayout(width: 390, viewportHeight: 844, hasPhotos: true)
         check(abs(phone.captionTop - 358.8) < 0.1, "Caption starts in the fade on a standard phone")
         check(PersonHeaderLayout(width: 390, viewportHeight: 844, hasPhotos: false).captionTop < phone.captionTop,
