@@ -2,8 +2,7 @@ import SwiftUI
 
 extension View {
     func detailHeading() -> some View {
-        font(.custom(CatalogFallbackTitleStyle.postScriptName, size: 20, relativeTo: .headline).leading(.tight))
-            .tracking(-0.2)
+        font(.headline)
             .accessibilityAddTraits(.isHeader)
     }
 

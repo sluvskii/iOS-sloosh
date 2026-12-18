@@ -246,8 +246,7 @@ struct PersonDetailView: View {
         .toolbar {
             ToolbarItem(placement: .principal) {
                 Text(viewModel.details?.name ?? initialName ?? "")
-                    .font(.custom(CatalogFallbackTitleStyle.postScriptName, size: 19, relativeTo: .headline))
-                    .textCase(.uppercase)
+                    .font(.headline)
                     .backdropForeground()
                     .lineLimit(1)
                     .opacity(isTitleAtTop ? 1.0 : 0.0)
@@ -346,8 +345,7 @@ struct PersonDetailView: View {
             // Main name & original name (smoothly fades away when top bar title appears)
             VStack(spacing: 6) {
                 Text(details.name)
-                    .font(.custom(CatalogFallbackTitleStyle.postScriptName, size: 30, relativeTo: .title))
-                    .textCase(.uppercase)
+                    .font(.title.weight(.semibold))
                     .backdropForeground()
                     .multilineTextAlignment(.center)
                     .padding(.horizontal, 20)
