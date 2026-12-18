@@ -30,7 +30,8 @@ struct PersonDetailView: View {
     var body: some View {
         GeometryReader { geo in
             let inset = geo.safeAreaInsets.top
-            let heroHeight = min(520, max(320, min(geo.size.width * 1.15, (geo.size.height + inset) * 0.58)))
+            let header = PersonHeaderLayout(width: geo.size.width, viewportHeight: geo.size.height + inset,
+                                            hasPhotos: !photos.isEmpty || model.profile == nil)
             ScrollView {
                 VStack(spacing: 0) {
                     if model.failed && model.profile == nil {
@@ -42,7 +43,7 @@ struct PersonDetailView: View {
                         PersonHero(name: model.profile?.name ?? initialName,
                                    alias: model.profile?.alias, role: model.profile?.role,
                                    photos: photos, index: photoIndex(in: photos),
-                                   height: heroHeight, inset: inset, tint: $tint,
+                                   layout: header, inset: inset, tint: $tint,
                                    showsTitle: $showsTitle,
                                    namespace: galleryNamespace, open: openPortrait)
                         if let profile = model.profile {

@@ -1,5 +1,24 @@
 import Foundation
 
+// Reserve space only up to the quiet end of BackdropFade. The image continues
+// behind the indicator, while the caption participates in normal scroll layout.
+struct PersonHeaderLayout {
+    let imageHeight: CGFloat
+    let captionTop: CGFloat
+
+    init(width: CGFloat, viewportHeight: CGFloat, hasPhotos: Bool) {
+        let available = max(240, min(width * 1.15, viewportHeight * 0.58))
+        imageHeight = hasPhotos ? min(520, available) : min(260, available)
+        captionTop = imageHeight * 0.80
+    }
+
+    static func fittedImage(_ source: CGSize, in bounds: CGSize) -> CGSize {
+        guard source.width > 0, source.height > 0, bounds.width > 0, bounds.height > 0 else { return .zero }
+        let scale = min(bounds.width / source.width, bounds.height / source.height)
+        return CGSize(width: source.width * scale, height: source.height * scale)
+    }
+}
+
 enum PersonSection: String, CaseIterable, Identifiable {
     case works = "Работы"
     case about = "О персоне"

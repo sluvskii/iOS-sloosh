@@ -8,6 +8,24 @@ struct PersonProfileTests {
             precondition(value, message)
             count += 1
         }
+        let phone = PersonHeaderLayout(width: 390, viewportHeight: 844, hasPhotos: true)
+        check(abs(phone.captionTop - 358.8) < 0.1, "Caption starts in the fade on a standard phone")
+        check(PersonHeaderLayout(width: 390, viewportHeight: 844, hasPhotos: false).captionTop < phone.captionTop,
+              "Missing portraits use less space")
+        for screen in [CGSize(width: 320, height: 568), CGSize(width: 430, height: 932),
+                       CGSize(width: 844, height: 390), CGSize(width: 1024, height: 1366)] {
+            let header = PersonHeaderLayout(width: screen.width, viewportHeight: screen.height, hasPhotos: true)
+            check(header.captionTop <= screen.height / 2, "Room for the filmography below the caption")
+            let bounds = CGSize(width: screen.width, height: header.imageHeight)
+            for image in [CGSize(width: 500, height: 750), CGSize(width: 900, height: 900),
+                          CGSize(width: 1200, height: 675)] {
+                let fit = PersonHeaderLayout.fittedImage(image, in: bounds)
+                check(fit.width <= bounds.width + 0.01 && fit.height <= bounds.height + 0.01
+                      && (abs(fit.width - bounds.width) < 0.01 || abs(fit.height - bounds.height) < 0.01)
+                      && abs(fit.width / fit.height - image.width / image.height) < 0.001,
+                      "Largest undistorted fit without cropping")
+            }
+        }
         let portrait = "https://images.example.com/w500/a.jpg"
         let original = "https://images.example.com/original/a.jpg"
         let next = "https://images.example.com/original/b.jpg"

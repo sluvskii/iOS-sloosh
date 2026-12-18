@@ -6,7 +6,7 @@ struct PersonHero: View {
     let role: String?
     let photos: [String]
     @Binding var index: Int
-    let height: CGFloat
+    let layout: PersonHeaderLayout
     let inset: CGFloat
     @Binding var tint: Color
     @Binding var showsTitle: Bool
@@ -18,12 +18,12 @@ struct PersonHero: View {
         VStack(spacing: 0) {
             GeometryReader { geo in
                 let pull = reduceMotion ? 0 : max(0, geo.frame(in: .named("personViewport")).minY)
-                carousel(width: geo.size.width, height: height + pull)
+                carousel(width: geo.size.width, height: layout.imageHeight + pull)
                     .modifier(BackdropFade())
                     .matchedTransitionSource(id: "portrait", in: namespace)
                     .offset(y: -inset - pull)
             }
-            .frame(height: max(120, height - inset))
+            .frame(height: max(0, layout.captionTop - inset))
 
             caption
         }
@@ -39,11 +39,6 @@ struct PersonHero: View {
                 .padding(.bottom, 6)
                 .accessibilityHidden(true)
             }
-            if let role {
-                Text(role)
-                    .font(.subheadline.weight(.semibold))
-                    .foregroundStyle(.white.opacity(0.76))
-            }
             if let name {
                 Text(name)
                     .font(.largeTitle.bold())
@@ -58,10 +53,12 @@ struct PersonHero: View {
             } else {
                 PosterShimmerPlaceholder(cornerRadius: 8).frame(width: 210, height: 34)
             }
-            if let alias {
-                Text(alias)
+            let subtitle = [role, alias].compactMap { $0 }.joined(separator: "  ·  ")
+            if !subtitle.isEmpty {
+                Text(subtitle)
                     .font(.subheadline)
-                    .foregroundStyle(.white.opacity(0.72))
+                    .foregroundStyle(.white.opacity(0.74))
+                    .fixedSize(horizontal: false, vertical: true)
             }
         }
         .multilineTextAlignment(.center)
@@ -96,33 +93,51 @@ struct PersonHero: View {
     }
 
     private func portrait(_ photo: String, width: CGFloat, height: CGFloat) -> some View {
-        // A landscape viewport would otherwise crop a portrait to a strip across the eyes.
-        let imageWidth = min(width, height * 0.96)
-        return AsyncCachedImage(url: URL(string: photo), maxPixelSize: 2048) {
+        AsyncCachedImage(url: URL(string: photo), maxPixelSize: 2048) {
             PosterShimmerPlaceholder(cornerRadius: 0, seed: photo, surface: .backdrop)
         } content: { image in
-            Image(uiImage: image)
-                .resizable()
-                .scaledToFill()
-                .frame(width: imageWidth, height: height)
-                .clipped()
-                .mask {
-                    if imageWidth < width {
-                        LinearGradient(colors: [.clear, .black, .black, .black, .black, .clear],
-                                       startPoint: .leading, endPoint: .trailing)
-                    } else {
-                        Color.black
-                    }
+            let bounds = CGSize(width: width, height: height)
+            let fit = PersonHeaderLayout.fittedImage(image.size, in: bounds)
+            let sideGaps = fit.width < width - 0.5
+            let verticalGaps = fit.height < height - 0.5
+            let photoImage = Image(uiImage: image).resizable()
+            ZStack {
+                if sideGaps || verticalGaps {
+                    // Fill only the margins visually. The sharp copy keeps the full frame.
+                    photoImage
+                        .scaledToFill()
+                        .frame(width: width, height: height)
+                        .clipped()
+                        .blur(radius: 32, opaque: true)
+                        .accessibilityHidden(true)
                 }
-                .task(id: photos.indices.contains(index) && photos[index] == photo) {
-                    guard photos.indices.contains(index), photos[index] == photo else { return }
-                    // Reuse the decoded portrait instead of requesting a second thumbnail.
-                    let average = await Task.detached(priority: .utility) { image.averageColor }.value
-                    guard !Task.isCancelled, let average else { return }
-                    withAnimation(reduceMotion ? nil : .easeInOut(duration: 0.35)) {
-                        tint = Color(average.blended(with: .black, fraction: 0.35))
+                photoImage
+                    .frame(width: fit.width, height: fit.height)
+                    .mask {
+                        if sideGaps || verticalGaps {
+                            LinearGradient(stops: [
+                                .init(color: .clear, location: 0),
+                                .init(color: .black, location: 0.14),
+                                .init(color: .black, location: 0.86),
+                                .init(color: .clear, location: 1)
+                            ], startPoint: sideGaps ? .leading : .top,
+                               endPoint: sideGaps ? .trailing : .bottom)
+                        } else {
+                            Color.black
+                        }
                     }
+            }
+            .frame(width: width, height: height)
+            .clipped()
+            .task(id: photos.indices.contains(index) && photos[index] == photo) {
+                guard photos.indices.contains(index), photos[index] == photo else { return }
+                // Reuse the decoded portrait instead of requesting a second thumbnail.
+                let average = await Task.detached(priority: .utility) { image.averageColor }.value
+                guard !Task.isCancelled, let average else { return }
+                withAnimation(reduceMotion ? nil : .easeInOut(duration: 0.35)) {
+                    tint = Color(average.blended(with: .black, fraction: 0.35))
                 }
+            }
         } fallback: {
             Image(systemName: "person.fill")
                 .font(.system(size: 86))
