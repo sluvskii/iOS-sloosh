@@ -42,7 +42,7 @@ struct LaunchSplashView: View {
                         LaunchWordmark().fill(Color.primary)
                     } else {
                         Color.clear
-                            .glassEffect(.clear, in: LaunchWordmark())
+                            .glassEffect(.clear.tint(Color.slooshAccent.opacity(0.25)), in: LaunchWordmark())
                     }
                 }
                 .aspectRatio(LaunchWordmark.aspect, contentMode: .fit)
