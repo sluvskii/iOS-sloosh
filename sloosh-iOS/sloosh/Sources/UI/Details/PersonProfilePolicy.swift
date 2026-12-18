@@ -1,4 +1,7 @@
 import Foundation
+#if canImport(CoreGraphics)
+import CoreGraphics
+#endif
 
 // Reserve space only up to the quiet end of BackdropFade. The image continues
 // behind the indicator, while the caption participates in normal scroll layout.
