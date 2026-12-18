@@ -71,7 +71,7 @@ struct PersonHero: View {
 
     private func portrait(width: CGFloat, height: CGFloat) -> some View {
         AsyncCachedImage(url: photo.flatMap(URL.init(string:))) {
-            PosterShimmerPlaceholder(cornerRadius: 0, surface: .backdrop, seed: photo)
+            PosterShimmerPlaceholder(cornerRadius: 0, seed: photo, surface: .backdrop)
         } content: { image in
             Image(uiImage: image)
                 .resizable()
