@@ -184,11 +184,6 @@ final class ClipPlaybackCoordinator: ObservableObject {
         applyQuality(slot.quality, to: slot.item)
         let keys = slot.info.qualityUrls.keys.filter { $0.hasSuffix("p") }
         availableQualities = ["Авто"] + keys.sorted { $0.localizedStandardCompare($1) == .orderedDescending }
-        if keys.isEmpty {
-            qualityTask = Task { [weak self] in
-                await self?.fetchMasterPlaylistQualities(url: slot.route.url, headers: slot.route.headers)
-            }
-        }
         try? AVAudioSession.sharedInstance().setCategory(.playback, mode: .moviePlayback)
         try? AVAudioSession.sharedInstance().setActive(true)
         activePlayer = slot.player
@@ -292,6 +287,12 @@ final class ClipPlaybackCoordinator: ObservableObject {
                     self.startedAt = nil
                 }
                 self.isBuffering = false
+                if self.qualityTask == nil, self.availableQualities.count == 1, let route = self.activeSlot?.route {
+                    self.qualityTask = Task { [weak self] in
+                        guard !Task.isCancelled, let self, self.session.accepts(generation) else { return }
+                        await self.fetchMasterPlaylistQualities(url: route.url, headers: route.headers)
+                    }
+                }
                 self.prewarmNext()
             }
         }
@@ -308,13 +309,17 @@ final class ClipPlaybackCoordinator: ObservableObject {
         }
         let interval = CMTime(seconds: 0.1, preferredTimescale: 600)
         timeObserver = player.addPeriodicTimeObserver(forInterval: interval, queue: .main) { [weak self, weak player] time in
-            guard let self, let player, self.isCurrent(player, item: item, generation: generation),
-                  self.isVideoReady, self.isPlaying, !self.didHandleEnd, !self.isScrubbing else { return }
-            let seconds = time.seconds
-            guard seconds.isFinite, seconds >= clip.startTime else { return }
-            self.clipProgress = min(1, (seconds - clip.startTime) / clip.duration)
-            if seconds > clip.startTime + 0.5 && seconds < clip.endTime - 0.75 {
-                self.progress.savePosition(seconds, for: clip.id)
+            // AVFoundation delivers this callback on the explicit .main queue above.
+            guard let self, let player else { return }
+            MainActor.assumeIsolated {
+                guard self.isCurrent(player, item: item, generation: generation),
+                      self.isVideoReady, self.isPlaying, !self.didHandleEnd, !self.isScrubbing else { return }
+                let seconds = time.seconds
+                guard seconds.isFinite, seconds >= clip.startTime else { return }
+                self.clipProgress = min(1, (seconds - clip.startTime) / clip.duration)
+                if seconds > clip.startTime + 0.5 && seconds < clip.endTime - 0.75 {
+                    self.progress.savePosition(seconds, for: clip.id)
+                }
             }
         }
     }

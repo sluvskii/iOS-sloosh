@@ -507,7 +507,6 @@ public struct ClipsFeedView: View {
                         if preferredSource != source {
                             preferredSource = source
                             ToastManager.shared.show(title: "Источник: \(source.settingsTitle)", icon: "server.rack", iconColor: .white)
-                            ClipStreamResolver.shared.clearCache()
                             playback.setupPlayer(for: clip, allClips: activeClips, preserveUserPause: true)
                         }
                     } label: {
@@ -1933,10 +1932,8 @@ public struct SpeechBubbleShape: Shape {
         let cy = y + h * 0.44
         let r = w * 0.38
 
-        let rad20 = 20.0 * Double.pi / 180.0
         let rad85 = 85.0 * Double.pi / 180.0
 
-        let p20 = CGPoint(x: cx + r * CGFloat(cos(rad20)), y: cy + r * CGFloat(sin(rad20)))
         let p85 = CGPoint(x: cx + r * CGFloat(cos(rad85)), y: cy + r * CGFloat(sin(rad85)))
         let tip = CGPoint(x: x + w * 0.88, y: y + h * 0.86)
 

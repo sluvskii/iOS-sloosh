@@ -189,7 +189,6 @@ class HlsProxyServer {
         primaryConfig.timeoutIntervalForRequest = 12
         primaryConfig.timeoutIntervalForResource = 60
         primaryConfig.waitsForConnectivity = true
-        primaryConfig.httpShouldUsePipelining = false
         primaryConfig.urlCache = URLCache(memoryCapacity: 64 * 1024 * 1024, diskCapacity: 0, diskPath: nil)
         primaryConfig.requestCachePolicy = .useProtocolCachePolicy
         self.session = URLSession(configuration: primaryConfig, delegate: sessionDelegate, delegateQueue: nil)
@@ -199,7 +198,6 @@ class HlsProxyServer {
         failoverConfig.timeoutIntervalForRequest = 10
         failoverConfig.timeoutIntervalForResource = 45
         failoverConfig.waitsForConnectivity = true
-        failoverConfig.httpShouldUsePipelining = false
         failoverConfig.urlCache = nil
         failoverConfig.requestCachePolicy = .reloadIgnoringLocalCacheData
         self.failoverSession = URLSession(configuration: failoverConfig, delegate: sessionDelegate, delegateQueue: nil)
@@ -3201,7 +3199,7 @@ final class ProxyStreamContext: @unchecked Sendable {
 
                 let probeDecision = shadowProbeRequirementProvider?(targetKey, directIp) ?? (shouldProbe: false, inBlackout: false, strictRejectOnProbeFailure: false)
                 if probeDecision.shouldProbe, let videoUrl = overlappingVideoUrl {
-                    runShadowVideoProbe(videoUrl: videoUrl, host: host, directIp: directIp, stripRefererOrigin: stripRefererOrigin) { [weak self] probeVerdict in
+                    runShadowVideoProbe(videoUrl: videoUrl, host: host, directIp: directIp, stripRefererOrigin: stripRefererOrigin) { [weak self, parsedInfo] probeVerdict in
                         guard let self else { return }
                         let stillValid = self.lock.withLock { !self.isCancelled && taskId == self.activeTaskId && !self.pendingDecisionCommitted }
                         guard stillValid else { return }
@@ -3280,7 +3278,7 @@ final class ProxyStreamContext: @unchecked Sendable {
 
 // MARK: - Trust-All Session & Data Delegate
 
-final class ProxyTrustAllSessionDelegate: NSObject, @preconcurrency URLSessionDelegate, URLSessionTaskDelegate, URLSessionDataDelegate, @unchecked Sendable {
+final class ProxyTrustAllSessionDelegate: NSObject, URLSessionDelegate, URLSessionTaskDelegate, URLSessionDataDelegate, @unchecked Sendable {
     private let contextsLock = NSLock()
     /// Keyed by `ObjectIdentifier(task)` instead of `task.taskIdentifier` so primary
     /// and failover `URLSession`s sharing this delegate can never collide.

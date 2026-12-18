@@ -452,20 +452,22 @@ public final class ClipDownloader: ObservableObject {
         for preset in presets {
             try? fm.removeItem(at: outputUrl)
             if let session = AVAssetExportSession(asset: asset, presetName: preset) {
-                session.outputURL = outputUrl
-                session.outputFileType = .mp4
                 session.shouldOptimizeForNetworkUse = true
                 if exportRange.duration.isNumeric && exportRange.duration.seconds > 0 {
                     session.timeRange = exportRange
                 }
-                await session.export()
+                do {
+                    try await session.export(to: outputUrl, as: .mp4)
+                } catch {
+                    try Task.checkCancellation()
+                    AppDiagnostics.shared.log("[ClipDownloader] Preset \(preset) failed: \(error.localizedDescription)")
+                    continue
+                }
 
                 let size = ((try? fm.attributesOfItem(atPath: outputUrl.path))?[.size] as? Int64) ?? 0
-                if session.status == .completed && fm.fileExists(atPath: outputUrl.path) && size > 2000 {
+                if fm.fileExists(atPath: outputUrl.path) && size > 2000 {
                     AppDiagnostics.shared.log("[ClipDownloader] Successfully exported using preset=\(preset), size=\(size)")
                     return
-                } else if let error = session.error {
-                    AppDiagnostics.shared.log("[ClipDownloader] Preset \(preset) failed with error: \(error.localizedDescription)")
                 }
             }
         }
@@ -487,13 +489,17 @@ public final class ClipDownloader: ObservableObject {
             for preset in [AVAssetExportPresetHighestQuality, AVAssetExportPreset1280x720] {
                 try? fm.removeItem(at: outputUrl)
                 if let session = AVAssetExportSession(asset: composition, presetName: preset) {
-                    session.outputURL = outputUrl
-                    session.outputFileType = .mp4
                     session.shouldOptimizeForNetworkUse = true
-                    await session.export()
+                    do {
+                        try await session.export(to: outputUrl, as: .mp4)
+                    } catch {
+                        try Task.checkCancellation()
+                        AppDiagnostics.shared.log("[ClipDownloader] Preset \(preset) failed: \(error.localizedDescription)")
+                        continue
+                    }
 
                     let size = ((try? fm.attributesOfItem(atPath: outputUrl.path))?[.size] as? Int64) ?? 0
-                    if session.status == .completed && fm.fileExists(atPath: outputUrl.path) && size > 2000 {
+                    if fm.fileExists(atPath: outputUrl.path) && size > 2000 {
                         AppDiagnostics.shared.log("[ClipDownloader] Composition export succeeded with preset=\(preset), size=\(size)")
                         return
                     }
