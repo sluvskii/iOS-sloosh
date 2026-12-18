@@ -4357,7 +4357,6 @@ private struct FranchiseCollectionSection: View {
                         ForEach(parts) { part in
                             NavigationLink(destination: DetailsView(movieId: part.id, mediaType: "movie", navigationTransitionID: nil, navigationTransitionNamespace: nil)) {
                                 MoviePosterCard(movie: part)
-                                    .environment(\.usesDetailTitles, true)
                                     .frame(width: 120)
                             }
                             .buttonStyle(.cardPress)
@@ -4417,7 +4416,6 @@ private struct RelatedStudioSection: View {
                         ForEach(items, id: \.artworkIdentifier) { movie in
                             NavigationLink(destination: DetailsView(movieId: movie.id, mediaType: movie.type, navigationTransitionID: nil, navigationTransitionNamespace: nil, initialStudio: brand)) {
                                 MoviePosterCard(movie: movie)
-                                    .environment(\.usesDetailTitles, true)
                                     .frame(width: 120)
                             }
                             .buttonStyle(.cardPress)
@@ -4462,7 +4460,6 @@ private struct SimilarMediaSection: View {
                     ForEach(items, id: \.artworkIdentifier) { item in
                         NavigationLink(destination: DetailsView(movieId: item.id, mediaType: item.type, navigationTransitionID: nil, navigationTransitionNamespace: nil)) {
                             MoviePosterCard(movie: item)
-                                .environment(\.usesDetailTitles, true)
                                 .frame(width: 120)
                         }
                         .buttonStyle(.cardPress)

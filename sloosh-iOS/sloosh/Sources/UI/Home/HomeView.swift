@@ -943,8 +943,6 @@ struct MovieCardTitleOrLogoView: View {
     private var layout: CatalogCaptionLayout {
         CatalogCaptionLayout(isOverlay: isOverlay, showsMetadata: showsMetadata, scale: captionScale)
     }
-    @Environment(\.usesDetailTitles) private var usesDetailTitles
-    @State private var resolvingLogo = false
     @State private var artworkRevision = 0
     @State private var fetchedLogo: (identity: CatalogArtworkIdentity, url: String)?
     private var artworkIdentity: CatalogArtworkIdentity? {
@@ -962,8 +960,7 @@ struct MovieCardTitleOrLogoView: View {
             if useLogos, let logoUrl = logoURL {
                 AsyncCachedImage(url: logoUrl) {
                     titleText
-                        .opacity(usesDetailTitles ? 1 : 0.85)
-                        .detailLogoLoading(usesDetailTitles)
+                        .opacity(0.85)
                 } content: { uiImg in
                     GeometryReader { geometry in
                         let size = layout.fittedLogoSize(imageSize: uiImg.size, availableWidth: geometry.size.width)
@@ -982,19 +979,14 @@ struct MovieCardTitleOrLogoView: View {
                 .id("\(movie.identifier)|\(logoUrl.absoluteString)")
             } else {
                 titleText
-                    .detailLogoLoading(usesDetailTitles && useLogos && resolvingLogo)
                     .frame(height: layout.titleAreaHeight, alignment: .leading)
             }
         }
         .task(id: "\(useLogos)|\(artworkIdentity?.requestId ?? movie.identifier)|\(artworkRevision)") {
             fetchedLogo = nil
-            resolvingLogo = false
             guard useLogos, let identity = artworkIdentity, movie.displayLogoUrl(isCompact: true) == nil else { return }
-            resolvingLogo = usesDetailTitles
             let url = await CatalogLogoRepository.shared.logo(for: identity)
-            guard !Task.isCancelled else { return }
-            resolvingLogo = false
-            guard artworkIdentity == identity, let url else { return }
+            guard !Task.isCancelled, artworkIdentity == identity, let url else { return }
             fetchedLogo = (identity, url)
         }
         .onReceive(NotificationCenter.default.publisher(for: .mediaArtworkOverridesDidChange)) { _ in
@@ -1007,14 +999,6 @@ struct MovieCardTitleOrLogoView: View {
         Group {
             if CatalogFallbackTitleStyle.isEnabled(showsMetadata: showsMetadata) {
                 CatalogFallbackLogoTitle(title: movie.displayTitle, isOverlay: isOverlay, scale: captionScale)
-            } else if usesDetailTitles {
-                Text(CatalogFallbackTitleStyle.displayTitle(movie.displayTitle))
-                    .font(.custom(CatalogFallbackTitleStyle.postScriptName, fixedSize: 15 * captionScale).leading(.tight))
-                    .foregroundStyle(isOverlay ? Color.white : Color.primary)
-                    .lineLimit(layout.titleLineLimit)
-                    .minimumScaleFactor(0.8)
-                    .tracking(-0.15)
-                    .accessibilityLabel(movie.displayTitle)
             } else if isOverlay {
                 Text(movie.displayTitle)
                     .font(.system(size: 13 * captionScale, weight: .bold))

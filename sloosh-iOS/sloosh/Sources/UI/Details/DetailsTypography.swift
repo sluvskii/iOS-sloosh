@@ -1,14 +1,8 @@
 import SwiftUI
 
-extension EnvironmentValues {
-    // Opt in on individual poster cards so navigation to the catalog stays unchanged.
-    @Entry var usesDetailTitles = false
-}
-
 extension View {
     func detailHeading() -> some View {
         font(.custom(CatalogFallbackTitleStyle.postScriptName, size: 20, relativeTo: .headline).leading(.tight))
-            .textCase(.uppercase)
             .tracking(-0.2)
             .accessibilityAddTraits(.isHeader)
     }

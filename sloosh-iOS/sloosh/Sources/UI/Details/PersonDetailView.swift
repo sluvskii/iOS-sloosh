@@ -1444,7 +1444,6 @@ private struct PersonFilmographySection: View {
                             )
                         ) {
                             MoviePosterCard(movie: movie)
-                                .environment(\.usesDetailTitles, true)
                                 .cardZoomTransitionSource(id: transitionID, in: namespace, cornerRadius: 12)
                         }
                         .buttonStyle(.cardPress)
