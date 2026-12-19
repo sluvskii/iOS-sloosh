@@ -4,6 +4,14 @@ import Foundation
 struct ClipStreamPolicyTests {
     @MainActor
     static func main() {
+        precondition(ClipProgressMode(ready: false, playing: true, buffering: false, scrubbing: false) == .loading)
+        precondition(ClipProgressMode(ready: false, playing: true, buffering: true, scrubbing: false) == .loading)
+        precondition(ClipProgressMode(ready: true, playing: true, buffering: true, scrubbing: false) == .buffering)
+        precondition(ClipProgressMode(ready: true, playing: true, buffering: true, scrubbing: true) == .scrubbing)
+        precondition(ClipProgressMode(ready: true, playing: false, buffering: true, scrubbing: false) == .playback)
+        precondition(ClipProgressMode(ready: true, playing: true, buffering: false, scrubbing: false) == .playback)
+        print("Moment progress track startup, stall, scrub, pause and recovery passed.")
+
         let ids = ["a", "b", "c", "d"]
         precondition(ClipStreamPolicy.upcoming(in: [], current: "a").isEmpty)
         precondition(ClipStreamPolicy.upcoming(in: ["a"], current: "a").isEmpty)

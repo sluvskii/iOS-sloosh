@@ -202,29 +202,18 @@ public struct ClipsFeedView: View {
                 ZStack(alignment: .top) {
                     Color.black.ignoresSafeArea()
 
-                    if (customClips == nil && clipsRepo.isLoading && activeClips.isEmpty) {
-                        VStack(spacing: 16) {
-                            ProgressView()
-                                .tint(.white)
-                            Text("Загрузка моментов...")
-                                .font(.system(size: 14, weight: .medium))
-                                .foregroundStyle(.white.opacity(0.6))
-                        }
-                        .frame(maxWidth: .infinity, maxHeight: .infinity)
-                    } else if activeClips.isEmpty {
+                    if !activeClips.isEmpty {
+                        feedScrollView(width: fullWidth, height: fullHeight, topSafeArea: topSafeArea, bottomSafeArea: bottomSafeArea)
+                    } else if customClips != nil || !clipsRepo.isLoading {
                         emptyStateView
                             .frame(maxWidth: .infinity, maxHeight: .infinity)
-
-                        momentsHeaderView(width: fullWidth, topSafeArea: topSafeArea, fullHeight: fullHeight)
-                    } else {
-                        feedScrollView(width: fullWidth, height: fullHeight, topSafeArea: topSafeArea, bottomSafeArea: bottomSafeArea)
-
-                        feedViewProgressBar(bottomSafeArea: bottomSafeArea)
-
-                        momentsHeaderView(width: fullWidth, topSafeArea: topSafeArea, fullHeight: fullHeight)
-                            .opacity(isInterfaceHidden ? 0.0 : 1.0)
-                            .animation(.spring(response: 0.35, dampingFraction: 0.8), value: isInterfaceHidden)
                     }
+
+                    feedViewProgressBar(bottomSafeArea: bottomSafeArea)
+
+                    momentsHeaderView(width: fullWidth, topSafeArea: topSafeArea, fullHeight: fullHeight)
+                        .opacity(isInterfaceHidden && !activeClips.isEmpty ? 0.0 : 1.0)
+                        .animation(.spring(response: 0.35, dampingFraction: 0.8), value: isInterfaceHidden)
                 }
                 .ignoresSafeArea()
             }
@@ -795,23 +784,30 @@ public struct ClipsFeedView: View {
     /// остаётся идеально резкой, а пустой слот в карточке сохраняет геометрию пагинга.
     private func feedViewProgressBar(bottomSafeArea: CGFloat) -> some View {
         ZStack(alignment: .bottom) {
-            if let clip = currentVisibleClip, !playback.hasError {
+            if customClips == nil && clipsRepo.isLoading && activeClips.isEmpty {
+                ClipProgressTrack(mode: .loading, progress: 0)
+                    .allowsHitTesting(false)
+            } else if let clip = currentVisibleClip, !playback.hasError {
                 ClipProgressBarView(
                     progressObserver: playback.progressObserver,
                     clip: clip,
                     playback: playback,
-                    isResolving: playback.isResolving,
-                    isVideoReady: playback.isVideoReady,
+                    mode: ClipProgressMode(
+                        ready: playback.isVideoReady,
+                        playing: playback.isPlaying,
+                        buffering: playback.isBuffering,
+                        scrubbing: isScrubbing
+                    ),
                     isScrubbing: $isScrubbing
                 )
                 .allowsHitTesting(playback.isVideoReady)
-                .padding(.horizontal, 16)
-                .frame(height: ClipBottomLayout.scrubberHeight)
-                .padding(.bottom, ClipBottomLayout.scrubberBottomInset(bottomSafeArea: bottomSafeArea))
-                .opacity((showCommentsForClip != nil || isInterfaceHidden) ? 0.0 : 1.0)
-                .animation(.spring(response: 0.28, dampingFraction: 0.85), value: showCommentsForClip != nil || isInterfaceHidden)
             }
         }
+        .padding(.horizontal, 16)
+        .frame(height: ClipBottomLayout.scrubberHeight)
+        .padding(.bottom, ClipBottomLayout.scrubberBottomInset(bottomSafeArea: bottomSafeArea))
+        .opacity((showCommentsForClip != nil || isInterfaceHidden) ? 0.0 : 1.0)
+        .animation(.spring(response: 0.28, dampingFraction: 0.85), value: showCommentsForClip != nil || isInterfaceHidden)
         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .bottom)
         .allowsHitTesting(showCommentsForClip == nil && !isInterfaceHidden)
     }
@@ -977,13 +973,6 @@ public struct ClipsFeedView: View {
                     .opacity(playback.isVideoReady ? 1 : 0)
                     .animation(.easeOut(duration: 0.18), value: playback.isVideoReady)
                     .animation(.spring(response: 0.38, dampingFraction: 0.82), value: isCommentsOpen)
-            }
-            if isCurrent && playback.isBuffering && !playback.hasError {
-                ProgressView()
-                    .tint(.white)
-                    .accessibilityLabel("Загрузка момента")
-                    .offset(y: commentsShift)
-                    .allowsHitTesting(false)
             }
 
             // 3. Unified Touch & Gesture Interaction Surface: Tap for Play/Pause, Vertical Drag for Scrolling, Hold for 2x Acceleration
@@ -1582,12 +1571,42 @@ private struct ClipBufferingWaveView: View {
 
 // MARK: - Isolated Clip Progress Bar View (Only redrawn when progress ticks)
 
+private struct ClipProgressTrack: View {
+    let mode: ClipProgressMode
+    let progress: Double
+
+    var body: some View {
+        let height: CGFloat = mode == .scrubbing ? 8 : 4.5
+        let loading = mode == .loading || mode == .buffering
+        let fraction = min(1, max(0, progress))
+
+        Capsule()
+            .fill(Color.white.opacity(mode == .scrubbing ? 0.35 : 0.22))
+            .frame(height: height)
+            .overlay(alignment: .leading) {
+                if mode != .loading {
+                    GeometryReader { proxy in
+                        Capsule()
+                            .fill(Color.white.opacity(mode == .buffering ? 0.5 : 1))
+                            .frame(width: proxy.size.width * fraction)
+                    }
+                }
+                if loading {
+                    ClipBufferingWaveView(barHeight: height)
+                }
+            }
+            .animation(.spring(response: 0.25, dampingFraction: 0.8), value: height)
+            .accessibilityElement(children: .ignore)
+            .accessibilityLabel(loading ? Text("Загрузка момента") : Text("Прогресс момента"))
+            .accessibilityValue(mode == .loading ? Text("") : Text(fraction, format: .percent.precision(.fractionLength(0))))
+    }
+}
+
 private struct ClipProgressBarView: View {
     @ObservedObject var progressObserver: ClipProgressObserver
     let clip: MovieClip
     let playback: ClipPlaybackCoordinator
-    let isResolving: Bool
-    let isVideoReady: Bool
+    let mode: ClipProgressMode
     @Binding var isScrubbing: Bool
 
     @State private var scrubProgress: Double = 0.0
@@ -1596,54 +1615,36 @@ private struct ClipProgressBarView: View {
         GeometryReader { barProxy in
             let totalWidth = barProxy.size.width
             let displayProgress = isScrubbing ? scrubProgress : progressObserver.progress
-            let activeWidth = max(0, min(totalWidth, totalWidth * displayProgress))
-            let barHeight: CGFloat = isScrubbing ? 8.0 : 4.5
-
-            ZStack(alignment: .leading) {
-                // Background Track
-                Capsule()
-                    .fill(Color.white.opacity(isScrubbing ? 0.35 : 0.22))
-                    .frame(height: barHeight)
-
-                if isResolving || !isVideoReady {
-                    ClipBufferingWaveView(barHeight: barHeight)
-                } else {
-                    // Active Progress Track
-                    Capsule()
-                        .fill(Color.white)
-                        .frame(width: activeWidth, height: barHeight)
-                }
-            }
-            .frame(maxHeight: .infinity, alignment: .center)
-            .contentShape(Rectangle())
-            .gesture(
-                DragGesture(minimumDistance: 0)
-                    .onChanged { value in
-                        let rawPct = value.location.x / totalWidth
-                        let pct = max(0.0, min(1.0, rawPct))
-                        if !isScrubbing {
-                            withAnimation(.spring(response: 0.28, dampingFraction: 0.8)) {
-                                isScrubbing = true
+            ClipProgressTrack(mode: mode, progress: displayProgress)
+                .frame(maxHeight: .infinity, alignment: .center)
+                .contentShape(Rectangle())
+                .gesture(
+                    DragGesture(minimumDistance: 0)
+                        .onChanged { value in
+                            let rawPct = value.location.x / totalWidth
+                            let pct = max(0.0, min(1.0, rawPct))
+                            if !isScrubbing {
+                                withAnimation(.spring(response: 0.28, dampingFraction: 0.8)) {
+                                    isScrubbing = true
+                                }
+                                playback.beginScrubbing()
+                                SlooshHaptics.selection()
                             }
-                            playback.beginScrubbing()
-                            SlooshHaptics.selection()
+                            scrubProgress = pct
+                            playback.scrubToProgress(pct, for: clip)
                         }
-                        scrubProgress = pct
-                        playback.scrubToProgress(pct, for: clip)
-                    }
-                    .onEnded { value in
-                        let rawPct = value.location.x / totalWidth
-                        let pct = max(0.0, min(1.0, rawPct))
-                        scrubProgress = pct
-                        playback.endScrubbing(at: pct, for: clip)
-                        withAnimation(.spring(response: 0.3, dampingFraction: 0.82)) {
-                            isScrubbing = false
+                        .onEnded { value in
+                            let rawPct = value.location.x / totalWidth
+                            let pct = max(0.0, min(1.0, rawPct))
+                            scrubProgress = pct
+                            playback.endScrubbing(at: pct, for: clip)
+                            withAnimation(.spring(response: 0.3, dampingFraction: 0.82)) {
+                                isScrubbing = false
+                            }
                         }
-                    }
-            )
-            .animation(.spring(response: 0.25, dampingFraction: 0.8), value: barHeight)
+                )
         }
-        .frame(height: 16)
+        .frame(height: ClipBottomLayout.scrubberHeight)
         .overlay(alignment: .top) {
             timeBubbleOverlay
         }

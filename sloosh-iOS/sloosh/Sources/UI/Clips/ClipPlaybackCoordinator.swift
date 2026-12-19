@@ -240,10 +240,7 @@ final class ClipPlaybackCoordinator: ObservableObject {
                 do { try await Task.sleep(nanoseconds: 1_000_000_000) } catch { return }
                 guard let self, self.canPlay, self.session.accepts(generation) else { return }
                 // Startup has its own per-source deadlines, including URL resolution.
-                guard let player = self.activePlayer else {
-                    if self.isResolving && self.isPlaying { self.isBuffering = true }
-                    continue
-                }
+                guard let player = self.activePlayer else { continue }
                 if self.canPrefetch {
                     if let warm = self.nextSlot, warm.item.status == .failed {
                         // Do not retry a broken page every second while the visible

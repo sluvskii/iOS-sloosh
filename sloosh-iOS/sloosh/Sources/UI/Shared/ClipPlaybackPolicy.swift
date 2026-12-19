@@ -1,5 +1,17 @@
 import Foundation
 
+// Keep the playhead visible on a stall, but never carry it across to an incoming clip.
+enum ClipProgressMode {
+    case loading, buffering, playback, scrubbing
+
+    init(ready: Bool, playing: Bool, buffering: Bool, scrubbing: Bool) {
+        if !ready { self = .loading }
+        else if scrubbing { self = .scrubbing }
+        else if playing && buffering { self = .buffering }
+        else { self = .playback }
+    }
+}
+
 enum ClipStreamPolicy {
     static func needsInspection(_ url: URL, backup: Bool) -> Bool {
         let host = url.host?.lowercased() ?? ""
