@@ -35,6 +35,9 @@ struct ClipPlaybackPolicyTests {
                 hasMainPlayer: mask & 16 != 0
             )
             precondition(state.allowsPlayback == (mask == 7), "Invalid eligibility: \(mask)")
+            let interrupted = state.disposition(transientInterruption: true)
+            precondition(interrupted == (mask == 7 ? .play : mask == 3 ? .holdFrame : .release))
+            precondition(state.disposition(transientInterruption: false) == (mask == 7 ? .play : .release))
             if state.allowsPlayback { permitted += 1 }
         }
         precondition(permitted == 1)

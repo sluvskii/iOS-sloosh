@@ -166,12 +166,15 @@ public final class ClipsRepository: ObservableObject {
                 if let raw = try? JSONSerialization.jsonObject(with: data),
                    let dict = raw as? [String: Any] {
                     for (key, value) in dict {
-                        guard let node = value as? [String: Any] else { continue }
+                        guard var node = value as? [String: Any] else { continue }
                         guard node["title"] != nil else {
                             // Осколок без данных клипа — подлежит очистке из базы
                             shardIds.append(key)
                             continue
                         }
+                        // RTDB keys are the write/delete identities. Legacy nodes may
+                        // omit id or contain another clip's copied id.
+                        node["id"] = key
                         guard let nodeData = try? JSONSerialization.data(withJSONObject: node),
                               let clip = try? JSONDecoder().decode(MovieClip.self, from: nodeData) else {
                             continue // битый, но не осколок — не показываем и не трогаем
@@ -191,6 +194,7 @@ public final class ClipsRepository: ObservableObject {
 
                 let fetched = self.rankClips(valid)
                 guard !Task.isCancelled, generation == self.feedGeneration else { return }
+                AppDiagnostics.shared.log("[ClipsRepository] feed count=\(fetched.count) shards=\(shardIds.count)")
                 self.clips = fetched
                 self.lastFeedFetchDate = Date()
                 self.saveFeedToDisk(fetched)
@@ -274,6 +278,7 @@ public final class ClipsRepository: ObservableObject {
         }
 
         // Insert at the beginning of the feed
+        self.clips.removeAll { $0.id == clip.id }
         self.clips.insert(clip, at: 0)
         saveFeedToDisk(self.clips)
     }

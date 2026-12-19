@@ -12,6 +12,19 @@ struct PlaybackVoiceoverAndAdTests {
             count += 1
         }
 
+        let window = 499.98..<509.98
+        check(!HlsSegmentShield.coversAudio(window, video: 490..<500), "Previous video tail cannot authorize next audio")
+        check(HlsSegmentShield.coversAudio(window, video: 500..<510), "Minor AAC boundary drift allowed")
+        check(!HlsSegmentShield.coversAudio(window, video: 500..<505), "Partial video cannot authorize entire audio")
+        check(!HlsSegmentShield.coversAudio(500..<500, video: 500..<510), "Reject empty interval")
+        for mask in 0..<16 {
+            let probe = HlsSegmentShield.needsClipAudioProbe(
+                sameVerifiedEdge: mask & 1 != 0, hasBaseline: mask & 2 != 0,
+                blackout: mask & 4 != 0, quarantined: mask & 8 != 0
+            )
+            check(probe == (mask != 3), "Only a matching clean edge and baseline may skip a probe")
+        }
+
         // 1. Studio aliases and false-positive separation
         check(allohaTranslationNamesMatch("Red Head Sound", "RHS", exactOnly: false), "Studio aliases RHS and Red Head Sound must match")
         check(allohaTranslationNamesMatch("LostFilm", "Лостфильм", exactOnly: false), "LostFilm and Лостфильм must match")

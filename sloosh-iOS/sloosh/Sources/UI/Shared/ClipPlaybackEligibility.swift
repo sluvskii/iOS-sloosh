@@ -9,8 +9,18 @@ struct ClipPlaybackEligibility {
     var isCovered: Bool
     var hasMainPlayer: Bool
 
+    enum Disposition {
+        case play, holdFrame, release
+    }
+
     var allowsPlayback: Bool {
         isVisible && isSelected && isSceneActive && !isCovered && !hasMainPlayer
+    }
+
+    func disposition(transientInterruption: Bool) -> Disposition {
+        if allowsPlayback { return .play }
+        guard transientInterruption, isVisible, isSelected, !isCovered, !hasMainPlayer else { return .release }
+        return .holdFrame
     }
 }
 

@@ -12,6 +12,18 @@ enum ClipProgressMode {
     }
 }
 
+enum ClipFeedOrder {
+    // Anchor once per screen. Updating the anchor on every swipe would move the
+    // scroll target under the user's finger. Preserve the order of the other items.
+    static func startingWithSaved<Item: Identifiable>(_ items: [Item], saved: Item.ID?) -> [Item] {
+        guard let saved, let index = items.firstIndex(where: { $0.id == saved }), index != 0 else { return items }
+        var result = items
+        let first = result.remove(at: index)
+        result.insert(first, at: 0)
+        return result
+    }
+}
+
 enum ClipStreamPolicy {
     static func needsInspection(_ url: URL, backup: Bool) -> Bool {
         let host = url.host?.lowercased() ?? ""
@@ -33,7 +45,13 @@ enum ClipStreamPolicy {
         case primary, freshPrimary, backup
     }
 
-    static func attempt(preferBackup: Bool, retry: Int) -> Attempt? {
+    static func attempt(preferBackup: Bool, retry: Int, recoveringPrimary: Bool = false) -> Attempt? {
+        // After a playing primary stalls, renew its URL before switching tracks.
+        // Keep the original three-slot limit and respect an explicit backup choice.
+        if recoveringPrimary && !preferBackup {
+            if retry == 1 { return .freshPrimary }
+            if retry == 2 { return .backup }
+        }
         switch (preferBackup, retry) {
         case (true, 0), (false, 1): return .backup
         case (true, 1), (false, 0): return .primary

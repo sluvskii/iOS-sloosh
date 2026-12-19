@@ -40,11 +40,13 @@ public struct ClipsFeedView: View {
     @State private var isScreenVisible = false
     @ObservedObject private var playbackFocus = PlaybackFocus.shared
 
-    private var allowsPlayback: Bool {
+    @State private var resigningActive = false
+
+    private var disposition: ClipPlaybackEligibility.Disposition {
         ClipPlaybackEligibility(
             isVisible: isScreenVisible,
             isSelected: isSelected,
-            isSceneActive: scenePhase == .active,
+            isSceneActive: scenePhase == .active && !resigningActive,
             isCovered: ClipPlaybackCoverage(
                 showsMessenger: showsMessenger,
                 showsDetails: selectedDetailsMedia != nil,
@@ -55,15 +57,24 @@ public struct ClipsFeedView: View {
                 showsComments: showCommentsForClip != nil
             ).blocksPlayback,
             hasMainPlayer: playbackFocus.hasMainPlayer
-        ).allowsPlayback
+        ).disposition(transientInterruption: scenePhase == .inactive || (resigningActive && scenePhase == .active))
     }
 
+    private var allowsPlayback: Bool { disposition == .play }
+
     private func updatePlaybackEligibility() {
+        if disposition == .holdFrame {
+            playback.holdCurrentFrame()
+            return
+        }
         playback.setPlaybackEnabled(allowsPlayback)
         if allowsPlayback {
             if !isModal, customClips == nil, let id = currentVisibleClip?.id {
                 playback.progress.select(id)
             }
+            let clips = activeClips
+            let index = clips.firstIndex { $0.id == settledClipId }.map { $0 + 1 } ?? 0
+            AppDiagnostics.shared.log("[ClipsFeedView] visible count=\(clips.count) position=\(index) modal=\(isModal)")
             setupPlaybackCallbacks()
             ensurePlaybackStarted()
         }
@@ -111,8 +122,10 @@ public struct ClipsFeedView: View {
                 return repoById[clip.id] ?? clip
             }
         }
-        return clipsRepo.clips
+        return ClipFeedOrder.startingWithSaved(clipsRepo.clips, saved: feedAnchor)
     }
+
+    @State private var feedAnchor: String?
 
     @State private var deletedModalClipIds: Set<String> = []
 
@@ -187,6 +200,7 @@ public struct ClipsFeedView: View {
         let saved = isModal || customClips != nil ? nil : ClipSessionProgressStore.shared.feedID
         let restored = saved.flatMap { id in feed.isEmpty || feed.contains(where: { $0.id == id }) ? id : nil }
         let startingId = initialClipId ?? customClips?.first?.id ?? restored ?? feed.first?.id
+        _feedAnchor = State(initialValue: initialClipId == nil ? restored : nil)
         _currentClipId = State(initialValue: startingId)
         _settledClipId = State(initialValue: startingId)
     }
@@ -218,6 +232,7 @@ public struct ClipsFeedView: View {
                 .ignoresSafeArea()
             }
             .onAppear {
+                resigningActive = UIApplication.shared.applicationState != .active
                 isScreenVisible = true
                 updatePlaybackEligibility()
                 routeToMessengerIfNeeded()
@@ -317,14 +332,21 @@ public struct ClipsFeedView: View {
                 playback.progress.select(id)
             }
         }
-        .onChange(of: allowsPlayback) { _, _ in
+        .onChange(of: disposition) { _, _ in
             updatePlaybackEligibility()
         }
         .onReceive(NotificationCenter.default.publisher(for: UIApplication.didEnterBackgroundNotification)) { _ in
             playback.setPlaybackEnabled(false)
         }
         .onReceive(NotificationCenter.default.publisher(for: UIApplication.willResignActiveNotification)) { _ in
-            playback.setPlaybackEnabled(false)
+            resigningActive = true
+            isScrubbing = false
+            playback.holdCurrentFrame()
+        }
+        .onReceive(NotificationCenter.default.publisher(for: UIApplication.didBecomeActiveNotification)) { _ in
+            resigningActive = false
+            // A very short Control Center gesture may coalesce both scene changes.
+            if allowsPlayback { updatePlaybackEligibility() }
         }
         .alert("Удалить момент?", isPresented: $showDeleteConfirmation, presenting: clipToDelete) { clip in
             Button("Отмена", role: .cancel) {
@@ -358,6 +380,45 @@ public struct ClipsFeedView: View {
         guard distFromPage > 1.5 else { return 0.0 }
         let progress = min(1.0, Double((distFromPage - 1.5) / 32.0))
         return progress
+    }
+
+    @ViewBuilder
+    private var feedTitle: some View {
+        let clips = activeClips
+        let title = Text("Моменты")
+            .font(.system(size: 17, weight: .semibold))
+            .backdropForeground()
+            .shadow(color: .black.opacity(0.4), radius: 6, y: 2)
+        if clips.count > 1 {
+            Menu {
+                Section("Все моменты (\(clips.count))") {
+                    ForEach(clips) { clip in
+                        Button {
+                            guard activeClips.contains(where: { $0.id == clip.id }) else { return }
+                            // Jump directly without resolving the intermediate pages.
+                            currentClipId = clip.id
+                        } label: {
+                            Text(clip.title)
+                            Text(clip.timecodeRangeFormatted)
+                            if clip.id == settledClipId { Image(systemName: "checkmark") }
+                        }
+                    }
+                }
+            } label: {
+                HStack(spacing: 5) {
+                    title
+                    Image(systemName: "chevron.down")
+                        .font(.system(size: 11, weight: .semibold))
+                        .foregroundStyle(.white.opacity(0.7))
+                }
+                .frame(minHeight: 44)
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .accessibilityLabel("Все моменты (\(clips.count))")
+        } else {
+            title
+        }
     }
 
     private func momentsHeaderView(width: CGFloat, topSafeArea: CGFloat, fullHeight: CGFloat) -> some View {
@@ -419,11 +480,7 @@ public struct ClipsFeedView: View {
 
                 Spacer(minLength: 0)
 
-                Text("Моменты")
-                    .font(.system(size: 17, weight: .semibold))
-                    .backdropForeground()
-                    .shadow(color: Color.black.opacity(0.4), radius: 6, x: 0, y: 2)
-                    .allowsHitTesting(false)
+                feedTitle
 
                 Spacer(minLength: 0)
 
@@ -731,7 +788,7 @@ public struct ClipsFeedView: View {
             .scrollTargetLayout()
         }
         .scrollTargetBehavior(.paging)
-        .scrollPosition(id: $currentClipId)
+        .scrollPosition(id: $currentClipId, anchor: .center)
         // Нативный прогрессивный блюр у нижнего края — тот же `.soft` scroll edge
         // effect, что на экране деталей: видео плавно «растворяется» под таб-баром.
         .scrollEdgeEffectStyle(.soft, for: .bottom)
@@ -981,7 +1038,7 @@ public struct ClipsFeedView: View {
                 .zIndex(1)
 
             // 6. Play / Pause Indicator in Center (Liquid Glass with Spring Animation, perfectly centered)
-            if !playback.isPlaying && isCurrent && playback.isVideoReady && !isOverlayHidden {
+            if allowsPlayback && !playback.isPlaying && isCurrent && playback.isVideoReady && !isOverlayHidden {
                 Image(systemName: "play.fill")
                     .font(.system(size: 30, weight: .bold))
                     .foregroundStyle(.white)

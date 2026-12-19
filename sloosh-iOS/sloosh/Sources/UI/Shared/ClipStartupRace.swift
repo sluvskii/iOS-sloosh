@@ -14,6 +14,7 @@ protocol ClipStartupCandidate: AnyObject {
 final class ClipStartupRace<Slot: ClipStartupCandidate> {
     typealias Attempt = ClipStreamPolicy.Attempt
     private let preferBackup: Bool
+    private let recoveringPrimary: Bool
     private let start: Double
     private let make: @MainActor (Attempt) async -> Slot?
     private let completion: @MainActor (Slot?, Int) -> Void
@@ -25,10 +26,11 @@ final class ClipStartupRace<Slot: ClipStartupCandidate> {
     private var nextIndex: Int
     private var finished = false
 
-    init(preferBackup: Bool, retry: Int, start: Double, deadline: Duration = .seconds(7),
+    init(preferBackup: Bool, retry: Int, start: Double, recoveringPrimary: Bool = false, deadline: Duration = .seconds(7),
          make: @escaping @MainActor (Attempt) async -> Slot?,
          completion: @escaping @MainActor (Slot?, Int) -> Void) {
         self.preferBackup = preferBackup
+        self.recoveringPrimary = recoveringPrimary && !preferBackup
         self.nextIndex = retry
         self.start = start
         self.deadline = deadline
@@ -37,10 +39,11 @@ final class ClipStartupRace<Slot: ClipStartupCandidate> {
     }
 
     func begin(prepared: Slot?, delay: Duration = .seconds(2)) {
-        if nextIndex == 0 {
+        let first = nextIndex
+        if first == 0 || (first == 1 && recoveringPrimary) {
             alternate = Task { [weak self] in
                 do { try await Task.sleep(for: delay) } catch { return }
-                guard let self, self.nextIndex == 1 else { return }
+                guard let self, self.nextIndex == first + 1 else { return }
                 self.launch()
             }
         }
@@ -50,7 +53,7 @@ final class ClipStartupRace<Slot: ClipStartupCandidate> {
     private func launch(prepared: Slot? = nil) {
         guard !finished else { return }
         let index = nextIndex
-        guard let attempt = ClipStreamPolicy.attempt(preferBackup: preferBackup, retry: index) else {
+        guard let attempt = ClipStreamPolicy.attempt(preferBackup: preferBackup, retry: index, recoveringPrimary: recoveringPrimary) else {
             cancel()
             completion(nil, index)
             return

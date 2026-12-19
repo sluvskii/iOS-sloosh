@@ -74,6 +74,7 @@ final class ClipPlaybackCoordinator: ObservableObject {
     private var playerTimeStatusObserver: NSKeyValueObservation?
     private var startup: ClipStartupRace<ClipPlaybackSlot>?
     private var retryCount: Int = 0
+    private var recoveringPrimary = false
     private(set) var wasUserPaused: Bool = false
 
     // Background Prewarming Task for Next Clips Stream Resolution
@@ -84,10 +85,42 @@ final class ClipPlaybackCoordinator: ObservableObject {
         session.isEnabled && PlaybackFocus.shared.ownsMoment(self)
     }
 
+    // Control Center makes the scene inactive without removing the feed.
+    // Keep the layer attached, but invalidate every callback that could play audio.
+    private var holdingFrame = false
+
+    func holdCurrentFrame() {
+        guard canPlay else { return }
+        guard isVideoReady, activePlayer != nil, !didHandleEnd else {
+            setPlaybackEnabled(false)
+            return
+        }
+        session.setEnabled(false)
+        holdingFrame = true
+        pause()
+        stopObservingPlayer()
+        cancelPrewarm()
+        isBuffering = false
+        isScrubbing = false
+        AppDiagnostics.shared.log("[ClipPlayback] holding frame")
+    }
+
     func setPlaybackEnabled(_ enabled: Bool) {
         if enabled {
             guard PlaybackFocus.shared.claimMoment(self) else { return }
             session.setEnabled(true)
+            if holdingFrame {
+                holdingFrame = false
+                guard let player = activePlayer, let item = player.currentItem,
+                      item.status == .readyToPlay, let clip = currentClip,
+                      player.currentTime().seconds < clip.endTime else {
+                    cleanup()
+                    return
+                }
+                attachPlayerObservers(player: player, item: item, clip: clip)
+                monitorBuffer(for: clip)
+                AppDiagnostics.shared.log("[ClipPlayback] restored frame paused=\(wasUserPaused)")
+            }
         } else {
             session.setEnabled(false)
             cleanup()
@@ -119,6 +152,7 @@ final class ClipPlaybackCoordinator: ObservableObject {
         currentClipId = clip.id
         if !isRetry {
             retryCount = 0
+            recoveringPrimary = false
             if !preserveUserPause { wasUserPaused = false }
         }
         guard clip.startTime.isFinite, clip.endTime.isFinite, clip.startTime >= 0,
@@ -138,7 +172,8 @@ final class ClipPlaybackCoordinator: ObservableObject {
         let preference = ClipStreamResolver.source
         AppDiagnostics.shared.log("[ClipPlayback] start clip=\(clip.id) at=\(start) preferred=\(preference.rawValue) prepared=\(prepared != nil)")
         let race = ClipStartupRace<ClipPlaybackSlot>(
-            preferBackup: preference == .source2, retry: retryCount, start: start
+            preferBackup: preference == .source2, retry: retryCount, start: start,
+            recoveringPrimary: recoveringPrimary
         ) { attempt in
             let began = ProcessInfo.processInfo.systemUptime
             AppDiagnostics.shared.log("[ClipPlayback] resolving clip=\(clip.id) attempt=\(attempt)")
@@ -222,7 +257,11 @@ final class ClipPlaybackCoordinator: ObservableObject {
         AppDiagnostics.shared.log("[ClipPlayback] recovery clip=\(clip.id) reason=\(reason) attempt=\(retryCount)")
         let upcoming = [nextClip, followingClip].compactMap { $0 }
         if quality == nil { ClipStreamResolver.shared.invalidate(clipId: clip.id) }
-        guard ClipStreamPolicy.attempt(preferBackup: ClipStreamResolver.source == .source2, retry: retryCount + 1) != nil else {
+        if retryCount == 0 && activeSlot?.source == .source1 && ClipStreamResolver.source == .source1 {
+            recoveringPrimary = true
+        }
+        guard ClipStreamPolicy.attempt(preferBackup: ClipStreamResolver.source == .source2,
+                                       retry: retryCount + 1, recoveringPrimary: recoveringPrimary) != nil else {
             cleanup()
             hasError = true
             return
@@ -660,6 +699,19 @@ final class ClipPlaybackCoordinator: ObservableObject {
         saveCurrentSessionPosition()
         startup?.cancel()
         startup = nil
+        holdingFrame = false
+        stopObservingPlayer()
+        activeSlot?.discard()
+        activeSlot = nil
+        activePlayer = nil
+    }
+
+    private func stopObservingPlayer() {
+        seekID = UUID()
+        qualityTask?.cancel()
+        qualityTask = nil
+        bufferTask?.cancel()
+        bufferTask = nil
         playerStatusObserver?.invalidate()
         playerStatusObserver = nil
         playerTimeStatusObserver?.invalidate()
@@ -671,9 +723,6 @@ final class ClipPlaybackCoordinator: ObservableObject {
         }
         if let endObserver { NotificationCenter.default.removeObserver(endObserver) }
         endObserver = nil
-        activeSlot?.discard()
-        activeSlot = nil
-        activePlayer = nil
     }
 
     func cleanup() {
@@ -688,10 +737,6 @@ final class ClipPlaybackCoordinator: ObservableObject {
         isFastForwarding = false
         nextClip = nil
         followingClip = nil
-        qualityTask?.cancel()
-        qualityTask = nil
-        bufferTask?.cancel()
-        bufferTask = nil
         didHandleEnd = false
         isBuffering = false
     }

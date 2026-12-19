@@ -1166,7 +1166,7 @@ class HlsProxyServer {
         return ips
     }
 
-    private static func findOverlappingVideoUrl(in entries: [VideoTimelineEntry], startSec: Double, endSec: Double) -> URL? {
+    private static func findOverlappingVideoUrl(in entries: [VideoTimelineEntry], startSec: Double, endSec: Double, requireCoverage: Bool) -> URL? {
         guard !entries.isEmpty else { return nil }
         let mid = (startSec + endSec) * 0.5
         var lo = 0
@@ -1179,9 +1179,13 @@ class HlsProxyServer {
             } else if mid > e.endSeconds {
                 lo = m + 1
             } else {
+                if requireCoverage && !HlsSegmentShield.coversAudio(startSec..<endSec, video: e.startSeconds..<e.endSeconds) {
+                    return nil
+                }
                 return e.url
             }
         }
+        if requireCoverage { return nil }
         return entries.min(by: { abs((($0.startSeconds + $0.endSeconds) * 0.5) - mid) < abs((($1.startSeconds + $1.endSeconds) * 0.5) - mid) })?.url
     }
 
@@ -1195,12 +1199,14 @@ class HlsProxyServer {
         requestGeneration: Int,
         connection: NWConnection
     ) async {
+        let strictAudio = clipStartTime != nil && HlsSegmentShield.isCollapsHostOrFlag(url: realUrl, isCollaps: isCollaps)
+            && HlsSegmentShield.isAudioSegmentUrl(realUrl)
         let isVideoInspect = HlsSegmentShield.isInspectableVideoSegment(
             url: realUrl,
             isCollaps: isCollaps,
             rangeHeader: incomingRange
         )
-        let isAudioInspect = !isVideoInspect && HlsSegmentShield.isInspectableAudioSegment(
+        let isAudioInspect = strictAudio || HlsSegmentShield.isInspectableAudioSegment(
             url: realUrl,
             isCollaps: isCollaps,
             rangeHeader: incomingRange
@@ -1272,7 +1278,7 @@ class HlsProxyServer {
             return
         }
 
-        let (poisonedSnapshot, promotedTarget, edgeIpsSnapshot, segDuration, segStartPts, videoEntriesSnapshot, preferredWindowTarget) = stateLock.withLock {
+        let (poisonedSnapshot, promotedTarget, edgeIpsSnapshot, segDuration, segStartPts, preferredWindowTarget) = stateLock.withLock {
             let now = Date()
             let windowPreferred = self.cleanTargetByTimeWindow.reversed().first {
                 now.timeIntervalSince($0.recordedAt) < 45.0 && max($0.startSeconds, segStartSec) < min($0.endSeconds, segEndSec)
@@ -1283,12 +1289,14 @@ class HlsProxyServer {
                 self.edgeIpsByHost,
                 self.segmentDurationsByName[segName] ?? 8.0,
                 self.segmentStartPtsByName[segName] ?? 0,
-                self.videoTimelineEntries,
                 windowPreferred
             )
         }
 
         var effectiveRequest = request
+        // A resumed byte range lacks the TS headers needed to inspect the sound.
+        // Fetch the entire small track segment, including for a range retry.
+        if strictAudio { effectiveRequest.setValue(nil, forHTTPHeaderField: "Range") }
         if inspectMode != .none {
             effectiveRequest.cachePolicy = .reloadIgnoringLocalCacheData
         } else if !isCollaps {
@@ -1346,9 +1354,14 @@ class HlsProxyServer {
             plan = (initial, [retry1, retry2])
         }
 
-        let overlappingVideoUrl = (inspectMode == .audio)
-            ? Self.findOverlappingVideoUrl(in: videoEntriesSnapshot, startSec: segStartSec, endSec: segEndSec)
-            : nil
+        // The audio playlist often arrives first. Read the timeline when the
+        // audio body finishes (and again on retries), not when its request starts.
+        let overlappingVideoUrl: () -> URL? = { [weak self] in
+            guard let self, !strictAudio || timeRange != nil else { return nil }
+            let entries = self.stateLock.withLock { self.videoTimelineEntries }
+            return Self.findOverlappingVideoUrl(in: entries, startSec: segStartSec, endSec: segEndSec,
+                                                requireCoverage: strictAudio)
+        }
 
         let trackerToFinish = videoTracker
         let finishVideoTracker: @Sendable () -> Void = { [weak self] in
@@ -1393,6 +1406,7 @@ class HlsProxyServer {
             declaredMaxFps: declaredMaxFps,
             fallbackDurationSeconds: segDuration,
             fallbackStartPts90k: segStartPts,
+            strictAudio: strictAudio,
             overlappingVideoUrl: overlappingVideoUrl,
             baselineSpsProvider: (inspectMode == .video) ? { [weak self] in
                 self?.stateLock.withLock { self?.segmentBaselineSpsByTier[tierKey] }
@@ -1461,11 +1475,22 @@ class HlsProxyServer {
                 return isDuplicate
             } : nil,
             shadowProbeRequirementProvider: (inspectMode == .audio) ? { [weak self] attemptTargetKey, attemptDirectIp in
-                guard let self else { return (false, false, false) }
+                guard let self else { return (strictAudio, false, strictAudio) }
                 return self.stateLock.withLock {
                     let now = Date()
                     let inBlackout = self.blackoutTimeWindows.contains {
                         now.timeIntervalSince($0.recordedAt) < 60.0 && max($0.startSeconds, segStartSec) < min($0.endSeconds, segEndSec)
+                    }
+                    if strictAudio {
+                        let sameEdge = timeRange != nil && attemptDirectIp != nil && self.cleanTargetByTimeWindow.reversed().contains {
+                            $0.targetKey == attemptTargetKey && now.timeIntervalSince($0.recordedAt) < 45 &&
+                                HlsSegmentShield.coversAudio(segStartSec..<segEndSec, video: $0.startSeconds..<$0.endSeconds)
+                        }
+                        let probe = HlsSegmentShield.needsClipAudioProbe(
+                            sameVerifiedEdge: sameEdge, hasBaseline: self.segmentBaselineAudioByTier[tierKey] != nil,
+                            blackout: inBlackout, quarantined: (self.hostPoisonedUntil[attemptTargetKey] ?? .distantPast) > now
+                        )
+                        return (probe, inBlackout, true)
                     }
                     let verifiedClean = self.cleanTargetByTimeWindow.reversed().first {
                         now.timeIntervalSince($0.recordedAt) < 45.0 && max($0.startSeconds, segStartSec) < min($0.endSeconds, segEndSec)
@@ -1502,6 +1527,9 @@ class HlsProxyServer {
                     let now = Date()
                     self?.hostPoisonedUntil[lower] = now.addingTimeInterval(60.0)
                     self?.lastBannerDetectedAt = now
+                    if self?.clipStartTime != nil {
+                        self?.cleanTargetByTimeWindow.removeAll { $0.targetKey == lower }
+                    }
                     if self?.preferredHealthyTarget?.targetKey == lower {
                         self?.preferredHealthyTarget = nil
                     }
@@ -2339,7 +2367,8 @@ final class ProxyStreamContext: @unchecked Sendable {
     private let declaredMaxFps: Double?
     private let fallbackDurationSeconds: Double
     private let fallbackStartPts90k: UInt64
-    private let overlappingVideoUrl: URL?
+    private let strictAudio: Bool
+    private let overlappingVideoUrl: () -> URL?
 
     private let baselineSpsProvider: (() -> Data?)?
     private let onRecordBaseline: ((Data) -> Void)?
@@ -2390,7 +2419,8 @@ final class ProxyStreamContext: @unchecked Sendable {
         declaredMaxFps: Double?,
         fallbackDurationSeconds: Double,
         fallbackStartPts90k: UInt64,
-        overlappingVideoUrl: URL?,
+        strictAudio: Bool,
+        overlappingVideoUrl: @escaping () -> URL?,
         baselineSpsProvider: (() -> Data?)?,
         onRecordBaseline: ((Data) -> Void)?,
         baselineAudioProvider: (() -> HlsAudioStreamInfo?)?,
@@ -2421,6 +2451,7 @@ final class ProxyStreamContext: @unchecked Sendable {
         self.declaredMaxFps = declaredMaxFps
         self.fallbackDurationSeconds = fallbackDurationSeconds
         self.fallbackStartPts90k = fallbackStartPts90k
+        self.strictAudio = strictAudio
         self.overlappingVideoUrl = overlappingVideoUrl
         self.baselineSpsProvider = baselineSpsProvider
         self.onRecordBaseline = onRecordBaseline
@@ -2930,6 +2961,10 @@ final class ProxyStreamContext: @unchecked Sendable {
                     // For safety, hold audio in buffer until didComplete (~132 KB) so duration & shadow video check finish before commit,
                     // unless an unexpectedly large (>1.5 MB) payload arrives.
                     if buffer.count > 1_500_000 {
+                        if strictAudio {
+                            if !sendSilentAudioReplacementIfNeeded(taskId: taskId) { connection.cancel() }
+                            return
+                        }
                         if let info { onRecordAudioBaseline?(info) }
                         onHostClean?(targetKey, host, directIp)
                         flushPendingPayload(taskId: taskId)
@@ -3130,6 +3165,11 @@ final class ProxyStreamContext: @unchecked Sendable {
                 baselineSps: self.baselineSpsProvider?(),
                 declaredMaxFps: self.declaredMaxFps
             )
+            if self.strictAudio, case .clean(nil) = verdict {
+                // A missing/unsupported SPS is not a positive clean verdict.
+                completion(nil)
+                return
+            }
             completion(verdict)
         }
 
@@ -3275,6 +3315,16 @@ final class ProxyStreamContext: @unchecked Sendable {
                     parsedInfo = info
                 }
 
+                if strictAudio && parsedInfo == nil {
+                    // A valid non-AAC track may have PTS but no AAC fingerprint.
+                    // It still needs a paired video probe before it can play.
+                    guard case .nonAdtsAudio(.some) = HlsSegmentShield.inspectAudioPrefix(buffer, isComplete: true) else {
+                        if trySwitchToFallback(fromTaskId: taskId, cancelOldTask: false) { return }
+                        if !sendSilentAudioReplacementIfNeeded(taskId: taskId) { connection.cancel() }
+                        return
+                    }
+                }
+
                 if let info = parsedInfo, !info.isDigitalSilence, onCheckAudioDuplicate?(info.payloadFingerprint) == true {
                     onHostPoisoned?(targetKey)
                     if trySwitchToFallback(fromTaskId: taskId, cancelOldTask: false) {
@@ -3290,7 +3340,8 @@ final class ProxyStreamContext: @unchecked Sendable {
                 }
 
                 let probeDecision = shadowProbeRequirementProvider?(targetKey, directIp) ?? (shouldProbe: false, inBlackout: false, strictRejectOnProbeFailure: false)
-                if probeDecision.shouldProbe, let videoUrl = overlappingVideoUrl {
+                let needsProbe = probeDecision.shouldProbe || (strictAudio && parsedInfo == nil)
+                if needsProbe, let videoUrl = overlappingVideoUrl() {
                     runShadowVideoProbe(videoUrl: videoUrl, host: host, directIp: directIp, stripRefererOrigin: stripRefererOrigin) { [weak self, parsedInfo] probeVerdict in
                         guard let self else { return }
                         let stillValid = self.lock.withLock { !self.isCancelled && taskId == self.activeTaskId && !self.pendingDecisionCommitted }
@@ -3329,8 +3380,13 @@ final class ProxyStreamContext: @unchecked Sendable {
                         self.commitBufferedResponse(taskId: taskId, headerData: headerData, buffer: buffer)
                     }
                     return
-                } else if probeDecision.inBlackout {
-                    // No overlapping video URL to probe during active blackout: never gamble on poisoned audio.
+                } else if probeDecision.inBlackout || (strictAudio && needsProbe) {
+                    // No edge can supply missing timeline metadata. Avoid a long chain
+                    // of identical downloads when the playlists cannot be paired.
+                    if strictAudio {
+                        if !sendSilentAudioReplacementIfNeeded(taskId: taskId) { connection.cancel() }
+                        return
+                    }
                     onHostPoisoned?(targetKey)
                     if trySwitchToFallback(fromTaskId: taskId, cancelOldTask: false) {
                         return

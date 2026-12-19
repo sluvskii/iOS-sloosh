@@ -50,6 +50,26 @@ struct ClipStartupRaceTests {
             precondition(wins == 1 && !warm.discarded && warm.position == time)
         }
 
+        // Reopening an expired primary URL must still have a bounded fallback.
+        do {
+            let fresh = Candidate(), backup = Candidate()
+            var attempts: [Race.Attempt] = []
+            var wins = 0
+            let race = Race(preferBackup: false, retry: 1, start: time, recoveringPrimary: true) { attempt in
+                attempts.append(attempt)
+                return attempt == .freshPrimary ? fresh : backup
+            } completion: { slot, index in
+                precondition(slot === backup && index == 2)
+                wins += 1
+            }
+            race.begin(prepared: nil, delay: .milliseconds(10))
+            await until { backup.reply != nil && fresh.reply != nil }
+            precondition(attempts == [.freshPrimary, .backup])
+            backup.reply?(true)
+            fresh.reply?(true)
+            precondition(wins == 1 && fresh.discarded && backup.position == time)
+        }
+
         // Neither the URL nor a stalled seek may monopolize startup.
         for preferredBackup in [true, false] {
             for firstWins in [true, false] {

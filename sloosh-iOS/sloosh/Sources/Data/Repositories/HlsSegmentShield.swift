@@ -70,6 +70,20 @@ enum HlsSegmentShield {
         return isCollaps || host.contains("interkh.com") || host.contains("interkh")
     }
 
+    // AAC and video segment boundaries can drift by a few frames. A tiny
+    // intersection with the previous clean segment is not proof for this one.
+    static func coversAudio(_ audio: Range<Double>, video: Range<Double>) -> Bool {
+        let duration = audio.upperBound - audio.lowerBound
+        guard duration > 0 else { return false }
+        let overlap = min(audio.upperBound, video.upperBound) - max(audio.lowerBound, video.lowerBound)
+        return overlap >= duration * 0.75
+    }
+
+    static func needsClipAudioProbe(sameVerifiedEdge: Bool, hasBaseline: Bool,
+                                    blackout: Bool, quarantined: Bool) -> Bool {
+        !sameVerifiedEdge || !hasBaseline || blackout || quarantined
+    }
+
     static func isAudioSegmentUrl(_ url: URL) -> Bool {
         url.lastPathComponent.lowercased().range(of: #"-a\d+\.ts$"#, options: .regularExpression) != nil
     }

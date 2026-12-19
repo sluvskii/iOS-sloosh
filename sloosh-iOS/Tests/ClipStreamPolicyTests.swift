@@ -12,7 +12,18 @@ struct ClipStreamPolicyTests {
         precondition(ClipProgressMode(ready: true, playing: true, buffering: false, scrubbing: false) == .playback)
         print("Moment progress track startup, stall, scrub, pause and recovery passed.")
 
+        struct Page: Identifiable { let id: String }
         let ids = ["a", "b", "c", "d"]
+        let pages = ids.map { Page(id: $0) }
+        for saved in ids {
+            let order = ClipFeedOrder.startingWithSaved(pages, saved: saved).map(\.id)
+            precondition(order == [saved] + ids.filter { $0 != saved })
+            precondition(ClipStreamPolicy.upcoming(in: order, current: saved) == Array(order[1...2]))
+        }
+        precondition(ClipFeedOrder.startingWithSaved(pages, saved: "deleted").map(\.id) == ids)
+        precondition(ClipFeedOrder.startingWithSaved(pages, saved: nil).map(\.id) == ids)
+        print("Moment feed includes every page after a restored clip.")
+
         precondition(ClipStreamPolicy.upcoming(in: [], current: "a").isEmpty)
         precondition(ClipStreamPolicy.upcoming(in: ["a"], current: "a").isEmpty)
         precondition(ClipStreamPolicy.upcoming(in: ["a", "b"], current: "a") == ["b"])
