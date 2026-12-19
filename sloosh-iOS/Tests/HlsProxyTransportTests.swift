@@ -23,6 +23,25 @@ struct HlsProxyTransportTests {
     }
 
     static func main() async {
+        let body = Data("0123456789".utf8)
+        for (request, status, expectedRange, expectedBody) in [
+            (nil as String?, "200", "", "0123456789"),
+            ("bytes=0-", "206", "0-9/10", "0123456789"),
+            ("bytes=0-1", "206", "0-1/10", "01"),
+            ("bytes=5-", "206", "5-9/10", "56789"),
+            ("bytes=-4", "206", "6-9/10", "6789"),
+            ("bytes=8-9223372036854775807", "206", "8-9/10", "89"),
+            ("bytes=7-5", "416", "*/10", ""),
+            ("bytes=10-", "416", "*/10", "")
+        ] {
+            let payload = InspectedAudioResponse.payload(body, range: request)
+            let parts = String(decoding: payload, as: UTF8.self).components(separatedBy: "\r\n\r\n")
+            precondition(parts.count == 2 && parts[0].hasPrefix("HTTP/1.1 \(status) "))
+            precondition(parts[0].contains("Content-Length: \(expectedBody.count)\r\n"))
+            precondition(expectedRange.isEmpty || parts[0].contains("Content-Range: bytes \(expectedRange)\r\n"))
+            precondition(parts[1] == expectedBody)
+        }
+
         let request = URLRequest(url: URL(string: "https://example.invalid/clip")!)
         let transport = makeTransport()
         let otherClip = makeTransport()

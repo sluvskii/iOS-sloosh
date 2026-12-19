@@ -20,14 +20,32 @@ class AppDiagnostics: ObservableObject {
         logsFileURL = docDir.appendingPathComponent("sloosh_logs.txt")
         crashFileURL = docDir.appendingPathComponent("sloosh_crash.txt")
         
-        // Reset normal logs on fresh app launch so logs are strictly for the current session
+        // An abrupt termination does not always reach the Obj-C exception handler.
+        // Keep only recent playback state transitions for one subsequent launch.
+        let interrupted = UserDefaults.standard.bool(forKey: "sloosh_is_running")
+        let tail = interrupted ? Self.previousPlaybackEvents(in: logsFileURL) : []
         try? FileManager.default.removeItem(at: logsFileURL)
         
         checkPreviousCrash()
         
+        if !tail.isEmpty {
+            log("=== Previous foreground session ended without a background event ===")
+            for event in tail { log("[Previous session] " + event) }
+        }
         log("=== NEW SESSION STARTED ===")
     }
     
+    private static func previousPlaybackEvents(in file: URL) -> [String] {
+        guard let handle = try? FileHandle(forReadingFrom: file) else { return [] }
+        defer { try? handle.close() }
+        guard let end = try? handle.seekToEnd() else { return [] }
+        try? handle.seek(toOffset: end > 32768 ? end - 32768 : 0)
+        guard let data = try? handle.read(upToCount: 32768) else { return [] }
+        return String(decoding: data, as: UTF8.self).split(separator: "\n")
+            .filter { $0.contains(" -> [ClipPlayback] ") && !$0.contains("[Previous session]") && !$0.contains("://") }
+            .suffix(12).map { String($0.prefix(320)) }
+    }
+
     /// Записывает сообщение в скрытый файл логов.
     func log(_ message: String, file: String = #file, function: String = #function, line: Int = #line) {
         let fileName = (file as NSString).lastPathComponent

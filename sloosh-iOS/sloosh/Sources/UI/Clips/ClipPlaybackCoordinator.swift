@@ -81,6 +81,9 @@ final class ClipPlaybackCoordinator: ObservableObject {
     private var prewarmTask: Task<Void, Never>?
 
     private var session = ClipPlaybackSession()
+    var isEnabled: Bool { canPlay }
+    var hasSession: Bool { isResolving || activePlayer != nil || hasError }
+
     private var canPlay: Bool {
         session.isEnabled && PlaybackFocus.shared.ownsMoment(self)
     }
@@ -178,6 +181,7 @@ final class ClipPlaybackCoordinator: ObservableObject {
             let began = ProcessInfo.processInfo.systemUptime
             AppDiagnostics.shared.log("[ClipPlayback] resolving clip=\(clip.id) attempt=\(attempt)")
             let slot = await Self.makeSlot(clip, quality: quality, start: start, attempt: attempt)
+            guard !Task.isCancelled else { slot?.discard(); return nil }
             let ms = Int((ProcessInfo.processInfo.systemUptime - began) * 1000)
             AppDiagnostics.shared.log("[ClipPlayback] resolved clip=\(clip.id) attempt=\(attempt) resolveMs=\(ms) available=\(slot != nil)")
             return slot
@@ -566,9 +570,7 @@ final class ClipPlaybackCoordinator: ObservableObject {
             for h in sortedHeights {
                 list.append("\(h)p")
             }
-            await MainActor.run {
-                self.availableQualities = list
-            }
+            self.availableQualities = list
         }
     }
 

@@ -67,6 +67,7 @@ public struct ClipsFeedView: View {
             playback.holdCurrentFrame()
             return
         }
+        if allowsPlayback && playback.isEnabled { return }
         playback.setPlaybackEnabled(allowsPlayback)
         if allowsPlayback {
             if !isModal, customClips == nil, let id = currentVisibleClip?.id {
@@ -116,7 +117,7 @@ public struct ClipsFeedView: View {
 
     private var activeClips: [MovieClip] {
         if let customClips, !customClips.isEmpty {
-            let repoById = Dictionary(uniqueKeysWithValues: clipsRepo.clips.map { ($0.id, $0) })
+            let repoById = Dictionary(clipsRepo.clips.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
             return customClips.compactMap { clip -> MovieClip? in
                 if deletedModalClipIds.contains(clip.id) { return nil }
                 return repoById[clip.id] ?? clip
@@ -239,6 +240,7 @@ public struct ClipsFeedView: View {
             }
             .onDisappear {
                 isScreenVisible = false
+                scrollPhase = .idle
                 playback.setPlaybackEnabled(false)
             }
             .onChange(of: isSelected) { _, selected in
@@ -283,20 +285,12 @@ public struct ClipsFeedView: View {
             if customClips == nil && activeClips.isEmpty {
                 await clipsRepo.fetchFeed(forceRefresh: true)
             }
-            if let current = activeClips.first(where: { $0.id == (settledClipId ?? currentClipId) }) ?? activeClips.first {
-                currentClipId = current.id
-                settledClipId = current.id
-                if playback.hasError || playback.activePlayer == nil {
-                    playback.setupPlayer(for: current, allClips: activeClips, isRetry: false)
-                }
-            }
+            guard allowsPlayback, scrollPhase == .idle, playback.hasError,
+                  let clip = currentVisibleClip else { return }
+            playback.setupPlayer(for: clip, allClips: activeClips, preserveUserPause: true)
         }
         .task {
-            ensurePlaybackStarted()
-            if customClips == nil {
-                await clipsRepo.fetchFeed()
-                ensurePlaybackStarted()
-            }
+            if customClips == nil { await clipsRepo.fetchFeed() }
         }
         .sheet(item: activeClipsSheet) { sheet in
             switch sheet {
@@ -313,10 +307,7 @@ public struct ClipsFeedView: View {
                 ShareToFriendSheet(clip: clip)
             }
         }
-        .fullScreenCover(item: $fullPlayerConfig, onDismiss: {
-            fullPlayerConfig = nil
-            updatePlaybackEligibility()
-        }) { config in
+        .fullScreenCover(item: $fullPlayerConfig) { config in
             PlayerView(config: config)
                 .preferredColorScheme(.dark)
                 .environment(\.colorScheme, .dark)
@@ -324,7 +315,7 @@ public struct ClipsFeedView: View {
         .onChange(of: activeClips.map(\.id)) { _, _ in
             guard allowsPlayback else { return }
             if activeClips.isEmpty { playback.cleanup() }
-            else if currentVisibleClip == nil { ensurePlaybackStarted() }
+            else if settledClipId == nil || currentVisibleClip == nil || !playback.hasSession { ensurePlaybackStarted() }
             else { playback.updateQueue(activeClips, landing: scrollPhase.isScrolling ? currentClipId : nil) }
         }
         .onChange(of: settledClipId, initial: true) { _, id in
@@ -380,45 +371,6 @@ public struct ClipsFeedView: View {
         guard distFromPage > 1.5 else { return 0.0 }
         let progress = min(1.0, Double((distFromPage - 1.5) / 32.0))
         return progress
-    }
-
-    @ViewBuilder
-    private var feedTitle: some View {
-        let clips = activeClips
-        let title = Text("Моменты")
-            .font(.system(size: 17, weight: .semibold))
-            .backdropForeground()
-            .shadow(color: .black.opacity(0.4), radius: 6, y: 2)
-        if clips.count > 1 {
-            Menu {
-                Section("Все моменты (\(clips.count))") {
-                    ForEach(clips) { clip in
-                        Button {
-                            guard activeClips.contains(where: { $0.id == clip.id }) else { return }
-                            // Jump directly without resolving the intermediate pages.
-                            currentClipId = clip.id
-                        } label: {
-                            Text(clip.title)
-                            Text(clip.timecodeRangeFormatted)
-                            if clip.id == settledClipId { Image(systemName: "checkmark") }
-                        }
-                    }
-                }
-            } label: {
-                HStack(spacing: 5) {
-                    title
-                    Image(systemName: "chevron.down")
-                        .font(.system(size: 11, weight: .semibold))
-                        .foregroundStyle(.white.opacity(0.7))
-                }
-                .frame(minHeight: 44)
-                .contentShape(Rectangle())
-            }
-            .buttonStyle(.plain)
-            .accessibilityLabel("Все моменты (\(clips.count))")
-        } else {
-            title
-        }
     }
 
     private func momentsHeaderView(width: CGFloat, topSafeArea: CGFloat, fullHeight: CGFloat) -> some View {
@@ -480,7 +432,11 @@ public struct ClipsFeedView: View {
 
                 Spacer(minLength: 0)
 
-                feedTitle
+                Text("Моменты")
+                    .font(.system(size: 17, weight: .semibold))
+                    .backdropForeground()
+                    .shadow(color: .black.opacity(0.4), radius: 6, y: 2)
+                    .allowsHitTesting(false)
 
                 Spacer(minLength: 0)
 
@@ -747,11 +703,6 @@ public struct ClipsFeedView: View {
                 AppEmptyStateView.networkError {
                     Task {
                         await clipsRepo.fetchFeed(forceRefresh: true)
-                        if let first = activeClips.first {
-                            currentClipId = first.id
-                            settledClipId = first.id
-                            playback.setupPlayer(for: first, allClips: activeClips)
-                        }
                     }
                 }
             } else {
@@ -762,11 +713,6 @@ public struct ClipsFeedView: View {
                     action: .init(label: "Обновить", style: .glass) {
                         Task {
                             await clipsRepo.fetchFeed(forceRefresh: true)
-                            if let first = activeClips.first {
-                                currentClipId = first.id
-                                settledClipId = first.id
-                                playback.setupPlayer(for: first, allClips: activeClips)
-                            }
                         }
                     }
                 )
@@ -792,43 +738,40 @@ public struct ClipsFeedView: View {
         // Нативный прогрессивный блюр у нижнего края — тот же `.soft` scroll edge
         // effect, что на экране деталей: видео плавно «растворяется» под таб-баром.
         .scrollEdgeEffectStyle(.soft, for: .bottom)
-        .onScrollPhaseChange { _, newPhase in
-            scrollPhase = newPhase
-            if newPhase == .idle {
-                handleClipSettled()
-            }
+        .onScrollPhaseChange { _, phase in
+            scrollPhase = phase
         }
         .onScrollGeometryChange(for: CGFloat.self) { geometry in
             geometry.contentOffset.y
-        } action: { oldOffset, newOffset in
-            if abs(newOffset - scrollOffsetY) > 0.5 {
-                scrollOffsetY = newOffset
-            }
-            // If scroll offset landed exactly on a page boundary while idle
-            if !scrollPhase.isScrolling && isOffsetAtRest(newOffset, height: height) {
-                handleClipSettled()
-            }
+        } action: { _, offset in
+            if abs(offset - scrollOffsetY) > 0.5 { scrollOffsetY = offset }
         }
         .ignoresSafeArea()
         .refreshable {
             await clipsRepo.fetchFeed(forceRefresh: true)
-            if activeClips.isEmpty {
-                playback.cleanup()
-            } else {
-                ensurePlaybackStarted()
-            }
         }
-        .onChange(of: currentClipId) { oldId, newId in
-            AppDiagnostics.shared.log("[ClipsFeedView] currentClipId changed from \(String(describing: oldId)) to \(String(describing: newId)) (phase: \(scrollPhase))")
+        .onChange(of: currentClipId) { _, id in
+            guard let id else { return }
             isTextExpanded = false
-            // Predict the landing page during a drag, but never start playback
-            // until the scroll actually settles.
-            if scrollPhase.isScrolling {
-                playback.updateQueue(activeClips, landing: newId)
-            } else {
-                handleClipSettled()
+            if allowsPlayback, scrollPhase.isScrolling, id != settledClipId {
+                playback.updateQueue(activeClips, landing: id)
             }
         }
+        // ScrollPosition can report nil and neighbouring IDs during a drag or
+        // a rotation. Only an idle, stable page may replace the visible player.
+        .task(id: idlePageID) {
+            guard let target = idlePageID else { return }
+            if target != settledClipId {
+                do { try await Task.sleep(for: .milliseconds(90)) } catch { return }
+            }
+            guard !Task.isCancelled, idlePageID == target else { return }
+            handleClipSettled()
+        }
+    }
+
+    private var idlePageID: String? {
+        guard allowsPlayback, scrollPhase == .idle else { return nil }
+        return currentClipId ?? settledClipId ?? activeClips.first?.id
     }
 
     // MARK: - Fixed Progress Bar Overlay
@@ -870,12 +813,12 @@ public struct ClipsFeedView: View {
     }
 
     private func handleClipSettled() {
-        guard allowsPlayback else { return }
-        guard let targetId = currentClipId,
+        guard let targetId = idlePageID,
               let clip = activeClips.first(where: { $0.id == targetId }) else { return }
 
         if targetId == settledClipId {
-            playback.updateQueue(activeClips)
+            if playback.hasSession { playback.resumeIfAppropriate(for: clip, allClips: activeClips) }
+            else { ensurePlaybackStarted() }
             return
         }
 
@@ -885,13 +828,6 @@ public struct ClipsFeedView: View {
         Task {
             await clipsRepo.registerView(for: clip.id)
         }
-    }
-
-    private func isOffsetAtRest(_ offset: CGFloat, height: CGFloat) -> Bool {
-        guard height > 0 else { return true }
-        let remainder = offset.truncatingRemainder(dividingBy: height)
-        let dist = min(remainder, height - remainder)
-        return dist < 1.0
     }
 
     private func setupPlaybackCallbacks() {
@@ -926,11 +862,6 @@ public struct ClipsFeedView: View {
         }
         withAnimation(.spring(response: 0.45, dampingFraction: 0.85)) {
             self.currentClipId = nextClip.id
-        }
-        DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) {
-            if self.settledClipId != nextClip.id && self.currentClipId == nextClip.id {
-                self.handleClipSettled()
-            }
         }
     }
 
@@ -1861,27 +1792,13 @@ private struct ClipGestureSurfaceRepresentable: UIViewRepresentable {
 extension ClipsFeedView {
 
     private func ensurePlaybackStarted() {
-        guard allowsPlayback else { return }
-        let targetId = settledClipId ?? currentClipId
-        if let clipId = targetId, let clip = activeClips.first(where: { $0.id == clipId }) {
-            settledClipId = clip.id
-            currentClipId = clip.id
-            playback.resumeIfAppropriate(for: clip, allClips: activeClips)
-            Task {
-                await clipsRepo.registerView(for: clip.id)
-            }
-        } else if let first = activeClips.first {
-            currentClipId = first.id
-            settledClipId = first.id
-            playback.resumeIfAppropriate(for: first, allClips: activeClips)
-            Task {
-                await clipsRepo.registerView(for: first.id)
-            }
-        }
-    }
-
-    private func resumeActiveClip() {
-        ensurePlaybackStarted()
+        guard allowsPlayback, scrollPhase == .idle,
+              let clip = currentVisibleClip ?? activeClips.first else { return }
+        // Restore the settled page after the landscape movie player dismisses.
+        if currentClipId != clip.id { currentClipId = clip.id }
+        if settledClipId != clip.id { settledClipId = clip.id }
+        playback.resumeIfAppropriate(for: clip, allClips: activeClips)
+        Task { await clipsRepo.registerView(for: clip.id) }
     }
 
     private func triggerDoubleTapLike(for clip: MovieClip, at location: CGPoint) {

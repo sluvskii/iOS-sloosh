@@ -456,6 +456,21 @@ struct PlaybackVoiceoverAndAdTests {
                 durationSeconds: 10.0
             )
             check(silentTs.count >= 564 && silentTs.count % 188 == 0, "Silent AAC TS \(label) is 188B-aligned (\(silentTs.count)B)")
+            // The first two packets contain PAT and PMT. Check PES framing
+            // independently of inspectAudioPrefix, which ignores the PES size.
+            var pesCount = 0
+            var validPackets = true
+            for offset in stride(from: 376, to: silentTs.count, by: 188) where silentTs[offset + 1] & 0x40 != 0 {
+                pesCount += 1
+                let start = offset + 5 + Int(silentTs[offset + 4])
+                guard silentTs[offset + 5] & 0x10 != 0, start + 14 < offset + 188 else {
+                    validPackets = false
+                    break
+                }
+                let length = Int(silentTs[start + 4]) * 256 + Int(silentTs[start + 5])
+                if length != offset + 188 - start - 6 { validPackets = false }
+            }
+            check(validPackets && pesCount >= 100, "Silent AAC TS \(label) carries explicit PES sizes and regular PCR")
             let inspected = HlsSegmentShield.inspectAudioPrefix(silentTs, isComplete: true)
             if case .audioAdts(let info) = inspected {
                 check(info.sampleRate == sr && info.channelConfig == ch, "Silent AAC TS \(label) preserves sampleRate=\(sr) ch=\(ch)")

@@ -207,7 +207,7 @@ class HlsProxyServer {
         primaryConfig.timeoutIntervalForRequest = 12
         primaryConfig.timeoutIntervalForResource = 60
         primaryConfig.waitsForConnectivity = true
-        primaryConfig.urlCache = URLCache(memoryCapacity: 64 * 1024 * 1024, diskCapacity: 0, diskPath: nil)
+        primaryConfig.urlCache = URLCache(memoryCapacity: (clipStartTime == nil ? 64 : 4) * 1024 * 1024, diskCapacity: 0, diskPath: nil)
         primaryConfig.requestCachePolicy = .useProtocolCachePolicy
         let primary = URLSession(configuration: primaryConfig, delegate: sessionDelegate, delegateQueue: nil)
 
@@ -1250,6 +1250,15 @@ class HlsProxyServer {
                 self.activeVideoInspections[tracker.id] = tracker
             }
         } else if inspectMode == .audio {
+            // On a cold seek the audio playlist may beat the video playlist.
+            // Give the latter a bounded chance to publish its inspection timeline.
+            if strictAudio, timeRange != nil {
+                for _ in 0..<12 {
+                    if !stateLock.withLock({ videoTimelineEntries.isEmpty }) { break }
+                    guard transport.isOpen, !Task.isCancelled else { connection.cancel(); return }
+                    try? await Task.sleep(for: .milliseconds(25))
+                }
+            }
             // If an overlapping video inspection is currently running, wait briefly so audio inherits its ban/failover verdict immediately.
             let overlappingSem: DispatchSemaphore? = stateLock.withLock {
                 for tracker in self.activeVideoInspections.values where tracker.overlaps(segStartSec, segEndSec) {
@@ -1407,6 +1416,7 @@ class HlsProxyServer {
             fallbackDurationSeconds: segDuration,
             fallbackStartPts90k: segStartPts,
             strictAudio: strictAudio,
+            audioRange: strictAudio ? incomingRange : nil,
             overlappingVideoUrl: overlappingVideoUrl,
             baselineSpsProvider: (inspectMode == .video) ? { [weak self] in
                 self?.stateLock.withLock { self?.segmentBaselineSpsByTier[tierKey] }
@@ -2207,7 +2217,7 @@ final class DirectEdgeRequestTask: @unchecked Sendable {
                     let sizeLine = String(data: chunkStateBuffer.subdata(in: chunkStateBuffer.startIndex..<lineEnd.lowerBound), encoding: .ascii) ?? ""
                     let hexPart = sizeLine.split(separator: ";").first.map(String.init)?.trimmingCharacters(in: .whitespaces) ?? ""
                     chunkStateBuffer.removeSubrange(chunkStateBuffer.startIndex..<lineEnd.upperBound)
-                    guard let chunkSize = Int(hexPart, radix: 16) else {
+                    guard let chunkSize = Int(hexPart, radix: 16), chunkSize >= 0 else {
                         reachedTerminator = true
                         break
                     }
@@ -2267,7 +2277,9 @@ final class DirectEdgeRequestTask: @unchecked Sendable {
             let outcome: (shouldDeliver: Bool, taskToCancel: DirectEdgeRequestTask?) = box.lock.withLock {
                 if box.finished { return (false, nil) }
                 box.finished = true
-                return (true, box.taskRef)
+                let task = box.taskRef
+                box.taskRef = nil // Break task → callbacks → box → task on every exit.
+                return (true, task)
             }
             guard outcome.shouldDeliver else { return }
             outcome.taskToCancel?.cancel()
@@ -2368,6 +2380,7 @@ final class ProxyStreamContext: @unchecked Sendable {
     private let fallbackDurationSeconds: Double
     private let fallbackStartPts90k: UInt64
     private let strictAudio: Bool
+    private let audioRange: String?
     private let overlappingVideoUrl: () -> URL?
 
     private let baselineSpsProvider: (() -> Data?)?
@@ -2420,6 +2433,7 @@ final class ProxyStreamContext: @unchecked Sendable {
         fallbackDurationSeconds: Double,
         fallbackStartPts90k: UInt64,
         strictAudio: Bool,
+        audioRange: String?,
         overlappingVideoUrl: @escaping () -> URL?,
         baselineSpsProvider: (() -> Data?)?,
         onRecordBaseline: ((Data) -> Void)?,
@@ -2452,6 +2466,7 @@ final class ProxyStreamContext: @unchecked Sendable {
         self.fallbackDurationSeconds = fallbackDurationSeconds
         self.fallbackStartPts90k = fallbackStartPts90k
         self.strictAudio = strictAudio
+        self.audioRange = audioRange
         self.overlappingVideoUrl = overlappingVideoUrl
         self.baselineSpsProvider = baselineSpsProvider
         self.onRecordBaseline = onRecordBaseline
@@ -3052,9 +3067,7 @@ final class ProxyStreamContext: @unchecked Sendable {
             durationSeconds: fallbackDurationSeconds
         )
 
-        let responseHeader = "HTTP/1.1 200 OK\r\nContent-Type: video/MP2T\r\nContent-Length: \(silentTs.count)\r\nAccept-Ranges: bytes\r\nConnection: close\r\n\r\n"
-        guard let headerData = responseHeader.data(using: .utf8) else { return false }
-
+        let safePayload = InspectedAudioResponse.payload(silentTs, range: audioRange)
         let cancelledHandle: (oldHandle: ActiveHandle?, payload: Data)? = lock.withLock {
             guard !isCancelled, taskId == activeTaskId, !pendingDecisionCommitted else { return nil }
             pendingDecisionCommitted = true
@@ -3063,14 +3076,12 @@ final class ProxyStreamContext: @unchecked Sendable {
             activeHandle = nil
             pendingHeaderData = nil
             pendingBuffer.removeAll(keepingCapacity: false)
-            var full = headerData
-            full.append(silentTs)
-            return (current, full)
+            return (current, safePayload)
         }
         guard let item = cancelledHandle else { return false }
 
         item.oldHandle?.cancel()
-        AppDiagnostics.shared.log("HlsProxyServer: blocked promo audio on \(realUrl.lastPathComponent), substituted silent AAC TS (\(silentTs.count)B, pts=\(ptsStart90k / 90_000)s)")
+        AppDiagnostics.shared.log("HlsProxyServer: unverified audio (range=\(audioRange != nil)) on \(realUrl.lastPathComponent), substituted silent AAC TS (\(silentTs.count)B, pts=\(ptsStart90k / 90_000)s)")
         connection.send(content: item.payload, contentContext: .finalMessage, isComplete: true, completion: .contentProcessed { [weak self] _ in
             self?.connection.cancel()
         })
@@ -3082,11 +3093,10 @@ final class ProxyStreamContext: @unchecked Sendable {
             guard !isCancelled, taskId == activeTaskId, !pendingDecisionCommitted else { return nil }
             pendingDecisionCommitted = true
             hasSentHeaders = true
-            var combined = headerData
-            combined.append(buffer)
             pendingHeaderData = nil
             pendingBuffer.removeAll(keepingCapacity: false)
-            return combined
+            if strictAudio { return InspectedAudioResponse.payload(buffer, range: audioRange) }
+            return headerData + buffer
         }
         if let finalPayload {
             connection.send(content: finalPayload, contentContext: .finalMessage, isComplete: true, completion: .contentProcessed { [weak self] _ in
@@ -3166,9 +3176,11 @@ final class ProxyStreamContext: @unchecked Sendable {
                 declaredMaxFps: self.declaredMaxFps
             )
             if self.strictAudio, case .clean(nil) = verdict {
-                // A missing/unsupported SPS is not a positive clean verdict.
-                completion(nil)
-                return
+                // nil can also mean the SPS matched an existing baseline.
+                guard case .videoSps = HlsSegmentShield.inspectVideoPrefix(data, isComplete: isFullSegment) else {
+                    completion(nil)
+                    return
+                }
             }
             completion(verdict)
         }
@@ -3384,6 +3396,7 @@ final class ProxyStreamContext: @unchecked Sendable {
                     // No edge can supply missing timeline metadata. Avoid a long chain
                     // of identical downloads when the playlists cannot be paired.
                     if strictAudio {
+                        AppDiagnostics.shared.log("[ClipPlayback] audio without matching video segment=\(realUrl.lastPathComponent) duration=\(fallbackDurationSeconds)")
                         if !sendSilentAudioReplacementIfNeeded(taskId: taskId) { connection.cancel() }
                         return
                     }

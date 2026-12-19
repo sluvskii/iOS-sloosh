@@ -251,7 +251,8 @@ final class AllohaRepository: @unchecked Sendable {
         title: String? = nil,
         originalTitle: String? = nil,
         year: Int? = nil,
-        isTv: Bool? = nil
+        isTv: Bool? = nil,
+        forMoment: Bool = false
     ) async throws -> AllohaApiResult {
         let typeSuffix = isTv.map { $0 ? "_tv" : "_movie" } ?? ""
         let baseKey: String? = {
@@ -269,6 +270,15 @@ final class AllohaRepository: @unchecked Sendable {
                 return cached.result
             }
 
+            // The clip resolver already coalesces waiters. Keep its network
+            // calls in the caller's task so a swipe cancels the last reader.
+            if forMoment {
+                return try await performFetchByKpId(
+                    kpId: kpId, tmdbId: tmdbId, imdbId: imdbId, title: title,
+                    originalTitle: originalTitle, year: year, isTv: isTv,
+                    cacheKey: cacheKey, forMoment: true
+                )
+            }
             let lookupTask: Task<AllohaApiResult, Error> = cacheQueue.sync(flags: .barrier) {
                 if let existing = self.inFlightLookups[cacheKey] {
                     return existing
@@ -287,7 +297,8 @@ final class AllohaRepository: @unchecked Sendable {
                         originalTitle: originalTitle,
                         year: year,
                         isTv: isTv,
-                        cacheKey: cacheKey
+                        cacheKey: cacheKey,
+                        forMoment: forMoment
                     )
                 }
                 self.inFlightLookups[cacheKey] = task
@@ -304,7 +315,8 @@ final class AllohaRepository: @unchecked Sendable {
             originalTitle: originalTitle,
             year: year,
             isTv: isTv,
-            cacheKey: nil
+            cacheKey: nil,
+            forMoment: forMoment
         )
     }
 
@@ -316,7 +328,8 @@ final class AllohaRepository: @unchecked Sendable {
         originalTitle: String?,
         year: Int?,
         isTv: Bool?,
-        cacheKey: String?
+        cacheKey: String?,
+        forMoment: Bool
     ) async throws -> AllohaApiResult {
 
         func saveToCache(_ result: AllohaApiResult) {
@@ -346,7 +359,7 @@ final class AllohaRepository: @unchecked Sendable {
         if kpId > 0 {
             var params = ["kp": String(kpId)]
             if let categoryParam { params["category"] = categoryParam }
-            if let result = try? await performAllohaQuery(params: params), isValidType(result) {
+            if let result = try? await performAllohaQuery(params: params, forMoment: forMoment), isValidType(result) {
                 saveToCache(result)
                 return result
             }
@@ -356,7 +369,7 @@ final class AllohaRepository: @unchecked Sendable {
         if let tmdb = tmdbId, tmdb > 0 {
             var params = ["tmdb": String(tmdb)]
             if let categoryParam { params["category"] = categoryParam }
-            if let result = try? await performAllohaQuery(params: params), isValidType(result) {
+            if let result = try? await performAllohaQuery(params: params, forMoment: forMoment), isValidType(result) {
                 saveToCache(result)
                 return result
             }
@@ -366,7 +379,7 @@ final class AllohaRepository: @unchecked Sendable {
         if let imdb = imdbId?.trimmingCharacters(in: .whitespacesAndNewlines), !imdb.isEmpty {
             var params = ["imdb": imdb]
             if let categoryParam { params["category"] = categoryParam }
-            if let result = try? await performAllohaQuery(params: params), isValidType(result) {
+            if let result = try? await performAllohaQuery(params: params, forMoment: forMoment), isValidType(result) {
                 saveToCache(result)
                 return result
             }
@@ -379,14 +392,14 @@ final class AllohaRepository: @unchecked Sendable {
             if let yr = year, yr > 1900 {
                 var params = ["name": cleanTitle, "year": String(yr)]
                 if let categoryParam { params["category"] = categoryParam }
-                if let result = try? await performAllohaQuery(params: params), isValidType(result) {
+                if let result = try? await performAllohaQuery(params: params, forMoment: forMoment), isValidType(result) {
                     saveToCache(result)
                     return result
                 }
             }
             var params = ["name": cleanTitle]
             if let categoryParam { params["category"] = categoryParam }
-            if let result = try? await performAllohaQuery(params: params), isValidType(result) {
+            if let result = try? await performAllohaQuery(params: params, forMoment: forMoment), isValidType(result) {
                 saveToCache(result)
                 return result
             }
@@ -399,14 +412,14 @@ final class AllohaRepository: @unchecked Sendable {
             if let yr = year, yr > 1900 {
                 var params = ["name": cleanOrig, "year": String(yr)]
                 if let categoryParam { params["category"] = categoryParam }
-                if let result = try? await performAllohaQuery(params: params), isValidType(result) {
+                if let result = try? await performAllohaQuery(params: params, forMoment: forMoment), isValidType(result) {
                     saveToCache(result)
                     return result
                 }
             }
             var params = ["name": cleanOrig]
             if let categoryParam { params["category"] = categoryParam }
-            if let result = try? await performAllohaQuery(params: params), isValidType(result) {
+            if let result = try? await performAllohaQuery(params: params, forMoment: forMoment), isValidType(result) {
                 saveToCache(result)
                 return result
             }
@@ -499,9 +512,10 @@ final class AllohaRepository: @unchecked Sendable {
         }
     }
 
-    private func performAllohaQuery(params: [String: String]) async throws -> AllohaApiResult {
+    private func performAllohaQuery(params: [String: String], forMoment: Bool = false) async throws -> AllohaApiResult {
+        try Task.checkCancellation()
         // 1. Primary path: server-side proxy on sloosh-api (no balancer tokens ever sent to client).
-        switch await MoviesApi.shared.lookupAllohaCatalog(params: params) {
+        switch await MoviesApi.shared.lookupAllohaCatalog(params: params, forMoment: forMoment) {
         case .success(let data):
             if let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
                let dataObj = json["data"] as? [String: Any] {
@@ -513,8 +527,10 @@ final class AllohaRepository: @unchecked Sendable {
             break
         }
 
+        try Task.checkCancellation()
         // 2. Legacy fallback: only used if backend proxy route is not yet deployed or unreachable.
         let candidates = await ensureTokensLoaded()
+        try Task.checkCancellation()
         guard !candidates.isEmpty else {
             throw URLError(.userAuthenticationRequired)
         }
@@ -530,6 +546,7 @@ final class AllohaRepository: @unchecked Sendable {
                 markTokenSuccess(token)
                 throw URLError(.resourceUnavailable)
             case .failed(let token, let error):
+                try Task.checkCancellation()
                 markTokenFailed(token)
                 lastError = error
             }
@@ -541,6 +558,7 @@ final class AllohaRepository: @unchecked Sendable {
             let batchSize = 2
             var idx = 0
             while idx < remaining.count {
+                try Task.checkCancellation()
                 let slice = Array(remaining[idx..<min(remaining.count, idx + batchSize)])
                 idx += batchSize
                 enum BatchResult {
@@ -563,7 +581,7 @@ final class AllohaRepository: @unchecked Sendable {
                             group.cancelAll()
                             return .notFound
                         case .failed(let token, let error):
-                            self.markTokenFailed(token)
+                            if !Task.isCancelled { self.markTokenFailed(token) }
                             lastError = error
                         }
                     }

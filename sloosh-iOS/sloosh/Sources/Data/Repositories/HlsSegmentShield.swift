@@ -790,8 +790,11 @@ enum HlsSegmentShield {
         continuityCounter: inout UInt8
     ) {
         let t = pts90k & 0x1_FFFF_FFFF
+        // MPEG-TS permits an unspecified PES length only for video.
+        // Count the flags, header length, PTS and all complete ADTS frames.
+        let length = streamId == 0xC0 ? 8 + payload.count : 0
         let pesHeader: [UInt8] = [
-            0x00, 0x00, 0x01, streamId, 0x00, 0x00, 0x80, 0x80, 0x05,
+            0x00, 0x00, 0x01, streamId, UInt8(length >> 8), UInt8(length & 0xFF), 0x80, 0x80, 0x05,
             0x21 | UInt8((t >> 29) & 0x0E),
             UInt8((t >> 22) & 0xFF),
             0x01 | UInt8((t >> 14) & 0xFE),
@@ -961,7 +964,9 @@ enum HlsSegmentShield {
 
         let clampedDuration = max(0.5, min(30.0, durationSeconds))
         let totalFrames = max(4, Int((clampedDuration * Double(sampleRate) / 1024.0).rounded()))
-        let framesPerPes = 22
+        // Provide a clock reference at least every 100 ms at normal AAC rates,
+        // including when the substituted segment is the first one after a seek.
+        let framesPerPes = max(1, sampleRate / (10 * 1024))
         var continuityCounter: UInt8 = 0
         var frameIdx = 0
 
@@ -977,7 +982,7 @@ enum HlsSegmentShield {
                 streamId: 0xC0,
                 payload: pesAudio,
                 pts90k: ptsStart90k &+ offsetTicks,
-                includePcr: frameIdx == 0,
+                includePcr: true,
                 continuityCounter: &continuityCounter
             )
             frameIdx += chunkCount

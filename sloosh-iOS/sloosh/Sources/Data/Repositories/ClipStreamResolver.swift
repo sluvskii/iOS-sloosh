@@ -169,7 +169,7 @@ public final class ClipStreamResolver {
         // 1. Query Alloha dynamic catalog using kpId, tmdbId or title
         let kpId = clip.kpId ?? 0
         if kpId > 0 || (clip.tmdbId != nil && clip.tmdbId! > 0) || !clip.title.isEmpty {
-            if let res = try? await AllohaRepository.shared.fetchByKpId(kpId: kpId, tmdbId: clip.tmdbId, title: clip.title, isTv: isClipTv) {
+            if let res = try? await AllohaRepository.shared.fetchByKpId(kpId: kpId, tmdbId: clip.tmdbId, title: clip.title, isTv: isClipTv, forMoment: true) {
                 if let season = clip.season, let episode = clip.episode {
                     if let sObj = res.seasons.first(where: { $0.season == season }),
                        let epObj = sObj.episodes.first(where: { $0.episode == episode }) {

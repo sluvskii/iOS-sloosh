@@ -104,14 +104,18 @@ final class ClipPlaybackSlot: ClipStartupCandidate {
         self.completion = nil
         let ready = positioned && item.status == .readyToPlay
         if !ready {
-            let code = (item.error as NSError?)?.code ?? 0
-            AppDiagnostics.shared.log("[ClipPlayback] position failed clip=\(clipID) source=\(source.rawValue) code=\(code)")
+            let error = item.error as NSError?
+            let code = error?.code ?? 0
+            let event = item.errorLog()?.events.last
+            let underlying = error?.userInfo[NSUnderlyingErrorKey] as? NSError
+            AppDiagnostics.shared.log("[ClipPlayback] position failed clip=\(clipID) source=\(source.rawValue) domain=\(error?.domain ?? "-") code=\(code) underlying=\(underlying?.code ?? 0) status=\(event?.errorStatusCode ?? 0)")
         }
         completion(ready)
     }
 
     func activate() {
         if prerolling { player.cancelPendingPrerolls() }
+        prerolling = false
         player.isMuted = false
     }
 
@@ -120,7 +124,7 @@ final class ClipPlaybackSlot: ClipStartupCandidate {
         completion = nil
         readiness = nil
         player.pause()
-        player.cancelPendingPrerolls()
+        if prerolling { player.cancelPendingPrerolls() }
         item.cancelPendingSeeks()
         player.replaceCurrentItem(with: nil)
         route.close()

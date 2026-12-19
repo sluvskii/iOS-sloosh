@@ -917,7 +917,7 @@ class MoviesApi {
     }
 
     /// Прокси-запрос каталога Alloha через sloosh-api: клиент вообще не получает и не хранит токены балансера.
-    func lookupAllohaCatalog(params: [String: String], allowAuthRetry: Bool = true) async -> AllohaProxyLookupResult {
+    func lookupAllohaCatalog(params: [String: String], allowAuthRetry: Bool = true, forMoment: Bool = false) async -> AllohaProxyLookupResult {
         let primaryBase = MoviesApi.activeBaseURL
         let rawCandidates = MoviesApiBootstrapPolicy.candidateBaseURLs(
             primary: primaryBase,
@@ -941,12 +941,14 @@ class MoviesApi {
 
             var request = URLRequest(url: url)
             request.httpMethod = "GET"
-            request.timeoutInterval = isPrimary ? 8.0 : 5.0
+            // A moment has seven seconds for catalog, URL resolution AND seek.
+            // Leave time for the existing provider fallback within that budget.
+            request.timeoutInterval = forMoment ? 2.5 : (isPrimary ? 8.0 : 5.0)
             if let token = await AuthRepository.shared.ensureFreshToken(), !token.isEmpty {
                 request.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
             }
 
-            let maxAttempts = MoviesApiHostHealthTracker.maxNetworkAttempts(isPrimary: isPrimary)
+            let maxAttempts = forMoment ? 1 : MoviesApiHostHealthTracker.maxNetworkAttempts(isPrimary: isPrimary)
             for attempt in 0..<maxAttempts {
                 if attempt > 0 {
                     try? await Task.sleep(nanoseconds: 300_000_000)
@@ -979,7 +981,7 @@ class MoviesApi {
                     if attempt + 1 < maxAttempts {
                         continue
                     }
-                    MoviesApi.markHostFailed(currentBase, isPrimary: isPrimary)
+                    if !forMoment { MoviesApi.markHostFailed(currentBase, isPrimary: isPrimary) }
                     MoviesApi.logNetworkDiagnostic(
                         host: currentBase,
                         endpoint: "api/v1/streams/alloha",
@@ -989,14 +991,14 @@ class MoviesApi {
                     break
                 }
             }
-            if sawAuthError {
+            if forMoment || sawAuthError {
                 break
             }
         }
 
         if sawAuthError && allowAuthRetry {
             _ = await AuthRepository.shared.ensureFreshToken(force: true)
-            return await lookupAllohaCatalog(params: params, allowAuthRetry: false)
+            return await lookupAllohaCatalog(params: params, allowAuthRetry: false, forMoment: forMoment)
         }
 
         return .unavailable
