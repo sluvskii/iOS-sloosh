@@ -32,3 +32,9 @@ swiftc -parse-as-library \
   Tests/ClipStartupRaceTests.swift \
   -o "$test_dir/clip-startup-tests"
 "$test_dir/clip-startup-tests"
+
+swiftc -parse-as-library \
+  sloosh/Sources/Data/Repositories/ClipMediaCache.swift \
+  Tests/ClipMediaCacheTests.swift \
+  -o "$test_dir/clip-cache-tests"
+"$test_dir/clip-cache-tests"

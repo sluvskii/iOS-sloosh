@@ -137,6 +137,7 @@ public final class CacheManager: ObservableObject {
         MediaCommentsRepository.shared.clearMemoryCache()
         CatalogLogoRepository.shared.invalidate()
         ClipStreamResolver.shared.clearCache()
+        await ClipMediaCache.shared.clear()
         URLCache.shared.removeAllCachedResponses()
 
         // 2. Clear WebKit website data (Alloha iframe resolver cache)

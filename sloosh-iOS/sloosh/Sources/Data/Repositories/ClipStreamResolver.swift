@@ -9,6 +9,7 @@ public struct ResolvedClipPlayback: Sendable {
     let backupVoices: [String]?
     let preferredVoice: String?
     var edgeConfig: AllohaEdgeSessionConfig? = nil
+    let lookupID = UUID()
 
     public init(url: URL, headers: [String: String], qualityUrls: [String: URL] = [:], backupVoices: [String]? = nil, preferredVoice: String? = nil) {
         self.backupVoices = backupVoices
@@ -337,7 +338,8 @@ final class ClipStreamRoute {
     let headers: [String: String]
     private var proxy: HlsProxyServer?
 
-    init(_ info: ResolvedClipPlayback, quality: String, startTime: Double? = nil) async throws {
+    init(_ info: ResolvedClipPlayback, quality: String, startTime: Double? = nil,
+         cacheClip: MovieClip? = nil) async throws {
         let remote = info.qualityUrls[quality] ?? info.url
         guard let scheme = remote.scheme?.lowercased(), ["https", "http"].contains(scheme),
               remote.host != nil else { throw URLError(.badURL) }
@@ -346,7 +348,11 @@ final class ClipStreamRoute {
             let (listener, local) = try await HlsProxyServer.clipProxy(
                 for: remote, headers: info.headers, voices: info.backupVoices ?? [],
                 preferredVoice: info.preferredVoice, inspectBackup: route == .inspectedBackup,
-                startTime: startTime, edgeConfig: info.edgeConfig
+                startTime: startTime, edgeConfig: info.edgeConfig,
+                cacheScope: cacheClip.map { clip in
+                    [AuthRepository.shared.currentUser?.id ?? "guest", clip.id, String(clip.mediaId),
+                     clip.translationName ?? "", quality, remote.absoluteString]
+                }, lookupID: info.lookupID
             )
             if info.edgeConfig != nil && quality != "Авто" {
                 listener.updateAllohaEdgePlaybackContext(resolution: quality)

@@ -60,6 +60,8 @@ final class ClipPlaybackCoordinator: ObservableObject {
     private var activeSlot: ClipPlaybackSlot?
     private var nextSlot: ClipPlaybackSlot?
     private var nextClip: MovieClip?
+    private var followingClip: MovieClip?
+    private var lookupTask: Task<Void, Never>?
     private var bufferTask: Task<Void, Never>?
     private var qualityTask: Task<Void, Never>?
     private var endObserver: NSObjectProtocol?
@@ -132,9 +134,7 @@ final class ClipPlaybackCoordinator: ObservableObject {
         availableQualities = ["Авто"]
         let start = resumeTime(clip)
         clipProgress = (start - clip.startTime) / clip.duration
-        if let position = allClips.firstIndex(where: { $0.id == clip.id }), allClips.count > 1 {
-            nextClip = allClips[(position + 1) % allClips.count]
-        }
+        updateQueue(allClips)
         let preference = ClipStreamResolver.source
         AppDiagnostics.shared.log("[ClipPlayback] start clip=\(clip.id) at=\(start) preferred=\(preference.rawValue) prepared=\(prepared != nil)")
         let race = ClipStartupRace<ClipPlaybackSlot>(
@@ -183,7 +183,8 @@ final class ClipPlaybackCoordinator: ObservableObject {
         // heartbeat on the same live session while the first is playing.
         if let excludingSession, excludingSession == info.edgeConfig?.sessionIdentity { return nil }
         do {
-            let route = try await ClipStreamRoute(info, quality: quality, startTime: start)
+            let route = try await ClipStreamRoute(info, quality: quality, startTime: start,
+                                                  cacheClip: attempt == .primary ? clip : nil)
             guard !Task.isCancelled, preference == ClipStreamResolver.source else {
                 route.close()
                 return nil
@@ -219,7 +220,7 @@ final class ClipPlaybackCoordinator: ObservableObject {
     private func recover(_ clip: MovieClip, reason: String, quality: String? = nil) {
         guard canPlay, currentClipId == clip.id else { return }
         AppDiagnostics.shared.log("[ClipPlayback] recovery clip=\(clip.id) reason=\(reason) attempt=\(retryCount)")
-        let upcoming = nextClip
+        let upcoming = [nextClip, followingClip].compactMap { $0 }
         if quality == nil { ClipStreamResolver.shared.invalidate(clipId: clip.id) }
         guard ClipStreamPolicy.attempt(preferBackup: ClipStreamResolver.source == .source2, retry: retryCount + 1) != nil else {
             cleanup()
@@ -227,7 +228,7 @@ final class ClipPlaybackCoordinator: ObservableObject {
             return
         }
         retryCount += 1
-        setupPlayer(for: clip, allClips: [clip] + [upcoming].compactMap { $0 }, isRetry: true,
+        setupPlayer(for: clip, allClips: [clip] + upcoming, isRetry: true,
                     overrideQuality: quality)
     }
 
@@ -242,6 +243,21 @@ final class ClipPlaybackCoordinator: ObservableObject {
                 guard let player = self.activePlayer else {
                     if self.isResolving && self.isPlaying { self.isBuffering = true }
                     continue
+                }
+                if self.canPrefetch {
+                    if let warm = self.nextSlot, warm.item.status == .failed {
+                        // Do not retry a broken page every second while the visible
+                        // clip loops. The foreground race can try either source.
+                        warm.discard()
+                        self.nextSlot = nil
+                    } else if let warm = self.nextSlot, let clip = self.nextClip,
+                              !warm.matches(clip, quality: self.currentQuality) {
+                        self.cancelPrewarm()
+                    }
+                    self.prewarmNext()
+                } else if self.prewarmTask != nil && (NetworkMonitor.shared.isLowPowerMode ||
+                             NetworkMonitor.shared.isConstrained || !NetworkMonitor.shared.isConnected) {
+                    self.cancelPrewarm()
                 }
                 if !self.isPlaying || self.isScrubbing || self.didHandleEnd || player.timeControlStatus == .playing {
                     stalled = 0
@@ -260,32 +276,83 @@ final class ClipPlaybackCoordinator: ObservableObject {
         }
     }
 
+    func updateQueue(_ clips: [MovieClip], landing: String? = nil) {
+        guard canPlay, let currentClipId else { return }
+        let ids = ClipStreamPolicy.upcoming(in: clips.map(\.id), current: currentClipId, landing: landing)
+        let first = ids.first.flatMap { id in clips.first { $0.id == id } }
+        let second = ids.dropFirst().first.flatMap { id in clips.first { $0.id == id } }
+        guard nextClip?.id != first?.id || followingClip?.id != second?.id else { return }
+        if nextClip?.id != first?.id {
+            cancelPrewarm()
+            nextClip = first
+        }
+        lookupTask?.cancel()
+        lookupTask = nil
+        followingClip = second
+        if activePlayer?.timeControlStatus == .playing {
+            prewarmNext()
+            if nextSlot != nil { lookupFollowing() }
+        }
+    }
+
+    private func cancelPrewarm() {
+        prewarmTask?.cancel()
+        prewarmTask = nil
+        lookupTask?.cancel()
+        lookupTask = nil
+        nextSlot?.discard()
+        nextSlot = nil
+    }
+
+    private var canPrefetch: Bool {
+        let network = NetworkMonitor.shared
+        return canPlay && activePlayer?.timeControlStatus == .playing &&
+            ClipStreamPolicy.canPrebuffer(connected: network.isConnected, constrained: network.isConstrained,
+                                           lowPower: network.isLowPowerMode)
+    }
+
+    // Only one muted player. A second page can reuse a URL lookup on Wi-Fi,
+    // without starting another HLS session or downloading its video.
+    private func lookupFollowing() {
+        guard lookupTask == nil, let followingClip, NetworkMonitor.shared.profile == .wifi else { return }
+        let generation = session.generation
+        lookupTask = Task { [weak self] in
+            do { try await Task.sleep(for: .milliseconds(850)) } catch { return }
+            guard let self, self.canPrefetch, self.session.accepts(generation),
+                  self.followingClip?.id == followingClip.id, NetworkMonitor.shared.profile == .wifi else { return }
+            _ = await ClipStreamResolver.shared.resolveClip(for: followingClip, source: ClipStreamResolver.source)
+        }
+    }
+
     private func prewarmNext() {
-        guard prewarmTask == nil, let nextClip else { return }
+        guard prewarmTask == nil, let nextClip, canPrefetch else { return }
         let generation = session.generation
         let quality = currentQuality
         prewarmTask = Task { [weak self] in
-            // Give the visible seek priority and avoid loading pages during fast swipes.
-            do { try await Task.sleep(nanoseconds: 150_000_000) } catch { return }
-            let network = NetworkMonitor.shared
-            guard let self, self.canPlay, self.session.accepts(generation) else { return }
-            guard ClipStreamPolicy.canPrebuffer(connected: network.isConnected, constrained: network.isConstrained,
-                                                lowPower: network.isLowPowerMode),
-                  self.activePlayer?.timeControlStatus == .playing else {
+            do { try await Task.sleep(for: .milliseconds(100)) } catch { return }
+            guard let self, self.session.accepts(generation), self.nextClip?.id == nextClip.id else { return }
+            guard self.canPrefetch else {
                 self.prewarmTask = nil
                 return
             }
             let start = self.resumeTime(nextClip)
-            guard let attempt = ClipStreamPolicy.attempt(preferBackup: ClipStreamResolver.source == .source2, retry: 0),
-                  let slot = await Self.makeSlot(nextClip, quality: quality, start: start, attempt: attempt,
-                                                 excludingSession: self.activeSlot?.info.edgeConfig?.sessionIdentity) else { return }
-            guard !Task.isCancelled, self.canPlay, self.session.accepts(generation),
-                  self.currentQuality == quality else {
-                slot.discard()
+            let attempt: ClipStreamPolicy.Attempt = ClipStreamResolver.source == .source2 ? .backup : .primary
+            let slot = await Self.makeSlot(nextClip, quality: quality, start: start, attempt: attempt,
+                                           excludingSession: self.activeSlot?.info.edgeConfig?.sessionIdentity)
+            guard !Task.isCancelled, self.session.accepts(generation), self.canPlay,
+                  self.nextClip?.id == nextClip.id, self.currentQuality == quality else {
+                slot?.discard()
+                return
+            }
+            guard self.canPrefetch else {
+                slot?.discard()
+                self.prewarmTask = nil
                 return
             }
             self.nextSlot = slot
-            slot.prewarm(at: start)
+            slot?.prewarm(at: start)
+            AppDiagnostics.shared.log("[ClipPlayback] prewarm clip=\(nextClip.id) player=\(slot != nil)")
+            self.lookupFollowing()
         }
     }
 
@@ -414,13 +481,10 @@ final class ClipPlaybackCoordinator: ObservableObject {
         ToastManager.shared.show(title: "Качество: \(quality)", icon: "gearshape.fill", iconColor: .white)
 
         if let clip = currentClip, activeSlot?.info.qualityUrls.isEmpty != true {
-            setupPlayer(for: clip, allClips: [clip] + [nextClip].compactMap { $0 }, preserveUserPause: true)
+            setupPlayer(for: clip, allClips: [clip] + [nextClip, followingClip].compactMap { $0 }, preserveUserPause: true)
         } else {
             ClipPlaybackSlot.applyQuality(quality, to: activePlayer?.currentItem)
-            nextSlot?.discard()
-            nextSlot = nil
-            prewarmTask?.cancel()
-            prewarmTask = nil
+            cancelPrewarm()
             prewarmNext()
         }
     }
@@ -582,7 +646,10 @@ final class ClipPlaybackCoordinator: ObservableObject {
         guard canPlay, let clip else { return }
         // onAppear, .task and eligibility changes can all arrive in one frame.
         // Do not cancel/restart an in-flight resolution of this same moment.
-        if currentClipId == clip.id && (isResolving || hasError) { return }
+        if currentClipId == clip.id {
+            updateQueue(allClips)
+            if isResolving || hasError || (activePlayer != nil && isPlaying) { return }
+        }
         if activePlayer == nil || currentClipId != clip.id {
             setupPlayer(for: clip, allClips: allClips, preserveUserPause: true)
         } else if !wasUserPaused {
@@ -616,17 +683,14 @@ final class ClipPlaybackCoordinator: ObservableObject {
         cleanupActivePlayerOnly()
         isScrubbing = false
 
-        prewarmTask?.cancel()
-        prewarmTask = nil
-
+        cancelPrewarm()
         isVideoReady = false
         isResolving = false
         hasError = false
         clipProgress = 0.0
         isFastForwarding = false
-        nextSlot?.discard()
-        nextSlot = nil
         nextClip = nil
+        followingClip = nil
         qualityTask?.cancel()
         qualityTask = nil
         bufferTask?.cancel()

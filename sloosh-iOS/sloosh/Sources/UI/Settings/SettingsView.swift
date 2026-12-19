@@ -431,7 +431,7 @@ struct SettingsView: View {
             }
             Button("Отмена", role: .cancel) {}
         } message: {
-            Text("Временные файлы изображений и постеров будут удалены. Ваши загрузки и избранное останутся нетронутыми.")
+            Text("Временные файлы изображений, постеров и моментов будут удалены. Ваши загрузки и избранное останутся нетронутыми.")
         }
         .sheet(isPresented: $showLogsShareSheet) {
             ShareSheet(items: [AppDiagnostics.shared.getLogsURL()])

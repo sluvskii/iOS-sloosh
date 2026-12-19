@@ -51,6 +51,17 @@ enum ClipStreamPolicy {
         return saved
     }
 
+    // The disk snapshot can be reordered by the network refresh. Resolve
+    // neighbours from the live order, including a reverse or multi-page drag.
+    static func upcoming(in ids: [String], current: String, landing: String? = nil) -> [String] {
+        guard ids.count > 1, let index = ids.firstIndex(of: current) else { return [] }
+        let target = landing.flatMap { ids.firstIndex(of: $0) } ?? index
+        let first = target == index ? (index + 1) % ids.count : target
+        let step = target < index ? -1 : 1
+        let second = (first + step + ids.count) % ids.count
+        return second == index ? [ids[first]] : [ids[first], ids[second]]
+    }
+
     static func canPrebuffer(connected: Bool, constrained: Bool, lowPower: Bool) -> Bool {
         connected && !constrained && !lowPower
     }

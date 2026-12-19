@@ -126,6 +126,11 @@ struct ContentView: View {
                 // unconfirmed selections. Only an account switch resets tabs.
                 .id(authRepo.currentUser?.id)
                 .tabViewStyle(.tabBarOnly)
+                .background {
+                    if selectedTab == .home && activePlayerConfig == nil && !miniPlayer.isExpandedPresented {
+                        ClipLandingPrefetch().id(authRepo.currentUser?.id)
+                    }
+                }
                 .tabBarMinimizeBehavior(tabBarMinimizeOnScroll ? .onScrollDown : .never)
                 .tint(Color.slooshAccent)
                 .onChange(of: selectedTab) { _, newTab in

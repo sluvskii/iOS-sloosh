@@ -4,6 +4,18 @@ import Foundation
 struct ClipStreamPolicyTests {
     @MainActor
     static func main() {
+        let ids = ["a", "b", "c", "d"]
+        precondition(ClipStreamPolicy.upcoming(in: [], current: "a").isEmpty)
+        precondition(ClipStreamPolicy.upcoming(in: ["a"], current: "a").isEmpty)
+        precondition(ClipStreamPolicy.upcoming(in: ["a", "b"], current: "a") == ["b"])
+        precondition(ClipStreamPolicy.upcoming(in: ids, current: "a") == ["b", "c"])
+        precondition(ClipStreamPolicy.upcoming(in: ["a", "d", "b", "c"], current: "a") == ["d", "b"])
+        precondition(ClipStreamPolicy.upcoming(in: ids, current: "d") == ["a", "b"])
+        precondition(ClipStreamPolicy.upcoming(in: ids, current: "c", landing: "b") == ["b", "a"])
+        precondition(ClipStreamPolicy.upcoming(in: ids, current: "a", landing: "c") == ["c", "d"])
+        precondition(ClipStreamPolicy.upcoming(in: ids, current: "a", landing: "deleted") == ["b", "c"])
+        precondition(ClipStreamPolicy.upcoming(in: ids, current: "deleted").isEmpty)
+        print("Moment prefetch after feed reorder, reverse swipe and deletion passed.")
         let known = URL(string: "https://cdn.interkh.com/film/master.m3u8")!
         let alternate = URL(string: "https://video.example.org/film/master.m3u8")!
         precondition(ClipStreamPolicy.needsInspection(known, backup: false))

@@ -317,6 +317,12 @@ public struct ClipsFeedView: View {
                 .preferredColorScheme(.dark)
                 .environment(\.colorScheme, .dark)
         }
+        .onChange(of: activeClips.map(\.id)) { _, _ in
+            guard allowsPlayback else { return }
+            if activeClips.isEmpty { playback.cleanup() }
+            else if currentVisibleClip == nil { ensurePlaybackStarted() }
+            else { playback.updateQueue(activeClips, landing: scrollPhase.isScrolling ? currentClipId : nil) }
+        }
         .onChange(of: settledClipId, initial: true) { _, id in
             if !isModal, customClips == nil, allowsPlayback, let id {
                 playback.progress.select(id)
@@ -769,9 +775,11 @@ public struct ClipsFeedView: View {
         .onChange(of: currentClipId) { oldId, newId in
             AppDiagnostics.shared.log("[ClipsFeedView] currentClipId changed from \(String(describing: oldId)) to \(String(describing: newId)) (phase: \(scrollPhase))")
             isTextExpanded = false
-            // CRITICAL: Only transition playback if scroll is completely idle / settled!
-            // During active dragging (tracking / decelerating), do NOT start the new clip!
-            if !scrollPhase.isScrolling {
+            // Predict the landing page during a drag, but never start playback
+            // until the scroll actually settles.
+            if scrollPhase.isScrolling {
+                playback.updateQueue(activeClips, landing: newId)
+            } else {
                 handleClipSettled()
             }
         }
@@ -814,6 +822,7 @@ public struct ClipsFeedView: View {
               let clip = activeClips.first(where: { $0.id == targetId }) else { return }
 
         if targetId == settledClipId {
+            playback.updateQueue(activeClips)
             return
         }
 

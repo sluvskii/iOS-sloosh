@@ -66,6 +66,7 @@ public final class ClipsRepository: ObservableObject {
     }
 
     public func resetSessionForAccountChange() {
+        ClipStreamResolver.shared.clearCache()
         inFlightComments.values.forEach { $0.cancel() }
         inFlightComments.removeAll()
         commentsCache.removeAll()

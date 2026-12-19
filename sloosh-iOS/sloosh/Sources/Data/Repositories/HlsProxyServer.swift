@@ -1,5 +1,6 @@
 import Foundation
 import Network
+import CryptoKit
 import Security
 import os.log
 #if canImport(Darwin)
@@ -16,8 +17,10 @@ class HlsProxyServer {
     @MainActor
     static func clipProxy(for url: URL, headers: [String: String], voices: [String],
                           preferredVoice: String?, inspectBackup: Bool, startTime: Double?,
-                          edgeConfig: AllohaEdgeSessionConfig?) async throws -> (HlsProxyServer, URL) {
-        let proxy = HlsProxyServer(clipStartTime: startTime)
+                          edgeConfig: AllohaEdgeSessionConfig?, cacheScope: [String]?, lookupID: UUID) async throws -> (HlsProxyServer, URL) {
+        let proxy = HlsProxyServer(clipStartTime: startTime,
+                                   segmentScope: inspectBackup ? nil : cacheScope.map { Self.digest($0) },
+                                   playlistScope: inspectBackup || cacheScope == nil ? nil : lookupID.uuidString)
         proxy.port = .any
         proxy.start(headers: headers, voices: voices, mediaId: "moment",
                     preferredVoiceName: preferredVoice, isCollaps: inspectBackup)
@@ -186,8 +189,19 @@ class HlsProxyServer {
 
     private let clipStartTime: Double?
 
-    private init(clipStartTime: Double? = nil) {
+    private let segmentScope: String?
+    private let playlistScope: String?
+    private var cacheableSegments = Set<URL>()
+
+    private static func digest(_ fields: [String]) -> String {
+        let input = fields.map { "\($0.utf8.count):\($0)" }.joined()
+        return SHA256.hash(data: Data(input.utf8)).map { String(format: "%02x", $0) }.joined()
+    }
+
+    private init(clipStartTime: Double? = nil, segmentScope: String? = nil, playlistScope: String? = nil) {
         self.clipStartTime = clipStartTime
+        self.segmentScope = segmentScope
+        self.playlistScope = playlistScope
         let primaryConfig = URLSessionConfiguration.ephemeral
         primaryConfig.httpMaximumConnectionsPerHost = 32
         primaryConfig.timeoutIntervalForRequest = 12
@@ -888,7 +902,17 @@ class HlsProxyServer {
                     return retryRequest
                 }
 
+                // Never share rewritten playlists between listeners. Only reuse
+                // raw responses from this exact, still-live resolver result.
+                let reusableKey = incomingHeaders["range"] == nil && !currentIsCollaps
+                    ? playlistScope.map { Self.digest([$0, realUrl.absoluteString]) } : nil
+                var fromMemory = false
                 var (data, response): (Data, URLResponse) = try await {
+                    if let reusableKey, let hit = await ClipMediaCache.shared.playlist(reusableKey) {
+                        fromMemory = true
+                        AppDiagnostics.shared.log("[ClipPlayback] playlist hit")
+                        return hit
+                    }
                     do {
                         return try await self.transport.data(for: request)
                     } catch {
@@ -943,6 +967,10 @@ class HlsProxyServer {
 
                 if let content = String(data: data, encoding: .utf8), content.contains("#EXT") {
                     let finalUrl = httpResponse.url ?? realUrl
+                    let vod = content.contains("#EXT-X-ENDLIST")
+                    if let reusableKey, !fromMemory, vod || content.contains("#EXT-X-STREAM-INF") {
+                        await ClipMediaCache.shared.rememberPlaylist(data, response: httpResponse, key: reusableKey)
+                    }
                     let rewritten: String
                     var masterFailoverHosts: [String] = []
                     var masterMaxFps: Double? = nil
@@ -995,6 +1023,13 @@ class HlsProxyServer {
                         let cleanBaseUrl = cleanBaseComps?.url ?? finalUrl
                         let isVideoMediaPlaylist = !lowerFile.contains("-a") && !lowerFile.contains("sub")
 
+                        // Admit only media URIs from a finite primary playlist.
+                        // Exclude keys, subtitles, live streams and byte-range files.
+                        if segmentScope != nil, vod, !currentIsCollaps,
+                           !content.contains("#EXT-X-BYTERANGE"), !content.contains("#EXT-X-KEY:") {
+                            let urls = entries.compactMap { URL(string: $0.uri, relativeTo: cleanBaseUrl)?.absoluteURL }
+                            stateLock.withLock { self.cacheableSegments.formUnion(urls) }
+                        }
                         for entry in entries {
                             mediaDurations[entry.name] = entry.duration
                             mediaStartPts[entry.name] = entry.startPts90k
@@ -1171,6 +1206,28 @@ class HlsProxyServer {
             rangeHeader: incomingRange
         )
         let inspectMode: ProxySegmentInspectionMode = isVideoInspect ? .video : (isAudioInspect ? .audio : .none)
+        var cacheTicket: ClipMediaCache.Ticket?
+        if let segmentScope, !isCollaps, inspectMode == .none,
+           !ClipStreamPolicy.needsInspection(realUrl, backup: false),
+           ["ts", "m4s", "aac"].contains(realUrl.pathExtension.lowercased()),
+           incomingRange == nil || incomingRange == "bytes=0-",
+           stateLock.withLock({ cacheableSegments.contains(realUrl) }) {
+            let key = Self.digest([segmentScope, realUrl.absoluteString])
+            if let result = await ClipMediaCache.shared.lookup(key) {
+                guard !Task.isCancelled, transport.isOpen,
+                      stateLock.withLock({ sessionGeneration == requestGeneration }) else { return }
+                if let data = result.data {
+                    let range = incomingRange == nil ? nil : "bytes 0-\(data.count - 1)/\(data.count)"
+                    AppDiagnostics.shared.log("[ClipPlayback] segment hit bytes=\(data.count)")
+                    markSegmentTransferActivity()
+                    sendResponse(data: data, statusCode: range == nil ? 200 : 206,
+                                 contentType: Self.resolveContentType(for: realUrl, httpResponse: nil),
+                                 contentRange: range, connection: connection)
+                    return
+                }
+                cacheTicket = result.ticket
+            }
+        }
         let tierKey = (inspectMode != .none) ? HlsSegmentShield.tierKey(for: realUrl) : ""
         let segName = realUrl.lastPathComponent
         let originalHostLower = realUrl.host?.lowercased() ?? ""
@@ -1479,7 +1536,8 @@ class HlsProxyServer {
             onInspectionFinished: finishVideoTracker,
             onRefreshAuthHeaders: refreshAuthHeaders,
             latestHeadersProvider: latestSegmentHeadersProvider,
-            onTransferActivity: recordTransferActivity
+            onTransferActivity: recordTransferActivity,
+            cacheTicket: cacheTicket
         )
 
         // Direct edge requests have no URLSession task, but must be cancelled
@@ -2318,6 +2376,8 @@ final class ProxyStreamContext: @unchecked Sendable {
     private var lastSuspectPts90k: UInt64?
     private var lastObservedAudioFormat: (sampleRateIndex: Int, channelConfig: Int)? = nil
     private var finishedTracker = false
+    private let cacheTicket: ClipMediaCache.Ticket?
+    private var capture: ClipSegmentCapture?
 
     init(
         connection: NWConnection,
@@ -2347,8 +2407,10 @@ final class ProxyStreamContext: @unchecked Sendable {
         onInspectionFinished: (() -> Void)?,
         onRefreshAuthHeaders: (@Sendable (String?) async -> [String: String]?)? = nil,
         latestHeadersProvider: (@Sendable () -> [String: String])? = nil,
-        onTransferActivity: (@Sendable () -> Void)? = nil
+        onTransferActivity: (@Sendable () -> Void)? = nil,
+        cacheTicket: ClipMediaCache.Ticket? = nil
     ) {
+        self.cacheTicket = cacheTicket
         self.connection = connection
         self.realUrl = realUrl
         self.transport = transport
@@ -2732,6 +2794,9 @@ final class ProxyStreamContext: @unchecked Sendable {
                 pendingDecisionCommitted = false
                 return .bufferPrefix
             } else {
+                if let cacheTicket {
+                    capture = ClipSegmentCapture(ticket: cacheTicket, response: httpResponse)
+                }
                 pendingDecisionCommitted = true
                 hasSentHeaders = true
                 return .sendHeaders
@@ -2764,6 +2829,7 @@ final class ProxyStreamContext: @unchecked Sendable {
         let action: DataAction = lock.withLock {
             guard !isCancelled, taskId == activeTaskId else { return .ignore }
             if pendingDecisionCommitted {
+                if capture?.append(data) == false { capture = nil }
                 return .passthrough
             }
             pendingBuffer.append(data)
@@ -3091,6 +3157,12 @@ final class ProxyStreamContext: @unchecked Sendable {
         let state: CompletionState = lock.withLock {
             guard !isCancelled, taskId == activeTaskId else { return .ignore }
             if pendingDecisionCommitted {
+                if error == nil, let capture, let body = capture.complete {
+                    Task(priority: .utility) {
+                        await ClipMediaCache.shared.store(body, ticket: capture.ticket, lifetime: capture.lifetime)
+                    }
+                }
+                capture = nil
                 return .committed(error: error)
             }
             if error == nil, let headerData = pendingHeaderData {
