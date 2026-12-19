@@ -15,11 +15,15 @@ class HlsProxyServer {
     // the movie player's headers, voice selection, or segment inspection baselines.
     @MainActor
     static func clipProxy(for url: URL, headers: [String: String], voices: [String],
-                          preferredVoice: String?) async throws -> (HlsProxyServer, URL) {
-        let proxy = HlsProxyServer()
+                          preferredVoice: String?, inspectBackup: Bool, startTime: Double?,
+                          edgeConfig: AllohaEdgeSessionConfig?) async throws -> (HlsProxyServer, URL) {
+        let proxy = HlsProxyServer(clipStartTime: startTime)
         proxy.port = .any
         proxy.start(headers: headers, voices: voices, mediaId: "moment",
-                    preferredVoiceName: preferredVoice, isCollaps: true)
+                    preferredVoiceName: preferredVoice, isCollaps: inspectBackup)
+        if !inspectBackup, let edgeConfig {
+            proxy.startAllohaEdgeSession(config: edgeConfig, initialTime: startTime ?? 0)
+        }
         do {
             // Do not hand AVFoundation a socket that is still starting.
             for _ in 0..<100 {
@@ -180,7 +184,10 @@ class HlsProxyServer {
     // Eager `let` initialization guarantees thread safety across concurrent NWConnection queues.
     private let transport: HlsProxyTransport
 
-    private init() {
+    private let clipStartTime: Double?
+
+    private init(clipStartTime: Double? = nil) {
+        self.clipStartTime = clipStartTime
         let primaryConfig = URLSessionConfiguration.ephemeral
         primaryConfig.httpMaximumConnectionsPerHost = 32
         primaryConfig.timeoutIntervalForRequest = 12
@@ -926,10 +933,10 @@ class HlsProxyServer {
                 }
 
                 let statusCode = httpResponse.statusCode
-                AppDiagnostics.shared.log("HlsProxyServer fetchAndServe: \(realUrl.path) returned \(statusCode)")
+                AppDiagnostics.shared.log("HlsProxyServer fetchAndServe: \(realUrl.lastPathComponent) returned \(statusCode)")
 
                 guard statusCode >= 200 && statusCode < 300 else {
-                    AppDiagnostics.shared.log("HlsProxyServer fetchAndServe: HTTP error \(statusCode) for \(realUrl.path)")
+                    AppDiagnostics.shared.log("HlsProxyServer fetchAndServe: HTTP error \(statusCode) for \(realUrl.lastPathComponent)")
                     self.sendResponse(data: data, statusCode: statusCode, contentType: httpResponse.mimeType ?? "text/plain", contentRange: nil, connection: connection)
                     return
                 }
@@ -1652,13 +1659,14 @@ class HlsProxyServer {
     }
     
     private func rewriteM3u8(content: String, baseUrl: URL, isCollaps: Bool = false) -> String {
-        PlaybackHlsRewriter.rewriteMediaPlaylist(
+        let playlist = PlaybackHlsRewriter.rewriteMediaPlaylist(
             content: content,
             baseUrl: baseUrl,
             isCollaps: isCollaps
         ) { [weak self] uriString in
             self?.proxyUrl(uriString, baseUrl: baseUrl) ?? uriString
         }
+        return ClipStreamPolicy.startingPlaylist(playlist, at: clipStartTime)
     }
     
     private func proxyUrl(_ urlString: String, baseUrl: URL) -> String {

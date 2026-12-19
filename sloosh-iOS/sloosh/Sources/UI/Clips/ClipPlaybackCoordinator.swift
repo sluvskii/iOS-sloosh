@@ -137,13 +137,20 @@ final class ClipPlaybackCoordinator: ObservableObject {
         if let position = allClips.firstIndex(where: { $0.id == clip.id }), allClips.count > 1 {
             nextClip = allClips[(position + 1) % allClips.count]
         }
-        AppDiagnostics.shared.log("[ClipPlayback] start clip=\(clip.id) at=\(targetStartSec) prepared=\(prepared != nil)")
+        guard let attempt = ClipStreamPolicy.attempt(preferBackup: ClipStreamResolver.source == .source2, retry: retryCount) else {
+            isResolving = false
+            isPlaying = false
+            hasError = true
+            return
+        }
+        let start = targetStartSec
+        AppDiagnostics.shared.log("[ClipPlayback] start clip=\(clip.id) at=\(start) attempt=\(attempt) prepared=\(prepared != nil)")
         if let prepared {
             activate(prepared, for: clip)
             return
         }
         resolvePlaybackTask = Task { [weak self] in
-            let slot = await Self.makeSlot(clip, quality: quality)
+            let slot = await Self.makeSlot(clip, quality: quality, start: start, attempt: attempt)
             guard let self, !Task.isCancelled, self.canPlay, self.session.accepts(generation) else {
                 slot?.discard()
                 return
@@ -160,14 +167,20 @@ final class ClipPlaybackCoordinator: ObservableObject {
         ClipStreamPolicy.resumeTime(progress.getPosition(for: clip.id), start: clip.startTime, end: clip.endTime)
     }
 
-    private static func makeSlot(_ clip: MovieClip, quality: String) async -> ClipPlaybackSlot? {
-        let source = ClipStreamResolver.source
+    private static func makeSlot(_ clip: MovieClip, quality: String, start: Double, attempt: ClipStreamPolicy.Attempt,
+                                 excludingSession: String? = nil) async -> ClipPlaybackSlot? {
+        let preference = ClipStreamResolver.source
+        let source: MediaStreamSource = attempt == .backup ? .source2 : .source1
         guard clip.startTime.isFinite, clip.endTime.isFinite, clip.startTime >= 0, clip.endTime > clip.startTime,
-              !Task.isCancelled, let info = await ClipStreamResolver.shared.resolveClip(for: clip),
-              !Task.isCancelled, source == ClipStreamResolver.source else { return nil }
+              !Task.isCancelled,
+              let info = await ClipStreamResolver.shared.resolveClip(for: clip, source: source, refresh: attempt == .freshPrimary),
+              !Task.isCancelled, preference == ClipStreamResolver.source else { return nil }
+        // Adjacent moments often share a movie. Do not start a second
+        // heartbeat on the same live session while the first is playing.
+        if let excludingSession, excludingSession == info.edgeConfig?.sessionIdentity { return nil }
         do {
-            let route = try await ClipStreamRoute(info, quality: quality)
-            guard !Task.isCancelled, source == ClipStreamResolver.source else {
+            let route = try await ClipStreamRoute(info, quality: quality, startTime: start)
+            guard !Task.isCancelled, preference == ClipStreamResolver.source else {
                 route.close()
                 return nil
             }
@@ -195,13 +208,13 @@ final class ClipPlaybackCoordinator: ObservableObject {
         guard canPlay, currentClipId == clip.id else { return }
         AppDiagnostics.shared.log("[ClipPlayback] recovery clip=\(clip.id) reason=\(reason) attempt=\(retryCount)")
         let upcoming = nextClip
-        guard retryCount < 2 else {
+        if quality == nil { ClipStreamResolver.shared.invalidate(clipId: clip.id) }
+        guard ClipStreamPolicy.attempt(preferBackup: ClipStreamResolver.source == .source2, retry: retryCount + 1) != nil else {
             cleanup()
             hasError = true
             return
         }
         retryCount += 1
-        if quality == nil { ClipStreamResolver.shared.invalidate(clipId: clip.id) }
         setupPlayer(for: clip, allClips: [clip] + [upcoming].compactMap { $0 }, isRetry: true,
                     overrideQuality: quality)
     }
@@ -219,7 +232,10 @@ final class ClipPlaybackCoordinator: ObservableObject {
                     stalled += 1
                 }
                 if self.isBuffering != (stalled >= 2) { self.isBuffering = stalled >= 2 }
-                if stalled >= 15 {
+                // A blocked backup segment can exhaust many mirrors. Bound
+                // startup separately so the visible card can change source.
+                let timeout = self.startedAt == nil ? 12 : (self.activeSlot?.source == .source2 ? 5 : 8)
+                if stalled >= timeout {
                     self.recover(clip, reason: "stall")
                     return
                 }
@@ -238,7 +254,10 @@ final class ClipPlaybackCoordinator: ObservableObject {
             guard ClipStreamPolicy.canPrebuffer(connected: network.isConnected, constrained: network.isConstrained,
                                                 lowPower: network.isLowPowerMode),
                   self?.activePlayer?.timeControlStatus == .playing else { return }
-            guard let slot = await Self.makeSlot(nextClip, quality: quality) else { return }
+            guard let start = self?.resumeTime(nextClip),
+                  let attempt = ClipStreamPolicy.attempt(preferBackup: ClipStreamResolver.source == .source2, retry: 0),
+                  let slot = await Self.makeSlot(nextClip, quality: quality, start: start, attempt: attempt,
+                                                 excludingSession: self?.activeSlot?.info.edgeConfig?.sessionIdentity) else { return }
             guard let self, !Task.isCancelled, self.canPlay, self.session.accepts(generation),
                   self.currentQuality == quality else {
                 slot.discard()
@@ -246,7 +265,7 @@ final class ClipPlaybackCoordinator: ObservableObject {
             }
             self.applyQuality(quality, to: slot.item)
             self.nextSlot = slot
-            slot.prepare(at: self.resumeTime(nextClip))
+            slot.prepare(at: start)
         }
     }
 
@@ -256,7 +275,10 @@ final class ClipPlaybackCoordinator: ObservableObject {
             Task { @MainActor in
                 guard let self, let player, self.isCurrent(player, item: observed, generation: generation) else { return }
                 if observed.status == .failed {
-                    let code = (observed.error as NSError?)?.code ?? 0
+                    let error = observed.error as NSError?
+                    let code = error?.code ?? 0
+                    let status = observed.errorLog()?.events.last?.errorStatusCode ?? 0
+                    AppDiagnostics.shared.log("[ClipPlayback] failed domain=\(error?.domain ?? "-") code=\(code) status=\(status)")
                     let alternative = self.activeSlot?.info.qualityUrls.first { $0.key != self.activeSlot?.quality }
                     self.recover(clip, reason: "item \(code)",
                                  quality: [-11848, -15517].contains(code) ? alternative?.key : nil)
@@ -316,6 +338,9 @@ final class ClipPlaybackCoordinator: ObservableObject {
                       self.isVideoReady, self.isPlaying, !self.didHandleEnd, !self.isScrubbing else { return }
                 let seconds = time.seconds
                 guard seconds.isFinite, seconds >= clip.startTime else { return }
+                if self.activeSlot?.info.edgeConfig != nil {
+                    self.activeSlot?.route.updateTime(seconds)
+                }
                 self.clipProgress = min(1, (seconds - clip.startTime) / clip.duration)
                 if seconds > clip.startTime + 0.5 && seconds < clip.endTime - 0.75 {
                     self.progress.savePosition(seconds, for: clip.id)
@@ -328,7 +353,8 @@ final class ClipPlaybackCoordinator: ObservableObject {
         canPlay && session.accepts(generation) && activePlayer === player && player.currentItem === item
     }
 
-    private func seekAndResume(player: AVPlayer, to time: CMTime, completesScrubbing: Bool = false) {
+    private func seekAndResume(player: AVPlayer, to time: CMTime, completesScrubbing: Bool = false,
+                               retryInterrupted: Bool = true) {
         let generation = session.generation
         let item = player.currentItem
         let token = UUID()
@@ -338,6 +364,13 @@ final class ClipPlaybackCoordinator: ObservableObject {
                 guard let self, let player, self.seekID == token,
                       self.isCurrent(player, item: item, generation: generation) else { return }
                 if !finished, let clip = self.currentClip {
+                    // A seek can be superseded without a stream failure. Keep
+                    // the healthy item and retry the latest user target once.
+                    if retryInterrupted, item?.status == .readyToPlay {
+                        self.seekAndResume(player: player, to: time, completesScrubbing: completesScrubbing,
+                                           retryInterrupted: false)
+                        return
+                    }
                     self.recover(clip, reason: "interrupted seek")
                     return
                 }

@@ -6,6 +6,46 @@ enum ClipStreamPolicy {
         return backup || host == "interkh.com" || host.hasSuffix(".interkh.com")
     }
 
+    // A direct MP4 isn't an HLS playlist. Protected backup routes always
+    // retain inspection, even if the URL has no recognizable extension.
+    enum Route {
+        case direct, primaryHLS, inspectedBackup
+    }
+
+    static func route(_ url: URL, backup: Bool) -> Route {
+        if needsInspection(url, backup: backup) { return .inspectedBackup }
+        return url.pathExtension.lowercased() == "m3u8" ? .primaryHLS : .direct
+    }
+
+    enum Attempt {
+        case primary, freshPrimary, backup
+    }
+
+    static func attempt(preferBackup: Bool, retry: Int) -> Attempt? {
+        switch (preferBackup, retry) {
+        case (true, 0), (false, 2): return .backup
+        case (true, 1), (false, 0): return .primary
+        case (true, 2), (false, 1): return .freshPrimary
+        default: return nil
+        }
+    }
+
+    // AVPlayer can fetch the first audio/video segment before readyToPlay.
+    // Give every rendition the same VOD start hint, keeping absolute timestamps
+    // intact for precise seeking, replay, and the per-account checkpoint.
+    static func startingPlaylist(_ playlist: String, at seconds: Double?) -> String {
+        guard let seconds, seconds.isFinite, seconds > 0,
+              playlist.hasPrefix("#EXTM3U\n") else { return playlist }
+        let offset = String(format: "%.3f", locale: Locale(identifier: "en_US_POSIX"), seconds)
+        let tag = "#EXT-X-START:TIME-OFFSET=\(offset),PRECISE=YES"
+        let body = playlist.dropFirst("#EXTM3U\n".count)
+        if body.contains("#EXT-X-START:") {
+            let lines = body.split(separator: "\n", omittingEmptySubsequences: false)
+            return "#EXTM3U\n\(tag)\n" + lines.filter { !$0.hasPrefix("#EXT-X-START:") }.joined(separator: "\n")
+        }
+        return "#EXTM3U\n\(tag)\n" + body
+    }
+
     static func resumeTime(_ saved: Double?, start: Double, end: Double) -> Double {
         guard let saved, saved.isFinite, saved > start + 0.5, saved < end - 0.75 else { return start }
         return saved

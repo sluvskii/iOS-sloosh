@@ -11,6 +11,10 @@ swiftc -parse-as-library \
 "$test_dir/clip-playback-tests"
 
 swiftc -parse-as-library \
+  sloosh/Sources/Data/Models/AllohaTranslationPolicy.swift \
+  sloosh/Sources/Data/Models/PlaybackSubtitle.swift \
+  sloosh/Sources/Data/Repositories/AllohaRuntimeParser.swift \
+  sloosh/Sources/Data/Repositories/PlaybackHlsRewriter.swift \
   sloosh/Sources/UI/Shared/ClipPlaybackPolicy.swift \
   Tests/ClipStreamPolicyTests.swift \
   -o "$test_dir/clip-stream-tests"

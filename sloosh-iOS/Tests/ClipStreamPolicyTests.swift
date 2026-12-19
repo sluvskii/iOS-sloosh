@@ -11,6 +11,46 @@ struct ClipStreamPolicyTests {
         precondition(!ClipStreamPolicy.needsInspection(alternate, backup: false))
         precondition(!ClipStreamPolicy.needsInspection(URL(string: "https://interkh.com.example.org/x")!, backup: false))
 
+        precondition(ClipStreamPolicy.route(alternate, backup: false) == .primaryHLS)
+        precondition(ClipStreamPolicy.route(known, backup: false) == .inspectedBackup)
+        precondition(ClipStreamPolicy.route(alternate, backup: true) == .inspectedBackup)
+        let mp4 = URL(string: "https://video.example.org/film.mp4")!
+        precondition(ClipStreamPolicy.route(mp4, backup: false) == .direct)
+        precondition(ClipStreamPolicy.route(mp4, backup: true) == .inspectedBackup)
+        let headers = [AllohaStreamHeaderPolicy.playlistControlKey: "playlist",
+                       AllohaStreamHeaderPolicy.segmentControlKey: "segment"]
+        precondition(AllohaStreamHeaderPolicy.effectiveHeaders(from: headers, isPlaylist: true) == ["Accepts-Controls": "playlist"])
+        precondition(AllohaStreamHeaderPolicy.effectiveHeaders(from: headers, isPlaylist: false) == ["Accepts-Controls": "segment"])
+
+        let primary = (0...3).map { ClipStreamPolicy.attempt(preferBackup: false, retry: $0) }
+        let backup = (0...3).map { ClipStreamPolicy.attempt(preferBackup: true, retry: $0) }
+        precondition(primary == [.primary, .freshPrimary, .backup, nil])
+        precondition(backup == [.backup, .primary, .freshPrimary, nil])
+
+        let master = "#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH=2000000\nindex-v1.m3u8\n"
+        let media = "#EXTM3U\r\n#EXT-X-START:TIME-OFFSET=0\r\n#EXT-X-TARGETDURATION:8\r\n"
+            + (1...90).map { "#EXTINF:8,\r\nseg-\($0)-a1.ts\r\n" }.joined() + "#EXT-X-ENDLIST\r\n"
+        for input in [master, media, media.replacingOccurrences(of: "-a1", with: "-v1")] {
+            let rewritten = PlaybackHlsRewriter.rewriteMediaPlaylist(content: input, baseUrl: known, isCollaps: true) {
+                "http://127.0.0.1:50000/" + $0
+            }
+            let start = 655.615469514
+            let ready = ClipStreamPolicy.startingPlaylist(rewritten, at: start)
+            precondition(ready.hasPrefix("#EXTM3U\n#EXT-X-START:TIME-OFFSET=655.615,PRECISE=YES\n"))
+            precondition(ready.components(separatedBy: "#EXT-X-START:").count == 2)
+            precondition(ready.contains("http://127.0.0.1:50000/"))
+            precondition(ClipStreamPolicy.startingPlaylist(ready, at: start) == ready)
+            if input != master {
+                let timeline = PlaybackHlsRewriter.extractTimelineEntries(fromMediaPlaylist: ready)
+                precondition(timeline.count == 90 && timeline[81].startSeconds == 648 && timeline[81].endSeconds == 656)
+            }
+            for invalid: Double? in [nil, 0, -1, .infinity, .nan] {
+                precondition(ClipStreamPolicy.startingPlaylist(rewritten, at: invalid) == rewritten)
+            }
+        }
+        precondition(ClipStreamPolicy.startingPlaylist(master, at: 3925.599282338).contains("TIME-OFFSET=3925.599,"))
+        print("Moment HLS routing, start offsets, and bounded source recovery passed.")
+
         let name = "sloosh.clip.tests." + UUID().uuidString
         let defaults = UserDefaults(suiteName: name)!
         defer { defaults.removePersistentDomain(forName: name) }
