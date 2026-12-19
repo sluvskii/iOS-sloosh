@@ -23,9 +23,9 @@ enum ClipStreamPolicy {
 
     static func attempt(preferBackup: Bool, retry: Int) -> Attempt? {
         switch (preferBackup, retry) {
-        case (true, 0), (false, 2): return .backup
+        case (true, 0), (false, 1): return .backup
         case (true, 1), (false, 0): return .primary
-        case (true, 2), (false, 1): return .freshPrimary
+        case (_, 2): return .freshPrimary
         default: return nil
         }
     }

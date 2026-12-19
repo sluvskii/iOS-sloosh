@@ -24,7 +24,7 @@ struct ClipStreamPolicyTests {
 
         let primary = (0...3).map { ClipStreamPolicy.attempt(preferBackup: false, retry: $0) }
         let backup = (0...3).map { ClipStreamPolicy.attempt(preferBackup: true, retry: $0) }
-        precondition(primary == [.primary, .freshPrimary, .backup, nil])
+        precondition(primary == [.primary, .backup, .freshPrimary, nil])
         precondition(backup == [.backup, .primary, .freshPrimary, nil])
 
         let master = "#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH=2000000\nindex-v1.m3u8\n"

@@ -25,3 +25,10 @@ swiftc -parse-as-library \
   Tests/HlsProxyTransportTests.swift \
   -o "$test_dir/proxy-transport-tests"
 "$test_dir/proxy-transport-tests"
+
+swiftc -parse-as-library \
+  sloosh/Sources/UI/Shared/ClipPlaybackPolicy.swift \
+  sloosh/Sources/UI/Shared/ClipStartupRace.swift \
+  Tests/ClipStartupRaceTests.swift \
+  -o "$test_dir/clip-startup-tests"
+"$test_dir/clip-startup-tests"

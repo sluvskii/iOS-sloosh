@@ -70,9 +70,7 @@ final class ClipPlaybackCoordinator: ObservableObject {
     private var timeObserver: Any?
     private var playerStatusObserver: NSKeyValueObservation?
     private var playerTimeStatusObserver: NSKeyValueObservation?
-    private var resolvePlaybackTask: Task<Void, Never>?
-    private var didPerformInitialSeek: Bool = false
-    private var targetStartSec: Double = 0.0
+    private var startup: ClipStartupRace<ClipPlaybackSlot>?
     private var retryCount: Int = 0
     private(set) var wasUserPaused: Bool = false
 
@@ -127,40 +125,46 @@ final class ClipPlaybackCoordinator: ObservableObject {
             hasError = true
             return
         }
-        startedAt = ProcessInfo.processInfo.systemUptime
+        if !isRetry || startedAt == nil { startedAt = ProcessInfo.processInfo.systemUptime }
         isPlaying = !wasUserPaused
         isResolving = true
         isScrubbing = false
         availableQualities = ["Авто"]
-        targetStartSec = resumeTime(clip)
-        clipProgress = (targetStartSec - clip.startTime) / clip.duration
+        let start = resumeTime(clip)
+        clipProgress = (start - clip.startTime) / clip.duration
         if let position = allClips.firstIndex(where: { $0.id == clip.id }), allClips.count > 1 {
             nextClip = allClips[(position + 1) % allClips.count]
         }
-        guard let attempt = ClipStreamPolicy.attempt(preferBackup: ClipStreamResolver.source == .source2, retry: retryCount) else {
-            isResolving = false
-            isPlaying = false
-            hasError = true
-            return
-        }
-        let start = targetStartSec
-        AppDiagnostics.shared.log("[ClipPlayback] start clip=\(clip.id) at=\(start) attempt=\(attempt) prepared=\(prepared != nil)")
-        if let prepared {
-            activate(prepared, for: clip)
-            return
-        }
-        resolvePlaybackTask = Task { [weak self] in
+        let preference = ClipStreamResolver.source
+        AppDiagnostics.shared.log("[ClipPlayback] start clip=\(clip.id) at=\(start) preferred=\(preference.rawValue) prepared=\(prepared != nil)")
+        let race = ClipStartupRace<ClipPlaybackSlot>(
+            preferBackup: preference == .source2, retry: retryCount, start: start
+        ) { attempt in
+            let began = ProcessInfo.processInfo.systemUptime
+            AppDiagnostics.shared.log("[ClipPlayback] resolving clip=\(clip.id) attempt=\(attempt)")
             let slot = await Self.makeSlot(clip, quality: quality, start: start, attempt: attempt)
-            guard let self, !Task.isCancelled, self.canPlay, self.session.accepts(generation) else {
+            let ms = Int((ProcessInfo.processInfo.systemUptime - began) * 1000)
+            AppDiagnostics.shared.log("[ClipPlayback] resolved clip=\(clip.id) attempt=\(attempt) resolveMs=\(ms) available=\(slot != nil)")
+            return slot
+        } completion: { [weak self] slot, index in
+            guard let self, self.canPlay, self.session.accepts(generation) else {
                 slot?.discard()
                 return
             }
-            guard let slot else {
-                self.recover(clip, reason: "resolve")
+            self.startup = nil
+            guard let slot, slot.player.currentItem === slot.item, slot.item.status == .readyToPlay else {
+                slot?.discard()
+                AppDiagnostics.shared.log("[ClipPlayback] exhausted sources clip=\(clip.id)")
+                self.cleanup()
+                self.hasError = true
                 return
             }
+            self.retryCount = index
             self.activate(slot, for: clip)
         }
+        startup = race
+        monitorBuffer(for: clip)
+        race.begin(prepared: prepared)
     }
 
     private func resumeTime(_ clip: MovieClip) -> Double {
@@ -194,14 +198,22 @@ final class ClipPlaybackCoordinator: ObservableObject {
     private func activate(_ slot: ClipPlaybackSlot, for clip: MovieClip) {
         activeSlot = slot
         slot.activate()
-        applyQuality(slot.quality, to: slot.item)
         let keys = slot.info.qualityUrls.keys.filter { $0.hasSuffix("p") }
         availableQualities = ["Авто"] + keys.sorted { $0.localizedStandardCompare($1) == .orderedDescending }
         try? AVAudioSession.sharedInstance().setCategory(.playback, mode: .moviePlayback)
         try? AVAudioSession.sharedInstance().setActive(true)
         activePlayer = slot.player
         attachPlayerObservers(player: slot.player, item: slot.item, clip: clip)
-        monitorBuffer(for: clip)
+        if let startedAt {
+            let ms = Int((ProcessInfo.processInfo.systemUptime - startedAt) * 1000)
+            AppDiagnostics.shared.log("[ClipPlayback] positioned clip=\(clip.id) source=\(slot.source.rawValue) readyMs=\(ms)")
+        }
+        isVideoReady = true
+        isResolving = false
+        isBuffering = false
+        if isPlaying && !wasUserPaused && !isScrubbing {
+            slot.player.playImmediately(atRate: playbackSpeed)
+        }
     }
 
     private func recover(_ clip: MovieClip, reason: String, quality: String? = nil) {
@@ -225,7 +237,12 @@ final class ClipPlaybackCoordinator: ObservableObject {
             var stalled = 0
             while !Task.isCancelled {
                 do { try await Task.sleep(nanoseconds: 1_000_000_000) } catch { return }
-                guard let self, self.canPlay, self.session.accepts(generation), let player = self.activePlayer else { return }
+                guard let self, self.canPlay, self.session.accepts(generation) else { return }
+                // Startup has its own per-source deadlines, including URL resolution.
+                guard let player = self.activePlayer else {
+                    if self.isResolving && self.isPlaying { self.isBuffering = true }
+                    continue
+                }
                 if !self.isPlaying || self.isScrubbing || self.didHandleEnd || player.timeControlStatus == .playing {
                     stalled = 0
                 } else {
@@ -234,7 +251,7 @@ final class ClipPlaybackCoordinator: ObservableObject {
                 if self.isBuffering != (stalled >= 2) { self.isBuffering = stalled >= 2 }
                 // A blocked backup segment can exhaust many mirrors. Bound
                 // startup separately so the visible card can change source.
-                let timeout = self.startedAt == nil ? 12 : (self.activeSlot?.source == .source2 ? 5 : 8)
+                let timeout = self.startedAt == nil ? 12 : 4
                 if stalled >= timeout {
                     self.recover(clip, reason: "stall")
                     return
@@ -249,23 +266,26 @@ final class ClipPlaybackCoordinator: ObservableObject {
         let quality = currentQuality
         prewarmTask = Task { [weak self] in
             // Give the visible seek priority and avoid loading pages during fast swipes.
-            do { try await Task.sleep(nanoseconds: 450_000_000) } catch { return }
+            do { try await Task.sleep(nanoseconds: 150_000_000) } catch { return }
             let network = NetworkMonitor.shared
+            guard let self, self.canPlay, self.session.accepts(generation) else { return }
             guard ClipStreamPolicy.canPrebuffer(connected: network.isConnected, constrained: network.isConstrained,
                                                 lowPower: network.isLowPowerMode),
-                  self?.activePlayer?.timeControlStatus == .playing else { return }
-            guard let start = self?.resumeTime(nextClip),
-                  let attempt = ClipStreamPolicy.attempt(preferBackup: ClipStreamResolver.source == .source2, retry: 0),
+                  self.activePlayer?.timeControlStatus == .playing else {
+                self.prewarmTask = nil
+                return
+            }
+            let start = self.resumeTime(nextClip)
+            guard let attempt = ClipStreamPolicy.attempt(preferBackup: ClipStreamResolver.source == .source2, retry: 0),
                   let slot = await Self.makeSlot(nextClip, quality: quality, start: start, attempt: attempt,
-                                                 excludingSession: self?.activeSlot?.info.edgeConfig?.sessionIdentity) else { return }
-            guard let self, !Task.isCancelled, self.canPlay, self.session.accepts(generation),
+                                                 excludingSession: self.activeSlot?.info.edgeConfig?.sessionIdentity) else { return }
+            guard !Task.isCancelled, self.canPlay, self.session.accepts(generation),
                   self.currentQuality == quality else {
                 slot.discard()
                 return
             }
-            self.applyQuality(quality, to: slot.item)
             self.nextSlot = slot
-            slot.prepare(at: start)
+            slot.prewarm(at: start)
         }
     }
 
@@ -282,20 +302,6 @@ final class ClipPlaybackCoordinator: ObservableObject {
                     let alternative = self.activeSlot?.info.qualityUrls.first { $0.key != self.activeSlot?.quality }
                     self.recover(clip, reason: "item \(code)",
                                  quality: [-11848, -15517].contains(code) ? alternative?.key : nil)
-                } else if observed.status == .readyToPlay && !self.didPerformInitialSeek {
-                    self.didPerformInitialSeek = true
-                    if self.activeSlot?.preparedTime != self.targetStartSec {
-                        let time = CMTime(seconds: self.targetStartSec, preferredTimescale: 600)
-                        let done = await player.seek(to: time, toleranceBefore: .zero, toleranceAfter: .zero)
-                        guard self.isCurrent(player, item: observed, generation: generation) else { return }
-                        guard done else {
-                            self.recover(clip, reason: "seek")
-                            return
-                        }
-                    }
-                    self.isVideoReady = true
-                    self.isResolving = false
-                    if self.isPlaying && !self.wasUserPaused { self.playWithCurrentSpeed() }
                 }
             }
         }
@@ -307,6 +313,10 @@ final class ClipPlaybackCoordinator: ObservableObject {
                     let ms = Int((ProcessInfo.processInfo.systemUptime - started) * 1000)
                     AppDiagnostics.shared.log("[ClipPlayback] playing clip=\(clip.id) startupMs=\(ms)")
                     self.startedAt = nil
+                    item.preferredForwardBufferDuration = 6
+                    if self.currentQuality == "Авто" {
+                        ClipPlaybackSlot.applyQuality("Авто", to: item)
+                    }
                 }
                 self.isBuffering = false
                 if self.qualityTask == nil, self.availableQualities.count == 1, let route = self.activeSlot?.route {
@@ -384,7 +394,6 @@ final class ClipPlaybackCoordinator: ObservableObject {
     func seekToStart(for clip: MovieClip) {
         guard canPlay, let player = activePlayer else { return }
         progress.clearPosition(for: clip.id)
-        targetStartSec = clip.startTime
         seekAndResume(player: player, to: CMTime(seconds: clip.startTime, preferredTimescale: 600))
     }
 
@@ -407,45 +416,12 @@ final class ClipPlaybackCoordinator: ObservableObject {
         if let clip = currentClip, activeSlot?.info.qualityUrls.isEmpty != true {
             setupPlayer(for: clip, allClips: [clip] + [nextClip].compactMap { $0 }, preserveUserPause: true)
         } else {
-            applyQuality(quality, to: activePlayer?.currentItem)
+            ClipPlaybackSlot.applyQuality(quality, to: activePlayer?.currentItem)
             nextSlot?.discard()
             nextSlot = nil
             prewarmTask?.cancel()
             prewarmTask = nil
             prewarmNext()
-        }
-    }
-
-    func applyQuality(_ quality: String, to item: AVPlayerItem?) {
-        guard let item else { return }
-        switch quality {
-        case "2160p", "4K":
-            item.preferredMaximumResolution = CGSize(width: 3840, height: 2160)
-            item.preferredPeakBitRate = 0
-        case "1440p":
-            item.preferredMaximumResolution = CGSize(width: 2560, height: 1440)
-            item.preferredPeakBitRate = 0
-        case "1080p":
-            item.preferredMaximumResolution = CGSize(width: 1920, height: 1080)
-            item.preferredPeakBitRate = 0
-        case "720p":
-            item.preferredMaximumResolution = CGSize(width: 1280, height: 720)
-            item.preferredPeakBitRate = 4_500_000
-        case "480p":
-            item.preferredMaximumResolution = CGSize(width: 854, height: 480)
-            item.preferredPeakBitRate = 2_000_000
-        case "360p":
-            item.preferredMaximumResolution = CGSize(width: 640, height: 360)
-            item.preferredPeakBitRate = 1_000_000
-        default: // "Авто" or unparsed
-            if quality.hasSuffix("p"), let h = Int(quality.replacingOccurrences(of: "p", with: "")) {
-                let w = Int(Double(h) * (16.0 / 9.0))
-                item.preferredMaximumResolution = CGSize(width: w, height: h)
-                item.preferredPeakBitRate = 0
-            } else {
-                item.preferredMaximumResolution = CGSize(width: 1920, height: 1080)
-                item.preferredPeakBitRate = 0
-            }
         }
     }
 
@@ -618,8 +594,8 @@ final class ClipPlaybackCoordinator: ObservableObject {
         session.invalidate()
         isPlaying = false
         saveCurrentSessionPosition()
-        resolvePlaybackTask?.cancel()
-        resolvePlaybackTask = nil
+        startup?.cancel()
+        startup = nil
         playerStatusObserver?.invalidate()
         playerStatusObserver = nil
         playerTimeStatusObserver?.invalidate()
@@ -648,7 +624,6 @@ final class ClipPlaybackCoordinator: ObservableObject {
         hasError = false
         clipProgress = 0.0
         isFastForwarding = false
-        didPerformInitialSeek = false
         nextSlot?.discard()
         nextSlot = nil
         nextClip = nil

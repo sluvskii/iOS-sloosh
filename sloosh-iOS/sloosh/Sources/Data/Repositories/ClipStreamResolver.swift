@@ -24,7 +24,11 @@ public final class ClipStreamResolver {
     public static let shared = ClipStreamResolver()
 
     private var cache: [String: (playback: ResolvedClipPlayback, expiresAt: Date)] = [:]
-    private var activeTasks: [String: Task<ResolvedClipPlayback?, Never>] = [:]
+    private struct Lookup {
+        let task: Task<ResolvedClipPlayback?, Never>
+        var waiters: Set<UUID> = []
+    }
+    private var activeTasks: [String: Lookup] = [:]
 
     private init() {}
 
@@ -32,13 +36,13 @@ public final class ClipStreamResolver {
         let prefix = clipId + "_"
         cache = cache.filter { !$0.key.hasPrefix(prefix) }
         for key in Array(activeTasks.keys) where key.hasPrefix(prefix) {
-            activeTasks.removeValue(forKey: key)?.cancel()
+            activeTasks.removeValue(forKey: key)?.task.cancel()
         }
     }
 
     public func clearCache() {
         cache.removeAll()
-        activeTasks.values.forEach { $0.cancel() }
+        activeTasks.values.forEach { $0.task.cancel() }
         activeTasks.removeAll()
     }
 
@@ -57,10 +61,11 @@ public final class ClipStreamResolver {
         let key = "\(clip.id)_\(source.rawValue)"
         if refresh {
             cache.removeValue(forKey: key)
-            activeTasks.removeValue(forKey: key)?.cancel()
+            activeTasks.removeValue(forKey: key)?.task.cancel()
         }
         if let cached = cache[key], cached.expiresAt > Date() { return cached.playback }
-        if let existing = activeTasks[key] { return await existing.value }
+        guard !Task.isCancelled else { return nil }
+        if let existing = activeTasks[key] { return await wait(for: existing.task, key: key) }
 
         let task = Task<ResolvedClipPlayback?, Never> { @MainActor in
             let result = await self.doResolve(clip: clip, source: source, refresh: refresh)
@@ -78,8 +83,27 @@ public final class ClipStreamResolver {
             }
             return result
         }
-        activeTasks[key] = task
-        return await task.value
+        activeTasks[key] = Lookup(task: task)
+        return await wait(for: task, key: key)
+    }
+
+    // Swipes, a winning alternate source and timeouts release just their own
+    // interest. Downloads or a card taking over a prewarm can still share it.
+    private func wait(for task: Task<ResolvedClipPlayback?, Never>, key: String) async -> ResolvedClipPlayback? {
+        let id = UUID()
+        activeTasks[key]?.waiters.insert(id)
+        return await withTaskCancellationHandler {
+            await task.value
+        } onCancel: {
+            Task { @MainActor [weak self] in
+                // Let the visible card subscribe when a swipe cancels its own
+                // prewarm in this same main-actor turn.
+                try? await Task.sleep(for: .milliseconds(80))
+                guard let self, self.activeTasks[key]?.waiters.remove(id) != nil,
+                      self.activeTasks[key]?.waiters.isEmpty == true else { return }
+                self.activeTasks.removeValue(forKey: key)?.task.cancel()
+            }
+        }
     }
 
     private func doResolve(clip: MovieClip, source: MediaStreamSource, refresh: Bool) async -> ResolvedClipPlayback? {
@@ -138,7 +162,7 @@ public final class ClipStreamResolver {
 
         guard !Task.isCancelled else { return nil }
         // Branch 2: Source 1 (Alloha)
-        _ = await AllohaRepository.shared.ensureTokensLoaded()
+        // fetchByKpId checks its catalog cache before loading tokens on a miss.
         var targetIframe: String? = nil
 
         // 1. Query Alloha dynamic catalog using kpId, tmdbId or title
@@ -168,6 +192,7 @@ public final class ClipStreamResolver {
             }
         }
 
+        guard !Task.isCancelled else { return nil }
         // 2. Fallback to saved clip.iframeUrl if dynamic query didn't yield an iframe
         if (targetIframe == nil || targetIframe?.isEmpty == true),
            let savedIframe = clip.iframeUrl, !savedIframe.isEmpty {
@@ -247,6 +272,7 @@ public final class ClipStreamResolver {
         }
 
 
+        guard !Task.isCancelled else { return nil }
         // 4. Last resort fallback: direct streamUrl (if present and not localhost proxy)
         if let directStr = clip.streamUrl?.trimmingCharacters(in: .whitespacesAndNewlines),
            !directStr.isEmpty,
