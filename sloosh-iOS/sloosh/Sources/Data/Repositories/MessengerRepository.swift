@@ -1302,6 +1302,55 @@ public final class MessengerRepository: ObservableObject {
         conversationsPollingTask = nil
     }
 
+    private func reconcileConversations(data: Data, baseline: [ChatConversation], targetUserId: String) throws -> [ChatConversation] {
+        struct RawChatEntry: Codable {
+            let chatId: String
+            let peerUser: SlooshUser
+            let lastMessageText: String
+            let unreadCount: Int?
+            let updatedAtMs: Int64
+        }
+
+        let chatsDict = try JSONDecoder().decode([String: RawChatEntry]?.self, from: data) ?? [:]
+        let previousConvs = self.conversations
+        let remote: [ChatConversation] = chatsDict.values.map { raw -> ChatConversation in
+            let hasUnreadIncoming: Bool
+            if let memo = self.hasUnreadIncomingByChat[raw.chatId] {
+                hasUnreadIncoming = memo
+            } else {
+                let cachedMsgs = self.loadMessagesFromDisk(chatId: raw.chatId, userId: targetUserId)
+                hasUnreadIncoming = cachedMsgs.contains(where: { $0.senderId != targetUserId && $0.isRead != true })
+            }
+            let serverUnread = raw.unreadCount ?? 0
+            let finalUnread = serverUnread > 0 ? serverUnread : (hasUnreadIncoming ? 1 : 0)
+
+            return ChatConversation(
+                chatId: raw.chatId,
+                peerUser: raw.peerUser,
+                lastMessageText: raw.lastMessageText,
+                unreadCount: finalUnread,
+                updatedAtMs: raw.updatedAtMs
+            )
+        }
+
+        var list: [ChatConversation] = MessengerTimelinePolicy.reconcile(
+            baseline: baseline, current: previousConvs, remote: remote,
+            pending: { self.outboxQueue[$0.chatId]?.isEmpty == false }
+        )
+        for index in list.indices {
+            let item = list[index]
+            guard let pending = outboxQueue[item.chatId]?.last,
+                  pending.timestampMs > item.updatedAtMs,
+                  let local = previousConvs.first(where: { $0.chatId == item.chatId }) else { continue }
+            list[index] = local
+        }
+        list.sort { lhs, rhs in
+            if lhs.updatedAtMs == rhs.updatedAtMs { return lhs.id < rhs.id }
+            return lhs.updatedAtMs > rhs.updatedAtMs
+        }
+        return list
+    }
+
     public func fetchConversations() async {
         if let existing = inFlightConversations {
             await existing.value
@@ -1341,45 +1390,8 @@ public final class MessengerRepository: ObservableObject {
                     return
                 }
 
-                struct RawChatEntry: Codable {
-                    let chatId: String
-                    let peerUser: SlooshUser
-                    let lastMessageText: String
-                    let unreadCount: Int?
-                    let updatedAtMs: Int64
-                }
-
-                let chatsDict = try JSONDecoder().decode([String: RawChatEntry]?.self, from: data) ?? [:]
                 let previousConvs = self.conversations
-                let remote = chatsDict.values.map { raw -> ChatConversation in
-                    let hasUnreadIncoming: Bool
-                    if let memo = self.hasUnreadIncomingByChat[raw.chatId] {
-                        hasUnreadIncoming = memo
-                    } else {
-                        let cachedMsgs = self.loadMessagesFromDisk(chatId: raw.chatId, userId: targetUserId)
-                        hasUnreadIncoming = cachedMsgs.contains(where: { $0.senderId != targetUserId && $0.isRead != true })
-                    }
-                    let serverUnread = raw.unreadCount ?? 0
-                    let finalUnread = serverUnread > 0 ? serverUnread : (hasUnreadIncoming ? 1 : 0)
-
-                    return ChatConversation(
-                        chatId: raw.chatId,
-                        peerUser: raw.peerUser,
-                        lastMessageText: raw.lastMessageText,
-                        unreadCount: finalUnread,
-                        updatedAtMs: raw.updatedAtMs
-                    )
-                }
-                let list = MessengerTimelinePolicy.reconcile(
-                    baseline: baseline, current: previousConvs, remote: remote,
-                    pending: { self.outboxQueue[$0.chatId]?.isEmpty == false }
-                ).map { item in
-                    guard let pending = self.outboxQueue[item.chatId]?.last,
-                          pending.timestampMs > item.updatedAtMs,
-                          let local = previousConvs.first(where: { $0.chatId == item.chatId }) else { return item }
-                    return local
-                }.sorted { $0.updatedAtMs > $1.updatedAtMs || ($0.updatedAtMs == $1.updatedAtMs && $0.id < $1.id) }
-
+                let list = try self.reconcileConversations(data: data, baseline: baseline, targetUserId: targetUserId)
                 if list != previousConvs {
                     self.conversations = list
                     self.saveConversationsToDisk(list, userId: targetUserId)
@@ -1506,11 +1518,15 @@ public final class MessengerRepository: ObservableObject {
                 if read.contains(row.id) { item.isRead = true }
                 return item
             }
-            let merged = MessengerTimelinePolicy.reconcile(
+            var merged: [ChatMessage] = MessengerTimelinePolicy.reconcile(
                 baseline: baseline, current: current, remote: remote,
                 pending: { $0.deliveryStatus == .sending || $0.deliveryStatus == .failed ||
                     self.isMessageInOutbox(chatId: chatId, messageId: $0.id) }
-            ).sorted { $0.timestampMs < $1.timestampMs || ($0.timestampMs == $1.timestampMs && $0.id < $1.id) }
+            )
+            merged.sort { lhs, rhs in
+                if lhs.timestampMs == rhs.timestampMs { return lhs.id < rhs.id }
+                return lhs.timestampMs < rhs.timestampMs
+            }
 
             if let latest = merged.last { updateMonotonicBaseline(with: latest.timestampMs) }
             if merged != current { saveMessagesToDisk(merged, chatId: chatId) }
@@ -3151,9 +3167,13 @@ public final class MessengerRepository: ObservableObject {
 
         let current = loadChannelPostsFromDisk(channelId: channelId)
         guard !Task.isCancelled else { return current }
-        let sorted = MessengerTimelinePolicy.reconcile(
+        var sorted: [ChannelPost] = MessengerTimelinePolicy.reconcile(
             baseline: cached, current: current, remote: Array(combinedMap.values), pending: { _ in false }
-        ).sorted { $0.timestampMs < $1.timestampMs || ($0.timestampMs == $1.timestampMs && $0.id < $1.id) }
+        )
+        sorted.sort { lhs, rhs in
+            if lhs.timestampMs == rhs.timestampMs { return lhs.id < rhs.id }
+            return lhs.timestampMs < rhs.timestampMs
+        }
         saveChannelPostsToDisk(sorted, channelId: channelId)
         return sorted
     }

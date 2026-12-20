@@ -77,7 +77,10 @@ public struct MessengerView: View {
     private var filteredConversations: [ChatConversation] {
         repo.conversations.filter {
             query.matches(name: $0.peerUser.displayTitle, tag: $0.peerUser.displayTag, message: $0.lastMessageText)
-        }.sorted { $0.updatedAtMs > $1.updatedAtMs || ($0.updatedAtMs == $1.updatedAtMs && $0.id < $1.id) }
+        }.sorted { lhs, rhs in
+            if lhs.updatedAtMs == rhs.updatedAtMs { return lhs.id < rhs.id }
+            return lhs.updatedAtMs > rhs.updatedAtMs
+        }
     }
 
     // An existing conversation is already a search result: don't show it twice.
