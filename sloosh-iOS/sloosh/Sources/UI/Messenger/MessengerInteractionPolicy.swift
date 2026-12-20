@@ -277,6 +277,50 @@ enum MessengerConnection: Equatable {
     }
 }
 
+/// Keep the reader's intent separate from the position measured during layout.
+/// A taller composer, a new bubble or a keyboard animation can briefly move
+/// the last row offscreen. Only a drag or a quote jump can opt out of following.
+struct MessengerTimelineViewport: Equatable {
+    private(set) var followsLatest = true
+    private(set) var isNearEnd = true
+    private(set) var hasNewMessages = false
+    private var navigating = false
+
+    mutating func beginNavigation() {
+        navigating = true
+        if !isNearEnd { followsLatest = false }
+    }
+
+    mutating func endNavigation() {
+        navigating = false
+    }
+
+    mutating func updateEndVisibility(_ nearEnd: Bool) {
+        isNearEnd = nearEnd
+        if nearEnd {
+            followsLatest = true
+            hasNewMessages = false
+        } else if navigating {
+            followsLatest = false
+        }
+    }
+
+    mutating func returnToLatest() {
+        navigating = false
+        followsLatest = true
+        hasNewMessages = false
+    }
+
+    mutating func shouldRevealAppend(outgoing: Bool, initial: Bool) -> Bool {
+        guard MessengerTimelinePolicy.followAppend(atBottom: followsLatest, outgoing: outgoing, initial: initial) else {
+            hasNewMessages = true
+            return false
+        }
+        returnToLatest()
+        return true
+    }
+}
+
 enum MessengerTimelinePolicy {
     // Match chats/$chatId/messages/$messageId/text in database.rules.json.
     static let maxTextLength = 4000

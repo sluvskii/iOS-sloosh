@@ -33,8 +33,8 @@ public struct ChatDetailView: View {
     @State private var messageText: String = ""
     @ObservedObject private var connection = MessengerConnectionMonitor.shared
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
-    @State private var atBottom = true
-    @State private var hasNewMessages = false
+    @State private var viewport = MessengerTimelineViewport()
+    @State private var scrollPosition = ScrollPosition(edge: .bottom)
     @State private var visible = false
     @State private var refreshFailed = false
     @State private var retryGeneration = 0
@@ -116,7 +116,6 @@ public struct ChatDetailView: View {
     @State private var isSavingEdit = false
     @State private var editingMessage: ChatMessage? = nil
 
-    @State private var jumpToMessageId: String? = nil
     @State private var highlightedMessageId: String? = nil
     @State private var highlightResetTask: Task<Void, Never>? = nil
     @State private var pendingReactionOverrides: [String: (emoji: String?, expiresAt: Date)] = [:]
@@ -148,10 +147,12 @@ public struct ChatDetailView: View {
         ZStack {
             chatCanvasBackground.ignoresSafeArea()
 
-            messageList
-                .safeAreaInset(edge: .bottom, spacing: 0) {
-                    inputBar
-                }
+            // The scroll viewport ends exactly above the composer, including
+            // when the keyboard, reply preview or multiline input changes height.
+            VStack(spacing: 0) {
+                messageList
+                inputBar.fixedSize(horizontal: false, vertical: true)
+            }
         }
         .navigationTitle("")
         .navigationBarTitleDisplayMode(.inline)
@@ -384,141 +385,165 @@ public struct ChatDetailView: View {
 
     // MARK: - Message List (Minute-Grouping + Calendar Date Pills + Swipe-to-Reply)
 
+    private enum ChatSpace: Hashable { case viewport }
+
     private var messageList: some View {
-        ScrollViewReader { proxy in
-            let stubs = timeline.stubs
-            let byId = timeline.byId
-            ScrollView {
-                LazyVStack(spacing: 0) {
-                    ForEach(messages.enumerated(), id: \.element.id) { index, message in
-                        let isFromMe = message.senderId == currentUserId
-                        let showMeta = MessengerGroupingPolicy.shouldShowMeta(at: index, in: stubs)
-                        let showDate = MessengerGroupingPolicy.shouldShowDateSeparator(at: index, in: stubs)
+        GeometryReader { bounds in
+            let viewportHeight = bounds.size.height
+            ZStack(alignment: .bottomTrailing) {
+                ScrollView {
+                    messageRows
+                        .scrollTargetLayout()
+                        .padding(.vertical, 8)
+                        .onGeometryChange(for: Bool.self) { content in
+                            let bottom = content.frame(in: .named(ChatSpace.viewport)).maxY
+                            return MessengerTimelinePolicy.nearBottom(distance: bottom - viewportHeight)
+                        } action: { nearEnd in
+                            viewport.updateEndVisibility(nearEnd)
+                            if nearEnd { markVisibleChatRead() }
+                        }
+                }
+                .scrollPosition($scrollPosition)
+                .defaultScrollAnchor(.bottom, for: .initialOffset)
+                .defaultScrollAnchor(.bottom, for: .alignment)
+                .defaultScrollAnchor(viewport.followsLatest ? .bottom : .top, for: .sizeChanges)
+                .scrollDismissesKeyboard(.interactively)
+                .scrollEdgeEffectStyle(.soft, for: .all)
+                .onScrollPhaseChange { _, phase in
+                    switch phase {
+                    case .interacting, .decelerating: viewport.beginNavigation()
+                    case .idle: viewport.endNavigation()
+                    default: break
+                    }
+                }
+                .onChange(of: messages.last?.id) { previous, latest in
+                    handleLastMessageChange(previous, latest)
+                }
+                .overlay {
+                    if messages.isEmpty && (refreshFailed || connection.state == .offline) {
+                        if connection.state == .offline {
+                            Text("История загрузится, когда появится сеть.")
+                                .foregroundStyle(.secondary)
+                        } else {
+                            Button("Загрузить историю ещё раз") { retryGeneration += 1 }
+                                .buttonStyle(.glass)
+                        }
+                    }
+                }
 
-                        VStack(spacing: 0) {
-                            if showDate {
-                                dateSeparatorPill(timestampMs: message.timestampMs)
-                            }
-
-                            PeakMessageBubbleView(
-                                message: message,
-                                peerUser: peerUser,
-                                isFromMe: isFromMe,
-                                showMeta: showMeta,
-                                repliedMessage: message.replyToId.flatMap { byId[$0] },
-                                myCurrentReaction: message.reactions?[currentUserId],
-                                contextActions: contextMenuActions(for: message, isFromMe: isFromMe),
-                                isHighlighted: highlightedMessageId == message.id,
-                                onOpenMovie: { movieId in
-                                    selectedMovieIdForDetails = movieId
-                                },
-                                onPlayDirectly: { media in
-                                    if media.isClip && !MomentsFeature.isEnabled {
-                                        MomentsFeature.showUnavailable()
-                                    } else if media.isClip, let clip = media.toMovieClip() {
-                                        selectedClipForPlayback = clip
-                                    } else {
-                                        activeSheet = .directPlay(media)
-                                    }
-                                },
-                                onJumpToMessage: { targetId in
-                                    SlooshHaptics.selection()
-                                    jumpToMessageId = targetId
-                                },
-                                onReact: { emoji, msg in
-                                    addReaction(emoji, to: msg)
-                                },
-                                onRetry: { msg in
-                                    retryMessage(msg)
-                                }
-                            )
-                            .messageSwipeToReply {
-                                beginReply(to: message)
-                            }
-                        }
-                        .id(message.id)
-                        .transition(reduceMotion ? AnyTransition.opacity : .asymmetric(
-                            insertion: .scale(scale: 0.96, anchor: isFromMe ? .bottomTrailing : .bottomLeading)
-                                .combined(with: .opacity),
-                            removal: .opacity
-                        ))
-                    }
-                    Color.clear.frame(height: 8).id(TimelineAnchor.end)
-                }
-                .padding(.top, 8)
-            }
-            .defaultScrollAnchor(.bottom, for: .initialOffset)
-            .defaultScrollAnchor(.bottom, for: .alignment)
-            .defaultScrollAnchor(atBottom ? .bottom : nil, for: .sizeChanges)
-            .scrollDismissesKeyboard(.interactively)
-            .scrollEdgeEffectStyle(.soft, for: .all)
-            .onScrollGeometryChange(for: Bool.self) { geometry in
-                MessengerTimelinePolicy.nearBottom(distance: geometry.contentSize.height + geometry.contentInsets.bottom
-                    - geometry.containerSize.height - geometry.contentOffset.y)
-            } action: { _, nearEnd in
-                atBottom = nearEnd
-                if nearEnd {
-                    hasNewMessages = false
-                    markVisibleChatRead()
+                if !viewport.followsLatest && !messages.isEmpty {
+                    latestButton
                 }
             }
-            .onChange(of: messages.last?.id) { previous, latest in
-                guard latest != nil, let last = messages.last else { return }
-                if let previous, byId[previous] == nil { return } // deletion
-                if MessengerTimelinePolicy.followAppend(atBottom: atBottom, outgoing: last.senderId == currentUserId,
-                                                        initial: previous == nil) {
-                    withAnimation(previous == nil || reduceMotion ? nil : .smooth(duration: 0.23)) {
-                        proxy.scrollTo(TimelineAnchor.end, anchor: .bottom)
-                    }
-                } else {
-                    hasNewMessages = true
-                }
-            }
-            .onChange(of: jumpToMessageId) { _, targetId in
-                guard let targetId else { return }
-                withAnimation(reduceMotion ? nil : .smooth(duration: 0.32)) {
-                    proxy.scrollTo(targetId, anchor: .center)
-                }
-                triggerHighlight(for: targetId)
-                jumpToMessageId = nil
-            }
-            .overlay(alignment: .bottomTrailing) {
-                if !atBottom && !messages.isEmpty {
-                    Button {
-                        withAnimation(reduceMotion ? nil : .smooth(duration: 0.28)) {
-                            proxy.scrollTo(TimelineAnchor.end, anchor: .bottom)
-                        }
-                    } label: {
-                        HStack(spacing: 6) {
-                            if hasNewMessages { Text("Новые").font(.subheadline.weight(.medium)) }
-                            Image(systemName: "arrow.down").font(.body.weight(.semibold))
-                        }
-                        .frame(minWidth: 44, minHeight: 44)
-                        .padding(.horizontal, hasNewMessages ? 14 : 0)
-                        .glassEffect(.regular.interactive(), in: Capsule())
-                    }
-                    .buttonStyle(.plain)
-                    .accessibilityLabel(hasNewMessages ? "К новым сообщениям" : "К последнему сообщению")
-                    .padding(.horizontal, 12)
-                    .padding(.bottom, 8)
-                    .transition(.opacity)
-                }
-            }
-            .overlay {
-                if messages.isEmpty && (refreshFailed || connection.state == .offline) {
-                    if connection.state == .offline {
-                        Text("История загрузится, когда появится сеть.")
-                            .foregroundStyle(.secondary)
-                    } else {
-                        Button("Загрузить историю ещё раз") { retryGeneration += 1 }
-                            .buttonStyle(.glass)
-                    }
-                }
-            }
+            .coordinateSpace(name: ChatSpace.viewport)
         }
     }
 
-    private enum TimelineAnchor: Hashable { case end }
+    private var latestButton: some View {
+        Button {
+            viewport.returnToLatest()
+            scrollToLatest(animated: true)
+        } label: {
+            HStack(spacing: 6) {
+                if viewport.hasNewMessages { Text("Новые").font(.subheadline.weight(.medium)) }
+                Image(systemName: "arrow.down").font(.body.weight(.semibold))
+            }
+            .padding(.horizontal, viewport.hasNewMessages ? 14 : 0)
+            .frame(minWidth: 44, minHeight: 44)
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .glassEffect(.regular.interactive(), in: Capsule())
+        .contentShape(Rectangle())
+        .accessibilityLabel(viewport.hasNewMessages ? "К новым сообщениям" : "К последнему сообщению")
+        .padding(.horizontal, 12)
+        .padding(.bottom, 8)
+        .transition(.opacity)
+    }
+
+    private func handleLastMessageChange(_ previous: String?, _ latest: String?) {
+        guard latest != nil, let last = messages.last else { return }
+        if let previous, timeline.byId[previous] == nil { return } // deletion
+        if viewport.shouldRevealAppend(outgoing: last.senderId == currentUserId, initial: previous == nil) {
+            scrollToLatest(animated: previous != nil)
+        }
+    }
+
+    private func scrollToLatest(animated: Bool) {
+        // An edge remains valid while the lazy stack measures additional rows.
+        withAnimation(animated && !reduceMotion ? .smooth(duration: 0.23) : nil) {
+            scrollPosition.scrollTo(edge: .bottom)
+        }
+    }
+
+    private func revealQuote(_ id: String) {
+        guard timeline.byId[id] != nil else { return }
+        viewport.beginNavigation()
+        withAnimation(reduceMotion ? nil : .smooth(duration: 0.32)) {
+            scrollPosition.scrollTo(id: id, anchor: .center)
+        }
+        triggerHighlight(for: id)
+    }
+
+    private var messageRows: some View {
+        let stubs = timeline.stubs
+        let byId = timeline.byId
+        return LazyVStack(spacing: 0) {
+            ForEach(messages.enumerated(), id: \.element.id) { index, message in
+                let isFromMe = message.senderId == currentUserId
+                let showMeta = MessengerGroupingPolicy.shouldShowMeta(at: index, in: stubs)
+                let showDate = MessengerGroupingPolicy.shouldShowDateSeparator(at: index, in: stubs)
+
+                VStack(spacing: 0) {
+                    if showDate {
+                        dateSeparatorPill(timestampMs: message.timestampMs)
+                    }
+
+                    PeakMessageBubbleView(
+                        message: message,
+                        peerUser: peerUser,
+                        isFromMe: isFromMe,
+                        showMeta: showMeta,
+                        repliedMessage: message.replyToId.flatMap { byId[$0] },
+                        myCurrentReaction: message.reactions?[currentUserId],
+                        contextActions: contextMenuActions(for: message, isFromMe: isFromMe),
+                        isHighlighted: highlightedMessageId == message.id,
+                        onOpenMovie: { movieId in
+                            selectedMovieIdForDetails = movieId
+                        },
+                        onPlayDirectly: { media in
+                            if media.isClip && !MomentsFeature.isEnabled {
+                                MomentsFeature.showUnavailable()
+                            } else if media.isClip, let clip = media.toMovieClip() {
+                                selectedClipForPlayback = clip
+                            } else {
+                                activeSheet = .directPlay(media)
+                            }
+                        },
+                        onJumpToMessage: { targetId in
+                            SlooshHaptics.selection()
+                            revealQuote(targetId)
+                        },
+                        onReact: { emoji, msg in
+                            addReaction(emoji, to: msg)
+                        },
+                        onRetry: { msg in
+                            retryMessage(msg)
+                        }
+                    )
+                    .messageSwipeToReply {
+                        beginReply(to: message)
+                    }
+                }
+                .id(message.id)
+                .transition(reduceMotion ? AnyTransition.opacity : .asymmetric(
+                    insertion: .scale(scale: 0.96, anchor: isFromMe ? .bottomTrailing : .bottomLeading)
+                        .combined(with: .opacity),
+                    removal: .opacity
+                ))
+            }
+        }
+    }
 
     private func dateSeparatorPill(timestampMs: Int64) -> some View {
         Text(MessengerGroupingPolicy.formatDateHeader(timestampMs: timestampMs))
@@ -787,7 +812,7 @@ public struct ChatDetailView: View {
 
         if sortedMerged != self.messages {
             let appended = !messages.isEmpty && sortedMerged.last?.id != messages.last?.id &&
-                sortedMerged.count > messages.count && atBottom
+                sortedMerged.count > messages.count && viewport.followsLatest
             withAnimation(appended && !reduceMotion ? .smooth(duration: 0.23) : nil) {
                 messages = sortedMerged
             }
@@ -819,7 +844,7 @@ public struct ChatDetailView: View {
     }
 
     private func markVisibleChatRead() {
-        guard session.active && atBottom else { return }
+        guard session.active && viewport.isNearEnd else { return }
         repo.markMessagesAsRead(chatId: currentChatId, peerUserId: peerUser.id)
     }
 

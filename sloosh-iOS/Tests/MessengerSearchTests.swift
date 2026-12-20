@@ -143,6 +143,37 @@ struct MessengerSearchTests {
         check(MessengerTimelinePolicy.followAppend(atBottom: false, outgoing: true, initial: false), "Send reveals new bubble")
         check(MessengerTimelinePolicy.followAppend(atBottom: false, outgoing: false, initial: true), "First load reveals the latest message")
         check(MessengerTimelinePolicy.nearBottom(distance: -5) && !MessengerTimelinePolicy.nearBottom(distance: 100), "Bounce and history scroll")
+        var viewport = MessengerTimelineViewport()
+        viewport.updateEndVisibility(false) // keyboard opening or multiline composer
+        check(viewport.followsLatest && !viewport.isNearEnd, "Keyboard layout alone cannot enter history or mark unseen messages read")
+        for _ in 0..<12 {
+            check(viewport.shouldRevealAppend(outgoing: true, initial: false), "Rapid sends stay attached to the bottom edge")
+            viewport.updateEndVisibility(false)
+        }
+        check(viewport.followsLatest && !viewport.hasNewMessages, "No false down arrow during rapid sends")
+        viewport.updateEndVisibility(true)
+        viewport.beginNavigation()
+        viewport.updateEndVisibility(MessengerTimelinePolicy.nearBottom(distance: -140))
+        check(viewport.followsLatest, "Bottom overscroll keeps the arrow hidden")
+        viewport.updateEndVisibility(false)
+        viewport.endNavigation()
+        check(!viewport.followsLatest && !viewport.isNearEnd, "Scroll into history detaches from the bottom")
+        check(!viewport.shouldRevealAppend(outgoing: false, initial: false) && viewport.hasNewMessages,
+              "Incoming messages preserve the reader's position and show a badge")
+        viewport.returnToLatest()
+        check(viewport.followsLatest && !viewport.hasNewMessages && !viewport.isNearEnd, "Arrow reattaches but does not signal a read before arrival")
+        viewport.updateEndVisibility(true)
+        viewport.beginNavigation() // quote
+        viewport.updateEndVisibility(false)
+        viewport.endNavigation()
+        check(!viewport.followsLatest, "Quote jumps can leave the bottom")
+        check(viewport.shouldRevealAppend(outgoing: true, initial: false) && viewport.followsLatest, "Replying from history restores following")
+        viewport.updateEndVisibility(true)
+        viewport.beginNavigation()
+        viewport.updateEndVisibility(false)
+        viewport.updateEndVisibility(true)
+        viewport.endNavigation()
+        check(viewport.followsLatest && viewport.isNearEnd, "Manual return to latest reattaches")
         check(MessengerTimelinePolicy.canSend(String(repeating: "я", count: 4000)), "Full-length Cyrillic message")
         check(!MessengerTimelinePolicy.canSend(String(repeating: "я", count: 4001)), "Over-limit draft stays unsent")
         check(!MessengerTimelinePolicy.canSend(String(repeating: "🎥", count: 2001)), "Account for UTF-16 surrogate pairs")
@@ -167,7 +198,13 @@ struct MessengerSearchTests {
         check(chatSource.contains(".sharedBackgroundVisibility(.hidden)"), "ChatDetailView hides toolbar pill so header avatar stays a crisp circle")
         check(chatSource.contains("colorScheme == .dark ? Color.black"), "ChatDetailView uses true black background in dark mode for bubble contrast")
         check(chatSource.contains(".lineLimit(nil)") && chatSource.contains(".fixedSize(horizontal: false, vertical: true)"), "The message body requests unlimited, intrinsic height")
-        check(!chatSource.contains("asyncAfter(deadline:") && chatSource.contains(".defaultScrollAnchor(atBottom"), "Keyboard uses native anchoring, no delayed scroll")
+        check(!chatSource.contains("asyncAfter(deadline:") && chatSource.contains(".defaultScrollAnchor(viewport.followsLatest"), "Keyboard uses native anchoring, no delayed scroll")
+        check(chatSource.contains("scrollPosition.scrollTo(edge: .bottom)") && !chatSource.contains("TimelineAnchor.end"),
+              "Rapid sends and the down button use the native edge instead of a lazy spacer")
+        check(chatSource.contains("content.frame(in: .named(ChatSpace.viewport))") && !chatSource.contains("contentInsets.bottom"),
+              "End visibility is measured above the composer without counting safe-area insets twice")
+        check(chatSource.contains(".scrollTargetLayout()") && chatSource.contains("scrollPosition.scrollTo(id: id, anchor: .center)"),
+              "Quotes still address their individual rows")
         check(chatSource.contains("repo.retrySendMessage(") && !chatSource.contains("updatedMsg.timestampMs ="), "Retry uses the durable original message")
         check(!chatSource.contains("iMessageReactionPickerView"), "Legacy two-step reaction picker is removed")
 
