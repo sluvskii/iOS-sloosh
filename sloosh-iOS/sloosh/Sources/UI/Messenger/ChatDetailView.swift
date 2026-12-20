@@ -34,6 +34,7 @@ public struct ChatDetailView: View {
     @ObservedObject private var connection = MessengerConnectionMonitor.shared
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @State private var viewport = MessengerTimelineViewport()
+    @State private var composerHeight = ChatComposerLayout.singleLineHeight
     @State private var scrollPosition = ScrollPosition(edge: .bottom)
     @State private var visible = false
     @State private var refreshFailed = false
@@ -147,12 +148,9 @@ public struct ChatDetailView: View {
         ZStack {
             chatCanvasBackground.ignoresSafeArea()
 
-            // The scroll viewport ends exactly above the composer, including
-            // when the keyboard, reply preview or multiline input changes height.
-            VStack(spacing: 0) {
-                messageList
-                inputBar.fixedSize(horizontal: false, vertical: true)
-            }
+            // Extend to the device edge but keep system keyboard avoidance.
+            messageList
+                .ignoresSafeArea(.container, edges: .bottom)
         }
         .navigationTitle("")
         .navigationBarTitleDisplayMode(.inline)
@@ -389,7 +387,7 @@ public struct ChatDetailView: View {
 
     private var messageList: some View {
         GeometryReader { bounds in
-            let viewportHeight = bounds.size.height
+            let visibleBottom = ChatComposerLayout.visibleBottom(height: bounds.size.height, barHeight: composerHeight)
             ZStack(alignment: .bottomTrailing) {
                 ScrollView {
                     messageRows
@@ -397,7 +395,7 @@ public struct ChatDetailView: View {
                         .padding(.vertical, 8)
                         .onGeometryChange(for: Bool.self) { content in
                             let bottom = content.frame(in: .named(ChatSpace.viewport)).maxY
-                            return MessengerTimelinePolicy.nearBottom(distance: bottom - viewportHeight)
+                            return MessengerTimelinePolicy.nearBottom(distance: bottom - visibleBottom)
                         } action: { nearEnd in
                             viewport.updateEndVisibility(nearEnd)
                             if nearEnd { markVisibleChatRead() }
@@ -419,6 +417,15 @@ public struct ChatDetailView: View {
                 .onChange(of: messages.last?.id) { previous, latest in
                     handleLastMessageChange(previous, latest)
                 }
+                // Keep the scroll surface behind the glass. The bar supplies the
+                // actual scroll inset; its measurement only positions the arrow
+                // and determines which messages are visible above the input.
+                .safeAreaBar(edge: .bottom, spacing: 0) {
+                    inputBar
+                        .onGeometryChange(for: CGFloat.self) { $0.size.height } action: { height in
+                            composerHeight = height
+                        }
+                }
                 .overlay {
                     if messages.isEmpty && (refreshFailed || connection.state == .offline) {
                         if connection.state == .offline {
@@ -433,6 +440,7 @@ public struct ChatDetailView: View {
 
                 if !viewport.followsLatest && !messages.isEmpty {
                     latestButton
+                        .padding(.bottom, composerHeight)
                 }
             }
             .coordinateSpace(name: ChatSpace.viewport)
@@ -456,7 +464,7 @@ public struct ChatDetailView: View {
         .glassEffect(.regular.interactive(), in: Capsule())
         .contentShape(Rectangle())
         .accessibilityLabel(viewport.hasNewMessages ? "К новым сообщениям" : "К последнему сообщению")
-        .padding(.horizontal, 12)
+        .padding(.horizontal, ChatComposerLayout.margin)
         .padding(.bottom, 8)
         .transition(.opacity)
     }
@@ -609,7 +617,7 @@ public struct ChatDetailView: View {
                         .font(.system(size: 16, weight: .semibold))
                         .foregroundStyle(.primary)
                         .glassForeground()
-                        .frame(width: 40, height: 40)
+                        .frame(width: ChatComposerLayout.controlSize, height: ChatComposerLayout.controlSize)
                         .contentShape(Circle())
                         .glassEffect(.regular.interactive(), in: Circle())
                 }
@@ -618,8 +626,8 @@ public struct ChatDetailView: View {
                 .accessibilityLabel("Фильм или совместный выбор")
             }
 
-            // Floating Glass Text Field Capsule / Morphing Box (Telegram-style inline reply/edit)
-            VStack(alignment: .leading, spacing: isExpandedInput ? 8 : 4) {
+            // The text row and both buttons share a baseline when the preview grows.
+            VStack(alignment: .leading, spacing: 0) {
                 // 1. Inline Reply Preview
                 if let replying = replyingMessage {
                     HStack(spacing: 8) {
@@ -654,8 +662,8 @@ public struct ChatDetailView: View {
                         }
                         .buttonStyle(.plain)
                     }
-                    .padding(.top, 4)
-                    .padding(.bottom, 6)
+                    .padding(.top, 10)
+                    .padding(.bottom, 2)
                     .transition(.asymmetric(
                         insertion: .opacity.combined(with: .move(edge: .bottom)),
                         removal: .opacity.combined(with: .move(edge: .bottom))
@@ -696,8 +704,8 @@ public struct ChatDetailView: View {
                         }
                         .buttonStyle(.plain)
                     }
-                    .padding(.top, 4)
-                    .padding(.bottom, 6)
+                    .padding(.top, 10)
+                    .padding(.bottom, 2)
                     .transition(.asymmetric(
                         insertion: .opacity.combined(with: .move(edge: .bottom)),
                         removal: .opacity.combined(with: .move(edge: .bottom))
@@ -706,25 +714,27 @@ public struct ChatDetailView: View {
 
                 // 3. Text Input Field
                 TextField("Сообщение", text: $messageText, axis: .vertical)
-                    .font(.system(size: 16))
+                    .textFieldStyle(.plain)
+                    .font(.system(size: 17))
                     .foregroundColor(.primary)
                     .tint(colorScheme == .dark ? Color.white : Color.black)
                     .lineLimit(1...6)
                     .focused($isInputFocused)
-                    .frame(minHeight: 32)
+                    .padding(.vertical, 9)
+                    .frame(maxWidth: .infinity, minHeight: ChatComposerLayout.controlSize, alignment: .leading)
                     .disabled(isSavingEdit)
                 if trimmedText.utf16.count > MessengerTimelinePolicy.maxTextLength {
                     Text("Слишком длинное сообщение · до 4 000 знаков")
                         .font(.caption)
                         .foregroundStyle(.red)
                         .fixedSize(horizontal: false, vertical: true)
+                        .padding(.bottom, 10)
                 }
             }
-            .padding(.vertical, isExpandedInput ? 8 : 5)
             .padding(.horizontal, 14)
             .glassEffect(
                 .regular.interactive(),
-                in: RoundedRectangle(cornerRadius: 21, style: .continuous)
+                in: RoundedRectangle(cornerRadius: ChatComposerLayout.controlSize / 2, style: .continuous)
             )
 
             // Telegram-style Animated Sliding/Popping Send Button
@@ -736,7 +746,7 @@ public struct ChatDetailView: View {
                         .font(.system(size: 17, weight: .bold))
                         .foregroundColor(colorScheme == .dark ? .black : .white)
                         .glassForeground(isInverted: true)
-                        .frame(width: 40, height: 40)
+                        .frame(width: ChatComposerLayout.controlSize, height: ChatComposerLayout.controlSize)
                         .background(
                             Circle()
                                 .fill(colorScheme == .dark ? Color.white : Color.black)
@@ -754,8 +764,8 @@ public struct ChatDetailView: View {
                 .accessibilityLabel(editingMessage == nil ? "Отправить" : "Сохранить")
             }
         }
-        .padding(.horizontal, 12)
-        .padding(.vertical, 6)
+        .padding(.top, ChatComposerLayout.topSpacing)
+        .padding([.horizontal, .bottom], ChatComposerLayout.margin)
         .animation(reduceMotion ? nil : .smooth(duration: 0.2), value: hasTextToSending)
         .animation(reduceMotion ? nil : .smooth(duration: 0.2), value: isExpandedInput)
     }

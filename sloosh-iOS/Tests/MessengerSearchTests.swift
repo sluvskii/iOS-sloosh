@@ -143,6 +143,21 @@ struct MessengerSearchTests {
         check(MessengerTimelinePolicy.followAppend(atBottom: false, outgoing: true, initial: false), "Send reveals new bubble")
         check(MessengerTimelinePolicy.followAppend(atBottom: false, outgoing: false, initial: true), "First load reveals the latest message")
         check(MessengerTimelinePolicy.nearBottom(distance: -5) && !MessengerTimelinePolicy.nearBottom(distance: 100), "Bounce and history scroll")
+        let compactBar = ChatComposerLayout.singleLineHeight
+        check(ChatComposerLayout.margin == 12 && ChatComposerLayout.controlSize == 44 && compactBar == 62,
+              "Collapsed input has a 44pt row with 6pt above and 12pt below")
+        for height: CGFloat in [740, 412, 270] { // tall screen, keyboard, landscape
+            for extra: CGFloat in [0, 48, 100, 148] { // preview, multiline, both
+                let bar = compactBar + extra
+                let edge = ChatComposerLayout.visibleBottom(height: height, barHeight: bar)
+                check(edge + bar == height, "Only the measured bar is reserved above the device edge or keyboard")
+                check(MessengerTimelinePolicy.nearBottom(distance: (height - bar) - edge) &&
+                      !MessengerTimelinePolicy.nearBottom(distance: height - edge),
+                      "A row obscured by the composer is not treated as fully visible")
+            }
+        }
+        check(ChatComposerLayout.visibleBottom(height: 180, barHeight: 210) == 0,
+              "A compact window with a tall preview cannot have a negative viewport")
         var viewport = MessengerTimelineViewport()
         viewport.updateEndVisibility(false) // keyboard opening or multiline composer
         check(viewport.followsLatest && !viewport.isNearEnd, "Keyboard layout alone cannot enter history or mark unseen messages read")
@@ -205,6 +220,15 @@ struct MessengerSearchTests {
               "End visibility is measured above the composer without counting safe-area insets twice")
         check(chatSource.contains(".scrollTargetLayout()") && chatSource.contains("scrollPosition.scrollTo(id: id, anchor: .center)"),
               "Quotes still address their individual rows")
+        check(chatSource.contains(".safeAreaBar(edge: .bottom, spacing: 0)") &&
+              chatSource.contains(".scrollEdgeEffectStyle(.soft, for: .all)"),
+              "The native bottom bar lets messages scroll behind the glass")
+        check(chatSource.contains(".ignoresSafeArea(.container, edges: .bottom)") &&
+              chatSource.contains(".padding([.horizontal, .bottom], ChatComposerLayout.margin)"),
+              "Identical side and bottom margins without disabling keyboard avoidance")
+        check(chatSource.contains(".padding(.bottom, composerHeight)") &&
+              chatSource.contains("barHeight: composerHeight"),
+              "The jump button and end detection follow the actual bar height")
         check(chatSource.contains("repo.retrySendMessage(") && !chatSource.contains("updatedMsg.timestampMs ="), "Retry uses the durable original message")
         check(!chatSource.contains("iMessageReactionPickerView"), "Legacy two-step reaction picker is removed")
 

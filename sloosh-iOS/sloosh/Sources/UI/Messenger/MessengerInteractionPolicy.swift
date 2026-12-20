@@ -277,6 +277,19 @@ enum MessengerConnection: Equatable {
     }
 }
 
+/// The keyboard already reduces the available height. Only the glass bar
+/// itself occupies space inside that area. Its measured height includes padding.
+enum ChatComposerLayout {
+    static let margin: CGFloat = 12
+    static let controlSize: CGFloat = 44
+    static let topSpacing: CGFloat = 6
+    static let singleLineHeight = topSpacing + controlSize + margin
+
+    static func visibleBottom(height: CGFloat, barHeight: CGFloat) -> CGFloat {
+        max(0, height - barHeight)
+    }
+}
+
 /// Keep the reader's intent separate from the position measured during layout.
 /// A taller composer, a new bubble or a keyboard animation can briefly move
 /// the last row offscreen. Only a drag or a quote jump can opt out of following.
