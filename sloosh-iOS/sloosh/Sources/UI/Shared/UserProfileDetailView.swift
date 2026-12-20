@@ -91,7 +91,7 @@ public struct UserProfileDetailView: View {
                     actionsBarView
 
                     // 3. Published Moments Grid (Standard 3-column poster grid matching app design)
-                    publishedClipsSection
+                    if MomentsFeature.isEnabled { publishedClipsSection }
 
                     // 4. Тир-листы автора
                     authorTierListsSection

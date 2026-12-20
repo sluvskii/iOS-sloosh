@@ -117,6 +117,11 @@ struct MessengerSearchTests {
         // MARK: - 6. Messenger Source Contracts
 
         let contentSource = try String(contentsOfFile: "sloosh/Sources/UI/Home/ContentView.swift", encoding: .utf8)
+        check(contentSource.contains("Tab(value: .messenger)") && contentSource.contains("MessengerView()"), "Chats has a dedicated tab without the feed")
+        check(contentSource.components(separatedBy: "selectedTab = .chatDestination").count == 3, "Chat and channel notifications both select the active messaging tab")
+        check(contentSource.contains("if MomentsFeature.isEnabled && selectedTab == .home"), "Disabled feed cannot prefetch on Home")
+        let feedSource = try String(contentsOfFile: "sloosh/Sources/Data/Repositories/ClipsRepository.swift", encoding: .utf8)
+        check(feedSource.contains("func fetchFeed(forceRefresh: Bool = false) async {\n        guard MomentsFeature.isEnabled else { return }"), "Disabled feed refuses background refresh")
         check(!contentSource.contains(".sheet(item: $deepLinkManager.targetChatPeer)"), "Notifications route to real Messenger stack without modal chat sheet crutch")
         check(!contentSource.contains(".sheet(item: $deepLinkManager.targetChannel)"), "Channel notifications route to real Messenger stack without modal channel sheet crutch")
 

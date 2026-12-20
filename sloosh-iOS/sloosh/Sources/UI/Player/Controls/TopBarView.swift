@@ -318,9 +318,9 @@ private struct TopBarRightDualActionsGroup: View {
     var body: some View {
         HStack(spacing: 0) {
             watchPartyControl
-            clipControl
+            if MomentsFeature.isEnabled { clipControl }
         }
-        .padding(.horizontal, 2)
+        .padding(.horizontal, MomentsFeature.isEnabled ? 2 : 0)
         .frame(height: 44)
         .glassEffect(.regular.interactive(), in: .capsule)
         .glassEffectID("rightGroup", in: glassNamespace)

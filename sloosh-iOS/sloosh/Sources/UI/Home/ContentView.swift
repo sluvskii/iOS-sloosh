@@ -5,6 +5,9 @@ private enum AppTab: Hashable {
     case home
     case search
     case clips
+    case messenger
+
+    static var chatDestination: AppTab { MomentsFeature.isEnabled ? .clips : .messenger }
     case continueWatching
     case profile
 }
@@ -104,11 +107,22 @@ struct ContentView: View {
                     } label: {
                         tabLabel("Поиск", systemImage: "magnifyingglass")
                     }
-                    Tab(value: .clips) {
-                        ClipsFeedView(isSelected: selectedTab == .clips)
-                            .id(authRepo.currentUser?.id)
-                    } label: {
-                        tabLabel("Моменты", systemImage: "sparkles.tv.fill")
+                    if MomentsFeature.isEnabled {
+                        Tab(value: .clips) {
+                            ClipsFeedView(isSelected: selectedTab == .clips)
+                                .id(authRepo.currentUser?.id)
+                        } label: {
+                            tabLabel("Моменты", systemImage: "sparkles.tv.fill")
+                        }
+                    } else {
+                        Tab(value: .messenger) {
+                            NavigationStack {
+                                MessengerView()
+                            }
+                        } label: {
+                            tabLabel("Чаты", systemImage: "bubble.left.and.bubble.right.fill")
+                        }
+                        .badge(authRepo.isAuthenticated ? messengerRepo.totalUnreadCount : 0)
                     }
                     Tab(value: .continueWatching) {
                         ContinueView()
@@ -127,14 +141,14 @@ struct ContentView: View {
                 .id(authRepo.currentUser?.id)
                 .tabViewStyle(.tabBarOnly)
                 .background {
-                    if selectedTab == .home && activePlayerConfig == nil && !miniPlayer.isExpandedPresented {
+                    if MomentsFeature.isEnabled && selectedTab == .home && activePlayerConfig == nil && !miniPlayer.isExpandedPresented {
                         ClipLandingPrefetch().id(authRepo.currentUser?.id)
                     }
                 }
                 .tabBarMinimizeBehavior(tabBarMinimizeOnScroll ? .onScrollDown : .never)
                 .tint(Color.slooshAccent)
                 .onChange(of: selectedTab) { _, newTab in
-                    if newTab == .clips {
+                    if MomentsFeature.isEnabled && newTab == .clips {
                         Task {
                             await ClipsRepository.shared.fetchFeed()
                         }
@@ -299,7 +313,7 @@ struct ContentView: View {
                 }
             }
             .onChange(of: deepLinkManager.targetClipId) { _, newValue in
-                if newValue != nil {
+                if MomentsFeature.isEnabled && newValue != nil {
                     selectedTab = .clips
                 }
             }
@@ -308,7 +322,7 @@ struct ContentView: View {
                     selectedTab = .profile
                 }
             }
-            .onChange(of: deepLinkManager.targetChatPeer) { _, newPeer in
+            .onChange(of: deepLinkManager.targetChatPeer, initial: true) { _, newPeer in
                 guard newPeer != nil else { return }
                 if miniPlayer.isExpandedPresented {
                     miniPlayer.collapseFromExpanded()
@@ -316,9 +330,9 @@ struct ContentView: View {
                 if activePlayerConfig != nil {
                     activePlayerConfig = nil
                 }
-                selectedTab = .clips
+                selectedTab = .chatDestination
             }
-            .onChange(of: deepLinkManager.targetChannel) { _, newChannel in
+            .onChange(of: deepLinkManager.targetChannel, initial: true) { _, newChannel in
                 guard newChannel != nil else { return }
                 if miniPlayer.isExpandedPresented {
                     miniPlayer.collapseFromExpanded()
@@ -326,7 +340,7 @@ struct ContentView: View {
                 if activePlayerConfig != nil {
                     activePlayerConfig = nil
                 }
-                selectedTab = .clips
+                selectedTab = .chatDestination
             }
         }
         .overlay {

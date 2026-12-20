@@ -1,6 +1,6 @@
 import SwiftUI
 
-/// Pushed from Moments: back returns to the feed, compose opens a real user picker.
+/// Hosted in the Chats tab or pushed from the feed when Moments is enabled.
 public struct MessengerView: View {
     @ObservedObject private var repo = MessengerRepository.shared
     @ObservedObject private var authRepo = AuthRepository.shared
@@ -42,7 +42,7 @@ public struct MessengerView: View {
                 AppEmptyStateView(
                     icon: "bubble.left.and.bubble.right",
                     title: "Сообщения для своих",
-                    description: "Войдите, чтобы переписываться и делиться фильмами и моментами.",
+                    description: "Войдите, чтобы переписываться и делиться фильмами.",
                     action: .init(label: "Войти в аккаунт", handler: { showAuthSheet = true })
                 )
             } else {

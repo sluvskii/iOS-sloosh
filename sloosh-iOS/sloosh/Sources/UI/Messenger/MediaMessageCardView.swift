@@ -216,9 +216,16 @@ public struct MediaMessageCardView: View {
             .buttonStyle(.plain)
 
             // Кнопка "Смотреть"
-            playButton
-                .padding(.horizontal, 4)
-                .padding(.bottom, 4)
+            if media.isClip && !MomentsFeature.isEnabled {
+                Text("Момент временно недоступен")
+                    .font(.footnote)
+                    .foregroundStyle(.secondary)
+                    .padding(.bottom, 4)
+            } else {
+                playButton
+                    .padding(.horizontal, 4)
+                    .padding(.bottom, 4)
+            }
         }
         .padding(8)
         .frame(width: 220)

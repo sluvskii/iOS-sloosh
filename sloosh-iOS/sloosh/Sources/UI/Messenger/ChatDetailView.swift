@@ -460,7 +460,9 @@ public struct ChatDetailView: View {
                                         selectedMovieIdForDetails = movieId
                                     },
                                     onPlayDirectly: { media in
-                                        if media.isClip, let clip = media.toMovieClip() {
+                                        if media.isClip && !MomentsFeature.isEnabled {
+                                            MomentsFeature.showUnavailable()
+                                        } else if media.isClip, let clip = media.toMovieClip() {
                                             selectedClipForPlayback = clip
                                         } else {
                                             activeSheet = .directPlay(media)

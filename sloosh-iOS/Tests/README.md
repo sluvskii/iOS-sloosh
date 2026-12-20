@@ -1,5 +1,10 @@
 # Проверка жизненного цикла «Моментов»
 
+При `MomentsFeature.isEnabled = false` в `ClipsRepository.swift` проверить вкладку
+«Чаты», отсутствие запросов ленты при запуске и в профиле, отсутствие ножниц
+в плеере. Старые сообщения и ссылки на моменты не должны запускать плеер.
+Для ручной проверки самой ленты включить флаг и пересобрать приложение.
+
 `bash sloosh-iOS/Tests/run-clip-playback-tests.sh` — автономные Swift-тесты
 политики доступа, поколения сессии и арбитража плееров. Запускаются в macOS CI
 перед сборкой iOS; не требуют симулятора, API-ключа или сети. Арбитраж тестируется
@@ -152,13 +157,13 @@ whitespace, Cyrillic/case-insensitive name search, tags with/without @, message
 preview text, punctuation and empty-tag false positives.
 
 Manual on-device checklist (not covered by the standalone query test):
-- Moments → Chats → back returns to the same feed; no Edit/proxy/camera controls.
+- Chats replaces Moments and shows the unread count. Open a chat notification from Home and on cold launch.
 - Bottom tab bar stays available on the chat list (guest/authenticated). Opening an
   individual conversation hides it; returning to the list restores it. Check both
   an existing conversation and a newly selected peer from compose. Preserve the
   user's global tab-bar minimize-on-scroll preference.
-- Guest can return or sign in; authenticated header has back + compose only.
-- Open an existing conversation, back to list, back to Moments; all back controls
+- Guest can switch tabs or sign in. The authenticated tab root shows compose without a back button.
+- Open an existing conversation, back to list, switch tabs; all back controls
   use the same standard glass chevron, no platter morphing between unrelated actions.
 - Long name, online/offline/typing status, light/dark theme, VoiceOver labels.
 - Search with empty list, whitespace-only input, fast typing/clearing; opening and

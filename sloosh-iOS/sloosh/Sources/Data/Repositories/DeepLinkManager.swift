@@ -64,6 +64,7 @@ final class DeepLinkManager: ObservableObject {
         if let queryItems = components.queryItems,
            let clipId = queryItems.first(where: { $0.name == "clipId" || $0.name == "clip" || (components.host == "clip" && $0.name == "id") })?.value,
            !clipId.isEmpty {
+            guard MomentsFeature.isEnabled else { MomentsFeature.showUnavailable(); return }
             let cleanClipId = clipId.trimmingCharacters(in: .whitespacesAndNewlines)
             AppDiagnostics.shared.log("DeepLinkManager: extracted clipId=\(cleanClipId)")
             withAnimation(.spring(response: 0.35, dampingFraction: 0.85)) {

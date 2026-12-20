@@ -3,6 +3,15 @@ import UIKit
 import SwiftUI
 import Combine
 
+/// Single switch for the feed, prefetch, creation, profiles and shared links.
+enum MomentsFeature {
+    static let isEnabled = false
+
+    @MainActor static func showUnavailable() {
+        ToastManager.shared.show(title: "Моменты временно недоступны", icon: "info.circle")
+    }
+}
+
 @MainActor
 public final class ClipsRepository: ObservableObject {
     public static let shared = ClipsRepository()
@@ -37,6 +46,7 @@ public final class ClipsRepository: ObservableObject {
     @Published public private(set) var viewedClipIds: Set<String> = []
 
     private init() {
+        guard MomentsFeature.isEnabled else { return }
         loadLikedClipsFromDisk()
         loadViewedClipsFromDisk()
         loadFeedFromDisk()
@@ -109,6 +119,7 @@ public final class ClipsRepository: ObservableObject {
     }
 
     public func fetchFeed(forceRefresh: Bool = false) async {
+        guard MomentsFeature.isEnabled else { return }
         if let existing = inFlightFeed {
             if !forceRefresh || inFlightFeedForced {
                 await existing.value
@@ -590,6 +601,7 @@ public final class ClipsRepository: ObservableObject {
     // MARK: - Author Clips
 
     public func fetchClips(forAuthorId authorId: String, forceRefresh: Bool = true) async -> [MovieClip] {
+        guard MomentsFeature.isEnabled else { return [] }
         if forceRefresh || clips.isEmpty {
             await fetchFeed(forceRefresh: forceRefresh)
         }

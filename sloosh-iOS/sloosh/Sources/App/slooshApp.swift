@@ -214,7 +214,7 @@ struct slooshApp: App {
             }
             try? await Task.sleep(for: .milliseconds(1200))
             SharedWebViewProvider.shared.prewarm()
-            await ClipsRepository.shared.fetchFeed()
+            if MomentsFeature.isEnabled { await ClipsRepository.shared.fetchFeed() }
         }
     }
 
@@ -304,7 +304,7 @@ struct slooshApp: App {
                             if AuthRepository.shared.isAuthenticated {
                                 await Self.warmupAuthenticatedServices()
                             }
-                            await ClipsRepository.shared.fetchFeed()
+                            if MomentsFeature.isEnabled { await ClipsRepository.shared.fetchFeed() }
                         }
                     }
                 }
