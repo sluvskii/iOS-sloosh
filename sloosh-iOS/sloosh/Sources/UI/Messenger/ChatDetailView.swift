@@ -464,7 +464,7 @@ public struct ChatDetailView: View {
         .glassEffect(.regular.interactive(), in: Capsule())
         .contentShape(Rectangle())
         .accessibilityLabel(viewport.hasNewMessages ? "К новым сообщениям" : "К последнему сообщению")
-        .padding(.horizontal, ChatComposerLayout.margin)
+        .padding(.horizontal, ChatComposerLayout.horizontalMargin)
         .padding(.bottom, 8)
         .transition(.opacity)
     }
@@ -765,7 +765,9 @@ public struct ChatDetailView: View {
             }
         }
         .padding(.top, ChatComposerLayout.topSpacing)
-        .padding([.horizontal, .bottom], ChatComposerLayout.margin)
+        .padding(.horizontal, ChatComposerLayout.horizontalMargin)
+        .padding(.bottom, ChatComposerLayout.bottomMargin(focused: isInputFocused))
+        .animation(reduceMotion ? nil : .smooth(duration: 0.2), value: isInputFocused)
         .animation(reduceMotion ? nil : .smooth(duration: 0.2), value: hasTextToSending)
         .animation(reduceMotion ? nil : .smooth(duration: 0.2), value: isExpandedInput)
     }
