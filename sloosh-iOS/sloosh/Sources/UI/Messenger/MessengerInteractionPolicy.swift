@@ -259,3 +259,52 @@ public enum MessengerGroupingPolicy {
             : dayMonthYearFormatter.string(from: date)
     }
 }
+
+
+enum MessengerConnection: Equatable {
+    case offline, reconnecting, live
+
+    init(network: Bool, socket: Bool) {
+        self = !network ? .offline : socket ? .live : .reconnecting
+    }
+
+    var caption: String? {
+        switch self {
+        case .offline: return "Нет сети"
+        case .reconnecting: return "Подключение…"
+        case .live: return nil
+        }
+    }
+}
+
+enum MessengerTimelinePolicy {
+    // Match chats/$chatId/messages/$messageId/text in database.rules.json.
+    static let maxTextLength = 4000
+
+    static func canSend(_ text: String) -> Bool {
+        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        return !trimmed.isEmpty && trimmed.utf16.count <= maxTextLength
+    }
+
+    static func nearBottom(distance: CGFloat) -> Bool { distance <= 44 }
+
+    static func followAppend(atBottom: Bool, outgoing: Bool, initial: Bool) -> Bool {
+        initial || outgoing || atBottom
+    }
+
+    // A GET is a snapshot. Replay only changes made since it started, including
+    // deletes, read receipts and WebSocket deliveries. An unchanged local row
+    // missing on the server really was removed, unless it is still queued.
+    static func reconcile<Item: Identifiable & Equatable>(
+        baseline: [Item], current: [Item], remote: [Item], pending: (Item) -> Bool
+    ) -> [Item] {
+        let before = Dictionary(baseline.map { ($0.id, $0) }, uniquingKeysWith: { _, last in last })
+        let local = Dictionary(current.map { ($0.id, $0) }, uniquingKeysWith: { _, last in last })
+        var result = Dictionary(remote.map { ($0.id, $0) }, uniquingKeysWith: { _, last in last })
+        for id in before.keys where local[id] == nil { result[id] = nil }
+        for item in current where before[item.id] != item || (pending(item) && result[item.id] == nil) {
+            result[item.id] = item
+        }
+        return Array(result.values)
+    }
+}

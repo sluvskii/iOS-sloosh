@@ -114,6 +114,40 @@ struct MessengerSearchTests {
         check(MessengerGroupingPolicy.formatDateHeader(timestampMs: Int64(nowDate.timeIntervalSince1970 * 1000), now: nowDate, calendar: cal) == "Сегодня", "Same-day header formats as Сегодня")
         check(MessengerGroupingPolicy.formatDateHeader(timestampMs: Int64(yesterdayDate.timeIntervalSince1970 * 1000), now: nowDate, calendar: cal) == "Вчера", "Previous-day header formats as Вчера")
 
+        // A refresh can complete after a WebSocket event, deletion or offline send.
+        struct Row: Identifiable, Equatable {
+            let id: Int
+            let body: String
+            init(_ id: Int, _ body: String) { self.id = id; self.body = body }
+        }
+        let original = [Row(1, "original"), Row(2, "gone"), Row(3, "old"), Row(4, "queued"), Row(5, "old")]
+        let current = [Row(1, "edited"), Row(3, "old"), Row(4, "queued"), Row(5, "old"), Row(6, "socket")]
+        let remote = [Row(1, "original"), Row(2, "gone"), Row(5, "fresh"), Row(7, "remote")]
+        let merged = MessengerTimelinePolicy.reconcile(
+            baseline: original, current: current, remote: remote, pending: { $0.id == 4 }
+        ).sorted { $0.id < $1.id }
+        check(merged == [Row(1, "edited"), Row(4, "queued"), Row(5, "fresh"), Row(6, "socket"), Row(7, "remote")],
+              "Stale snapshots preserve local edits and WebSocket appends, respect both deletions and keep queued sends")
+        let empty = MessengerTimelinePolicy.reconcile(baseline: original, current: current, remote: [], pending: { $0.id == 4 })
+        check(Set(empty.map(\.id)) == [1, 4, 6], "An empty server snapshot cannot erase concurrent changes")
+        let echo = MessengerTimelinePolicy.reconcile(baseline: [], current: [Row(6, "socket")],
+                                                   remote: [Row(6, "socket")], pending: { _ in false })
+        check(echo.count == 1, "Duplicate echo has one stable row")
+        let confirmed = MessengerTimelinePolicy.reconcile(baseline: current, current: current,
+                                                         remote: [Row(4, "sent")], pending: { $0.id == 4 })
+        check(confirmed == [Row(4, "sent")], "Server confirmation supersedes queued copy")
+        check(MessengerConnection(network: false, socket: true) == .offline, "Reachability beats stale socket")
+        check(MessengerConnection(network: true, socket: false) == .reconnecting, "Show connection in progress")
+        check(MessengerConnection(network: true, socket: true).caption == nil, "Healthy transport shows peer status")
+        check(!MessengerTimelinePolicy.followAppend(atBottom: false, outgoing: false, initial: false), "Reading history keeps position")
+        check(MessengerTimelinePolicy.followAppend(atBottom: false, outgoing: true, initial: false), "Send reveals new bubble")
+        check(MessengerTimelinePolicy.followAppend(atBottom: false, outgoing: false, initial: true), "First load reveals the latest message")
+        check(MessengerTimelinePolicy.nearBottom(distance: -5) && !MessengerTimelinePolicy.nearBottom(distance: 100), "Bounce and history scroll")
+        check(MessengerTimelinePolicy.canSend(String(repeating: "я", count: 4000)), "Full-length Cyrillic message")
+        check(!MessengerTimelinePolicy.canSend(String(repeating: "я", count: 4001)), "Over-limit draft stays unsent")
+        check(!MessengerTimelinePolicy.canSend(String(repeating: "🎥", count: 2001)), "Account for UTF-16 surrogate pairs")
+        check(!MessengerTimelinePolicy.canSend(" \n\t "), "Whitespace-only drafts cannot be sent")
+
         // MARK: - 6. Messenger Source Contracts
 
         let contentSource = try String(contentsOfFile: "sloosh/Sources/UI/Home/ContentView.swift", encoding: .utf8)
@@ -132,6 +166,9 @@ struct MessengerSearchTests {
         check(chatSource.contains("enum ChatSheetDestination") && chatSource.contains(".sheet(item: $activeSheet"), "ChatDetailView consolidates all sheets into one modifier so MovieSelectorSheet never collides")
         check(chatSource.contains(".sharedBackgroundVisibility(.hidden)"), "ChatDetailView hides toolbar pill so header avatar stays a crisp circle")
         check(chatSource.contains("colorScheme == .dark ? Color.black"), "ChatDetailView uses true black background in dark mode for bubble contrast")
+        check(chatSource.contains(".lineLimit(nil)") && chatSource.contains(".fixedSize(horizontal: false, vertical: true)"), "The message body requests unlimited, intrinsic height")
+        check(!chatSource.contains("asyncAfter(deadline:") && chatSource.contains(".defaultScrollAnchor(atBottom"), "Keyboard uses native anchoring, no delayed scroll")
+        check(chatSource.contains("repo.retrySendMessage(") && !chatSource.contains("updatedMsg.timestampMs ="), "Retry uses the durable original message")
         check(!chatSource.contains("iMessageReactionPickerView"), "Legacy two-step reaction picker is removed")
 
         let channelSource = try String(contentsOfFile: "sloosh/Sources/UI/Messenger/ChannelDetailView.swift", encoding: .utf8)

@@ -32,7 +32,6 @@ public struct ChannelDetailView: View {
     @State private var editingPost: ChannelPost? = nil
     @State private var isShowingInfo: Bool = false
     @State private var isMuted: Bool = false
-    @State private var isSending: Bool = false
 
     @State private var selectedMovieIdForDetails: String? = nil
     @State private var activeSheet: ChannelSheetDestination? = nil
@@ -43,7 +42,10 @@ public struct ChannelDetailView: View {
 
     @State private var postToDelete: ChannelPost? = nil
     @State private var showDeletePostAlert: Bool = false
-    @State private var pollTask: Task<Void, Never>? = nil
+    @ObservedObject private var connection = MessengerConnectionMonitor.shared
+    @Environment(\.scenePhase) private var scenePhase
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @State private var atBottom = true
 
     @FocusState private var isInputFocused: Bool
     @Environment(\.colorScheme) private var colorScheme
@@ -79,46 +81,18 @@ public struct ChannelDetailView: View {
         return posts.first(where: { $0.isPinned })
     }
 
-    private var isMultilineInput: Bool {
-        inputText.contains("\n") || inputText.count > 32
-    }
-
     private var hasTextToSending: Bool {
         !inputText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || attachedMedia != nil
     }
 
-    private var inputBarCornerRadius: CGFloat {
-        isMultilineInput ? 18 : 22
-    }
-
-    private var deviceBottomSafeArea: CGFloat {
-        let scenes = UIApplication.shared.connectedScenes
-        let windowScene = scenes.compactMap { $0 as? UIWindowScene }.first(where: { $0.activationState == .foregroundActive })
-            ?? scenes.compactMap { $0 as? UIWindowScene }.first
-        let keyWindow = windowScene?.windows.first(where: { $0.isKeyWindow })
-            ?? windowScene?.windows.first
-        let bottom = keyWindow?.safeAreaInsets.bottom ?? 34
-        return bottom > 0 ? bottom : 34
-    }
-
-    private var collapsedHorizontalPadding: CGFloat {
-        min(20, max(12, deviceBottomSafeArea * 0.45))
-    }
-
-    private var inputBarHorizontalPadding: CGFloat {
-        isInputFocused ? 8 : collapsedHorizontalPadding
-    }
-
-    private var inputBarVerticalPadding: CGFloat {
-        isInputFocused ? 8 : 4
-    }
+    private let inputBarHorizontalPadding: CGFloat = 12
 
     public var body: some View {
         ZStack {
             channelCanvasBackground.ignoresSafeArea()
 
             postsFeed
-                .safeAreaInset(edge: .bottom) {
+                .safeAreaInset(edge: .bottom, spacing: 0) {
                     VStack(spacing: 6) {
                         if let media = attachedMedia {
                             HStack(spacing: 10) {
@@ -202,10 +176,14 @@ public struct ChannelDetailView: View {
                             .font(.system(size: 16, weight: .semibold))
                             .foregroundStyle(.primary)
                             .lineLimit(1)
-                        Text(currentChannel.formattedSubscriberCount)
-                            .font(.system(size: 12))
-                            .foregroundStyle(.secondary)
-                            .lineLimit(1)
+                        if connection.state == .live {
+                            Text(currentChannel.formattedSubscriberCount)
+                                .font(.system(size: 12))
+                                .foregroundStyle(.secondary)
+                                .lineLimit(1)
+                        } else {
+                            MessengerConnectionLabel(state: connection.state)
+                        }
                     }
                 }
                 .buttonStyle(.plain)
@@ -281,14 +259,13 @@ public struct ChannelDetailView: View {
             }
             Button("Отмена", role: .cancel) {}
         }
-        .task {
+        .task(id: scenePhase == .active ? connection.state : .offline) {
+            guard scenePhase == .active, connection.state != .offline else { return }
             SlooshRealtimeClient.shared.subscribeChannels(ids: [currentChannel.id])
-            let cached = repo.loadChannelPostsFromDisk(channelId: currentChannel.id)
-            if !cached.isEmpty {
-                self.posts = cached
+            while !Task.isCancelled {
+                await loadPosts()
+                try? await Task.sleep(for: .seconds(connection.state == .live ? 20 : 2.5))
             }
-            await loadPosts()
-            startPolling()
         }
         .onReceive(repo.realtimeChannelEventPublisher) { event in
             guard event.channelId == currentChannel.id else { return }
@@ -304,12 +281,9 @@ public struct ChannelDetailView: View {
         }
         .onAppear {
             repo.setActiveChannel(currentChannel.id)
-            startPolling()
         }
         .onDisappear {
             repo.clearActiveChannel(currentChannel.id)
-            pollTask?.cancel()
-            pollTask = nil
         }
         .fullWidthSwipeBack()
         .tint(Color.primary)
@@ -446,10 +420,19 @@ public struct ChannelDetailView: View {
                 }
                 .scrollDismissesKeyboard(.interactively)
                 .scrollEdgeEffectStyle(.soft, for: .all)
-                .defaultScrollAnchor(.bottom)
+                .defaultScrollAnchor(.bottom, for: .initialOffset)
+                .defaultScrollAnchor(atBottom ? .bottom : nil, for: .sizeChanges)
+                .onScrollGeometryChange(for: Bool.self) { scroll in
+                    MessengerTimelinePolicy.nearBottom(distance: scroll.contentSize.height + scroll.contentInsets.bottom
+                        - scroll.containerSize.height - scroll.contentOffset.y)
+                } action: { _, nearEnd in
+                    atBottom = nearEnd
+                }
                 .onChange(of: posts.count) { oldCount, newCount in
-                    if newCount > oldCount, let lastPost = posts.last {
-                        withAnimation(.spring(duration: 0.34, bounce: 0.08)) {
+                    if newCount > oldCount, let lastPost = posts.last,
+                       MessengerTimelinePolicy.followAppend(atBottom: atBottom, outgoing: lastPost.authorId == currentUserId,
+                                                            initial: oldCount == 0) {
+                        withAnimation(reduceMotion || oldCount == 0 ? nil : .smooth(duration: 0.23)) {
                             proxy.scrollTo(lastPost.id, anchor: .bottom)
                         }
                     }
@@ -491,9 +474,8 @@ public struct ChannelDetailView: View {
             }
             .glassEffect(
                 .regular.interactive(),
-                in: RoundedRectangle(cornerRadius: inputBarCornerRadius, style: .continuous)
+                in: RoundedRectangle(cornerRadius: 21, style: .continuous)
             )
-            .animation(.easeInOut(duration: 0.2), value: isMultilineInput)
 
             if hasTextToSending {
                 Button {
@@ -517,13 +499,13 @@ public struct ChannelDetailView: View {
                         removal: .scale(scale: 0.3).combined(with: .opacity).combined(with: .move(edge: .trailing))
                     )
                 )
-                .disabled(isSending)
+                .disabled(connection.state == .offline)
+                .accessibilityLabel(editingPost == nil ? "Опубликовать" : "Сохранить")
             }
         }
         .padding(.horizontal, inputBarHorizontalPadding)
-        .padding(.vertical, inputBarVerticalPadding)
-        .animation(.spring(response: 0.35, dampingFraction: 0.8), value: isInputFocused)
-        .animation(.spring(response: 0.32, dampingFraction: 0.78), value: hasTextToSending)
+        .padding(.vertical, 6)
+        .animation(reduceMotion ? nil : .smooth(duration: 0.2), value: hasTextToSending)
     }
 
     // MARK: - Subscriber Action Bar
@@ -631,27 +613,8 @@ public struct ChannelDetailView: View {
 
     private func loadPosts() async {
         let list = await repo.fetchChannelPosts(channelId: currentChannel.id)
-        if !list.isEmpty {
-            syncPosts(remoteList: list)
-        }
-    }
-
-    private func startPolling() {
-        pollTask?.cancel()
-        pollTask = Task {
-            while !Task.isCancelled {
-                let intervalNs: UInt64 = SlooshRealtimeClient.shared.isConnected
-                    ? 20_000_000_000
-                    : 2_500_000_000
-                try? await Task.sleep(nanoseconds: intervalNs)
-                if Task.isCancelled { break }
-                guard NetworkMonitor.shared.isConnected else { continue }
-                let list = await repo.fetchChannelPosts(channelId: currentChannel.id)
-                await MainActor.run {
-                    self.syncPosts(remoteList: list)
-                }
-            }
-        }
+        guard !Task.isCancelled else { return }
+        syncPosts(remoteList: list)
     }
 
     private func publishPostAction() {
@@ -673,7 +636,6 @@ public struct ChannelDetailView: View {
             self.inputText = ""
             self.attachedMedia = nil
             self.editingPost = nil
-            self.isSending = false
 
             Task {
                 _ = await repo.editChannelPost(
@@ -706,7 +668,6 @@ public struct ChannelDetailView: View {
                 self.attachedMedia = nil
             }
             self.inputText = ""
-            self.isSending = false
 
             Task {
                 _ = await repo.publishChannelPost(optimisticPost)

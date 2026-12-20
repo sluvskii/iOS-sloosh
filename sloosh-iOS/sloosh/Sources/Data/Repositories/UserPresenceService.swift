@@ -73,6 +73,7 @@ public final class UserPresenceService: ObservableObject {
     private var heartbeatTimer: Timer?
     private var lastOnlineHeartbeatAt: Date = .distantPast
     private var lastOnlineHeartbeatUserId: String?
+    private var typingChatId: String?
     private var typingDebounceTask: Task<Void, Never>?
     private var lastTypingSentAt: Date = .distantPast
     private var lastWsTypingSentAt: Date = .distantPast
@@ -153,6 +154,12 @@ public final class UserPresenceService: ObservableObject {
         SlooshRealtimeClient.shared.subscribePresence(uids: uids)
     }
 
+    func endPeerTyping(chatId: String, peerUserId: String) {
+        let key = "\(chatId)|\(peerUserId)"
+        wsTypingExpiryTasks.removeValue(forKey: key)?.cancel()
+        if wsTypingState[key] != nil { wsTypingState.removeValue(forKey: key) }
+    }
+
     public func liveTypingState(chatId: String, peerUserId: String) -> Bool? {
         guard SlooshRealtimeClient.shared.isConnected else { return nil }
         let key = "\(chatId)|\(peerUserId)"
@@ -176,6 +183,7 @@ public final class UserPresenceService: ObservableObject {
     }
 
     public func updateCache(userId: String, isOnline: Bool, lastSeenMs: Int64?) {
+        if let old = presenceCache[userId], old.isOnline == isOnline && old.lastSeenMs == lastSeenMs { return }
         presenceCache[userId] = (isOnline, lastSeenMs)
     }
 
@@ -348,6 +356,9 @@ public final class UserPresenceService: ObservableObject {
 
     public func sendTyping(chatId: String, peerUserId: String? = nil) {
         guard let currentUser = AuthRepository.shared.currentUser, !currentUser.isAnonymous else { return }
+        guard NetworkMonitor.shared.isConnected else { return }
+        if let previous = typingChatId, previous != chatId { clearTyping(chatId: previous) }
+        typingChatId = chatId
         let now = Date()
         let nowMs = Int64(now.timeIntervalSince1970 * 1000)
         let resolvedPeer = peerUserId ?? inferPeerUid(chatId: chatId, selfUid: currentUser.id)
@@ -380,10 +391,14 @@ public final class UserPresenceService: ObservableObject {
     }
 
     public func clearTyping(chatId: String, peerUserId: String? = nil) {
-        guard let currentUser = AuthRepository.shared.currentUser, !currentUser.isAnonymous else { return }
+        guard typingChatId == chatId else { return }
+        typingChatId = nil
         typingDebounceTask?.cancel()
         typingDebounceTask = nil
         lastWsTypingSentAt = .distantPast
+        lastTypingSentAt = .distantPast
+        guard NetworkMonitor.shared.isConnected,
+              let currentUser = AuthRepository.shared.currentUser, !currentUser.isAnonymous else { return }
 
         let resolvedPeer = peerUserId ?? inferPeerUid(chatId: chatId, selfUid: currentUser.id)
         if SlooshRealtimeClient.shared.isConnected, let peer = resolvedPeer {

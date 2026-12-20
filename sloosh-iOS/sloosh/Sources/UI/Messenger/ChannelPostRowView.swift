@@ -59,8 +59,10 @@ public struct ChannelPostBubbleContent: View {
                 }
 
                 if let text = post.text, !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-                    Text(text)
+                    Text(verbatim: text)
                         .font(.system(size: 16))
+                        .lineLimit(nil)
+                        .fixedSize(horizontal: false, vertical: true)
                         .foregroundColor(.primary)
                 }
             }

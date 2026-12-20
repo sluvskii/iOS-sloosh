@@ -24,6 +24,7 @@ public final class MessengerRepository: ObservableObject {
     private var cancellables = Set<AnyCancellable>()
     private var lastKnownUserId: String? = nil
     private var deletedMessageIds: Set<String> = []
+    private var drainingChats = Set<String>()
     private var outboxQueue: [String: [ChatMessage]] = [:]
     private var hasUnreadIncomingByChat: [String: Bool] = [:]
     private var messagesMemoryCache: [String: [ChatMessage]] = [:]
@@ -250,9 +251,16 @@ public final class MessengerRepository: ObservableObject {
                     decoded.deliveryStatus = .sent
                 }
                 updateMonotonicBaseline(with: decoded.timestampMs)
-                let wasAlreadyPresent = list.contains(where: { $0.id == decoded.id })
-                if let idx = list.firstIndex(where: { $0.id == decoded.id }) {
-                    list[idx] = decoded
+                let existingIndex = list.firstIndex(where: { $0.id == decoded.id })
+                let wasAlreadyPresent = existingIndex != nil
+                if let idx = existingIndex {
+                    if event.action == "edit" {
+                        list[idx].text = decoded.text
+                        list[idx].isEdited = true
+                    } else {
+                        if list[idx].isRead == true { decoded.isRead = true }
+                        list[idx] = decoded
+                    }
                 } else {
                     list.append(decoded)
                     list.sort { $0.timestampMs < $1.timestampMs || ($0.timestampMs == $1.timestampMs && $0.id < $1.id) }
@@ -260,6 +268,9 @@ public final class MessengerRepository: ObservableObject {
                 saveMessagesToDisk(list, chatId: chatId)
 
                 let isFromOther = decoded.senderId != currentUserId
+                if isFromOther && event.action == "message" {
+                    UserPresenceService.shared.endPeerTyping(chatId: chatId, peerUserId: decoded.senderId)
+                }
                 let previewText = event.conversationPreview ?? {
                     if let media = decoded.media { return "🎬 \(media.title)" }
                     if let party = decoded.watchParty { return "🍿 Смотреть вместе: \(party.title)" }
@@ -437,6 +448,7 @@ public final class MessengerRepository: ObservableObject {
 
         if let user = newUser, !user.isAnonymous {
             Task {
+                Task { await self.drainOutboxQueue() }
                 await self.syncCurrentUserProfile(force: true)
                 await self.fetchConversations()
             }
@@ -1313,6 +1325,7 @@ public final class MessengerRepository: ObservableObject {
                 }
             }
 
+            let baseline = self.conversations
             guard let url = await self.makeURL(path: "user_chats/\(targetUserId)") else { return }
 
             if self.conversations.isEmpty {
@@ -1328,14 +1341,6 @@ public final class MessengerRepository: ObservableObject {
                     return
                 }
 
-                if data.isEmpty || String(data: data, encoding: .utf8) == "null" {
-                    if !self.conversations.isEmpty {
-                        self.conversations = []
-                        self.saveConversationsToDisk([], userId: targetUserId)
-                    }
-                    return
-                }
-
                 struct RawChatEntry: Codable {
                     let chatId: String
                     let peerUser: SlooshUser
@@ -1344,9 +1349,9 @@ public final class MessengerRepository: ObservableObject {
                     let updatedAtMs: Int64
                 }
 
-                let chatsDict = try JSONDecoder().decode([String: RawChatEntry].self, from: data)
+                let chatsDict = try JSONDecoder().decode([String: RawChatEntry]?.self, from: data) ?? [:]
                 let previousConvs = self.conversations
-                let list = chatsDict.values.map { raw -> ChatConversation in
+                let remote = chatsDict.values.map { raw -> ChatConversation in
                     let hasUnreadIncoming: Bool
                     if let memo = self.hasUnreadIncomingByChat[raw.chatId] {
                         hasUnreadIncoming = memo
@@ -1364,7 +1369,16 @@ public final class MessengerRepository: ObservableObject {
                         unreadCount: finalUnread,
                         updatedAtMs: raw.updatedAtMs
                     )
-                }.sorted { $0.updatedAtMs > $1.updatedAtMs }
+                }
+                let list = MessengerTimelinePolicy.reconcile(
+                    baseline: baseline, current: previousConvs, remote: remote,
+                    pending: { self.outboxQueue[$0.chatId]?.isEmpty == false }
+                ).map { item in
+                    guard let pending = self.outboxQueue[item.chatId]?.last,
+                          pending.timestampMs > item.updatedAtMs,
+                          let local = previousConvs.first(where: { $0.chatId == item.chatId }) else { return item }
+                    return local
+                }.sorted { $0.updatedAtMs > $1.updatedAtMs || ($0.updatedAtMs == $1.updatedAtMs && $0.id < $1.id) }
 
                 if list != previousConvs {
                     self.conversations = list
@@ -1442,7 +1456,8 @@ public final class MessengerRepository: ObservableObject {
                     skipChatIds: watchPartyHandledChatIds
                 )
 
-                for item in list {
+                for item in list where item.peerUser.lastSeenMs != nil &&
+                    UserPresenceService.shared.getCachedPresence(userId: item.peerUser.id) == nil {
                     UserPresenceService.shared.updateCache(
                         userId: item.peerUser.id,
                         isOnline: item.peerUser.isCurrentlyOnline,
@@ -1466,65 +1481,52 @@ public final class MessengerRepository: ObservableObject {
         return [currentUserId, peerUserId].sorted().joined(separator: "_")
     }
 
-    public func fetchMessages(chatId: String) async -> [ChatMessage] {
-        guard !chatId.isEmpty else { return [] }
-
-        let localCached = loadMessagesFromDisk(chatId: chatId)
-
-        guard let url = await makeURL(path: "chats/\(chatId)/messages") else { return localCached }
+    /// False means the snapshot was unavailable. Never replace history with an
+    /// empty list on a transport or decoding error. A JSON null is a real empty chat.
+    func refreshMessages(chatId: String) async -> Bool {
+        let uid = accountScope
+        guard !chatId.isEmpty, uid != "guest", NetworkMonitor.shared.isConnected else { return false }
+        let baseline = loadMessagesFromDisk(chatId: chatId)
+        guard let url = await makeURL(path: "chats/\(chatId)/messages"),
+              !Task.isCancelled, accountScope == uid else { return false }
 
         do {
-            let (data, response) = try await URLSession.shared.data(from: url)
+            let request = URLRequest(url: url, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 12)
+            let (data, response) = try await URLSession.shared.data(for: request)
+            guard !Task.isCancelled, accountScope == uid,
+                  let http = response as? HTTPURLResponse, (200...299).contains(http.statusCode) else { return false }
             syncServerTime(from: response)
-            guard let httpResp = response as? HTTPURLResponse, (200...299).contains(httpResp.statusCode) else {
-                return localCached
+            let decoded = try JSONDecoder().decode([String: ChatMessage]?.self, from: data) ?? [:]
+            let current = loadMessagesFromDisk(chatId: chatId)
+            let read = Set(current.lazy.filter { $0.isRead == true }.map(\.id))
+            let remote = decoded.values.compactMap { row -> ChatMessage? in
+                guard !isMessageDeletedLocally(row.id) else { return nil }
+                var item = row
+                item.deliveryStatus = .sent
+                if read.contains(row.id) { item.isRead = true }
+                return item
             }
+            let merged = MessengerTimelinePolicy.reconcile(
+                baseline: baseline, current: current, remote: remote,
+                pending: { $0.deliveryStatus == .sending || $0.deliveryStatus == .failed ||
+                    self.isMessageInOutbox(chatId: chatId, messageId: $0.id) }
+            ).sorted { $0.timestampMs < $1.timestampMs || ($0.timestampMs == $1.timestampMs && $0.id < $1.id) }
 
-            if data.isEmpty || String(data: data, encoding: .utf8) == "null" {
-                let remaining = localCached.filter { local in
-                    !self.isMessageDeletedLocally(local.id) &&
-                    (local.deliveryStatus == .sending || local.deliveryStatus == .failed || self.isMessageInOutbox(chatId: chatId, messageId: local.id))
-                }
-                saveMessagesToDisk(remaining, chatId: chatId)
-                return remaining
-            }
-
-            let messagesDict = (try? JSONDecoder().decode([String: ChatMessage].self, from: data)) ?? [:]
-            var list = Array(messagesDict.values)
-                .filter { !self.isMessageDeletedLocally($0.id) }
-                .map { msg -> ChatMessage in
-                    var copy = msg
-                    if copy.deliveryStatus == nil || copy.deliveryStatus == .sending {
-                        copy.deliveryStatus = .sent
-                    }
-                    return copy
-                }
-
-            // Preserve local pending / outbox messages that haven't landed on Firebase yet
-            let pendingLocals = localCached.filter { local in
-                !self.isMessageDeletedLocally(local.id) &&
-                (local.deliveryStatus == .sending || local.deliveryStatus == .failed || self.isMessageInOutbox(chatId: chatId, messageId: local.id)) &&
-                !list.contains(where: { $0.id == local.id })
-            }
-            list.append(contentsOf: pendingLocals)
-            list.sort { $0.timestampMs < $1.timestampMs || ($0.timestampMs == $1.timestampMs && $0.id < $1.id) }
-
-            if let maxRemote = list.map(\.timestampMs).max() {
-                self.updateMonotonicBaseline(with: maxRemote)
-            }
-
-            saveMessagesToDisk(list, chatId: chatId)
-            return list
+            if let latest = merged.last { updateMonotonicBaseline(with: latest.timestampMs) }
+            if merged != current { saveMessagesToDisk(merged, chatId: chatId) }
+            return true
         } catch {
-            AppDiagnostics.shared.log("MessengerRepository fetchMessages error: \(error.localizedDescription)")
-            return localCached
+            if !Task.isCancelled { AppDiagnostics.shared.log("Messenger history: \(error.localizedDescription)") }
+            return false
         }
     }
 
     // MARK: - Read Receipts (isRead Sync)
 
-    public func markMessagesAsRead(chatId: String, peerUserId: String, messages: [ChatMessage]) async {
-        guard let currentUserId = AuthRepository.shared.currentUser?.id else { return }
+    func markMessagesAsRead(chatId: String, peerUserId: String) {
+        guard let currentUserId = AuthRepository.shared.currentUser?.id,
+              NetworkMonitor.shared.isConnected, activeChatId == chatId else { return }
+        let messages = loadMessagesFromDisk(chatId: chatId)
 
         var alreadyMarked = markedReadMessageIdsByChat[chatId] ?? []
         let unreadIncoming = messages.filter {
@@ -1532,19 +1534,12 @@ public final class MessengerRepository: ObservableObject {
         }
         guard !unreadIncoming.isEmpty else { return }
 
-        var updatedList = messages
-        var patchPayload: [String: Any] = [:]
+        var patchPayload: [String: Bool] = [:]
         for msg in unreadIncoming {
             alreadyMarked.insert(msg.id)
-            if let idx = updatedList.firstIndex(where: { $0.id == msg.id }) {
-                var readMsg = updatedList[idx]
-                readMsg.isRead = true
-                updatedList[idx] = readMsg
-                patchPayload["\(msg.id)/isRead"] = true
-            }
+            patchPayload["\(msg.id)/isRead"] = true
         }
         markedReadMessageIdsByChat[chatId] = alreadyMarked
-        saveMessagesToDisk(updatedList, chatId: chatId)
 
         if let currentConvIdx = conversations.firstIndex(where: { $0.chatId == chatId }) {
             let old = conversations[currentConvIdx]
@@ -1565,18 +1560,20 @@ public final class MessengerRepository: ObservableObject {
         let patchData = !patchPayload.isEmpty ? (try? JSONSerialization.data(withJSONObject: patchPayload)) : nil
         Task {
             let token = await AuthRepository.shared.ensureFreshToken()
+            guard accountScope == currentUserId else { return }
             let patchUrl = makeURL(path: "chats/\(chatId)/messages", token: token)
             let unreadUrl = makeURL(path: "user_chats/\(currentUserId)/\(chatId)/unreadCount", token: token)
 
-            async let patchTask: Void = {
-                guard let patchData, let patchUrl else { return }
+            async let patchTask: Bool = {
+                guard let patchData, let patchUrl else { return false }
                 var req = URLRequest(url: patchUrl)
                 req.httpMethod = "PATCH"
                 req.setValue("application/json", forHTTPHeaderField: "Content-Type")
                 req.httpBody = patchData
-                _ = try? await URLSession.shared.data(for: req)
+                guard let (_, response) = try? await URLSession.shared.data(for: req),
+                      let http = response as? HTTPURLResponse else { return false }
+                return (200...299).contains(http.statusCode)
             }()
-
             async let unreadTask: Void = {
                 guard let unreadUrl else { return }
                 var req = URLRequest(url: unreadUrl)
@@ -1585,8 +1582,14 @@ public final class MessengerRepository: ObservableObject {
                 req.httpBody = "0".data(using: .utf8)
                 _ = try? await URLSession.shared.data(for: req)
             }()
-
-            _ = await (patchTask, unreadTask)
+            let (saved, _) = await (patchTask, unreadTask)
+            guard accountScope == currentUserId else { return }
+            let ids = Set(unreadIncoming.map(\.id))
+            markedReadMessageIdsByChat[chatId]?.subtract(ids)
+            guard saved else { return }
+            var latest = loadMessagesFromDisk(chatId: chatId)
+            for i in latest.indices where ids.contains(latest[i].id) { latest[i].isRead = true }
+            saveMessagesToDisk(latest, chatId: chatId)
         }
 
         let maxReadTs = unreadIncoming.map(\.timestampMs).max() ?? Int64(Date().timeIntervalSince1970 * 1000)
@@ -1605,6 +1608,9 @@ public final class MessengerRepository: ObservableObject {
         guard let currentUser = AuthRepository.shared.currentUser, !currentUser.isAnonymous else { return false }
 
         let chatId = getOrCreateChatId(peerUserId: peerUser.id)
+
+        guard message.senderId == currentUser.id, message.receiverId == peerUser.id else { return false }
+        if message.type == .text && !MessengerTimelinePolicy.canSend(message.text ?? "") { return false }
 
         var sendingMessage = message
         if sendingMessage.deliveryStatus == nil {
@@ -1664,9 +1670,7 @@ public final class MessengerRepository: ObservableObject {
         saveOutboxToDisk()
 
         // 3. Attempt posting to Firebase
-        Task {
-            await attemptPostMessage(chatId: chatId, message: sendingMessage, peerUser: peerUser)
-        }
+        Task { await drainChat(chatId, peerUser: peerUser) }
         return true
     }
 
@@ -1740,7 +1744,23 @@ public final class MessengerRepository: ObservableObject {
         return await sendMessage(toPeerUser: peerUser, message: message)
     }
 
-    public func attemptPostMessage(
+    // Keep parallel writes within a message, but serialize a burst per chat.
+    // Reconnection, foregrounding and tapping retry can all wake the same queue.
+    private func drainChat(_ chatId: String, peerUser: SlooshUser?) async {
+        let uid = accountScope
+        let key = uid + "|" + chatId
+        guard uid != "guest", drainingChats.insert(key).inserted else { return }
+        defer { drainingChats.remove(key) }
+        while accountScope == uid, NetworkMonitor.shared.isConnected, !Task.isCancelled,
+              let next = outboxQueue[chatId]?.first(where: { $0.deliveryStatus != .failed && $0.senderId == uid }) {
+            await attemptPostMessage(chatId: chatId, message: next, peerUser: peerUser)
+            if outboxQueue[chatId]?.contains(where: { $0.id == next.id && $0.deliveryStatus != .failed }) == true {
+                break
+            }
+        }
+    }
+
+    private func attemptPostMessage(
         chatId: String,
         message: ChatMessage,
         peerUser: SlooshUser?
@@ -1757,7 +1777,10 @@ public final class MessengerRepository: ObservableObject {
                 let delayNs: UInt64 = attempt == 1 ? 450_000_000 : 1_200_000_000
                 try? await Task.sleep(nanoseconds: delayNs)
             }
+            guard !Task.isCancelled, accountScope == message.senderId,
+                  isMessageInOutbox(chatId: chatId, messageId: message.id) else { return }
             success = await postMessageToFirebase(chatId: chatId, message: message, peerUser: peerUser)
+            guard accountScope == message.senderId, isMessageInOutbox(chatId: chatId, messageId: message.id) else { return }
             if success {
                 break
             }
@@ -1808,35 +1831,30 @@ public final class MessengerRepository: ObservableObject {
         outboxQueue[chatId]?.append(messageToRetry)
         saveOutboxToDisk()
 
-        await attemptPostMessage(chatId: chatId, message: messageToRetry, peerUser: peerUser)
+        await drainChat(chatId, peerUser: peerUser)
     }
 
     public func drainOutboxQueue() async {
         guard NetworkMonitor.shared.isConnected else { return }
-        let queueSnapshot = outboxQueue
-
-        for (chatId, messages) in queueSnapshot {
-            guard !messages.isEmpty else { continue }
-            let peerUser = conversations.first(where: { $0.chatId == chatId })?.peerUser
-                ?? getLocalKnownUsers().values.first(where: { chatId.contains($0.id) })
-
-            for msg in messages {
-                if msg.deliveryStatus != .failed {
-                    await attemptPostMessage(chatId: chatId, message: msg, peerUser: peerUser)
-                }
-            }
+        let uid = accountScope
+        for chatId in Array(outboxQueue.keys) {
+            guard accountScope == uid, NetworkMonitor.shared.isConnected else { return }
+            guard let peerId = outboxQueue[chatId]?.first?.receiverId else { continue }
+            let peer = conversations.first(where: { $0.chatId == chatId })?.peerUser
+                ?? getLocalKnownUsers()[peerId]
+            await drainChat(chatId, peerUser: peer)
         }
     }
 
     public func postMessageToFirebase(
         chatId: String,
         message: ChatMessage,
-        peerUser: SlooshUser? = nil,
-        emitRealtimeEvent: Bool = true
+        peerUser: SlooshUser? = nil
     ) async -> Bool {
         guard let currentUser = AuthRepository.shared.currentUser, !currentUser.isAnonymous else { return false }
         let token = await AuthRepository.shared.ensureFreshToken()
-        guard let msgUrl = makeURL(path: "chats/\(chatId)/messages/\(message.id)", token: token) else { return false }
+        guard currentUser.id == accountScope, message.senderId == currentUser.id,
+              let msgUrl = makeURL(path: "chats/\(chatId)/messages/\(message.id)", token: token) else { return false }
 
         do {
             let msgData = try JSONEncoder().encode(message)
@@ -1849,7 +1867,11 @@ public final class MessengerRepository: ObservableObject {
             var senderRequest: URLRequest? = nil
             var receiverRequest: URLRequest? = nil
 
-            if let peerUser = peerUser {
+            let latest = conversations.first { $0.chatId == chatId }?.updatedAtMs ?? 0
+            let newerQueued = outboxQueue[chatId]?.contains {
+                $0.timestampMs > message.timestampMs && $0.deliveryStatus == .sending
+            } == true
+            if let peerUser, message.timestampMs >= latest || newerQueued {
                 let previewText: String
                 if let media = message.media {
                     previewText = "🎬 \(media.title)"
@@ -1932,7 +1954,7 @@ public final class MessengerRepository: ObservableObject {
                 return false
             }
 
-            if emitRealtimeEvent, let peer = peerUser {
+            if accountScope == currentUser.id, let peer = peerUser {
                 let preview: String = {
                     if let media = message.media { return "🎬 \(media.title)" }
                     if let party = message.watchParty { return "🍿 Смотреть вместе: \(party.title)" }
@@ -1961,13 +1983,29 @@ public final class MessengerRepository: ObservableObject {
         message: ChatMessage,
         peerUser: SlooshUser
     ) async -> Bool {
+        let uid = accountScope
+        guard message.senderId == uid, message.receiverId == peerUser.id,
+              let text = message.text, MessengerTimelinePolicy.canSend(text),
+              NetworkMonitor.shared.isConnected,
+              let url = await makeURL(path: "chats/\(chatId)/messages/\(message.id)"),
+              accountScope == uid else { return false }
+        // Editing text must not overwrite reactions, read receipts or delivery state.
+        var request = URLRequest(url: url, timeoutInterval: 12)
+        request.httpMethod = "PATCH"
+        request.httpBody = try? JSONSerialization.data(withJSONObject: ["text": text, "isEdited": true])
+        request.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        guard let (_, response) = try? await URLSession.shared.data(for: request),
+              let http = response as? HTTPURLResponse, (200...299).contains(http.statusCode),
+              accountScope == uid else { return false }
+
         var currentMessages = loadMessagesFromDisk(chatId: chatId)
+        guard let index = currentMessages.firstIndex(where: { $0.id == message.id }) else { return false }
+        currentMessages[index].text = text
+        currentMessages[index].isEdited = true
+        saveMessagesToDisk(currentMessages, chatId: chatId)
         let isLatest = currentMessages.last?.id == message.id
-        if let idx = currentMessages.firstIndex(where: { $0.id == message.id }) {
-            currentMessages[idx] = message
-            saveMessagesToDisk(currentMessages, chatId: chatId)
-        }
-        if isLatest, let preview = message.text {
+        if isLatest {
+            let preview = text
             var convs = self.conversations
             if let idx = convs.firstIndex(where: { $0.chatId == chatId }) {
                 let old = convs[idx]
@@ -1982,18 +2020,29 @@ public final class MessengerRepository: ObservableObject {
                 saveConversationsToDisk(convs)
             }
         }
-        let saved = await postMessageToFirebase(chatId: chatId, message: message, peerUser: isLatest ? peerUser : nil, emitRealtimeEvent: false)
-        if saved {
-            SlooshRealtimeClient.shared.sendChatEvent(
-                chatId: chatId,
-                peerUid: peerUser.id,
-                action: "edit",
-                messageId: message.id,
-                message: message,
-                conversationPreview: isLatest ? message.text : nil
-            )
+        SlooshRealtimeClient.shared.sendChatEvent(
+            chatId: chatId, peerUid: peerUser.id, action: "edit", messageId: message.id,
+            message: currentMessages[index], conversationPreview: isLatest ? text : nil
+        )
+        if isLatest {
+            Task {
+                let token = await AuthRepository.shared.ensureFreshToken()
+                guard accountScope == uid, loadMessagesFromDisk(chatId: chatId).last == currentMessages[index] else { return }
+                await withTaskGroup(of: Void.self) { group in
+                    for user in [uid, peerUser.id] {
+                        guard let url = makeURL(path: "user_chats/\(user)/\(chatId)/lastMessageText", token: token) else { continue }
+                        group.addTask {
+                            var preview = URLRequest(url: url)
+                            preview.httpMethod = "PUT"
+                            preview.httpBody = try? JSONEncoder().encode(text)
+                            preview.setValue("application/json", forHTTPHeaderField: "Content-Type")
+                            _ = try? await URLSession.shared.data(for: preview)
+                        }
+                    }
+                }
+            }
         }
-        return saved
+        return true
     }
 
     @discardableResult
@@ -3100,7 +3149,11 @@ public final class MessengerRepository: ObservableObject {
             }
         }
 
-        let sorted = Array(combinedMap.values).sorted(by: { $0.timestampMs < $1.timestampMs })
+        let current = loadChannelPostsFromDisk(channelId: channelId)
+        guard !Task.isCancelled else { return current }
+        let sorted = MessengerTimelinePolicy.reconcile(
+            baseline: cached, current: current, remote: Array(combinedMap.values), pending: { _ in false }
+        ).sorted { $0.timestampMs < $1.timestampMs || ($0.timestampMs == $1.timestampMs && $0.id < $1.id) }
         saveChannelPostsToDisk(sorted, channelId: channelId)
         return sorted
     }

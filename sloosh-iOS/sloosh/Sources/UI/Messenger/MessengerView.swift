@@ -1,4 +1,54 @@
 import SwiftUI
+import Combine
+
+// Observe connection transitions only. Socket clock ticks and network metrics
+// should never invalidate the timeline.
+@MainActor
+final class MessengerConnectionMonitor: ObservableObject {
+    static let shared = MessengerConnectionMonitor()
+    @Published private(set) var state: MessengerConnection
+
+    private init() {
+        let network = NetworkMonitor.shared
+        let socket = SlooshRealtimeClient.shared
+        state = MessengerConnection(network: network.isConnected, socket: socket.isConnected)
+        network.$isConnected.combineLatest(socket.$isConnected)
+            .map { MessengerConnection(network: $0.0, socket: $0.1) }
+            .removeDuplicates()
+            .assign(to: &$state)
+    }
+}
+
+struct MessengerTypingLabel: View {
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+
+    var body: some View {
+        HStack(spacing: 4) {
+            Text("печатает")
+            Image(systemName: "ellipsis")
+                .symbolEffect(.variableColor.iterative, options: .repeating, isActive: !reduceMotion)
+                .accessibilityHidden(true)
+        }
+        .lineLimit(1)
+        .foregroundStyle(.primary)
+        .accessibilityElement(children: .combine)
+    }
+}
+
+struct MessengerConnectionLabel: View {
+    let state: MessengerConnection
+
+    var body: some View {
+        if let caption = state.caption {
+            Label(caption, systemImage: state == .offline ? "wifi.slash" : "arrow.triangle.2.circlepath")
+                .labelStyle(.titleAndIcon)
+                .font(.system(size: 12, weight: .medium))
+                .foregroundStyle(.secondary)
+                .lineLimit(1)
+        }
+    }
+}
+
 
 /// Hosted in the Chats tab or pushed from the feed when Moments is enabled.
 public struct MessengerView: View {
@@ -8,7 +58,8 @@ public struct MessengerView: View {
     @Environment(\.dismiss) private var dismiss
     @Environment(\.colorScheme) private var colorScheme
     @State private var searchQuery = ""
-    @State private var scrollOffset: CGFloat = 0
+    @ObservedObject private var connection = MessengerConnectionMonitor.shared
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @State private var selectedPeerUser: SlooshUser?
     @State private var selectedChannel: ChannelModel?
     @State private var pendingPeerUser: SlooshUser?
@@ -26,7 +77,7 @@ public struct MessengerView: View {
     private var filteredConversations: [ChatConversation] {
         repo.conversations.filter {
             query.matches(name: $0.peerUser.displayTitle, tag: $0.peerUser.displayTag, message: $0.lastMessageText)
-        }.sorted { $0.updatedAtMs > $1.updatedAtMs }
+        }.sorted { $0.updatedAtMs > $1.updatedAtMs || ($0.updatedAtMs == $1.updatedAtMs && $0.id < $1.id) }
     }
 
     // An existing conversation is already a search result: don't show it twice.
@@ -54,7 +105,13 @@ public struct MessengerView: View {
         .navigationBarTitleDisplayMode(.inline)
         .toolbar {
             ToolbarItem(placement: .principal) {
-                ToolbarScreenTitle("Чаты")
+                VStack(spacing: 0) {
+                    ToolbarScreenTitle("Чаты")
+                    if authRepo.isAuthenticated {
+                        MessengerConnectionLabel(state: connection.state)
+                    }
+                }
+                .animation(reduceMotion ? nil : .easeInOut(duration: 0.18), value: connection.state)
             }
 
             if authRepo.isAuthenticated {
@@ -72,7 +129,7 @@ public struct MessengerView: View {
             }
         }
         .navigationDestination(item: $selectedPeerUser) { peer in
-            ChatDetailView(peerUser: peer)
+            ChatDetailView(peerUser: peer).id(peer.id)
         }
         .navigationDestination(item: $selectedChannel) { channel in
             ChannelDetailView(channel: channel)
@@ -155,7 +212,7 @@ public struct MessengerView: View {
                 }
                 ForEach(filteredConversations) { chat in
                     Button { selectedPeerUser = chat.peerUser } label: {
-                        MessengerConversationRow(chat: chat)
+                        MessengerConversationRow(chat: chat, connected: connection.state != .offline)
                     }
                     .buttonStyle(PeakPressButtonStyle())
                     .contextMenu {
@@ -180,10 +237,16 @@ public struct MessengerView: View {
                 }
             }
             .padding(.top, 8)
+            .animation(reduceMotion || !query.isEmpty ? nil : .smooth(duration: 0.24), value: filteredConversations.map(\.id))
         }
         .overlay {
             if query.isEmpty && repo.conversations.isEmpty {
-                if repo.isLoading {
+                if connection.state == .offline {
+                    AppEmptyStateView(
+                        icon: "wifi.slash", title: "Нет сети",
+                        description: "Чаты появятся, когда соединение восстановится."
+                    )
+                } else if repo.isLoading {
                     ProgressView("Загрузка чатов…")
                 } else {
                     AppEmptyStateView(
@@ -273,11 +336,13 @@ public struct MessengerView: View {
 
 private struct MessengerConversationRow: View {
     let chat: ChatConversation
+    let connected: Bool
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @ObservedObject private var presenceService = UserPresenceService.shared
 
     var body: some View {
         let isLiveOnline = presenceService.getCachedPresence(userId: chat.peerUser.id)?.isOnline ?? chat.peerUser.isCurrentlyOnline
-        let liveTyping = presenceService.liveTypingState(chatId: chat.chatId, peerUserId: chat.peerUser.id) == true
+        let liveTyping = connected && presenceService.liveTypingState(chatId: chat.chatId, peerUserId: chat.peerUser.id) == true
 
         HStack(spacing: 14) {
             SlooshAvatarView(
@@ -286,7 +351,7 @@ private struct MessengerConversationRow: View {
                 size: 56,
                 isChannel: false,
                 showOnline: true,
-                isOnline: isLiveOnline
+                isOnline: connected && isLiveOnline
             )
 
             // Content
@@ -305,12 +370,17 @@ private struct MessengerConversationRow: View {
                 }
 
                 HStack(alignment: .bottom) {
-                    HStack(spacing: 4) {
-                        Text(liveTyping ? "печатает…" : chat.lastMessageText)
-                            .font(.system(size: 15))
-                            .foregroundColor(liveTyping ? .primary : .secondary)
-                            .lineLimit(1)
+                    Group {
+                        if liveTyping {
+                            MessengerTypingLabel()
+                        } else {
+                            Text(chat.lastMessageText)
+                                .foregroundStyle(.secondary)
+                                .lineLimit(1)
+                        }
                     }
+                    .font(.system(size: 15))
+                    .animation(reduceMotion ? nil : .easeInOut(duration: 0.18), value: liveTyping)
 
                     Spacer()
 

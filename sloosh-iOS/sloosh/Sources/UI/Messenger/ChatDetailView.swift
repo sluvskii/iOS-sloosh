@@ -4,11 +4,54 @@ import UIKit
 public struct ChatDetailView: View {
     public let peerUser: SlooshUser
 
-    @ObservedObject private var repo = MessengerRepository.shared
-    @State private var messages: [ChatMessage] = []
+    private let repo = MessengerRepository.shared
+    // Build quote lookup and grouping once per timeline mutation, never per keystroke.
+    private struct Timeline {
+        let messages: [ChatMessage]
+        let byId: [String: ChatMessage]
+        let stubs: [MessengerMessageStub]
+
+        init(_ messages: [ChatMessage]) {
+            self.messages = messages
+            byId = Dictionary(messages.map { ($0.id, $0) }, uniquingKeysWith: { _, last in last })
+            stubs = messages.map { msg in
+                MessengerMessageStub(
+                    id: msg.id, senderId: msg.senderId, timestampMs: msg.timestampMs,
+                    hasReactions: msg.reactions?.isEmpty == false,
+                    isPendingOrFailed: msg.deliveryStatus == .sending || msg.deliveryStatus == .failed
+                )
+            }
+        }
+    }
+
+    @State private var timeline: Timeline
+    private var messages: [ChatMessage] {
+        get { timeline.messages }
+        nonmutating set { timeline = Timeline(newValue) }
+    }
+
     @State private var messageText: String = ""
-    @State private var scrollOffset: CGFloat = 0
-    @State private var isSending: Bool = false
+    @ObservedObject private var connection = MessengerConnectionMonitor.shared
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @State private var atBottom = true
+    @State private var hasNewMessages = false
+    @State private var visible = false
+    @State private var refreshFailed = false
+    @State private var retryGeneration = 0
+    @State private var fallbackTyping = false
+
+    private struct ChatSession: Equatable {
+        let active: Bool
+        let chatId: String
+        let connection: MessengerConnection
+        let retry: Int
+    }
+
+    private var session: ChatSession {
+        ChatSession(active: visible && scenePhase == .active && activePlayerConfig == nil &&
+                    selectedClipForPlayback == nil && activeSheet == nil,
+                    chatId: currentChatId, connection: connection.state, retry: retryGeneration)
+    }
 
     private enum ChatSheetDestination: Identifiable {
         case movieSelector
@@ -68,19 +111,15 @@ public struct ChatDetailView: View {
     @State private var pendingPlayerConfig: PlayerConfig? = nil
     @State private var activePlayerConfig: PlayerConfig? = nil
     @State private var isShowingInfo: Bool = false
-    @State private var pollTask: Task<Void, Never>? = nil
 
     @State private var replyingMessage: ChatMessage? = nil
+    @State private var isSavingEdit = false
     @State private var editingMessage: ChatMessage? = nil
 
     @State private var jumpToMessageId: String? = nil
     @State private var highlightedMessageId: String? = nil
     @State private var highlightResetTask: Task<Void, Never>? = nil
     @State private var pendingReactionOverrides: [String: (emoji: String?, expiresAt: Date)] = [:]
-
-    @State private var isPeerTyping: Bool = false
-    @State private var typingExpiryTask: Task<Void, Never>? = nil
-    @State private var livePresence: (isOnline: Bool, lastSeenMs: Int64?)
 
     @FocusState private var isInputFocused: Bool
     @Environment(\.dismiss) private var dismiss
@@ -89,10 +128,8 @@ public struct ChatDetailView: View {
 
     public init(peerUser: SlooshUser) {
         self.peerUser = peerUser
-        let cached = UserPresenceService.shared.getCachedPresence(userId: peerUser.id) ?? (peerUser.isCurrentlyOnline, peerUser.lastSeenMs)
-        _livePresence = State(initialValue: cached)
         let chatId = MessengerRepository.shared.getOrCreateChatId(peerUserId: peerUser.id)
-        _messages = State(initialValue: MessengerRepository.shared.loadMessagesFromDisk(chatId: chatId))
+        _timeline = State(initialValue: Timeline(MessengerRepository.shared.loadMessagesFromDisk(chatId: chatId)))
     }
 
     private var chatCanvasBackground: Color {
@@ -112,7 +149,7 @@ public struct ChatDetailView: View {
             chatCanvasBackground.ignoresSafeArea()
 
             messageList
-                .safeAreaInset(edge: .bottom) {
+                .safeAreaInset(edge: .bottom, spacing: 0) {
                     inputBar
                 }
         }
@@ -129,20 +166,8 @@ public struct ChatDetailView: View {
                             .foregroundStyle(.primary)
                             .lineLimit(1)
 
-                        if isPeerTyping {
-                            Text("печатает…")
-                                .font(.system(size: 12, weight: .medium))
-                                .foregroundStyle(.secondary)
-                                .transition(.opacity)
-                        } else {
-                            let online = livePresence.isOnline || (peerUser.isCurrentlyOnline && livePresence.lastSeenMs == nil)
-                            let lastSeen = livePresence.lastSeenMs ?? peerUser.lastSeenMs
-                            Text(PresenceFormatter.formatLastSeen(isOnlineFlag: online, lastSeenMs: lastSeen))
-                                .font(.system(size: 12, weight: online ? .medium : .regular))
-                                .foregroundStyle(online ? .primary : .secondary)
-                                .lineLimit(1)
-                                .transition(.opacity)
-                        }
+                        ChatPeerStatus(peer: peerUser, chatId: currentChatId, connection: connection.state,
+                                       fallbackTyping: fallbackTyping, refreshFailed: refreshFailed)
                     }
                 }
                 .buttonStyle(.plain)
@@ -154,16 +179,9 @@ public struct ChatDetailView: View {
                 Button {
                     isShowingInfo = true
                 } label: {
-                    let online = livePresence.isOnline || (peerUser.isCurrentlyOnline && livePresence.lastSeenMs == nil)
-                    SlooshAvatarView(
-                        avatarSource: peerUser.avatarUrl,
-                        fallbackText: peerUser.displayTitle,
-                        size: 36,
-                        showOnline: true,
-                        isOnline: online
-                    )
-                    .frame(width: 36, height: 36)
-                    .contentShape(Circle())
+                    ChatPeerAvatar(peer: peerUser, connected: connection.state != .offline)
+                        .frame(width: 36, height: 36)
+                        .contentShape(Circle())
                 }
                 .buttonStyle(.plain)
                 .frame(width: 36, height: 36)
@@ -220,7 +238,7 @@ public struct ChatDetailView: View {
             guard event.chatId == currentChatId else { return }
             if let idx = self.messages.firstIndex(where: { $0.id == event.messageId }) {
                 if self.messages[idx].deliveryStatus != event.status {
-                    withAnimation(.easeInOut(duration: 0.18)) {
+                    withAnimation(reduceMotion ? nil : .easeInOut(duration: 0.18)) {
                         self.messages[idx].deliveryStatus = event.status
                     }
                 }
@@ -228,93 +246,42 @@ public struct ChatDetailView: View {
         }
         .onReceive(repo.realtimeChatEventPublisher) { event in
             guard event.chatId == currentChatId else { return }
-            let updatedList = repo.loadMessagesFromDisk(chatId: currentChatId)
-            Task { @MainActor in
-                await syncMessages(remoteList: updatedList)
-            }
+            guard session.active else { return }
+            if event.action == "message" && event.senderUid == peerUser.id { fallbackTyping = false }
+            syncMessages(remoteList: repo.loadMessagesFromDisk(chatId: event.chatId))
         }
-        .onReceive(SlooshRealtimeClient.shared.presenceUpdatePublisher) { update in
-            guard update.uid == peerUser.id else { return }
-            let lastSeen: Int64? = update.lastSeenMs > 0 ? update.lastSeenMs : livePresence.lastSeenMs
-            withAnimation(.easeInOut(duration: 0.2)) {
-                self.livePresence = (update.isOnline, lastSeen)
-            }
-        }
-        .onReceive(SlooshRealtimeClient.shared.typingPublisher) { event in
-            guard event.chatId == currentChatId, event.senderUid == peerUser.id else { return }
-            typingExpiryTask?.cancel()
-            withAnimation(.easeInOut(duration: 0.18)) {
-                self.isPeerTyping = event.isTyping
-            }
-            if event.isTyping {
-                typingExpiryTask = Task { @MainActor in
-                    try? await Task.sleep(nanoseconds: 5_000_000_000)
-                    guard !Task.isCancelled else { return }
-                    withAnimation(.easeInOut(duration: 0.2)) {
-                        self.isPeerTyping = false
-                    }
-                }
-            }
-        }
-        .task {
-            let chatId = currentChatId
+        .onAppear { visible = true }
+        .task(id: session) {
+            let current = session
+            guard current.active else { return }
+            repo.setActiveChat(current.chatId)
+            syncMessages(remoteList: repo.loadMessagesFromDisk(chatId: current.chatId))
+            guard current.connection != .offline else { return }
             UserPresenceService.shared.subscribe(uids: [peerUser.id])
-            if let cachedPresence = UserPresenceService.shared.getCachedPresence(userId: peerUser.id) {
-                self.livePresence = cachedPresence
-            }
-            let cached = repo.loadMessagesFromDisk(chatId: chatId)
-            if !cached.isEmpty {
-                self.messages = cached
-            }
-            await loadMessages()
-            startPolling()
-
-            let fetched = await UserPresenceService.shared.fetchUserPresence(userId: peerUser.id)
-            self.livePresence = UserPresenceService.shared.getCachedPresence(userId: peerUser.id) ?? fetched
+            if current.connection == .live { SlooshRealtimeClient.shared.queryPresence(uids: [peerUser.id]) }
+            await observeConversation(current)
         }
-        .onChange(of: messageText) { _, newVal in
-            let chatId = currentChatId
-            if !newVal.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-                UserPresenceService.shared.sendTyping(chatId: chatId, peerUserId: peerUser.id)
+        .onChange(of: session) { previous, next in
+            fallbackTyping = false
+            if !next.active || next.connection == .offline {
+                UserPresenceService.shared.clearTyping(chatId: previous.chatId, peerUserId: peerUser.id)
+            }
+            if !next.active { repo.clearActiveChat(previous.chatId) }
+        }
+        .onChange(of: messageText) { _, value in
+            if session.active && isInputFocused && !value.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                UserPresenceService.shared.sendTyping(chatId: currentChatId, peerUserId: peerUser.id)
             } else {
-                UserPresenceService.shared.clearTyping(chatId: chatId, peerUserId: peerUser.id)
+                UserPresenceService.shared.clearTyping(chatId: currentChatId, peerUserId: peerUser.id)
             }
         }
-        .onChange(of: scenePhase) { _, phase in
-            let chatId = currentChatId
-            if phase == .active && activePlayerConfig == nil {
-                repo.setActiveChat(chatId)
-                startPolling()
-            } else {
-                repo.clearActiveChat(chatId)
-                pollTask?.cancel()
-            }
-        }
-        .onChange(of: activePlayerConfig != nil) { _, isPlaying in
-            let chatId = currentChatId
-            if isPlaying {
-                repo.clearActiveChat(chatId)
-                pollTask?.cancel()
-            } else if scenePhase == .active {
-                repo.setActiveChat(chatId)
-                startPolling()
-            }
-        }
-        .onAppear {
-            let chatId = currentChatId
-            if activePlayerConfig == nil && scenePhase == .active {
-                repo.setActiveChat(chatId)
-                startPolling()
-            }
+        .onChange(of: isInputFocused) { _, focused in
+            if !focused { UserPresenceService.shared.clearTyping(chatId: currentChatId, peerUserId: peerUser.id) }
         }
         .onDisappear {
-            let chatId = currentChatId
-            repo.clearActiveChat(chatId)
-            UserPresenceService.shared.clearTyping(chatId: chatId, peerUserId: peerUser.id)
-            typingExpiryTask?.cancel()
-            typingExpiryTask = nil
-            pollTask?.cancel()
-            pollTask = nil
+            visible = false
+            repo.clearActiveChat(currentChatId)
+            UserPresenceService.shared.clearTyping(chatId: currentChatId, peerUserId: peerUser.id)
             highlightResetTask?.cancel()
             highlightResetTask = nil
         }
@@ -358,7 +325,7 @@ public struct ChatDetailView: View {
             )
         }
 
-        if isFromMe && message.type == .text {
+        if isFromMe && message.type == .text && message.deliveryStatus != .sending && message.deliveryStatus != .failed && !isSavingEdit {
             list.append(
                 MessageContextAction(
                     id: "edit",
@@ -417,125 +384,141 @@ public struct ChatDetailView: View {
 
     // MARK: - Message List (Minute-Grouping + Calendar Date Pills + Swipe-to-Reply)
 
-    private var messageStubs: [MessengerMessageStub] {
-        messages.map { msg in
-            MessengerMessageStub(
-                id: msg.id,
-                senderId: msg.senderId,
-                timestampMs: msg.timestampMs,
-                hasReactions: msg.reactions?.isEmpty == false,
-                isPendingOrFailed: msg.deliveryStatus == .sending || msg.deliveryStatus == .failed
-            )
-        }
-    }
-
     private var messageList: some View {
         ScrollViewReader { proxy in
-            GeometryReader { geometry in
-                let stubs = messageStubs
-                ScrollView {
-                    VStack(spacing: 0) {
-                        Spacer(minLength: 0)
+            let stubs = timeline.stubs
+            let byId = timeline.byId
+            ScrollView {
+                LazyVStack(spacing: 0) {
+                    ForEach(messages.enumerated(), id: \.element.id) { index, message in
+                        let isFromMe = message.senderId == currentUserId
+                        let showMeta = MessengerGroupingPolicy.shouldShowMeta(at: index, in: stubs)
+                        let showDate = MessengerGroupingPolicy.shouldShowDateSeparator(at: index, in: stubs)
 
-                        LazyVStack(spacing: 0) {
-                            ForEach(Array(messages.enumerated()), id: \.element.id) { index, message in
-                                let isFromMe = message.senderId == currentUserId
-                                let showMeta = MessengerGroupingPolicy.shouldShowMeta(at: index, in: stubs)
-                                let showDate = MessengerGroupingPolicy.shouldShowDateSeparator(at: index, in: stubs)
+                        VStack(spacing: 0) {
+                            if showDate {
+                                dateSeparatorPill(timestampMs: message.timestampMs)
+                            }
 
-                                if showDate {
-                                    dateSeparatorPill(timestampMs: message.timestampMs)
-                                }
-
-                                PeakMessageBubbleView(
-                                    message: message,
-                                    peerUser: peerUser,
-                                    isFromMe: isFromMe,
-                                    showMeta: showMeta,
-                                    allMessages: messages,
-                                    myCurrentReaction: message.reactions?[currentUserId],
-                                    contextActions: contextMenuActions(for: message, isFromMe: isFromMe),
-                                    isHighlighted: highlightedMessageId == message.id,
-                                    onOpenMovie: { movieId in
-                                        selectedMovieIdForDetails = movieId
-                                    },
-                                    onPlayDirectly: { media in
-                                        if media.isClip && !MomentsFeature.isEnabled {
-                                            MomentsFeature.showUnavailable()
-                                        } else if media.isClip, let clip = media.toMovieClip() {
-                                            selectedClipForPlayback = clip
-                                        } else {
-                                            activeSheet = .directPlay(media)
-                                        }
-                                    },
-                                    onJumpToMessage: { targetId in
-                                        SlooshHaptics.selection()
-                                        jumpToMessageId = targetId
-                                    },
-                                    onReact: { emoji, msg in
-                                        addReaction(emoji, to: msg)
-                                    },
-                                    onRetry: { msg in
-                                        retryMessage(msg)
+                            PeakMessageBubbleView(
+                                message: message,
+                                peerUser: peerUser,
+                                isFromMe: isFromMe,
+                                showMeta: showMeta,
+                                repliedMessage: message.replyToId.flatMap { byId[$0] },
+                                myCurrentReaction: message.reactions?[currentUserId],
+                                contextActions: contextMenuActions(for: message, isFromMe: isFromMe),
+                                isHighlighted: highlightedMessageId == message.id,
+                                onOpenMovie: { movieId in
+                                    selectedMovieIdForDetails = movieId
+                                },
+                                onPlayDirectly: { media in
+                                    if media.isClip && !MomentsFeature.isEnabled {
+                                        MomentsFeature.showUnavailable()
+                                    } else if media.isClip, let clip = media.toMovieClip() {
+                                        selectedClipForPlayback = clip
+                                    } else {
+                                        activeSheet = .directPlay(media)
                                     }
-                                )
-                                .messageSwipeToReply {
-                                    beginReply(to: message)
+                                },
+                                onJumpToMessage: { targetId in
+                                    SlooshHaptics.selection()
+                                    jumpToMessageId = targetId
+                                },
+                                onReact: { emoji, msg in
+                                    addReaction(emoji, to: msg)
+                                },
+                                onRetry: { msg in
+                                    retryMessage(msg)
                                 }
-                                .transition(
-                                    .asymmetric(
-                                        insertion: .move(edge: .bottom)
-                                            .combined(with: .opacity)
-                                            .combined(with: .scale(scale: 0.94, anchor: isFromMe ? .bottomTrailing : .bottomLeading)),
-                                        removal: .opacity.combined(with: .scale(scale: 0.92))
-                                    )
-                                )
-                                .id(message.id)
+                            )
+                            .messageSwipeToReply {
+                                beginReply(to: message)
                             }
                         }
+                        .id(message.id)
+                        .transition(reduceMotion ? AnyTransition.opacity : .asymmetric(
+                            insertion: .scale(scale: 0.96, anchor: isFromMe ? .bottomTrailing : .bottomLeading)
+                                .combined(with: .opacity),
+                            removal: .opacity
+                        ))
                     }
-                    .frame(minHeight: geometry.size.height, alignment: .bottom)
-                    .padding(.vertical, 8)
+                    Color.clear.frame(height: 8).id(TimelineAnchor.end)
                 }
-                .defaultScrollAnchor(.bottom)
-                .scrollContentBackground(.hidden)
-                .scrollDismissesKeyboard(.interactively)
-                .scrollEdgeEffectStyle(.soft, for: .all)
-                .onScrollGeometryChange(for: CGFloat.self) { $0.contentOffset.y + $0.contentInsets.top } action: { _, offset in
-                    scrollOffset = offset
+                .padding(.top, 8)
+            }
+            .defaultScrollAnchor(.bottom, for: .initialOffset)
+            .defaultScrollAnchor(.bottom, for: .alignment)
+            .defaultScrollAnchor(atBottom ? .bottom : nil, for: .sizeChanges)
+            .scrollDismissesKeyboard(.interactively)
+            .scrollEdgeEffectStyle(.soft, for: .all)
+            .onScrollGeometryChange(for: Bool.self) { geometry in
+                MessengerTimelinePolicy.nearBottom(distance: geometry.contentSize.height + geometry.contentInsets.bottom
+                    - geometry.containerSize.height - geometry.contentOffset.y)
+            } action: { _, nearEnd in
+                atBottom = nearEnd
+                if nearEnd {
+                    hasNewMessages = false
+                    markVisibleChatRead()
                 }
-                .onChange(of: messages.count) { oldCount, newCount in
-                    if newCount > oldCount, let lastId = messages.last?.id {
-                        withAnimation(.spring(duration: 0.34, bounce: 0.08)) {
-                            proxy.scrollTo(lastId, anchor: .bottom)
+            }
+            .onChange(of: messages.last?.id) { previous, latest in
+                guard latest != nil, let last = messages.last else { return }
+                if let previous, byId[previous] == nil { return } // deletion
+                if MessengerTimelinePolicy.followAppend(atBottom: atBottom, outgoing: last.senderId == currentUserId,
+                                                        initial: previous == nil) {
+                    withAnimation(previous == nil || reduceMotion ? nil : .smooth(duration: 0.23)) {
+                        proxy.scrollTo(TimelineAnchor.end, anchor: .bottom)
+                    }
+                } else {
+                    hasNewMessages = true
+                }
+            }
+            .onChange(of: jumpToMessageId) { _, targetId in
+                guard let targetId else { return }
+                withAnimation(reduceMotion ? nil : .smooth(duration: 0.32)) {
+                    proxy.scrollTo(targetId, anchor: .center)
+                }
+                triggerHighlight(for: targetId)
+                jumpToMessageId = nil
+            }
+            .overlay(alignment: .bottomTrailing) {
+                if !atBottom && !messages.isEmpty {
+                    Button {
+                        withAnimation(reduceMotion ? nil : .smooth(duration: 0.28)) {
+                            proxy.scrollTo(TimelineAnchor.end, anchor: .bottom)
                         }
-                    }
-                }
-                .onChange(of: jumpToMessageId) { _, targetId in
-                    guard let targetId else { return }
-                    withAnimation(.spring(duration: 0.4, bounce: 0.12)) {
-                        proxy.scrollTo(targetId, anchor: .center)
-                    }
-                    triggerHighlight(for: targetId)
-                    jumpToMessageId = nil
-                }
-                .onChange(of: isInputFocused) { _, isFocused in
-                    if isFocused, let lastId = messages.last?.id {
-                        DispatchQueue.main.asyncAfter(deadline: .now() + 0.08) {
-                            withAnimation(.spring(duration: 0.34, bounce: 0.06)) {
-                                proxy.scrollTo(lastId, anchor: .bottom)
-                            }
+                    } label: {
+                        HStack(spacing: 6) {
+                            if hasNewMessages { Text("Новые").font(.subheadline.weight(.medium)) }
+                            Image(systemName: "arrow.down").font(.body.weight(.semibold))
                         }
+                        .frame(minWidth: 44, minHeight: 44)
+                        .padding(.horizontal, hasNewMessages ? 14 : 0)
+                        .glassEffect(.regular.interactive(), in: Capsule())
                     }
+                    .buttonStyle(.plain)
+                    .accessibilityLabel(hasNewMessages ? "К новым сообщениям" : "К последнему сообщению")
+                    .padding(.horizontal, 12)
+                    .padding(.bottom, 8)
+                    .transition(.opacity)
                 }
-                .onAppear {
-                    if let lastId = messages.last?.id {
-                        proxy.scrollTo(lastId, anchor: .bottom)
+            }
+            .overlay {
+                if messages.isEmpty && (refreshFailed || connection.state == .offline) {
+                    if connection.state == .offline {
+                        Text("История загрузится, когда появится сеть.")
+                            .foregroundStyle(.secondary)
+                    } else {
+                        Button("Загрузить историю ещё раз") { retryGeneration += 1 }
+                            .buttonStyle(.glass)
                     }
                 }
             }
         }
     }
+
+    private enum TimelineAnchor: Hashable { case end }
 
     private func dateSeparatorPill(timestampMs: Int64) -> some View {
         Text(MessengerGroupingPolicy.formatDateHeader(timestampMs: timestampMs))
@@ -550,43 +533,10 @@ public struct ChatDetailView: View {
 
     // MARK: - Animated Telegram Style Input Bar (iOS 26+ Liquid Glass)
 
-    private var hasTextToSending: Bool {
-        !messageText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-    }
+    private var trimmedText: String { messageText.trimmingCharacters(in: .whitespacesAndNewlines) }
+    private var hasTextToSending: Bool { !trimmedText.isEmpty }
 
-    private var isMultilineInput: Bool {
-        messageText.contains("\n") || messageText.count > 32
-    }
-
-    private var isExpandedInput: Bool {
-        isMultilineInput || replyingMessage != nil || editingMessage != nil
-    }
-
-    private var inputBarCornerRadius: CGFloat {
-        isExpandedInput ? 20 : 22
-    }
-
-    private var deviceBottomSafeArea: CGFloat {
-        let scenes = UIApplication.shared.connectedScenes
-        let windowScene = scenes.compactMap { $0 as? UIWindowScene }.first(where: { $0.activationState == .foregroundActive })
-            ?? scenes.compactMap { $0 as? UIWindowScene }.first
-        let keyWindow = windowScene?.windows.first(where: { $0.isKeyWindow })
-            ?? windowScene?.windows.first
-        let bottom = keyWindow?.safeAreaInsets.bottom ?? 34
-        return bottom > 0 ? bottom : 34
-    }
-
-    private var collapsedHorizontalPadding: CGFloat {
-        min(20, max(12, deviceBottomSafeArea * 0.45))
-    }
-
-    private var inputBarHorizontalPadding: CGFloat {
-        isInputFocused ? 8 : collapsedHorizontalPadding
-    }
-
-    private var inputBarVerticalPadding: CGFloat {
-        isInputFocused ? 8 : 4
-    }
+    private var isExpandedInput: Bool { replyingMessage != nil || editingMessage != nil }
 
     private func replyHeaderTitle(for msg: ChatMessage) -> String {
         if msg.senderId == peerUser.id {
@@ -736,18 +686,21 @@ public struct ChatDetailView: View {
                     .tint(colorScheme == .dark ? Color.white : Color.black)
                     .lineLimit(1...6)
                     .focused($isInputFocused)
-                    .frame(minHeight: isExpandedInput ? 24 : 38)
+                    .frame(minHeight: 32)
+                    .disabled(isSavingEdit)
+                if trimmedText.utf16.count > MessengerTimelinePolicy.maxTextLength {
+                    Text("Слишком длинное сообщение · до 4 000 знаков")
+                        .font(.caption)
+                        .foregroundStyle(.red)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
             }
-            .padding(.top, isExpandedInput ? 6 : 2)
-            .padding(.bottom, isExpandedInput ? 8 : 2)
+            .padding(.vertical, isExpandedInput ? 8 : 5)
             .padding(.horizontal, 14)
             .glassEffect(
                 .regular.interactive(),
-                in: RoundedRectangle(cornerRadius: inputBarCornerRadius, style: .continuous)
+                in: RoundedRectangle(cornerRadius: 21, style: .continuous)
             )
-            .animation(.spring(response: 0.32, dampingFraction: 0.82), value: replyingMessage != nil)
-            .animation(.spring(response: 0.32, dampingFraction: 0.82), value: editingMessage != nil)
-            .animation(.easeInOut(duration: 0.2), value: isMultilineInput)
 
             // Telegram-style Animated Sliding/Popping Send Button
             if hasTextToSending {
@@ -772,24 +725,24 @@ public struct ChatDetailView: View {
                         removal: .scale(scale: 0.3).combined(with: .opacity).combined(with: .move(edge: .trailing))
                     )
                 )
-                .disabled(isSending)
+                .disabled(isSavingEdit || !MessengerTimelinePolicy.canSend(messageText))
+                .accessibilityLabel(editingMessage == nil ? "Отправить" : "Сохранить")
             }
         }
-        .padding(.horizontal, inputBarHorizontalPadding)
-        .padding(.vertical, inputBarVerticalPadding)
-        .animation(.spring(response: 0.35, dampingFraction: 0.8), value: isInputFocused)
-        .animation(.spring(response: 0.32, dampingFraction: 0.78), value: hasTextToSending)
-        .animation(.spring(response: 0.32, dampingFraction: 0.82), value: replyingMessage != nil)
-        .animation(.spring(response: 0.32, dampingFraction: 0.82), value: editingMessage != nil)
+        .padding(.horizontal, 12)
+        .padding(.vertical, 6)
+        .animation(reduceMotion ? nil : .smooth(duration: 0.2), value: hasTextToSending)
+        .animation(reduceMotion ? nil : .smooth(duration: 0.2), value: isExpandedInput)
     }
 
     // MARK: - Actions & Logic
 
-    private func syncMessages(remoteList: [ChatMessage]) async {
+    private func syncMessages(remoteList: [ChatMessage]) {
         let filteredRemote = remoteList.filter { !repo.isMessageDeletedLocally($0.id) }
         let uid = currentUserId
         let chatId = currentChatId
         let now = Date()
+        let remoteIds = Set(filteredRemote.map(\.id))
 
         // Prune expired reaction overrides
         pendingReactionOverrides = pendingReactionOverrides.filter { $0.value.expiresAt > now }
@@ -803,20 +756,14 @@ public struct ChatDetailView: View {
             local.senderId == uid &&
             !repo.isMessageDeletedLocally(local.id) &&
             (local.deliveryStatus == .sending || local.deliveryStatus == .failed || repo.isMessageInOutbox(chatId: chatId, messageId: local.id)) &&
-            !filteredRemote.contains(where: { $0.id == local.id })
+            !remoteIds.contains(local.id)
         }
 
         // 2. Умное слияние реакций и статуса доставки (без отката свежих реакций)
         var mergedRemote: [ChatMessage] = []
         for remoteMsg in filteredRemote {
             var msg = remoteMsg
-            if let localMsg = self.messages.first(where: { $0.id == remoteMsg.id }) {
-                if msg.deliveryStatus == nil {
-                    msg.deliveryStatus = localMsg.deliveryStatus ?? .sent
-                }
-            } else if msg.deliveryStatus == nil {
-                msg.deliveryStatus = .sent
-            }
+            if msg.deliveryStatus == nil { msg.deliveryStatus = .sent }
 
             if let override = pendingReactionOverrides[msg.id] {
                 if remoteMsg.reactions?[uid] == override.emoji {
@@ -839,66 +786,48 @@ public struct ChatDetailView: View {
         let sortedMerged = merged.sorted(by: { $0.timestampMs < $1.timestampMs || ($0.timestampMs == $1.timestampMs && $0.id < $1.id) })
 
         if sortedMerged != self.messages {
-            let hadMessages = !self.messages.isEmpty
-            if hadMessages {
-                withAnimation(.spring(duration: 0.32, bounce: 0.12)) {
-                    self.messages = sortedMerged
-                }
+            let appended = !messages.isEmpty && sortedMerged.last?.id != messages.last?.id &&
+                sortedMerged.count > messages.count && atBottom
+            withAnimation(appended && !reduceMotion ? .smooth(duration: 0.23) : nil) {
+                messages = sortedMerged
+            }
+        }
+        markVisibleChatRead()
+    }
+
+    private func observeConversation(_ current: ChatSession) async {
+        while !Task.isCancelled && session == current {
+            let success = await repo.refreshMessages(chatId: current.chatId)
+            guard !Task.isCancelled, session == current else { return }
+            refreshFailed = !success
+            if success { syncMessages(remoteList: repo.loadMessagesFromDisk(chatId: current.chatId)) }
+
+            if current.connection == .reconnecting {
+                async let presence = UserPresenceService.shared.fetchUserPresence(userId: peerUser.id)
+                let typing = await UserPresenceService.shared.isPeerTyping(chatId: current.chatId, peerUserId: peerUser.id)
+                _ = await presence
+                guard !Task.isCancelled, session == current else { return }
+                fallbackTyping = typing
             } else {
-                self.messages = sortedMerged
+                _ = await UserPresenceService.shared.fetchUserPresence(userId: peerUser.id)
             }
-        }
 
-        await repo.markMessagesAsRead(chatId: chatId, peerUserId: peerUser.id, messages: sortedMerged)
+            let base = NetworkMonitor.shared.adaptivePolicy.messengerPollIntervalSeconds
+            let seconds = success && current.connection == .live ? max(24, base * 6) : max(1.6, min(4, base * 0.55))
+            try? await Task.sleep(for: .seconds(seconds))
+        }
     }
 
-    private func loadMessages() async {
-        let chatId = currentChatId
-        let list = await repo.fetchMessages(chatId: chatId)
-        await syncMessages(remoteList: list)
-    }
-
-    private func startPolling() {
-        pollTask?.cancel()
-        pollTask = Task {
-            while !Task.isCancelled {
-                let policy = NetworkMonitor.shared.adaptivePolicy
-                let wsLive = SlooshRealtimeClient.shared.isConnected
-                let intervalSeconds = wsLive
-                    ? max(24.0, policy.messengerPollIntervalSeconds * 6.0)
-                    : max(1.6, min(4.0, policy.messengerPollIntervalSeconds * 0.55))
-                try? await Task.sleep(nanoseconds: UInt64(intervalSeconds * 1_000_000_000))
-                if Task.isCancelled { break }
-                guard NetworkMonitor.shared.isConnected else { continue }
-                let chatId = currentChatId
-
-                let list = await repo.fetchMessages(chatId: chatId)
-                if Task.isCancelled { break }
-                await syncMessages(remoteList: list)
-
-                if !SlooshRealtimeClient.shared.isConnected {
-                    async let fetchPresence = UserPresenceService.shared.fetchUserPresence(userId: peerUser.id)
-                    async let fetchTyping = UserPresenceService.shared.isPeerTyping(chatId: chatId, peerUserId: peerUser.id)
-                    let (presence, typing) = await (fetchPresence, fetchTyping)
-                    if Task.isCancelled { break }
-                    await MainActor.run {
-                        if self.livePresence.isOnline != presence.isOnline || self.livePresence.lastSeenMs != presence.lastSeenMs || self.isPeerTyping != typing {
-                            withAnimation(.easeInOut(duration: 0.2)) {
-                                self.livePresence = presence
-                                self.isPeerTyping = typing
-                            }
-                        }
-                    }
-                }
-            }
-        }
+    private func markVisibleChatRead() {
+        guard session.active && atBottom else { return }
+        repo.markMessagesAsRead(chatId: currentChatId, peerUserId: peerUser.id)
     }
 
     private func sendMediaCard(_ media: MediaCardPayload) {
         let uid = currentUserId
         guard !uid.isEmpty else { return }
         let replyId = replyingMessage?.id
-        let highestKnownTs = self.messages.map(\.timestampMs).max() ?? 0
+        let highestKnownTs = messages.last?.timestampMs ?? 0
         let monotonicTs = repo.generateMonotonicTimestamp(after: highestKnownTs)
         let msgId = "msg_\(monotonicTs)_\(UUID().uuidString.prefix(8).lowercased())"
 
@@ -917,10 +846,9 @@ public struct ChatDetailView: View {
             deliveryStatus: .sending
         )
 
-        withAnimation(.spring(duration: 0.34, bounce: 0.16)) {
+        withAnimation(reduceMotion ? nil : .smooth(duration: 0.23)) {
             replyingMessage = nil
             self.messages.append(optimisticMessage)
-            self.messages.sort { $0.timestampMs < $1.timestampMs || ($0.timestampMs == $1.timestampMs && $0.id < $1.id) }
         }
 
         Task {
@@ -930,36 +858,38 @@ public struct ChatDetailView: View {
 
     private func sendMessage() {
         let trimmed = messageText.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmed.isEmpty else { return }
+        guard MessengerTimelinePolicy.canSend(trimmed), !currentUserId.isEmpty else { return }
 
         let chatId = currentChatId
-        UserPresenceService.shared.clearTyping(chatId: chatId)
+        UserPresenceService.shared.clearTyping(chatId: chatId, peerUserId: peerUser.id)
 
         SlooshHaptics.send()
 
-        // Handle editing an existing message
-        if let editing = editingMessage {
-            editingMessage = nil
-            messageText = ""
-            isSending = false
-
-            var updatedMsg = editing
-            updatedMsg.text = trimmed
-            updatedMsg.isEdited = true
-
-            if let idx = self.messages.firstIndex(where: { $0.id == editing.id }) {
-                self.messages[idx] = updatedMsg
-            }
-
+        if var editing = editingMessage {
+            guard !isSavingEdit else { return }
+            isSavingEdit = true
+            editing.text = trimmed
+            editing.isEdited = true
             Task {
-                _ = await repo.editMessage(chatId: chatId, message: updatedMsg, peerUser: peerUser)
+                let saved = await repo.editMessage(chatId: chatId, message: editing, peerUser: peerUser)
+                isSavingEdit = false
+                guard chatId == currentChatId else { return }
+                if saved {
+                    if editingMessage?.id == editing.id && trimmedText == trimmed {
+                        editingMessage = nil
+                        messageText = ""
+                    }
+                    syncMessages(remoteList: repo.loadMessagesFromDisk(chatId: chatId))
+                } else {
+                    ToastManager.shared.show(title: "Не удалось сохранить изменения", icon: "exclamationmark.circle")
+                }
             }
             return
         }
 
         let replyId = replyingMessage?.id
         let uid = currentUserId
-        let highestKnownTs = self.messages.map(\.timestampMs).max() ?? 0
+        let highestKnownTs = messages.last?.timestampMs ?? 0
         let monotonicTs = repo.generateMonotonicTimestamp(after: highestKnownTs)
         let msgId = "msg_\(monotonicTs)_\(UUID().uuidString.prefix(8).lowercased())"
 
@@ -977,14 +907,12 @@ public struct ChatDetailView: View {
         )
 
         messageText = ""
-        isSending = false
 
         // Добавляем на UI мгновенно с плавной нативной пружиной
-        withAnimation(.spring(duration: 0.34, bounce: 0.16)) {
+        withAnimation(reduceMotion ? nil : .smooth(duration: 0.23)) {
             replyingMessage = nil
             editingMessage = nil
             self.messages.append(optimisticMessage)
-            self.messages.sort { $0.timestampMs < $1.timestampMs || ($0.timestampMs == $1.timestampMs && $0.id < $1.id) }
         }
 
         Task {
@@ -994,28 +922,10 @@ public struct ChatDetailView: View {
 
     private func retryMessage(_ msg: ChatMessage) {
         let chatId = currentChatId
-        let highestKnownTs = self.messages.map(\.timestampMs).max() ?? 0
-        let newTs = repo.generateMonotonicTimestamp(after: highestKnownTs)
-
-        var updatedMsg = msg
-        updatedMsg.timestampMs = newTs
-        updatedMsg.deliveryStatus = .sending
-
-        if let idx = self.messages.firstIndex(where: { $0.id == msg.id }) {
-            self.messages[idx] = updatedMsg
-            self.messages.sort { $0.timestampMs < $1.timestampMs || ($0.timestampMs == $1.timestampMs && $0.id < $1.id) }
-        }
-
-        var diskMsgs = repo.loadMessagesFromDisk(chatId: chatId)
-        if let idx = diskMsgs.firstIndex(where: { $0.id == msg.id }) {
-            diskMsgs[idx] = updatedMsg
-            diskMsgs.sort { $0.timestampMs < $1.timestampMs || ($0.timestampMs == $1.timestampMs && $0.id < $1.id) }
-            repo.saveMessagesToDisk(diskMsgs, chatId: chatId)
-        }
-
-        Task {
-            await repo.attemptPostMessage(chatId: chatId, message: updatedMsg, peerUser: peerUser)
-        }
+        guard let index = messages.firstIndex(where: { $0.id == msg.id }),
+              messages[index].deliveryStatus == .failed else { return }
+        messages[index].deliveryStatus = .sending
+        Task { await repo.retrySendMessage(chatId: chatId, messageId: msg.id, peerUser: peerUser) }
     }
 
     private func addReaction(_ emoji: String, to msg: ChatMessage) {
@@ -1054,10 +964,57 @@ public struct ChatDetailView: View {
             self.messages.removeAll(where: { $0.id == msg.id })
         }
         let chatId = currentChatId
-        repo.saveMessagesToDisk(self.messages, chatId: chatId)
         Task {
             await repo.deleteMessage(chatId: chatId, messageId: msg.id, peerUser: peerUser)
         }
+    }
+}
+
+private struct ChatPeerAvatar: View {
+    let peer: SlooshUser
+    let connected: Bool
+    @ObservedObject private var presence = UserPresenceService.shared
+
+    var body: some View {
+        let online = presence.getCachedPresence(userId: peer.id)?.isOnline ?? peer.isCurrentlyOnline
+        SlooshAvatarView(avatarSource: peer.avatarUrl, fallbackText: peer.displayTitle,
+                         size: 36, showOnline: true, isOnline: connected && online)
+    }
+}
+
+private struct ChatPeerStatus: View {
+    let peer: SlooshUser
+    let chatId: String
+    let connection: MessengerConnection
+    let fallbackTyping: Bool
+    let refreshFailed: Bool
+    @ObservedObject private var presence = UserPresenceService.shared
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+
+    var body: some View {
+        let cached = presence.getCachedPresence(userId: peer.id)
+        let online = cached?.isOnline ?? peer.isCurrentlyOnline
+        let typing = presence.liveTypingState(chatId: chatId, peerUserId: peer.id) ?? fallbackTyping
+        Group {
+            if connection == .offline {
+                MessengerConnectionLabel(state: connection)
+            } else if typing {
+                MessengerTypingLabel()
+            } else if refreshFailed {
+                Text("Не удалось обновить чат").foregroundStyle(.secondary)
+            } else if connection == .reconnecting {
+                MessengerConnectionLabel(state: connection)
+            } else {
+                Text(online ? "в сети" : PresenceFormatter.formatLastSeen(
+                    isOnlineFlag: false, lastSeenMs: cached?.lastSeenMs ?? peer.lastSeenMs))
+                    .foregroundStyle(online ? Color.primary : Color.secondary)
+                    .contentTransition(.opacity)
+            }
+        }
+        .font(.system(size: 12, weight: .medium))
+        .lineLimit(1)
+        .animation(reduceMotion ? nil : .easeInOut(duration: 0.18), value: typing)
+        .animation(reduceMotion ? nil : .easeInOut(duration: 0.18), value: connection)
     }
 }
 
@@ -1093,7 +1050,7 @@ private struct PeakMessageBubbleContent: View {
     let message: ChatMessage
     let peerUser: SlooshUser
     let isFromMe: Bool
-    let allMessages: [ChatMessage]
+    let repliedMessage: ChatMessage?
     let isHighlighted: Bool
     let isPreview: Bool
     let onOpenMovie: (String) -> Void
@@ -1108,13 +1065,6 @@ private struct PeakMessageBubbleContent: View {
 
     private var outgoingMetaColor: Color {
         colorScheme == .dark ? Color.white.opacity(0.68) : .secondary
-    }
-
-    private var repliedMessage: ChatMessage? {
-        if let replyToId = message.replyToId {
-            return allMessages.first(where: { $0.id == replyToId })
-        }
-        return nil
     }
 
     private var repliedAuthorTitle: String {
@@ -1198,21 +1148,22 @@ private struct PeakMessageBubbleContent: View {
 
                     // Replied Message Quote (tap jumps smoothly to original message)
                     if let replied = repliedMessage {
-                        HStack(spacing: 8) {
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text(repliedAuthorTitle)
+                                .font(.system(size: 13, weight: .semibold))
+                                .foregroundColor(isFromMe ? outgoingTextColor : .primary)
+                                .lineLimit(1)
+                            Text(verbatim: repliedPreviewText(replied))
+                                .font(.system(size: 13))
+                                .foregroundColor(isFromMe ? outgoingMetaColor : .secondary)
+                                .lineLimit(2)
+                        }
+                        .fixedSize(horizontal: false, vertical: true)
+                        .padding(.leading, 10)
+                        .overlay(alignment: .leading) {
                             Capsule()
                                 .fill(colorScheme == .dark ? Color.white.opacity(0.85) : Color.black.opacity(0.75))
                                 .frame(width: 2.5)
-
-                            VStack(alignment: .leading, spacing: 2) {
-                                Text(repliedAuthorTitle)
-                                    .font(.system(size: 13, weight: .semibold))
-                                    .foregroundColor(isFromMe ? outgoingTextColor : .primary)
-                                    .lineLimit(1)
-                                Text(repliedPreviewText(replied))
-                                    .font(.system(size: 13, weight: .regular))
-                                    .foregroundColor(isFromMe ? outgoingMetaColor : .secondary)
-                                    .lineLimit(1)
-                            }
                         }
                         .padding(.horizontal, 4)
                         .padding(.vertical, 3)
@@ -1225,11 +1176,14 @@ private struct PeakMessageBubbleContent: View {
 
                     // Text content
                     if let text = message.text, !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-                        Text(text)
+                        Text(verbatim: text)
                             .font(.system(size: 16))
+                            .lineLimit(nil)
+                            .fixedSize(horizontal: false, vertical: true)
                             .foregroundColor(isFromMe ? outgoingTextColor : .primary)
                     }
                 }
+                .fixedSize(horizontal: false, vertical: true)
                 .padding(.horizontal, 14)
                 .padding(.vertical, 10)
                 .background(
@@ -1254,7 +1208,7 @@ private struct PeakMessageBubbleView: View {
     let peerUser: SlooshUser
     let isFromMe: Bool
     let showMeta: Bool
-    let allMessages: [ChatMessage]
+    let repliedMessage: ChatMessage?
     let myCurrentReaction: String?
     let contextActions: [MessageContextAction]
     let isHighlighted: Bool
@@ -1306,7 +1260,7 @@ private struct PeakMessageBubbleView: View {
             message: message,
             peerUser: peerUser,
             isFromMe: isFromMe,
-            allMessages: allMessages,
+            repliedMessage: repliedMessage,
             isHighlighted: isHighlighted,
             isPreview: false,
             onOpenMovie: onOpenMovie,
