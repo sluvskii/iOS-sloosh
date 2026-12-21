@@ -121,6 +121,7 @@ public struct ChatDetailView: View {
     @State private var highlightResetTask: Task<Void, Never>? = nil
     @State private var pendingReactionOverrides: [String: (emoji: String?, expiresAt: Date)] = [:]
 
+    @Namespace private var composerGlass
     @FocusState private var isInputFocused: Bool
     @Environment(\.dismiss) private var dismiss
     @Environment(\.scenePhase) private var scenePhase
@@ -593,7 +594,7 @@ public struct ChatDetailView: View {
         return "Медиа"
     }
 
-    private var inputBar: some View {
+    private var attachmentAndTextField: some View {
         HStack(alignment: .bottom, spacing: 8) {
             // Attach Movie / Shared Picker Menu
             if editingMessage == nil {
@@ -620,9 +621,10 @@ public struct ChatDetailView: View {
                         .glassForeground()
                         .frame(width: ChatComposerLayout.controlSize, height: ChatComposerLayout.controlSize)
                         .contentShape(Circle())
-                        .glassEffect(.regular.interactive(), in: Circle())
                 }
                 .buttonStyle(.glassPress)
+                .glassEffect(.regular.interactive(), in: .circle)
+                .glassEffectID("attachment", in: composerGlass)
                 .transition(.scale(scale: 0.6).combined(with: .opacity))
                 .accessibilityLabel("Прикрепить фильм или выбрать вдвоём")
             }
@@ -737,6 +739,15 @@ public struct ChatDetailView: View {
                 .regular.interactive(),
                 in: RoundedRectangle(cornerRadius: ChatComposerLayout.controlSize / 2, style: .continuous)
             )
+            .glassEffectID("textField", in: composerGlass)
+        }
+    }
+
+    private var inputBar: some View {
+        HStack(alignment: .bottom, spacing: 8) {
+            GlassEffectContainer(spacing: 8) {
+                attachmentAndTextField
+            }
 
             // Telegram-style Animated Sliding/Popping Send Button
             if hasTextToSending {

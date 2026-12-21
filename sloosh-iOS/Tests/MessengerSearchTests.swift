@@ -232,6 +232,9 @@ struct MessengerSearchTests {
         check(chatSource.contains(".padding(.bottom, composerHeight)") &&
               chatSource.contains("barHeight: composerHeight"),
               "The jump button and end detection follow the actual bar height")
+        check(chatSource.contains("GlassEffectContainer(spacing: 8) {\n                attachmentAndTextField") &&
+              chatSource.components(separatedBy: "in: composerGlass)").count == 3,
+              "Attachment and text field share the player-style glass container, leaving send independent")
         check(chatSource.contains("repo.retrySendMessage(") && !chatSource.contains("updatedMsg.timestampMs ="), "Retry uses the durable original message")
         check(!chatSource.contains("iMessageReactionPickerView"), "Legacy two-step reaction picker is removed")
 
