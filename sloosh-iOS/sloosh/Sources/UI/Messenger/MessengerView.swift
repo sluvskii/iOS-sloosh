@@ -209,7 +209,11 @@ public struct MessengerView: View {
             Button("Удалить чат", role: .destructive) {
                 if let peer = peerToDelete {
                     let chatId = repo.getOrCreateChatId(peerUserId: peer.id)
-                    Task { _ = await repo.deleteChat(chatId: chatId, peerUserId: peer.id, deleteForEveryone: true) }
+                    Task {
+                        if !(await repo.deleteConfirmedConversation(chatId: chatId, peerUserId: peer.id)) {
+                            ToastManager.shared.show(title: "Удаление чата не подтверждено", icon: "exclamationmark.circle")
+                        }
+                    }
                 }
                 peerToDelete = nil
             }
@@ -275,11 +279,18 @@ public struct MessengerView: View {
                     }
                     .buttonStyle(PeakPressButtonStyle())
                     .contextMenu {
+                        Button("Скрыть у себя", systemImage: "eye.slash") {
+                            Task {
+                                if !(await repo.hideConversation(chatId: chat.chatId, peerUserId: chat.peerUser.id)) {
+                                    ToastManager.shared.show(title: "Не удалось скрыть чат", icon: "exclamationmark.circle")
+                                }
+                            }
+                        }
                         Button(role: .destructive) {
                             peerToDelete = chat.peerUser
                             showDeleteChatConfirm = true
                         } label: {
-                            Label("Удалить чат", systemImage: "trash")
+                            Label("Удалить чат у обоих", systemImage: "trash")
                         }
                         .tint(.red)
                     }

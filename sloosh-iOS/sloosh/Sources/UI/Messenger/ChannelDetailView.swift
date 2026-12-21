@@ -38,7 +38,7 @@ public struct ChannelDetailView: View {
     @State private var pendingPlayerConfig: PlayerConfig? = nil
     @State private var activePlayerConfig: PlayerConfig? = nil
 
-    @State private var pendingReactionOverrides: [String: (emoji: String?, expiresAt: Date)] = [:]
+    @State private var pendingReactionOverrides: [String: String] = [:]
 
     @State private var postToDelete: ChannelPost? = nil
     @State private var showDeletePostAlert: Bool = false
@@ -571,7 +571,7 @@ public struct ChannelDetailView: View {
         let nowMs = Int64(Date().timeIntervalSince1970 * 1000)
         let uid = currentUserId
         let now = Date()
-        pendingReactionOverrides = pendingReactionOverrides.filter { $0.value.expiresAt > now }
+
 
         let pendingOptimistic = self.posts.filter { local in
             local.authorId == uid &&
@@ -583,16 +583,9 @@ public struct ChannelDetailView: View {
         for remotePost in remoteList {
             var post = remotePost
             if let override = pendingReactionOverrides[post.id] {
-                if remotePost.reactions?[uid] == override.emoji {
-                    pendingReactionOverrides.removeValue(forKey: post.id)
-                } else {
-                    post.reactions = MessengerReactionPolicy.merged(
-                        remote: remotePost.reactions,
-                        hasPendingLocalOverride: true,
-                        localEmoji: override.emoji,
-                        userId: uid
-                    )
-                }
+                var reactions = post.reactions ?? [:]
+                reactions[uid] = override.isEmpty ? nil : override
+                post.reactions = reactions
             }
             mergedRemote.append(post)
         }
@@ -715,26 +708,18 @@ public struct ChannelDetailView: View {
         guard !myId.isEmpty else { return }
         SlooshHaptics.like()
 
-        let updatedReactions = MessengerReactionPolicy.toggled(
-            current: post.reactions,
-            userId: myId,
-            emoji: emoji
-        )
-        pendingReactionOverrides[post.id] = (emoji: updatedReactions?[myId], expiresAt: Date().addingTimeInterval(8.0))
-
-        var updatedPost = post
-        updatedPost.reactions = updatedReactions
-
-        if let idx = self.posts.firstIndex(where: { $0.id == post.id }) {
-            withAnimation(.spring(response: 0.28, dampingFraction: 0.72)) {
-                self.posts[idx] = updatedPost
+        guard let i = posts.firstIndex(where: { $0.id == post.id }) else { return }
+        let updated = MessengerReactionPolicy.toggled(current: posts[i].reactions, userId: myId, emoji: emoji)
+        let desired = updated?[myId]
+        pendingReactionOverrides[post.id] = desired ?? ""
+        posts[i].reactions = updated
+        let destination = currentChannel.id
+        repo.setReaction(conversation: destination, id: post.id, channel: true, desired: desired) { saved in
+            pendingReactionOverrides[post.id] = nil
+            if !saved {
+                syncPosts(remoteList: repo.loadChannelPostsFromDisk(channelId: destination))
+                ToastManager.shared.show(title: "Реакция не сохранена", icon: "exclamationmark.circle")
             }
-        }
-
-        repo.saveChannelPostsToDisk(self.posts, channelId: currentChannel.id)
-
-        Task {
-            _ = await repo.toggleChannelPostReaction(channelId: currentChannel.id, postId: post.id, emoji: emoji)
         }
     }
 

@@ -24,6 +24,8 @@ public final class MessengerRepository: ObservableObject {
     private var cancellables = Set<AnyCancellable>()
     private var lastKnownUserId: String? = nil
     private var deletedMessageIds: Set<String> = []
+    private var posting = Set<String>()
+    private var deletingChats = Set<String>()
     private var drainingChats = Set<String>()
     private var outboxQueue: [String: [ChatMessage]] = [:]
     private var hasUnreadIncomingByChat: [String: Bool] = [:]
@@ -120,16 +122,19 @@ public final class MessengerRepository: ObservableObject {
         } else {
             self.outboxQueue = [:]
         }
+        for (chat, rows) in outboxQueue {
+            let mine = rows.filter { $0.senderId == accountScope && !isMessageDeletedLocally($0.id) }
+            outboxQueue[chat] = mine
+            let restored = MessageReliability.restore(loadMessagesFromDisk(chatId: chat), pending: mine)
+            saveMessagesToDisk(restored, chatId: chat)
+        }
     }
 
-    private func saveOutboxToDisk() {
-        let snapshot = outboxQueue
-        let key = outboxKey
-        diskPersistenceQueue.async {
-            if let data = try? JSONEncoder().encode(snapshot) {
-                UserDefaults.standard.set(data, forKey: key)
-            }
-        }
+    @discardableResult
+    private func saveOutboxToDisk() -> Bool {
+        guard let data = try? JSONEncoder().encode(outboxQueue) else { return false }
+        UserDefaults.standard.set(data, forKey: outboxKey)
+        return true
     }
 
     private static let httpDateFormatter: DateFormatter = {
@@ -283,7 +288,7 @@ public final class MessengerRepository: ObservableObject {
                 if let idx = convs.firstIndex(where: { $0.chatId == chatId }) {
                     let old = convs[idx]
                     let isNewerOrCurrent = decoded.timestampMs >= old.updatedAtMs
-                    let nextUnread = (isFromOther && chatId != activeChatId && event.action == "message" && !wasAlreadyPresent)
+                    let nextUnread = (isFromOther && event.action == "message" && !wasAlreadyPresent && decoded.timestampMs > old.updatedAtMs)
                         ? max(1, old.unreadCount + 1)
                         : old.unreadCount
                     if !hasSeededChatNotificationBaseline {
@@ -354,9 +359,9 @@ public final class MessengerRepository: ObservableObject {
         case "read":
             if event.senderUid != currentUserId {
                 var changed = false
-                let cutoff = event.readUpToMs ?? Int64.max
+                guard let cutoff = event.readUpToMs else { return }
                 for idx in list.indices {
-                    if list[idx].senderId == currentUserId && list[idx].timestampMs <= cutoff && list[idx].isRead != true {
+                    if list[idx].senderId == currentUserId && list[idx].timestampMs <= cutoff && list[idx].deliveryStatus != .sending && list[idx].deliveryStatus != .failed && list[idx].isRead != true {
                         list[idx].isRead = true
                         changed = true
                     }
@@ -1567,90 +1572,85 @@ public final class MessengerRepository: ObservableObject {
               NetworkMonitor.shared.isConnected, activeChatId == chatId else { return }
         let messages = loadMessagesFromDisk(chatId: chatId)
 
-        var alreadyMarked = markedReadMessageIdsByChat[chatId] ?? []
-        let unreadIncoming = messages.filter {
-            $0.senderId == peerUserId && $0.isRead != true && !alreadyMarked.contains($0.id)
+        let inFlight = markedReadMessageIdsByChat[chatId] ?? []
+        guard inFlight.isEmpty else { return }
+        let rows = messages.filter {
+            $0.senderId == peerUserId && $0.receiverId == currentUserId && $0.isRead != true &&
+                MessageMutation.validKey($0.id)
         }
-        guard !unreadIncoming.isEmpty else { return }
-
-        var patchPayload: [String: Bool] = [:]
-        for msg in unreadIncoming {
-            alreadyMarked.insert(msg.id)
-            patchPayload["\(msg.id)/isRead"] = true
-        }
-        markedReadMessageIdsByChat[chatId] = alreadyMarked
-
-        if let currentConvIdx = conversations.firstIndex(where: { $0.chatId == chatId }) {
-            let old = conversations[currentConvIdx]
-            if old.unreadCount != 0 {
-                let updatedConv = ChatConversation(
-                    chatId: old.chatId,
-                    peerUser: old.peerUser,
-                    lastMessageText: old.lastMessageText,
-                    unreadCount: 0,
-                    updatedAtMs: old.updatedAtMs
-                )
-                conversations[currentConvIdx] = updatedConv
-                saveConversationsToDisk(conversations)
-            }
-        }
-
-        // Single token fetch + parallel atomic PATCH for read receipts and unreadCount reset
-        let patchData = !patchPayload.isEmpty ? (try? JSONSerialization.data(withJSONObject: patchPayload)) : nil
+        guard let cutoff = rows.map(\.timestampMs).max() else { return }
+        let ids = Set(rows.map(\.id))
+        markedReadMessageIdsByChat[chatId] = ids
+        let generation = listGeneration
         Task {
-            let token = await AuthRepository.shared.ensureFreshToken()
-            guard accountScope == currentUserId else { return }
-            let patchUrl = makeURL(path: "chats/\(chatId)/messages", token: token)
-            let unreadUrl = makeURL(path: "user_chats/\(currentUserId)/\(chatId)/unreadCount", token: token)
-
-            async let patchTask: Bool = {
-                guard let patchData, let patchUrl else { return false }
-                var req = URLRequest(url: patchUrl)
-                req.httpMethod = "PATCH"
-                req.setValue("application/json", forHTTPHeaderField: "Content-Type")
-                req.httpBody = patchData
-                guard let (_, response) = try? await URLSession.shared.data(for: req),
-                      let http = response as? HTTPURLResponse else { return false }
-                return (200...299).contains(http.statusCode)
-            }()
-            async let unreadTask: Void = {
-                guard let unreadUrl else { return }
-                var req = URLRequest(url: unreadUrl)
-                req.httpMethod = "PUT"
-                req.setValue("application/json", forHTTPHeaderField: "Content-Type")
-                req.httpBody = "0".data(using: .utf8)
-                _ = try? await URLSession.shared.data(for: req)
-            }()
-            let (saved, _) = await (patchTask, unreadTask)
-            guard accountScope == currentUserId else { return }
-            let ids = Set(unreadIncoming.map(\.id))
-            markedReadMessageIdsByChat[chatId]?.subtract(ids)
-            guard saved else { return }
+            defer {
+                if generation == listGeneration { markedReadMessageIdsByChat[chatId]?.subtract(ids) }
+            }
+            guard let token = await AuthRepository.shared.ensureFreshToken(), accountScope == currentUserId,
+                  let url = makeURL(path: "chats/\(chatId)/messages", token: token) else { return }
+            let flags = Dictionary(uniqueKeysWithValues: ids.map { ("\($0)/isRead", true) })
+            guard await confirmedWrite(url, method: "PATCH", body: flags),
+                  generation == listGeneration, accountScope == currentUserId else { return }
             var latest = loadMessagesFromDisk(chatId: chatId)
             for i in latest.indices where ids.contains(latest[i].id) { latest[i].isRead = true }
             saveMessagesToDisk(latest, chatId: chatId)
-        }
+            SlooshRealtimeClient.shared.sendChatEvent(chatId: chatId, peerUid: peerUserId,
+                                                       action: "read", readUpToMs: cutoff)
 
-        let maxReadTs = unreadIncoming.map(\.timestampMs).max() ?? Int64(Date().timeIntervalSince1970 * 1000)
-        SlooshRealtimeClient.shared.sendChatEvent(
-            chatId: chatId,
-            peerUid: peerUserId,
-            action: "read",
-            readUpToMs: maxReadTs
-        )
+            // CAS the whole *own* index entry. A new message changes its ETag,
+            // even with legacy clients that always write unreadCount = 1.
+            guard let index = makeURL(path: "user_chats/\(currentUserId)/\(chatId)", token: token) else { return }
+            var get = URLRequest(url: index, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 10)
+            get.setValue("true", forHTTPHeaderField: "X-Firebase-ETag")
+            guard let (data, response) = try? await URLSession.shared.data(for: get),
+                  let http = response as? HTTPURLResponse, http.statusCode == 200,
+                  let etag = http.value(forHTTPHeaderField: "ETag"),
+                  var record = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any],
+                  let stamp = record["updatedAtMs"] as? NSNumber, let count = record["unreadCount"] as? Int,
+                  accountScope == currentUserId, generation == listGeneration else { return }
+            let remaining = MessageReliability.remainingUnread(count: count, latest: stamp.int64Value,
+                                                              acknowledged: cutoff, rows: ids.count)
+            guard remaining < count else { return }
+            record["unreadCount"] = remaining
+            guard await confirmedWrite(index, method: "PUT", body: record, etag: etag),
+                  generation == listGeneration, accountScope == currentUserId,
+                  let i = conversations.firstIndex(where: { $0.chatId == chatId }),
+                  conversations[i].updatedAtMs == stamp.int64Value else { return }
+            let old = conversations[i]
+            conversations[i] = ChatConversation(chatId: chatId, peerUser: old.peerUser,
+                lastMessageText: old.lastMessageText, unreadCount: remaining, updatedAtMs: old.updatedAtMs)
+            saveConversationsToDisk(conversations)
+        }
+    }
+
+    private func confirmedWrite(_ url: URL, method: String, body: Any? = nil, etag: String? = nil) async -> Bool {
+        var request = URLRequest(url: url, timeoutInterval: 12)
+        request.httpMethod = method
+        if let etag { request.setValue(etag, forHTTPHeaderField: "if-match") }
+        if let body {
+            guard let data = try? JSONSerialization.data(withJSONObject: body, options: .fragmentsAllowed) else { return false }
+            request.setValue("application/json", forHTTPHeaderField: "Content-Type")
+            request.httpBody = data
+        }
+        guard let (_, response) = try? await URLSession.shared.data(for: request),
+              let http = response as? HTTPURLResponse else { return false }
+        return MessageMutation.confirmed(http.statusCode)
     }
 
     public func sendMessage(
         toPeerUser peerUser: SlooshUser,
         message: ChatMessage
-    ) async -> Bool {
+    ) -> Bool {
         guard let currentUser = AuthRepository.shared.currentUser, !currentUser.isAnonymous else { return false }
 
         let chatId = getOrCreateChatId(peerUserId: peerUser.id)
 
         guard message.senderId == currentUser.id, message.receiverId == peerUser.id else { return false }
         if message.type == .text && !MessengerTimelinePolicy.canSend(message.text ?? "") { return false }
+        guard (message.text?.utf16.count ?? 0) <= MessengerTimelinePolicy.maxTextLength else { return false }
 
+        guard !deletingChats.contains(chatId), MessageMutation.validKey(message.id) else { return false }
+        if isMessageInOutbox(chatId: chatId, messageId: message.id) { return false }
         var sendingMessage = message
         if sendingMessage.deliveryStatus == nil {
             sendingMessage.deliveryStatus = .sending
@@ -1666,12 +1666,13 @@ public final class MessengerRepository: ObservableObject {
             updateMonotonicBaseline(with: sendingMessage.timestampMs)
         }
 
-        if let idx = currentMessages.firstIndex(where: { $0.id == sendingMessage.id }) {
-            currentMessages[idx] = sendingMessage
-        } else {
-            currentMessages.append(sendingMessage)
+        if currentMessages.contains(where: { $0.id == sendingMessage.id }) { return false }
+        outboxQueue[chatId, default: []].append(sendingMessage)
+        guard saveOutboxToDisk() else {
+            outboxQueue[chatId]?.removeLast()
+            return false
         }
-        currentMessages.sort { $0.timestampMs < $1.timestampMs || ($0.timestampMs == $1.timestampMs && $0.id < $1.id) }
+        currentMessages.append(sendingMessage)
         saveMessagesToDisk(currentMessages, chatId: chatId)
 
         let previewText: String
@@ -1687,7 +1688,7 @@ public final class MessengerRepository: ObservableObject {
             chatId: chatId,
             peerUser: peerUser,
             lastMessageText: previewText,
-            unreadCount: 0,
+            unreadCount: conversations.first { $0.chatId == chatId }?.unreadCount ?? 0,
             updatedAtMs: sendingMessage.timestampMs
         )
         var convs = self.conversations
@@ -1699,14 +1700,6 @@ public final class MessengerRepository: ObservableObject {
         convs.sort { $0.updatedAtMs > $1.updatedAtMs }
         self.conversations = convs
         saveConversationsToDisk(convs)
-
-        // 2. Add to outbox queue
-        if outboxQueue[chatId] == nil {
-            outboxQueue[chatId] = []
-        }
-        outboxQueue[chatId]?.removeAll(where: { $0.id == sendingMessage.id })
-        outboxQueue[chatId]?.append(sendingMessage)
-        saveOutboxToDisk()
 
         // 3. Attempt posting to Firebase
         Task { await drainChat(chatId, peerUser: peerUser) }
@@ -1737,7 +1730,7 @@ public final class MessengerRepository: ObservableObject {
             replyToId: replyToId,
             deliveryStatus: .sending
         )
-        return await sendMessage(toPeerUser: peerUser, message: message)
+        return sendMessage(toPeerUser: peerUser, message: message)
     }
 
     public func sendWatchPartyInvite(
@@ -1780,10 +1773,10 @@ public final class MessengerRepository: ObservableObject {
             timestampMs: monotonicTs,
             deliveryStatus: .sending
         )
-        return await sendMessage(toPeerUser: peerUser, message: message)
+        return sendMessage(toPeerUser: peerUser, message: message)
     }
 
-    // Keep parallel writes within a message, but serialize a burst per chat.
+    // Serialize a burst per chat and publish one atomic multi-location update per ID.
     // Reconnection, foregrounding and tapping retry can all wake the same queue.
     private func drainChat(_ chatId: String, peerUser: SlooshUser?) async {
         let uid = accountScope
@@ -1792,7 +1785,9 @@ public final class MessengerRepository: ObservableObject {
         defer { drainingChats.remove(key) }
         while accountScope == uid, NetworkMonitor.shared.isConnected, !Task.isCancelled,
               let next = outboxQueue[chatId]?.first(where: { $0.deliveryStatus != .failed && $0.senderId == uid }) {
+            posting.insert(next.id)
             await attemptPostMessage(chatId: chatId, message: next, peerUser: peerUser)
+            posting.remove(next.id)
             if outboxQueue[chatId]?.contains(where: { $0.id == next.id && $0.deliveryStatus != .failed }) == true {
                 break
             }
@@ -1858,7 +1853,8 @@ public final class MessengerRepository: ObservableObject {
 
     public func retrySendMessage(chatId: String, messageId: String, peerUser: SlooshUser) async {
         var diskMsgs = loadMessagesFromDisk(chatId: chatId)
-        guard let idx = diskMsgs.firstIndex(where: { $0.id == messageId }) else { return }
+        guard !posting.contains(messageId), let idx = diskMsgs.firstIndex(where: { $0.id == messageId }),
+              diskMsgs[idx].senderId == accountScope, diskMsgs[idx].deliveryStatus == .failed else { return }
         diskMsgs[idx].deliveryStatus = .sending
         let messageToRetry = diskMsgs[idx]
         saveMessagesToDisk(diskMsgs, chatId: chatId)
@@ -1885,136 +1881,49 @@ public final class MessengerRepository: ObservableObject {
         }
     }
 
-    public func postMessageToFirebase(
-        chatId: String,
-        message: ChatMessage,
-        peerUser: SlooshUser? = nil
-    ) async -> Bool {
-        guard let currentUser = AuthRepository.shared.currentUser, !currentUser.isAnonymous else { return false }
-        let token = await AuthRepository.shared.ensureFreshToken()
-        guard currentUser.id == accountScope, message.senderId == currentUser.id,
-              let msgUrl = makeURL(path: "chats/\(chatId)/messages/\(message.id)", token: token) else { return false }
+    private func postMessageToFirebase(chatId: String, message: ChatMessage, peerUser: SlooshUser?) async -> Bool {
+        guard let user = AuthRepository.shared.currentUser, !user.isAnonymous,
+              let path = MessageMutation.rowPath(user: user.id, peer: message.receiverId, chat: chatId, id: message.id),
+              let token = await AuthRepository.shared.ensureFreshToken(), accountScope == user.id,
+              message.senderId == user.id, let rowURL = makeURL(path: path, token: token),
+              let root = makeURL(path: "", token: token) else { return false }
 
-        do {
-            let msgData = try JSONEncoder().encode(message)
-            var msgRequest = URLRequest(url: msgUrl)
-            msgRequest.httpMethod = "PUT"
-            msgRequest.setValue("application/json", forHTTPHeaderField: "Content-Type")
-            msgRequest.httpBody = msgData
-
-            // Build sender & receiver conversation metadata requests upfront so all 3 RTDB writes run in 1 parallel RTT.
-            var senderRequest: URLRequest? = nil
-            var receiverRequest: URLRequest? = nil
-
-            let latest = conversations.first { $0.chatId == chatId }?.updatedAtMs ?? 0
-            let newerQueued = outboxQueue[chatId]?.contains {
-                $0.timestampMs > message.timestampMs && $0.deliveryStatus == .sending
-            } == true
-            if let peerUser, message.timestampMs >= latest || newerQueued {
-                let previewText: String
-                if let media = message.media {
-                    previewText = "🎬 \(media.title)"
-                } else if let party = message.watchParty {
-                    previewText = "🍿 Смотреть вместе: \(party.title)"
-                } else {
-                    previewText = message.text ?? ""
-                }
-
-                var peerDict: [String: Any] = [
-                    "id": peerUser.id,
-                    "displayName": peerUser.displayName,
-                    "avatarUrl": peerUser.avatarUrl ?? ""
-                ]
-                if let tag = peerUser.tag {
-                    peerDict["tag"] = tag
-                }
-
-                let senderEntry: [String: Any] = [
-                    "chatId": chatId,
-                    "peerUser": peerDict,
-                    "lastMessageText": previewText,
-                    "unreadCount": 0,
-                    "updatedAtMs": message.timestampMs
-                ]
-
-                if let senderUrl = makeURL(path: "user_chats/\(currentUser.id)/\(chatId)", token: token),
-                   let senderBody = try? JSONSerialization.data(withJSONObject: senderEntry) {
-                    var req = URLRequest(url: senderUrl)
-                    req.httpMethod = "PUT"
-                    req.setValue("application/json", forHTTPHeaderField: "Content-Type")
-                    req.httpBody = senderBody
-                    senderRequest = req
-                }
-
-                var currentDict: [String: Any] = [
-                    "id": currentUser.id,
-                    "displayName": currentUser.displayTitle,
-                    "avatarUrl": currentUser.photoURL ?? ""
-                ]
-                if let tag = currentUser.tag {
-                    currentDict["tag"] = tag
-                }
-
-                let receiverEntry: [String: Any] = [
-                    "chatId": chatId,
-                    "peerUser": currentDict,
-                    "lastMessageText": previewText,
-                    "unreadCount": 1,
-                    "updatedAtMs": message.timestampMs
-                ]
-
-                if let receiverUrl = makeURL(path: "user_chats/\(peerUser.id)/\(chatId)", token: token),
-                   let receiverBody = try? JSONSerialization.data(withJSONObject: receiverEntry) {
-                    var req = URLRequest(url: receiverUrl)
-                    req.httpMethod = "PUT"
-                    req.setValue("application/json", forHTTPHeaderField: "Content-Type")
-                    req.httpBody = receiverBody
-                    receiverRequest = req
-                }
-            }
-
-            async let msgResult: (Data, URLResponse) = URLSession.shared.data(for: msgRequest)
-            let capturedSenderReq = senderRequest
-            let capturedReceiverReq = receiverRequest
-            async let senderMetaTask: Void = {
-                guard let req = capturedSenderReq else { return }
-                _ = try? await URLSession.shared.data(for: req)
-            }()
-            async let receiverMetaTask: Void = {
-                guard let req = capturedReceiverReq else { return }
-                _ = try? await URLSession.shared.data(for: req)
-            }()
-
-            let (_, response) = try await msgResult
-            syncServerTime(from: response)
-            _ = await (senderMetaTask, receiverMetaTask)
-
-            guard let httpResp = response as? HTTPURLResponse, (200...299).contains(httpResp.statusCode) else {
-                return false
-            }
-
-            if accountScope == currentUser.id, let peer = peerUser {
-                let preview: String = {
-                    if let media = message.media { return "🎬 \(media.title)" }
-                    if let party = message.watchParty { return "🍿 Смотреть вместе: \(party.title)" }
-                    return message.text ?? ""
-                }()
-                var deliveredCopy = message
-                deliveredCopy.deliveryStatus = .sent
-                SlooshRealtimeClient.shared.sendChatEvent(
-                    chatId: chatId,
-                    peerUid: peer.id,
-                    action: "message",
-                    messageId: message.id,
-                    message: deliveredCopy,
-                    conversationPreview: preview
-                )
-            }
-            return true
-        } catch {
-            AppDiagnostics.shared.log("MessengerRepository postMessageToFirebase error: \(error.localizedDescription)")
-            return false
+        // A timeout may have lost the ack. Never replay a PUT over read flags or
+        // reactions, or repeat the unread increment on a confirmed server row.
+        let check = URLRequest(url: rowURL, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 10)
+        guard let (existing, response) = try? await URLSession.shared.data(for: check),
+              (response as? HTTPURLResponse)?.statusCode == 200, accountScope == user.id else { return false }
+        if let prior = try? JSONDecoder().decode(ChatMessage.self, from: existing) {
+            return prior.id == message.id && prior.senderId == user.id && prior.receiverId == message.receiverId
         }
+        guard String(decoding: existing, as: UTF8.self).trimmingCharacters(in: .whitespacesAndNewlines) == "null",
+              let peer = peerUser, peer.id == message.receiverId else { return false }
+        var sent = message
+        sent.deliveryStatus = .sent
+        guard let data = try? JSONEncoder().encode(sent),
+              let row = try? JSONSerialization.jsonObject(with: data) else { return false }
+        let preview = sent.media.map { "🎬 \($0.title)" } ?? sent.watchParty.map { "🍿 Смотреть вместе: \($0.title)" } ?? sent.text ?? ""
+        let own = "user_chats/\(user.id)/\(chatId)"
+        let other = "user_chats/\(peer.id)/\(chatId)"
+        var changes: [String: Any] = [path: row, "\(other)/unreadCount": [".sv": ["increment": 1]]]
+        let newest = conversations.first { $0.chatId == chatId }?.updatedAtMs ?? 0
+        if sent.timestampMs >= newest || outboxQueue[chatId]?.contains(where: { $0.timestampMs == newest }) == true {
+            for prefix in [own, other] {
+                changes["\(prefix)/chatId"] = chatId
+                changes["\(prefix)/lastMessageText"] = preview
+                changes["\(prefix)/updatedAtMs"] = sent.timestampMs
+            }
+            var recipient = ["id": peer.id, "displayName": peer.displayName, "avatarUrl": peer.avatarUrl ?? ""]
+            recipient["tag"] = peer.tag
+            changes["\(own)/peerUser"] = recipient
+            var sender = ["id": user.id, "displayName": user.displayTitle, "avatarUrl": user.photoURL ?? ""]
+            sender["tag"] = user.tag
+            changes["\(other)/peerUser"] = sender
+        }
+        guard await confirmedWrite(root, method: "PATCH", body: changes), accountScope == user.id else { return false }
+        SlooshRealtimeClient.shared.sendChatEvent(chatId: chatId, peerUid: peer.id,
+            action: "message", messageId: sent.id, message: sent, conversationPreview: preview)
+        return true
     }
 
     public func editMessage(
@@ -2089,9 +1998,9 @@ public final class MessengerRepository: ObservableObject {
         _ source: ChatMessage,
         fromAuthorName: String?,
         toPeerUsers recipients: [SlooshUser]
-    ) async -> Int {
-        guard let currentUser = AuthRepository.shared.currentUser, !currentUser.isAnonymous else { return 0 }
-        guard !recipients.isEmpty else { return 0 }
+    ) -> [String: String] {
+        guard let currentUser = AuthRepository.shared.currentUser, !currentUser.isAnonymous else { return [:] }
+        guard !recipients.isEmpty else { return [:] }
 
         let cleanForwardName = fromAuthorName?.trimmingCharacters(in: .whitespacesAndNewlines)
         let effectiveForwardName = (cleanForwardName?.isEmpty == false) ? cleanForwardName : nil
@@ -2118,7 +2027,7 @@ public final class MessengerRepository: ObservableObject {
             forwardMedia = source.media
         }
 
-        var sentCount = 0
+        var queued: [String: String] = [:]
         for peer in recipients {
             let chatId = getOrCreateChatId(peerUserId: peer.id)
             let lastDiskTs = loadMessagesFromDisk(chatId: chatId).map(\.timestampMs).max() ?? 0
@@ -2140,11 +2049,11 @@ public final class MessengerRepository: ObservableObject {
                 deliveryStatus: .sending,
                 forwardedFromName: source.forwardedFromName ?? effectiveForwardName
             )
-            if await sendMessage(toPeerUser: peer, message: forwarded) {
-                sentCount += 1
+            if sendMessage(toPeerUser: peer, message: forwarded) {
+                queued[peer.id] = forwarded.id
             }
         }
-        return sentCount
+        return queued
     }
 
     @discardableResult
@@ -2152,14 +2061,14 @@ public final class MessengerRepository: ObservableObject {
         _ post: ChannelPost,
         fromChannelName: String,
         toPeerUsers recipients: [SlooshUser]
-    ) async -> Int {
-        guard let currentUser = AuthRepository.shared.currentUser, !currentUser.isAnonymous else { return 0 }
-        guard !recipients.isEmpty else { return 0 }
+    ) -> [String: String] {
+        guard let currentUser = AuthRepository.shared.currentUser, !currentUser.isAnonymous else { return [:] }
+        guard !recipients.isEmpty else { return [:] }
 
         let forwardType: MessageType = (post.media != nil) ? .media : .text
         let cleanChannelName = fromChannelName.trimmingCharacters(in: .whitespacesAndNewlines)
 
-        var sentCount = 0
+        var queued: [String: String] = [:]
         for peer in recipients {
             let chatId = getOrCreateChatId(peerUserId: peer.id)
             let lastDiskTs = loadMessagesFromDisk(chatId: chatId).map(\.timestampMs).max() ?? 0
@@ -2181,52 +2090,64 @@ public final class MessengerRepository: ObservableObject {
                 deliveryStatus: .sending,
                 forwardedFromName: cleanChannelName.isEmpty ? nil : cleanChannelName
             )
-            if await sendMessage(toPeerUser: peer, message: forwarded) {
-                sentCount += 1
+            if sendMessage(toPeerUser: peer, message: forwarded) {
+                queued[peer.id] = forwarded.id
             }
         }
-        return sentCount
+        return queued
     }
 
-    public func toggleChatMessageReaction(chatId: String, messageId: String, emoji: String) async -> Bool {
-        guard let currentUser = AuthRepository.shared.currentUser, !currentUser.isAnonymous else { return false }
-        var currentMessages = loadMessagesFromDisk(chatId: chatId)
-        var isRemoving = false
-        if let idx = currentMessages.firstIndex(where: { $0.id == messageId }) {
-            var reactions = currentMessages[idx].reactions ?? [:]
-            isRemoving = (reactions[currentUser.id] == emoji)
-            if isRemoving {
-                reactions.removeValue(forKey: currentUser.id)
-            } else {
-                reactions[currentUser.id] = emoji
+    private var reactionWrites: [String: Task<Void, Never>] = [:]
+    private var reactionVersions: [String: UUID] = [:]
+
+    // Serialize absolute intentions, not toggles of a possibly stale cache.
+    func setReaction(conversation: String, id: String, channel: Bool, desired: String?,
+                     completed: @escaping (Bool) -> Void) {
+        let uid = accountScope
+        guard uid != "guest", [conversation, id, uid].allSatisfy(MessageMutation.validKey) else {
+            completed(false)
+            return
+        }
+        let base = channel ? "channel_posts/\(conversation)" : "chats/\(conversation)/messages"
+        let path = "\(base)/\(id)/reactions/\(uid)"
+        let previous = reactionWrites[path]
+        let version = UUID()
+        reactionVersions[path] = version
+        reactionWrites[path] = Task {
+            await previous?.value
+            guard reactionVersions[path] == version else { return }
+            defer {
+                if reactionVersions[path] == version {
+                    reactionWrites[path] = nil
+                    reactionVersions[path] = nil
+                }
             }
-            currentMessages[idx].reactions = reactions.isEmpty ? nil : reactions
-            saveMessagesToDisk(currentMessages, chatId: chatId)
-        }
-
-        if let reactionUrl = await makeURL(path: "chats/\(chatId)/messages/\(messageId)/reactions/\(currentUser.id)") {
-            var req = URLRequest(url: reactionUrl)
-            if isRemoving {
-                req.httpMethod = "DELETE"
-            } else {
-                req.httpMethod = "PUT"
-                req.setValue("application/json", forHTTPHeaderField: "Content-Type")
-                req.httpBody = try? JSONEncoder().encode(emoji)
+            guard accountScope == uid, let url = await makeURL(path: path), accountScope == uid else { return }
+            let saved = await confirmedWrite(url, method: desired == nil ? "DELETE" : "PUT", body: desired)
+            guard accountScope == uid else { return }
+            if saved && channel {
+                var posts = loadChannelPostsFromDisk(channelId: conversation)
+                if let i = posts.firstIndex(where: { $0.id == id }) {
+                    var reactions = posts[i].reactions ?? [:]
+                    reactions[uid] = desired
+                    posts[i].reactions = reactions
+                    saveChannelPostsToDisk(posts, channelId: conversation)
+                }
+                SlooshRealtimeClient.shared.sendChannelEvent(channelId: conversation, postId: id,
+                    action: "reaction", emoji: desired ?? "")
+            } else if saved, let peer = inferPeerUidForReaction(chatId: conversation, selfUid: uid) {
+                var rows = loadMessagesFromDisk(chatId: conversation)
+                if let i = rows.firstIndex(where: { $0.id == id }) {
+                    var reactions = rows[i].reactions ?? [:]
+                    reactions[uid] = desired
+                    rows[i].reactions = reactions
+                    saveMessagesToDisk(rows, chatId: conversation)
+                }
+                SlooshRealtimeClient.shared.sendChatEvent(chatId: conversation, peerUid: peer,
+                    action: "reaction", messageId: id, emoji: desired ?? "")
             }
-            _ = try? await URLSession.shared.data(for: req)
+            if reactionVersions[path] == version { completed(saved) }
         }
-
-        if let peerUid = inferPeerUidForReaction(chatId: chatId, selfUid: currentUser.id) {
-            SlooshRealtimeClient.shared.sendChatEvent(
-                chatId: chatId,
-                peerUid: peerUid,
-                action: "reaction",
-                messageId: messageId,
-                emoji: isRemoving ? "" : emoji
-            )
-        }
-
-        return true
     }
 
     private func inferPeerUidForReaction(chatId: String, selfUid: String) -> String? {
@@ -2249,45 +2170,48 @@ public final class MessengerRepository: ObservableObject {
         saveConversationsToDisk(self.conversations)
     }
 
-    @MainActor
-    public func deleteChat(chatId: String, peerUserId: String, deleteForEveryone: Bool = true) async -> Bool {
-        guard let currentUserId = AuthRepository.shared.currentUser?.id, !currentUserId.isEmpty else { return false }
-
-        // 1. Помечаем все сообщения чата как удалённые локально
-        let cached = loadMessagesFromDisk(chatId: chatId)
-        for msg in cached {
-            markMessageAsDeletedLocally(msg.id)
+    func cancelQueuedMessage(chatId: String, id: String) -> Bool {
+        guard !posting.contains(id), let row = outboxQueue[chatId]?.first(where: { $0.id == id }),
+              row.senderId == accountScope else { return false }
+        let previous = outboxQueue[chatId]
+        outboxQueue[chatId]?.removeAll { $0.id == id }
+        guard saveOutboxToDisk() else { outboxQueue[chatId] = previous; return false }
+        // Do not tombstone a possibly acknowledged send. A fresh server row wins.
+        saveMessagesToDisk(loadMessagesFromDisk(chatId: chatId).filter { $0.id != id }, chatId: chatId)
+        if conversations.first(where: { $0.chatId == chatId })?.updatedAtMs == row.timestampMs {
+            removeConversationLocally(chatId: chatId)
+            Task { await fetchConversations() }
         }
+        return true
+    }
 
-        // 2. Удаляем из памяти и локального диска
-        self.conversations.removeAll(where: { $0.chatId == chatId })
-        saveConversationsToDisk(self.conversations)
+    func hideConversation(chatId: String, peerUserId: String) async -> Bool {
+        let uid = accountScope
+        guard uid != "guest", MessageMutation.validKey(peerUserId), MessageMutation.validKey(uid),
+              chatId == getOrCreateChatId(peerUserId: peerUserId), outboxQueue[chatId]?.isEmpty != false,
+              let url = await makeURL(path: "user_chats/\(uid)/\(chatId)"), accountScope == uid,
+              await confirmedWrite(url, method: "DELETE"), accountScope == uid else { return false }
+        removeConversationLocally(chatId: chatId)
+        return true
+    }
 
-        // 3. Очищаем локальные сообщения и очередь отправки
-        saveMessagesToDisk([], chatId: chatId)
+    func deleteConfirmedConversation(chatId: String, peerUserId: String) async -> Bool {
+        let uid = accountScope
+        guard uid != "guest", MessageMutation.validKey(peerUserId), MessageMutation.validKey(uid),
+              chatId == getOrCreateChatId(peerUserId: peerUserId), outboxQueue[chatId]?.isEmpty != false,
+              deletingChats.insert(chatId).inserted else { return false }
+        defer { deletingChats.remove(chatId) }
+        let paths = ["user_chats/\(uid)/\(chatId)", "user_chats/\(peerUserId)/\(chatId)", "chats/\(chatId)"]
+        let changes = Dictionary(uniqueKeysWithValues: paths.map { ($0, NSNull()) })
+        let before = loadMessagesFromDisk(chatId: chatId)
+        guard let url = await makeURL(path: ""), accountScope == uid,
+              await confirmedWrite(url, method: "PATCH", body: changes), accountScope == uid else { return false }
+        deletedMessageIds.formUnion(before.map(\.id))
+        saveDeletedMessageIds()
+        let remaining = loadMessagesFromDisk(chatId: chatId)
+        saveMessagesToDisk(remaining, chatId: chatId)
+        if remaining.isEmpty { removeConversationLocally(chatId: chatId) }
         markedReadMessageIdsByChat.removeValue(forKey: chatId)
-        outboxQueue.removeValue(forKey: chatId)
-        saveOutboxToDisk()
-
-        // 4-5. Удаляем чат параллельно с одним токеном
-        let token = await AuthRepository.shared.ensureFreshToken()
-        var paths = ["user_chats/\(currentUserId)/\(chatId)"]
-        if deleteForEveryone {
-            paths.append("user_chats/\(peerUserId)/\(chatId)")
-            paths.append("chats/\(chatId)")
-        }
-        await withTaskGroup(of: Void.self) { group in
-            for path in paths {
-                if let url = makeURL(path: path, token: token) {
-                    group.addTask {
-                        var req = URLRequest(url: url)
-                        req.httpMethod = "DELETE"
-                        _ = try? await URLSession.shared.data(for: req)
-                    }
-                }
-            }
-        }
-
         return true
     }
 
@@ -3498,84 +3422,6 @@ public final class MessengerRepository: ObservableObject {
                 }
             }
         }
-    }
-
-    public func toggleChannelPostReaction(channelId: String, postId: String, emoji: String) async -> Bool {
-        guard let currentUser = AuthRepository.shared.currentUser, !currentUser.isAnonymous else {
-            return false
-        }
-
-        var currentPosts = loadChannelPostsFromDisk(channelId: channelId)
-        var targetIndex = currentPosts.firstIndex(where: { $0.id == postId })
-        if targetIndex == nil {
-            currentPosts = await fetchChannelPosts(channelId: channelId)
-            targetIndex = currentPosts.firstIndex(where: { $0.id == postId })
-        }
-
-        var isRemoving = false
-        if let idx = targetIndex {
-            var reactions = currentPosts[idx].reactions ?? [:]
-            isRemoving = (reactions[currentUser.id] == emoji)
-
-            if isRemoving {
-                reactions.removeValue(forKey: currentUser.id)
-            } else {
-                reactions[currentUser.id] = emoji
-            }
-
-            currentPosts[idx].reactions = reactions.isEmpty ? nil : reactions
-            saveChannelPostsToDisk(currentPosts, channelId: channelId)
-        }
-
-        let token = await AuthRepository.shared.ensureFreshToken()
-        let encodedEmoji = isRemoving ? nil : (try? JSONEncoder().encode(emoji))
-        let primaryPath = "channel_posts/\(channelId)/\(postId)/reactions/\(currentUser.id)"
-        let paths = [
-            primaryPath,
-            "channels/\(channelId)/posts/\(postId)/reactions/\(currentUser.id)",
-            "public_channels/\(channelId)/posts/\(postId)/reactions/\(currentUser.id)"
-        ]
-
-        var primarySaved = false
-        await withTaskGroup(of: (String, Bool).self) { group in
-            for p in paths {
-                if let reactionUrl = makeURL(path: p, token: token) {
-                    let removeFlag = isRemoving
-                    group.addTask {
-                        var req = URLRequest(url: reactionUrl)
-                        if removeFlag {
-                            req.httpMethod = "DELETE"
-                        } else {
-                            req.httpMethod = "PUT"
-                            req.setValue("application/json", forHTTPHeaderField: "Content-Type")
-                            req.httpBody = encodedEmoji
-                        }
-                        if let (_, resp) = try? await URLSession.shared.data(for: req),
-                           let http = resp as? HTTPURLResponse,
-                           (200...299).contains(http.statusCode) {
-                            return (p, true)
-                        }
-                        return (p, false)
-                    }
-                }
-            }
-            for await (path, ok) in group {
-                if path == primaryPath && ok {
-                    primarySaved = true
-                }
-            }
-        }
-
-        if primarySaved {
-            SlooshRealtimeClient.shared.sendChannelEvent(
-                channelId: channelId,
-                postId: postId,
-                action: "reaction",
-                emoji: isRemoving ? "" : emoji
-            )
-        }
-
-        return true
     }
 
     // MARK: - Channel Notifications (Mute / Unmute)

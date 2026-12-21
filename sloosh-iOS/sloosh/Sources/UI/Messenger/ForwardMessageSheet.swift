@@ -83,6 +83,8 @@ public struct ForwardMessageSheet: View {
     @State private var isSearching: Bool = false
     @State private var selectedUsers: [SlooshUser] = []
     @State private var isSending: Bool = false
+    @State private var sentIDs: [String: String] = [:]
+    @State private var outcomes: [String: MessageDeliveryStatus] = [:]
 
     public init(payload: ForwardPayload, onForwarded: ((Int) -> Void)? = nil) {
         self.payload = payload
@@ -122,6 +124,17 @@ public struct ForwardMessageSheet: View {
                             .padding(.top, 8)
                             .padding(.bottom, 12)
 
+                        if !outcomes.isEmpty {
+                            ForEach(selectedUsers) { user in
+                                HStack {
+                                    Text(user.displayTitle)
+                                    Spacer()
+                                    Text(outcomes[user.id] == .sent ? "Отправлено" :
+                                         outcomes[user.id] == .sending ? "В очереди" : "Не удалось")
+                                        .foregroundStyle(.secondary)
+                                }.padding()
+                            }
+                        } else {
                         if isSearching {
                             HStack(spacing: 8) {
                                 ProgressView().controlSize(.small)
@@ -149,11 +162,12 @@ public struct ForwardMessageSheet: View {
                                 PeakDivider().padding(.leading, 82)
                             }
                         }
+                        }
                     }
                     .padding(.bottom, selectedUsers.isEmpty ? 20 : 88)
                 }
                 .overlay {
-                    if recentPeers.isEmpty && extraSearchUsers.isEmpty && !isSearching {
+                    if outcomes.isEmpty && recentPeers.isEmpty && extraSearchUsers.isEmpty && !isSearching {
                         AppEmptyStateView(
                             icon: query.isEmpty ? "arrowshape.turn.up.right" : "magnifyingglass",
                             title: query.isEmpty ? "Кому переслать?" : "Ничего не найдено",
@@ -166,6 +180,11 @@ public struct ForwardMessageSheet: View {
                 }
                 .scrollDismissesKeyboard(.interactively)
                 .scrollEdgeEffectStyle(.soft, for: .all)
+            }
+            .onReceive(repo.messageDeliveryPublisher) { event in
+                if let peer = sentIDs.first(where: { $0.value == event.messageId })?.key {
+                    outcomes[peer] = event.status
+                }
             }
             .safeAreaInset(edge: .bottom) {
                 if !selectedUsers.isEmpty {
@@ -299,7 +318,11 @@ public struct ForwardMessageSheet: View {
 
     private var sendFooterButton: some View {
         Button {
-            performForward()
+            if outcomes.isEmpty { performForward() }
+            else {
+                onForwarded?(outcomes.values.filter { $0 == .sent }.count)
+                dismiss()
+            }
         } label: {
             HStack(spacing: 8) {
                 if isSending {
@@ -310,7 +333,7 @@ public struct ForwardMessageSheet: View {
                     Image(systemName: "arrowshape.turn.up.right.fill")
                         .font(.system(size: 14, weight: .bold))
                 }
-                Text(selectedUsers.count == 1 ? "Переслать" : "Переслать (\(selectedUsers.count))")
+                Text(!outcomes.isEmpty ? "Готово" : selectedUsers.count == 1 ? "Переслать" : "Переслать (\(selectedUsers.count))")
                     .font(.system(size: 16, weight: .bold))
             }
             .foregroundStyle(colorScheme == .dark ? Color.black : Color.white)
@@ -356,40 +379,15 @@ public struct ForwardMessageSheet: View {
         isSending = true
         SlooshHaptics.send()
 
-        Task {
-            let count: Int
-            switch payload {
-            case .chatMessage(let message, let authorName):
-                count = await repo.forwardMessage(message, fromAuthorName: authorName, toPeerUsers: recipients)
-            case .channelPost(let post, let channelName):
-                count = await repo.forwardChannelPost(post, fromChannelName: channelName, toPeerUsers: recipients)
-            }
-
-            await MainActor.run {
-                isSending = false
-                if count > 0 {
-                    let subtitle: String?
-                    if recipients.count == 1 {
-                        subtitle = recipients[0].displayTitle
-                    } else {
-                        subtitle = "Получателей: \(count)"
-                    }
-                    ToastManager.shared.show(
-                        title: "Переслано",
-                        subtitle: subtitle,
-                        icon: "arrowshape.turn.up.right.fill",
-                        style: .success
-                    )
-                    onForwarded?(count)
-                    dismiss()
-                } else {
-                    ToastManager.shared.show(
-                        title: "Не удалось переслать",
-                        icon: "exclamationmark.triangle.fill",
-                        style: .error
-                    )
-                }
-            }
+        switch payload {
+        case .chatMessage(let message, let name):
+            sentIDs = repo.forwardMessage(message, fromAuthorName: name, toPeerUsers: recipients)
+        case .channelPost(let post, let name):
+            sentIDs = repo.forwardChannelPost(post, fromChannelName: name, toPeerUsers: recipients)
         }
+        for peer in recipients {
+            outcomes[peer.id] = sentIDs[peer.id] == nil ? .failed : .sending
+        }
+        isSending = false
     }
 }

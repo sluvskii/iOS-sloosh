@@ -119,7 +119,7 @@ public struct ChatDetailView: View {
 
     @State private var highlightedMessageId: String? = nil
     @State private var highlightResetTask: Task<Void, Never>? = nil
-    @State private var pendingReactionOverrides: [String: (emoji: String?, expiresAt: Date)] = [:]
+    @State private var pendingReactionOverrides: [String: String] = [:]
 
     @Namespace private var composerGlass
     @FocusState private var isInputFocused: Bool
@@ -360,11 +360,19 @@ public struct ChatDetailView: View {
         list.append(
             MessageContextAction(
                 id: "delete",
-                title: "Удалить у всех",
+                title: repo.isMessageInOutbox(chatId: currentChatId, messageId: message.id) ? "Отменить отправку" : "Удалить у всех",
                 systemImage: "trash",
                 isDestructive: true
             ) {
-                deleteMessage(message)
+                if message.deliveryStatus == .sending || message.deliveryStatus == .failed {
+                    if repo.cancelQueuedMessage(chatId: currentChatId, id: message.id) {
+                        messages.removeAll { $0.id == message.id }
+                    } else {
+                        ToastManager.shared.show(title: "Не удалось отменить отправку", icon: "exclamationmark.circle")
+                    }
+                } else {
+                    deleteMessage(message)
+                }
             }
         )
 
@@ -823,11 +831,9 @@ public struct ChatDetailView: View {
         let filteredRemote = remoteList.filter { !repo.isMessageDeletedLocally($0.id) }
         let uid = currentUserId
         let chatId = currentChatId
-        let now = Date()
         let remoteIds = Set(filteredRemote.map(\.id))
 
-        // Prune expired reaction overrides
-        pendingReactionOverrides = pendingReactionOverrides.filter { $0.value.expiresAt > now }
+
 
         if let maxRemote = filteredRemote.map(\.timestampMs).max() {
             repo.updateMonotonicBaseline(with: maxRemote)
@@ -848,17 +854,9 @@ public struct ChatDetailView: View {
             if msg.deliveryStatus == nil { msg.deliveryStatus = .sent }
 
             if let override = pendingReactionOverrides[msg.id] {
-                if remoteMsg.reactions?[uid] == override.emoji {
-                    // Server caught up — clear override
-                    pendingReactionOverrides.removeValue(forKey: msg.id)
-                } else {
-                    msg.reactions = MessengerReactionPolicy.merged(
-                        remote: remoteMsg.reactions,
-                        hasPendingLocalOverride: true,
-                        localEmoji: override.emoji,
-                        userId: uid
-                    )
-                }
+                var reactions = msg.reactions ?? [:]
+                reactions[uid] = override.isEmpty ? nil : override
+                msg.reactions = reactions
             }
             mergedRemote.append(msg)
         }
@@ -931,14 +929,15 @@ public struct ChatDetailView: View {
             deliveryStatus: .sending
         )
 
+        guard repo.sendMessage(toPeerUser: peerUser, message: optimisticMessage) else {
+            ToastManager.shared.show(title: "Не удалось добавить в очередь", icon: "exclamationmark.circle")
+            return
+        }
         withAnimation(reduceMotion ? nil : .smooth(duration: 0.23)) {
             replyingMessage = nil
             self.messages.append(optimisticMessage)
         }
 
-        Task {
-            _ = await repo.sendMessage(toPeerUser: peerUser, message: optimisticMessage)
-        }
     }
 
     private func sendMessage() {
@@ -991,6 +990,10 @@ public struct ChatDetailView: View {
             deliveryStatus: .sending
         )
 
+        guard repo.sendMessage(toPeerUser: peerUser, message: optimisticMessage) else {
+            ToastManager.shared.show(title: "Не удалось добавить в очередь", icon: "exclamationmark.circle")
+            return
+        }
         messageText = ""
 
         // Добавляем на UI мгновенно с плавной нативной пружиной
@@ -1000,9 +1003,6 @@ public struct ChatDetailView: View {
             self.messages.append(optimisticMessage)
         }
 
-        Task {
-            _ = await repo.sendMessage(toPeerUser: peerUser, message: optimisticMessage)
-        }
     }
 
     private func retryMessage(_ msg: ChatMessage) {
@@ -1018,27 +1018,18 @@ public struct ChatDetailView: View {
         guard !myId.isEmpty else { return }
         SlooshHaptics.like()
 
-        let updatedReactions = MessengerReactionPolicy.toggled(
-            current: msg.reactions,
-            userId: myId,
-            emoji: emoji
-        )
-        let myResultEmoji = updatedReactions?[myId]
-        pendingReactionOverrides[msg.id] = (emoji: myResultEmoji, expiresAt: Date().addingTimeInterval(8.0))
-
-        // Preserve every field (watchParty, deliveryStatus, forwardedFromName, etc.)
-        var updatedMsg = msg
-        updatedMsg.reactions = updatedReactions
-
-        if let idx = self.messages.firstIndex(where: { $0.id == msg.id }) {
-            withAnimation(.spring(response: 0.28, dampingFraction: 0.72)) {
-                self.messages[idx] = updatedMsg
+        guard let i = messages.firstIndex(where: { $0.id == msg.id }) else { return }
+        let updated = MessengerReactionPolicy.toggled(current: messages[i].reactions, userId: myId, emoji: emoji)
+        let desired = updated?[myId]
+        pendingReactionOverrides[msg.id] = desired ?? ""
+        messages[i].reactions = updated
+        let destination = currentChatId
+        repo.setReaction(conversation: destination, id: msg.id, channel: false, desired: desired) { saved in
+            pendingReactionOverrides[msg.id] = nil
+            if !saved {
+                syncMessages(remoteList: repo.loadMessagesFromDisk(chatId: destination))
+                ToastManager.shared.show(title: "Реакция не сохранена", icon: "exclamationmark.circle")
             }
-        }
-
-        let chatId = currentChatId
-        Task {
-            _ = await repo.toggleChatMessageReaction(chatId: chatId, messageId: msg.id, emoji: emoji)
         }
     }
 
@@ -1390,6 +1381,7 @@ private struct PeakMessageBubbleView: View {
             if isFromMe {
                 switch message.deliveryStatus {
                 case .sending:
+                    Text("В очереди").font(.caption2)
                     Image(systemName: "clock")
                         .font(.system(size: 10, weight: .medium))
                         .foregroundColor(outgoingMetaColor)
@@ -1402,15 +1394,17 @@ private struct PeakMessageBubbleView: View {
                             Image(systemName: "exclamationmark.circle.fill")
                                 .font(.system(size: 11, weight: .semibold))
                                 .foregroundColor(.red)
-                            Text("Повторить")
+                            Text("Не удалось · Повторить")
                                 .font(.system(size: 10, weight: .medium))
                                 .foregroundColor(.red)
                         }
                     }
+                    .frame(minHeight: 44)
                     .buttonStyle(.plain)
                 case .sent, .none:
                     Image(systemName: message.isRead == true ? "checkmark.circle.fill" : "checkmark.circle")
                         .font(.system(size: 11, weight: .medium))
+                        .accessibilityLabel(message.isRead == true ? "Прочитано" : "Отправлено")
                         .foregroundColor(message.isRead == true ? outgoingReadCheckmarkColor : outgoingMetaColor)
                         .contentTransition(.symbolEffect(.replace))
                 }

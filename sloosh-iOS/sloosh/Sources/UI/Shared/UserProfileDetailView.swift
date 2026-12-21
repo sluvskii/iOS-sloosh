@@ -196,13 +196,16 @@ public struct UserProfileDetailView: View {
             Button("Удалить чат", role: .destructive) {
                 let chatId = repo.getOrCreateChatId(peerUserId: user.id)
                 Task {
-                    _ = await repo.deleteChat(chatId: chatId, peerUserId: user.id, deleteForEveryone: true)
+                    if await repo.deleteConfirmedConversation(chatId: chatId, peerUserId: user.id) {
+                        dismiss()
+                    } else {
+                        ToastManager.shared.show(title: "Удаление чата не подтверждено", icon: "exclamationmark.circle")
+                    }
                 }
-                dismiss()
             }
             Button("Отмена", role: .cancel) {}
         } message: {
-            Text("История сообщений и диалог будут удалены.")
+            Text("Вся история будет удалена у обоих участников.")
         }
         .preferredColorScheme(.dark)
         .environment(\.colorScheme, .dark)
