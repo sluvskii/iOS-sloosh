@@ -24,6 +24,22 @@ struct MessengerReliabilityTests {
         }
         precondition(MessageMutation.rowPath(user: "a", peer: "c", chat: "a_b", id: "one") == nil)
         struct Row: Codable, Identifiable, Equatable { let id: String; let text: String }
+        let suite = "test." + UUID().uuidString
+        let store = UserDefaults(suiteName: suite)!
+        defer { store.removePersistentDomain(forName: suite) }
+        func buffer(_ owner: String, _ destination: String, _ kind: String = "chat") -> ComposerBuffer<String> {
+            ComposerBuffer(owner: owner, kind: kind, destination: destination, store: store)
+        }
+        var normal = buffer("a", "b")
+        normal.value.text = "мой текст"
+        normal.value.media = "film"
+        normal.edit = .init(text: "правка")
+        normal.value.text = "отмена"
+        normal.edit = nil
+        precondition(normal.value.text == "мой текст" && buffer("a", "b").value == normal.value)
+        precondition(buffer("b", "a").value.text.isEmpty && buffer("a", "c").value.text.isEmpty)
+        precondition(buffer("a", "b", "channel").value.text.isEmpty)
+        print("PASS draft account, destination, kind, edit cancellation and persistence")
         var remote: [String: Row] = [:]
         for account in ["account-A", "account-B"] {
             var cache: [Row] = []

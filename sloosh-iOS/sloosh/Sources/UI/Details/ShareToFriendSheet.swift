@@ -480,8 +480,6 @@ struct ShareToFriendSheet: View {
         isSending = true
 
         let mediaPayload: MediaCardPayload
-        let toastTitle: String
-        let toastSubtitle: (Int) -> String
 
         if let clip {
             mediaPayload = MediaCardPayload(
@@ -503,10 +501,6 @@ struct ShareToFriendSheet: View {
                 kpId: clip.kpId,
                 tmdbId: clip.tmdbId
             )
-            toastTitle = "Момент отправлен! 🚀"
-            toastSubtitle = { count in
-                count == 1 ? "Момент отправлен \(selectedUsers.first?.displayTitle ?? "")" : "Момент отправлен друзьям (\(count))"
-            }
         } else if let movie {
             mediaPayload = MediaCardPayload(
                 mediaId: movie.id ?? String(movie.ids?.kp ?? 0),
@@ -516,10 +510,6 @@ struct ShareToFriendSheet: View {
                 rating: movie.ratings?.kp,
                 year: movie.year?.description
             )
-            toastTitle = "Отправлено! 🚀"
-            toastSubtitle = { count in
-                count == 1 ? "Фильм отправлен \(selectedUsers.first?.displayTitle ?? "")" : "Фильм отправлен друзьям (\(count))"
-            }
         } else if let tierList {
             let payload = TierListCardPayload(
                 tierListId: tierList.id,
@@ -537,10 +527,6 @@ struct ShareToFriendSheet: View {
                 year: TierTextFormatter.titlesCount(tierList.itemsCount),
                 tierList: payload
             )
-            toastTitle = "Тир-лист отправлен! 🏆"
-            toastSubtitle = { count in
-                count == 1 ? "Тир-лист отправлен \(selectedUsers.first?.displayTitle ?? "")" : "Тир-лист отправлен друзьям (\(count))"
-            }
         } else {
             isSending = false
             return
@@ -551,18 +537,16 @@ struct ShareToFriendSheet: View {
 
         Task {
             for friend in targets {
-                _ = await repo.sendMessage(toPeerUser: friend, mediaPayload: mediaPayload)
-                if !textComment.isEmpty {
-                    _ = await repo.sendMessage(toPeerUser: friend, text: textComment)
-                }
+                let accepted = await repo.sendMessage(toPeerUser: friend,
+                    text: textComment.isEmpty ? nil : textComment, mediaPayload: mediaPayload)
+                if accepted { selectedUsers.removeAll { $0.id == friend.id } }
             }
-
             isSending = false
-            ToastManager.shared.show(
-                title: toastTitle,
-                subtitle: toastSubtitle(targets.count),
-                icon: "paperplane.fill"
-            )
+            guard selectedUsers.isEmpty else {
+                ToastManager.shared.show(title: "Не удалось добавить в очередь", subtitle: "Остались неотправленные адресаты", icon: "exclamationmark.circle")
+                return
+            }
+            ToastManager.shared.show(title: "В очереди", icon: "clock")
             dismiss()
         }
     }

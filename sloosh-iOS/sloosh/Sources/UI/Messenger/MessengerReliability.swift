@@ -32,3 +32,46 @@ enum MessageReliability {
         [owner, kind, destination].map { "\($0.utf8.count):\($0)" }.joined()
     }
 }
+
+struct ComposerDraft<Attachment: Codable & Equatable>: Codable, Equatable {
+    var text = ""
+    var media: Attachment?
+    var publicationID: String?
+    var timestamp: Int64?
+
+    mutating func invalidatePublication() {
+        publicationID = nil
+        timestamp = nil
+    }
+}
+
+struct ComposerBuffer<Attachment: Codable & Equatable> {
+    typealias Draft = ComposerDraft<Attachment>
+    let owner: String
+    private let key: String
+    private let store: UserDefaults
+    private(set) var draft: Draft
+    var edit: Draft?
+
+    init(owner: String, kind: String, destination: String, store: UserDefaults = .standard) {
+        self.owner = owner
+        self.store = store
+        key = "sloosh_draft_v1_" + MessageReliability.key(owner: owner, kind: kind, destination: destination)
+        draft = store.data(forKey: key).flatMap { try? JSONDecoder().decode(Draft.self, from: $0) } ?? Draft()
+    }
+
+    var value: Draft {
+        get { edit ?? draft }
+        set {
+            if edit != nil { edit = newValue; return }
+            if draft != newValue {
+                var next = newValue
+                if draft.text != next.text || draft.media != next.media { next.invalidatePublication() }
+                draft = next
+                guard !owner.isEmpty else { return }
+                if next == Draft() { store.removeObject(forKey: key) }
+                else if let data = try? JSONEncoder().encode(next) { store.set(data, forKey: key) }
+            }
+        }
+    }
+}

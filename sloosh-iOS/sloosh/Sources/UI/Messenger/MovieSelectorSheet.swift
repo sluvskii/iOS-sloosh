@@ -8,8 +8,10 @@ public struct MovieSelectorSheet: View {
     @State private var searchResults: [MediaDto] = []
     @State private var popularMovies: [MediaDto] = []
     @State private var isLoading: Bool = false
-    @State private var isLoadingPopular: Bool = false
-    @State private var searchTask: Task<Void, Never>? = nil
+    @ObservedObject private var network = NetworkMonitor.shared
+    @State private var retry = 0
+    @State private var failed = false
+    private var term: String { query.trimmingCharacters(in: .whitespacesAndNewlines) }
 
     public let onSelect: (MediaCardPayload) -> Void
 
@@ -23,7 +25,16 @@ public struct MovieSelectorSheet: View {
                 // Liquid Glass Search Bar
                 searchBar
 
-                if isLoading && searchResults.isEmpty && !query.isEmpty {
+                if !network.isConnected || failed {
+                    ContentUnavailableView {
+                        Label(network.isConnected ? "Не удалось загрузить фильмы" : "Нет сети",
+                              systemImage: network.isConnected ? "exclamationmark.circle" : "wifi.slash")
+                    } description: {
+                        Text("Проверьте подключение и повторите попытку.")
+                    } actions: {
+                        Button("Повторить") { retry += 1 }.disabled(!network.isConnected)
+                    }
+                } else if isLoading {
                     VStack(spacing: 12) {
                         Spacer()
                         ProgressView("Поиск...")
@@ -31,7 +42,7 @@ public struct MovieSelectorSheet: View {
                         Spacer()
                     }
                     .frame(maxWidth: .infinity, maxHeight: .infinity)
-                } else if query.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                } else if term.isEmpty && !popularMovies.isEmpty {
                     trendingSection
                 } else if searchResults.isEmpty {
                     VStack {
@@ -64,24 +75,30 @@ public struct MovieSelectorSheet: View {
                     .accessibilityLabel("Закрыть")
                 }
             }
-            .task {
-                if popularMovies.isEmpty {
-                    isLoadingPopular = true
-                    popularMovies = (try? await repo.getPopularMovies(page: 1)) ?? []
-                    isLoadingPopular = false
+            .task(id: "\(network.isConnected)-\(retry)-\(term)") {
+                let requested = term
+                failed = false
+                guard network.isConnected else { return }
+                isLoading = true
+                defer { if !Task.isCancelled { isLoading = false } }
+                do {
+                    if requested.isEmpty {
+                        let items = try await repo.getPopularMovies(page: 1)
+                        if !Task.isCancelled { popularMovies = items }
+                    } else {
+                        try await Task.sleep(for: .milliseconds(260))
+                        let items = try await repo.searchMovies(query: requested, page: 1)
+                        if !Task.isCancelled { searchResults = items }
+                    }
+                } catch {
+                    if !Task.isCancelled { failed = true }
                 }
-            }
-            .onDisappear {
-                searchTask?.cancel()
-                searchTask = nil
             }
         }
         .tint(Color.primary)
         .presentationBackground { Color.clear.glassEffect(in: .rect) }
         .presentationDragIndicator(.visible)
         .presentationDetents([.medium, .large])
-        .environment(\.colorScheme, .dark)
-        .preferredColorScheme(.dark)
     }
 
     private var searchBar: some View {
@@ -93,9 +110,6 @@ public struct MovieSelectorSheet: View {
                 .font(.system(size: 15))
                 .foregroundColor(.primary)
                 .autocorrectionDisabled()
-                .onChange(of: query) { _, newQuery in
-                    performDebouncedSearch(query: newQuery)
-                }
 
             if !query.isEmpty {
                 Button {
@@ -109,7 +123,7 @@ public struct MovieSelectorSheet: View {
             }
         }
         .padding(.horizontal, 14)
-        .frame(height: 42)
+        .frame(height: 44)
         .glassEffect(.regular.interactive(), in: Capsule())
     }
 
@@ -120,17 +134,7 @@ public struct MovieSelectorSheet: View {
                 .foregroundColor(.secondary)
                 .padding(.horizontal, 4)
 
-            if isLoadingPopular && popularMovies.isEmpty {
-                VStack(spacing: 12) {
-                    Spacer()
-                    ProgressView("Загрузка…")
-                        .tint(Color.primary)
-                    Spacer()
-                }
-                .frame(maxWidth: .infinity, maxHeight: .infinity)
-            } else {
-                resultsGrid(popularMovies)
-            }
+            resultsGrid(popularMovies)
         }
     }
 
@@ -190,27 +194,6 @@ public struct MovieSelectorSheet: View {
         }
         .scrollIndicators(.hidden)
         .scrollEdgeEffectStyle(.soft, for: .all)
-    }
-
-    private func performDebouncedSearch(query: String) {
-        searchTask?.cancel()
-        let trimmed = query.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmed.isEmpty else {
-            searchResults = []
-            isLoading = false
-            return
-        }
-
-        isLoading = true
-        searchTask = Task {
-            try? await Task.sleep(nanoseconds: 300_000_000)
-            if Task.isCancelled { return }
-            let response = try? await repo.searchMovies(query: trimmed, page: 1)
-            if !Task.isCancelled {
-                self.searchResults = response ?? []
-                self.isLoading = false
-            }
-        }
     }
 
     private func selectMovie(_ movie: MediaDto) {

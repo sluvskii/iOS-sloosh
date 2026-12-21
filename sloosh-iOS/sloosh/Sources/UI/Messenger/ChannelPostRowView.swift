@@ -28,23 +28,28 @@ public struct ChannelPostBubbleContent: View {
 
     public var body: some View {
         if let media = post.media {
-            MediaMessageCardView(
-                media: media,
-                onOpenDetails: { movieId in
-                    guard !isPreview else { return }
-                    onOpenDetails?(movieId)
-                },
-                onPlayDirectly: { payload in
-                    guard !isPreview else { return }
-                    onPlayDirectly?(payload)
-                },
-                onOpenTierList: { tierId in
-                    guard !isPreview else { return }
-                    if let url = DeepLinkManager.makeTierURL(id: tierId) {
-                        DeepLinkManager.shared.handleURL(url)
+            VStack(alignment: .leading, spacing: 6) {
+                MediaMessageCardView(
+                    media: media,
+                    onOpenDetails: { movieId in
+                        guard !isPreview else { return }
+                        onOpenDetails?(movieId)
+                    },
+                    onPlayDirectly: { payload in
+                        guard !isPreview else { return }
+                        onPlayDirectly?(payload)
+                    },
+                    onOpenTierList: { tierId in
+                        guard !isPreview else { return }
+                        if let url = DeepLinkManager.makeTierURL(id: tierId) {
+                            DeepLinkManager.shared.handleURL(url)
+                        }
                     }
+                )
+                if let caption = post.text, !caption.isEmpty {
+                    Text(verbatim: caption).font(.body).fixedSize(horizontal: false, vertical: true)
                 }
-            )
+            }
         } else {
             VStack(alignment: .leading, spacing: 4) {
                 if post.isPinned {

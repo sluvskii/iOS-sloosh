@@ -149,7 +149,7 @@ public struct MessengerView: View {
                 )
             } else {
                 conversationList
-                    .searchable(text: $searchQuery, prompt: "Имя, @тег или сообщение")
+                    .searchable(text: $searchQuery, prompt: "Имя, @тег или последнее сообщение")
             }
         }
         .navigationTitle("")

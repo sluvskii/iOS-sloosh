@@ -30,7 +30,11 @@ public struct ChatDetailView: View {
         nonmutating set { timeline = Timeline(newValue) }
     }
 
-    @State private var messageText: String = ""
+    @State private var composer: ComposerBuffer<MediaCardPayload>
+    private var messageText: String {
+        get { composer.value.text }
+        nonmutating set { composer.value.text = newValue }
+    }
     @ObservedObject private var connection = MessengerConnectionMonitor.shared
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @State private var viewport = MessengerTimelineViewport()
@@ -129,6 +133,7 @@ public struct ChatDetailView: View {
 
     public init(peerUser: SlooshUser) {
         self.peerUser = peerUser
+        _composer = State(initialValue: ComposerBuffer(owner: AuthRepository.shared.currentUser?.id ?? "", kind: "chat", destination: peerUser.id))
         let chatId = MessengerRepository.shared.getOrCreateChatId(peerUserId: peerUser.id)
         _timeline = State(initialValue: Timeline(MessengerRepository.shared.loadMessagesFromDisk(chatId: chatId)))
     }
@@ -350,7 +355,7 @@ public struct ChatDetailView: View {
                     withAnimation(.spring(response: 0.32, dampingFraction: 0.82)) {
                         editingMessage = message
                         replyingMessage = nil
-                        messageText = message.text ?? ""
+                        composer.edit = .init(text: message.text ?? "")
                     }
                     isInputFocused = true
                 }
@@ -382,6 +387,7 @@ public struct ChatDetailView: View {
     private func beginReply(to msg: ChatMessage) {
         withAnimation(.spring(response: 0.32, dampingFraction: 0.82)) {
             replyingMessage = msg
+            composer.edit = nil
             editingMessage = nil
         }
         isInputFocused = true
@@ -737,7 +743,7 @@ public struct ChatDetailView: View {
                         Button {
                             withAnimation(.spring(response: 0.32, dampingFraction: 0.82)) {
                                 editingMessage = nil
-                                messageText = ""
+                                composer.edit = nil
                             }
                         } label: {
                             Image(systemName: "xmark")
@@ -757,7 +763,7 @@ public struct ChatDetailView: View {
                 }
 
                 // 3. Text Input Field
-                TextField("Сообщение", text: $messageText, axis: .vertical)
+                TextField("Сообщение", text: $composer.value.text, axis: .vertical)
                     .textFieldStyle(.plain)
                     .font(.system(size: 17))
                     .foregroundColor(.primary)
@@ -908,7 +914,7 @@ public struct ChatDetailView: View {
 
     private func sendMediaCard(_ media: MediaCardPayload) {
         let uid = currentUserId
-        guard !uid.isEmpty else { return }
+        guard !uid.isEmpty, uid == composer.owner else { return }
         let replyId = replyingMessage?.id
         let highestKnownTs = messages.last?.timestampMs ?? 0
         let monotonicTs = repo.generateMonotonicTimestamp(after: highestKnownTs)
@@ -921,7 +927,7 @@ public struct ChatDetailView: View {
             senderId: uid,
             receiverId: peerUser.id,
             type: .media,
-            text: nil,
+            text: trimmedText.isEmpty ? nil : trimmedText,
             media: media,
             timestampMs: monotonicTs,
             replyToId: replyId,
@@ -933,6 +939,7 @@ public struct ChatDetailView: View {
             ToastManager.shared.show(title: "Не удалось добавить в очередь", icon: "exclamationmark.circle")
             return
         }
+        messageText = ""
         withAnimation(reduceMotion ? nil : .smooth(duration: 0.23)) {
             replyingMessage = nil
             self.messages.append(optimisticMessage)
@@ -942,7 +949,7 @@ public struct ChatDetailView: View {
 
     private func sendMessage() {
         let trimmed = messageText.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard MessengerTimelinePolicy.canSend(trimmed), !currentUserId.isEmpty else { return }
+        guard MessengerTimelinePolicy.canSend(trimmed), !currentUserId.isEmpty, currentUserId == composer.owner else { return }
 
         let chatId = currentChatId
         UserPresenceService.shared.clearTyping(chatId: chatId, peerUserId: peerUser.id)
@@ -961,7 +968,7 @@ public struct ChatDetailView: View {
                 if saved {
                     if editingMessage?.id == editing.id && trimmedText == trimmed {
                         editingMessage = nil
-                        messageText = ""
+                        composer.edit = nil
                     }
                     syncMessages(remoteList: repo.loadMessagesFromDisk(chatId: chatId))
                 } else {
@@ -1184,12 +1191,45 @@ private struct PeakMessageBubbleContent: View {
         }
     }
 
+    @ViewBuilder
+    private var quote: some View {
+        // Replied Message Quote (tap jumps smoothly to original message)
+        if let replyID = message.replyToId {
+            VStack(alignment: .leading, spacing: 2) {
+                Text(repliedAuthorTitle)
+                    .font(.system(size: 13, weight: .semibold))
+                    .foregroundColor(isFromMe ? outgoingTextColor : .primary)
+                    .lineLimit(1)
+                Text(verbatim: repliedMessage.map(repliedPreviewText) ?? "Перейти к оригиналу")
+                    .font(.system(size: 13))
+                    .foregroundColor(isFromMe ? outgoingMetaColor : .secondary)
+                    .lineLimit(2)
+            }
+            .fixedSize(horizontal: false, vertical: true)
+            .padding(.leading, 10)
+            .overlay(alignment: .leading) {
+                Capsule()
+                    .fill(colorScheme == .dark ? Color.white.opacity(0.85) : Color.black.opacity(0.75))
+                    .frame(width: 2.5)
+            }
+            .padding(.horizontal, 4)
+            .padding(.vertical, 3)
+            .contentShape(Rectangle())
+            .accessibilityAddTraits(.isButton)
+            .onTapGesture {
+                guard !isPreview else { return }
+                onJumpToMessage(replyID)
+            }
+        }
+    }
+
     var body: some View {
         Group {
             if message.type == .watchParty, let party = message.watchParty {
                 VStack(alignment: isFromMe ? .trailing : .leading, spacing: 4) {
                     forwardedBadge
                         .padding(.horizontal, 4)
+                    quote
 
                     WatchPartyInviteCardView(payload: party, isFromMe: isFromMe) { invite in
                         guard !isPreview else { return }
@@ -1208,6 +1248,7 @@ private struct PeakMessageBubbleContent: View {
                 VStack(alignment: isFromMe ? .trailing : .leading, spacing: 4) {
                     forwardedBadge
                         .padding(.horizontal, 4)
+                    quote
 
                     MediaMessageCardView(media: media, onOpenDetails: { movieId in
                         guard !isPreview else { return }
@@ -1221,38 +1262,15 @@ private struct PeakMessageBubbleContent: View {
                             DeepLinkManager.shared.handleURL(url)
                         }
                     })
+                    if let caption = message.text, !caption.isEmpty {
+                        Text(verbatim: caption).font(.body).fixedSize(horizontal: false, vertical: true)
+                    }
                 }
             } else {
                 VStack(alignment: .leading, spacing: 5) {
                     forwardedBadge
 
-                    // Replied Message Quote (tap jumps smoothly to original message)
-                    if let replied = repliedMessage {
-                        VStack(alignment: .leading, spacing: 2) {
-                            Text(repliedAuthorTitle)
-                                .font(.system(size: 13, weight: .semibold))
-                                .foregroundColor(isFromMe ? outgoingTextColor : .primary)
-                                .lineLimit(1)
-                            Text(verbatim: repliedPreviewText(replied))
-                                .font(.system(size: 13))
-                                .foregroundColor(isFromMe ? outgoingMetaColor : .secondary)
-                                .lineLimit(2)
-                        }
-                        .fixedSize(horizontal: false, vertical: true)
-                        .padding(.leading, 10)
-                        .overlay(alignment: .leading) {
-                            Capsule()
-                                .fill(colorScheme == .dark ? Color.white.opacity(0.85) : Color.black.opacity(0.75))
-                                .frame(width: 2.5)
-                        }
-                        .padding(.horizontal, 4)
-                        .padding(.vertical, 3)
-                        .contentShape(Rectangle())
-                        .onTapGesture {
-                            guard !isPreview else { return }
-                            onJumpToMessage(replied.id)
-                        }
-                    }
+                    quote
 
                     // Text content
                     if let text = message.text, !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
