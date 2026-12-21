@@ -35,7 +35,7 @@ public struct ChatDetailView: View {
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @State private var viewport = MessengerTimelineViewport()
     @State private var composerHeight = ChatComposerLayout.singleLineHeight
-    @State private var scrollPosition = ScrollPosition(edge: .bottom)
+    @State private var scrollPosition = ScrollPosition(idType: String.self)
     @State private var visible = false
     @State private var refreshFailed = false
     @State private var retryGeneration = 0
@@ -394,12 +394,15 @@ public struct ChatDetailView: View {
                     messageRows
                         .scrollTargetLayout()
                         .padding(.vertical, 8)
-                        .onGeometryChange(for: Bool.self) { content in
+                        .onGeometryChange(for: ChatEndPosition.self) { content in
                             let bottom = content.frame(in: .named(ChatSpace.viewport)).maxY
-                            return MessengerTimelinePolicy.nearBottom(distance: bottom - visibleBottom)
-                        } action: { nearEnd in
-                            viewport.updateEndVisibility(nearEnd)
-                            if nearEnd { markVisibleChatRead() }
+                            return ChatEndPosition(distance: bottom - visibleBottom)
+                        } action: { position in
+                            viewport.updateEndVisibility(position != .history)
+                            if viewport.needsOpeningCorrection(position, hasMessages: !messages.isEmpty) {
+                                scrollToLatest(animated: false)
+                            }
+                            if viewport.isNearEnd { markVisibleChatRead() }
                         }
                 }
                 .scrollPosition($scrollPosition)
@@ -410,6 +413,7 @@ public struct ChatDetailView: View {
                 .scrollEdgeEffectStyle(.soft, for: .all)
                 .onScrollPhaseChange { _, phase in
                     switch phase {
+                    case .tracking: viewport.finishOpening()
                     case .interacting, .decelerating: viewport.beginNavigation()
                     case .idle: viewport.endNavigation()
                     default: break
@@ -439,13 +443,24 @@ public struct ChatDetailView: View {
                     }
                 }
 
-                if !viewport.followsLatest && !messages.isEmpty {
-                    latestButton
-                        .padding(.bottom, composerHeight)
-                }
+                latestButtonOverlay
+                    .padding(.bottom, composerHeight)
             }
             .coordinateSpace(name: ChatSpace.viewport)
         }
+    }
+
+    private var latestButtonOverlay: some View {
+        let show = !viewport.followsLatest && !messages.isEmpty
+        return ZStack {
+            if show {
+                latestButton
+                    .transition(reduceMotion ? AnyTransition.opacity : .scale(scale: 0.78, anchor: .bottom)
+                        .combined(with: .offset(y: 12)).combined(with: .opacity))
+            }
+        }
+        .allowsHitTesting(show)
+        .animation(reduceMotion ? .easeOut(duration: 0.14) : .spring(duration: 0.36, bounce: 0.14), value: show)
     }
 
     private var latestButton: some View {
@@ -468,7 +483,7 @@ public struct ChatDetailView: View {
         .padding(.horizontal, ChatComposerLayout.horizontalMargin(focused: isInputFocused))
         .animation(reduceMotion ? nil : .smooth(duration: 0.2), value: isInputFocused)
         .padding(.bottom, 8)
-        .transition(.opacity)
+        .animation(reduceMotion ? nil : .smooth(duration: 0.2), value: viewport.hasNewMessages)
     }
 
     private func handleLastMessageChange(_ previous: String?, _ latest: String?) {
@@ -1062,6 +1077,7 @@ private struct ChatPeerStatus: View {
         }
         .font(.system(size: 12, weight: .medium))
         .lineLimit(1)
+        .frame(height: 16)
         .animation(reduceMotion ? nil : .easeInOut(duration: 0.18), value: typing)
         .animation(reduceMotion ? nil : .easeInOut(duration: 0.18), value: connection)
     }

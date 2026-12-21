@@ -271,7 +271,7 @@ enum MessengerConnection: Equatable {
     var caption: String? {
         switch self {
         case .offline: return "Нет сети"
-        case .reconnecting: return "Подключение…"
+        case .reconnecting: return "Подключение"
         case .live: return nil
         }
     }
@@ -294,6 +294,18 @@ enum ChatComposerLayout {
     }
 }
 
+enum ChatEndPosition: Equatable {
+    case gap, visible, history
+
+    init(distance: CGFloat) {
+        if distance < -2 {
+            self = .gap
+        } else {
+            self = MessengerTimelinePolicy.nearBottom(distance: distance) ? .visible : .history
+        }
+    }
+}
+
 /// Keep the reader's intent separate from the position measured during layout.
 /// A taller composer, a new bubble or a keyboard animation can briefly move
 /// the last row offscreen. Only a drag or a quote jump can opt out of following.
@@ -302,8 +314,22 @@ struct MessengerTimelineViewport: Equatable {
     private(set) var isNearEnd = true
     private(set) var hasNewMessages = false
     private var navigating = false
+    private var canCorrectOpeningGap = true
+
+    mutating func finishOpening() {
+        canCorrectOpeningGap = false
+    }
+
+    // The safe-area bar can settle after the initial bottom anchor. Correct
+    // this once, never during a user's rubber-band gesture or a quote jump.
+    mutating func needsOpeningCorrection(_ position: ChatEndPosition, hasMessages: Bool) -> Bool {
+        guard canCorrectOpeningGap, hasMessages, position == .gap else { return false }
+        finishOpening()
+        return true
+    }
 
     mutating func beginNavigation() {
+        finishOpening()
         navigating = true
         if !isNearEnd { followsLatest = false }
     }

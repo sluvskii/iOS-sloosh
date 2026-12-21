@@ -19,15 +19,33 @@ final class MessengerConnectionMonitor: ObservableObject {
     }
 }
 
-struct MessengerTypingLabel: View {
+private struct TypingDots: View {
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     var body: some View {
+        TimelineView(.animation(minimumInterval: 1.0 / 30, paused: reduceMotion)) { tick in
+            let time = tick.date.timeIntervalSinceReferenceDate.truncatingRemainder(dividingBy: 1.2)
+            HStack(spacing: 2) {
+                ForEach(0..<3, id: \.self) { index in
+                    let phase = (time - Double(index) * 0.14) / 1.2
+                    let pulse = reduceMotion ? 0 : max(0, sin(phase * 2 * Double.pi))
+                    Circle()
+                        .frame(width: 3.5, height: 3.5)
+                        .opacity(reduceMotion ? 1 : 0.42 + 0.58 * pulse)
+                        .offset(y: 1 - CGFloat(pulse) * 3)
+                }
+            }
+        }
+        .frame(width: 15, height: 10)
+        .accessibilityHidden(true)
+    }
+}
+
+struct MessengerTypingLabel: View {
+    var body: some View {
         HStack(spacing: 4) {
             Text("печатает")
-            Image(systemName: "ellipsis")
-                .symbolEffect(.variableColor.iterative, options: .repeating, isActive: !reduceMotion)
-                .accessibilityHidden(true)
+            TypingDots()
         }
         .lineLimit(1)
         .foregroundStyle(.primary)
@@ -37,18 +55,31 @@ struct MessengerTypingLabel: View {
 
 struct MessengerConnectionLabel: View {
     let state: MessengerConnection
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     var body: some View {
         if let caption = state.caption {
-            Label(caption, systemImage: state == .offline ? "wifi.slash" : "arrow.triangle.2.circlepath")
-                .labelStyle(.titleAndIcon)
-                .font(.system(size: 12, weight: .medium))
-                .foregroundStyle(.secondary)
-                .lineLimit(1)
+            HStack(spacing: 5) {
+                if state == .offline {
+                    Image(systemName: "wifi.slash")
+                        .imageScale(.small)
+                        .accessibilityHidden(true)
+                } else if !reduceMotion {
+                    ProgressView()
+                        .controlSize(.mini)
+                        .tint(Color.secondary)
+                        .frame(width: 12, height: 12)
+                        .accessibilityHidden(true)
+                }
+                Text(caption)
+            }
+            .font(.system(size: 12, weight: .medium))
+            .foregroundStyle(.secondary)
+            .lineLimit(1)
+            .accessibilityElement(children: .combine)
         }
     }
 }
-
 
 /// Hosted in the Chats tab or pushed from the feed when Moments is enabled.
 public struct MessengerView: View {

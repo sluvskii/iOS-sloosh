@@ -160,6 +160,18 @@ struct MessengerSearchTests {
         }
         check(ChatComposerLayout.visibleBottom(height: 180, barHeight: 210) == 0,
               "A compact window with a tall preview cannot have a negative viewport")
+        var opening = MessengerTimelineViewport()
+        let gap = ChatEndPosition(distance: -restingBar)
+        check(gap == .gap && ChatEndPosition(distance: -0.5) == .visible, "Detect a bar-sized opening gap, ignore subpixel rounding")
+        check(!opening.needsOpeningCorrection(gap, hasMessages: false), "Empty history cannot consume initial alignment")
+        check(!opening.needsOpeningCorrection(.visible, hasMessages: true), "Do not move an aligned chat")
+        check(opening.needsOpeningCorrection(gap, hasMessages: true), "Correct a late inset after the initial layout")
+        check(!opening.needsOpeningCorrection(gap, hasMessages: true), "Only one correction per opening")
+        var dragged = MessengerTimelineViewport()
+        dragged.beginNavigation()
+        dragged.endNavigation()
+        check(!dragged.needsOpeningCorrection(gap, hasMessages: true), "Leave manual overscroll alone")
+        check(ChatEndPosition(distance: 90) == .history, "History is not an opening gap")
         var viewport = MessengerTimelineViewport()
         viewport.updateEndVisibility(false) // keyboard opening or multiline composer
         check(viewport.followsLatest && !viewport.isNearEnd, "Keyboard layout alone cannot enter history or mark unseen messages read")
