@@ -2291,93 +2291,23 @@ public final class MessengerRepository: ObservableObject {
         return true
     }
 
-    public func deleteMessage(
-        chatId: String,
-        messageId: String,
-        peerUser: SlooshUser
-    ) async {
-        guard let currentUser = AuthRepository.shared.currentUser, !currentUser.isAnonymous else { return }
+    public func deleteMessage(chatId: String, messageId: String, peerUser: SlooshUser) async -> Bool {
+        let uid = accountScope
+        guard uid != "guest", !isMessageInOutbox(chatId: chatId, messageId: messageId),
+              let path = MessageMutation.rowPath(user: uid, peer: peerUser.id, chat: chatId, id: messageId),
+              let url = await makeURL(path: path), accountScope == uid else { return false }
+        var request = URLRequest(url: url, timeoutInterval: 12)
+        request.httpMethod = "DELETE"
+        guard let (_, response) = try? await URLSession.shared.data(for: request),
+              let http = response as? HTTPURLResponse, MessageMutation.confirmed(http.statusCode),
+              accountScope == uid else { return false }
 
         markMessageAsDeletedLocally(messageId)
-
-        var currentMessages = loadMessagesFromDisk(chatId: chatId)
-        currentMessages.removeAll(where: { $0.id == messageId })
-        saveMessagesToDisk(currentMessages, chatId: chatId)
-        outboxQueue[chatId]?.removeAll(where: { $0.id == messageId })
-        saveOutboxToDisk()
-
-        // Если в чате не осталось сообщений — удаляем сам диалог полностью!
-        if currentMessages.isEmpty {
-            _ = await deleteChat(chatId: chatId, peerUserId: peerUser.id, deleteForEveryone: true)
-            return
-        }
-
-        let lastMsg = currentMessages.last
-        let previewText: String
-        if let media = lastMsg?.media {
-            previewText = "🎬 \(media.title)"
-        } else if let party = lastMsg?.watchParty {
-            previewText = "🍿 Смотреть вместе: \(party.title)"
-        } else {
-            previewText = lastMsg?.text ?? ""
-        }
-        let lastTimestamp = lastMsg?.timestampMs ?? Int64(Date().timeIntervalSince1970 * 1000)
-
-        let updatedConv = ChatConversation(
-            chatId: chatId,
-            peerUser: peerUser,
-            lastMessageText: previewText,
-            unreadCount: 0,
-            updatedAtMs: lastTimestamp
-        )
-        var convs = self.conversations
-        if let idx = convs.firstIndex(where: { $0.chatId == chatId }) {
-            convs[idx] = updatedConv
-        }
-        self.conversations = convs
-        saveConversationsToDisk(convs)
-
-        let token = await AuthRepository.shared.ensureFreshToken()
-        let encodedPreview = try? JSONEncoder().encode(previewText)
-        let msgUrl = makeURL(path: "chats/\(chatId)/messages/\(messageId)", token: token)
-        let senderUrl = makeURL(path: "user_chats/\(currentUser.id)/\(chatId)/lastMessageText", token: token)
-        let receiverUrl = makeURL(path: "user_chats/\(peerUser.id)/\(chatId)/lastMessageText", token: token)
-
-        await withTaskGroup(of: Void.self) { group in
-            if let msgUrl {
-                group.addTask {
-                    var req = URLRequest(url: msgUrl)
-                    req.httpMethod = "DELETE"
-                    _ = try? await URLSession.shared.data(for: req)
-                }
-            }
-            if let senderUrl, let encodedPreview {
-                group.addTask {
-                    var req = URLRequest(url: senderUrl)
-                    req.httpMethod = "PUT"
-                    req.setValue("application/json", forHTTPHeaderField: "Content-Type")
-                    req.httpBody = encodedPreview
-                    _ = try? await URLSession.shared.data(for: req)
-                }
-            }
-            if let receiverUrl, let encodedPreview {
-                group.addTask {
-                    var req = URLRequest(url: receiverUrl)
-                    req.httpMethod = "PUT"
-                    req.setValue("application/json", forHTTPHeaderField: "Content-Type")
-                    req.httpBody = encodedPreview
-                    _ = try? await URLSession.shared.data(for: req)
-                }
-            }
-        }
-
-        SlooshRealtimeClient.shared.sendChatEvent(
-            chatId: chatId,
-            peerUid: peerUser.id,
-            action: "delete",
-            messageId: messageId,
-            conversationPreview: previewText
-        )
+        let remaining = loadMessagesFromDisk(chatId: chatId).filter { $0.id != messageId }
+        saveMessagesToDisk(remaining, chatId: chatId)
+        SlooshRealtimeClient.shared.sendChatEvent(chatId: chatId, peerUid: peerUser.id,
+                                                  action: "delete", messageId: messageId)
+        return true
     }
 
     // MARK: - Channel Creation & Management

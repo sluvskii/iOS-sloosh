@@ -1043,16 +1043,19 @@ public struct ChatDetailView: View {
     }
 
     private func deleteMessage(_ msg: ChatMessage) {
-        SlooshHaptics.destructive()
-        repo.markMessageAsDeletedLocally(msg.id)
-        withAnimation(.easeInOut(duration: 0.22)) {
-            self.messages.removeAll(where: { $0.id == msg.id })
-        }
         let chatId = currentChatId
         Task {
-            await repo.deleteMessage(chatId: chatId, messageId: msg.id, peerUser: peerUser)
+            let removed = await repo.deleteMessage(chatId: chatId, messageId: msg.id, peerUser: peerUser)
+            guard chatId == currentChatId else { return }
+            guard removed else {
+                ToastManager.shared.show(title: "Удаление не подтверждено", icon: "exclamationmark.circle")
+                return
+            }
+            SlooshHaptics.destructive()
+            messages.removeAll { $0.id == msg.id }
         }
     }
+
 }
 
 private struct ChatPeerAvatar: View {
