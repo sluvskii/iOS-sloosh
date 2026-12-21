@@ -569,17 +569,6 @@ public struct ChannelDetailView: View {
                     .transition(.opacity)
                 }
 
-                VariableBlurView(
-                    maxBlurRadius: 3.5,
-                    direction: .blurredBottomClearTop,
-                    tintColor: channelCanvasBackground,
-                    tintOpacity: 0.92,
-                    haloIntensity: 0.65
-                )
-                .frame(maxWidth: .infinity)
-                .frame(height: composerHeight + ChatComposerLayout.bottomBlurOverflow)
-                .allowsHitTesting(false)
-
                 VStack(spacing: 0) {
                     if !isSearchingInChannel {
                         latestButtonOverlay

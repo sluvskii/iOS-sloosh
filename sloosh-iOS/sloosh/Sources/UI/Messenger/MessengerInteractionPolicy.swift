@@ -287,7 +287,6 @@ enum ChatComposerLayout {
     static func horizontalMargin(focused: Bool) -> CGFloat { focused ? 16 : 26 }
     static let controlSize: CGFloat = 44
     static let topSpacing: CGFloat = 6
-    static let bottomBlurOverflow: CGFloat = 32
     static let singleLineHeight = topSpacing + controlSize + bottomMargin(focused: false)
 
     static func bottomMargin(focused: Bool) -> CGFloat {

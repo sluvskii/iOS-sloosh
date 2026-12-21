@@ -417,11 +417,12 @@ struct MessengerSearchTests {
         check(chatSource.contains("MessengerTimelineViewport.badgeText(for: viewport.newMessagesCount)") &&
               channelSource.contains("MessengerTimelineViewport.badgeText(for: viewport.newMessagesCount)"),
               "Both chat and channel render the numeric unread counter badge over the circular arrow button")
-        check(chatSource.contains("VariableBlurView(") && chatSource.contains("direction: .blurredBottomClearTop") &&
-              chatSource.contains("tintColor: chatCanvasBackground") &&
-              channelSource.contains("VariableBlurView(") && channelSource.contains("direction: .blurredBottomClearTop") &&
-              channelSource.contains("tintColor: channelCanvasBackground"),
-              "Both chat and channel restore progressive bottom blur behind the floating composer bar")
+        for screen in [chatSource, channelSource] {
+            check(screen.contains(".scrollEdgeEffectStyle(.soft, for: .all)") &&
+                  !screen.contains(".blurredBottomClearTop") &&
+                  screen.contains(".glassEffectID(\"textField\", in: composerGlass)"),
+                  "Native soft scroll edge and glass composer without a second bottom blur")
+        }
 
         let pinnedSource = try String(contentsOfFile: "sloosh/Sources/UI/Messenger/PinnedPostBar.swift", encoding: .utf8)
         check(!pinnedSource.contains("Color.white.opacity(0.06)"), "PinnedPostBar removes redundant dark-only backing fill under Liquid Glass")
