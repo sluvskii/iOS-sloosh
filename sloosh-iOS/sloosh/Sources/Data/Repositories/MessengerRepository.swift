@@ -1450,51 +1450,77 @@ public final class MessengerRepository: ObservableObject {
         return [currentUserId, peerUserId].sorted().joined(separator: "_")
     }
 
-    /// False means the snapshot was unavailable. Never replace history with an
-    /// empty list on a transport or decoding error. A JSON null is a real empty chat.
-    func refreshMessages(chatId: String) async -> Bool {
-        let uid = accountScope
-        guard !chatId.isEmpty, uid != "guest", NetworkMonitor.shared.isConnected else { return false }
-        let baseline = loadMessagesFromDisk(chatId: chatId)
-        guard let url = await makeURL(path: "chats/\(chatId)/messages"),
-              !Task.isCancelled, accountScope == uid else { return false }
-
+    private func timelinePage<Row: Decodable & Identifiable>(path: String, query: HistoryQuery,
+                                                                  type: Row.Type) async -> [Row]? where Row.ID == String {
+        let owner = accountScope
+        guard owner != "guest", NetworkMonitor.shared.isConnected, let items = query.items,
+              let base = await makeURL(path: path), !Task.isCancelled, accountScope == owner,
+              var components = URLComponents(url: base, resolvingAgainstBaseURL: false) else { return nil }
+        components.queryItems = (components.queryItems ?? []) + items
+        guard let url = components.url else { return nil }
+        let request = URLRequest(url: url, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 12)
         do {
-            let request = URLRequest(url: url, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 12)
             let (data, response) = try await URLSession.shared.data(for: request)
-            guard !Task.isCancelled, accountScope == uid else { return false }
-            guard let http = response as? HTTPURLResponse, (200...299).contains(http.statusCode) else {
-                AppDiagnostics.shared.log("[Messenger] history http=\((response as? HTTPURLResponse)?.statusCode ?? 0)")
-                return false
-            }
+            guard !Task.isCancelled, accountScope == owner, (response as? HTTPURLResponse)?.statusCode == 200 else { return nil }
             syncServerTime(from: response)
-            let decoded = try JSONDecoder().decode([String: ChatMessage]?.self, from: data) ?? [:]
-            let current = loadMessagesFromDisk(chatId: chatId)
-            let read = Set(current.lazy.filter { $0.isRead == true }.map(\.id))
-            let remote = decoded.values.compactMap { row -> ChatMessage? in
-                guard !isMessageDeletedLocally(row.id) else { return nil }
-                var item = row
-                item.deliveryStatus = .sent
-                if read.contains(row.id) { item.isRead = true }
-                return item
-            }
-            var merged: [ChatMessage] = MessengerTimelinePolicy.reconcile(
-                baseline: baseline, current: current, remote: remote,
-                pending: { $0.deliveryStatus == .sending || $0.deliveryStatus == .failed ||
-                    self.isMessageInOutbox(chatId: chatId, messageId: $0.id) }
-            )
-            merged.sort { lhs, rhs in
-                if lhs.timestampMs == rhs.timestampMs { return lhs.id < rhs.id }
-                return lhs.timestampMs < rhs.timestampMs
-            }
+            let rows = try JSONDecoder().decode([String: Row]?.self, from: data) ?? [:]
+            guard rows.allSatisfy({ $0.key == $0.value.id && MessageMutation.validKey($0.key) }) else { return nil }
+            return rows.values.sorted { $0.id < $1.id }
+        } catch { return nil }
+    }
 
-            if let latest = merged.last { updateMonotonicBaseline(with: latest.timestampMs) }
-            if merged != current { saveMessagesToDisk(merged, chatId: chatId) }
-            return true
-        } catch {
-            if !Task.isCancelled { AppDiagnostics.shared.log("[Messenger] history failed code=\((error as NSError).code)") }
-            return false
+    // Only advance after the overlap with the last completed sync. A cancelled
+    // catch-up can safely replay the same pages next time.
+    private func catchUp(destination: String, channel: Bool,
+                         fetch: (HistoryQuery) async -> [String]?) async -> Bool {
+        let uid = accountScope
+        let key = MessageReliability.key(owner: uid, kind: channel ? "post_cursor" : "chat_cursor", destination: destination)
+        let old = UserDefaults.standard.string(forKey: key)
+        guard var page = await fetch(.latest), accountScope == uid else { return false }
+        let newest = page.max()
+        if let old {
+            while page.count >= HistoryQuery.size, let first = page.min(), first > old {
+                guard !Task.isCancelled, accountScope == uid,
+                      let earlier = await fetch(.before(first)) else { return false }
+                page = earlier.filter { $0 < first }
+            }
         }
+        guard !Task.isCancelled, accountScope == uid else { return false }
+        if UserDefaults.standard.string(forKey: key) == old {
+            UserDefaults.standard.set(newest, forKey: key)
+        }
+        return true
+    }
+
+    func refreshMessages(chatId: String) async -> Bool {
+        await catchUp(destination: chatId, channel: false) { query in
+            await self.messagePage(chatId: chatId, query: query)?.map(\.id)
+        }
+    }
+
+    func messagePage(chatId: String, query: HistoryQuery, cache: Bool = true) async -> [ChatMessage]? {
+        let uid = accountScope
+        guard MessageMutation.validKey(chatId) else { return nil }
+        let baseline = cache ? loadMessagesFromDisk(chatId: chatId) : []
+        guard let rows = await timelinePage(path: "chats/\(chatId)/messages", query: query, type: ChatMessage.self),
+              accountScope == uid, !Task.isCancelled,
+              rows.allSatisfy({ ($0.senderId == uid || $0.receiverId == uid) &&
+                [$0.senderId, $0.receiverId].sorted().joined(separator: "_") == chatId }) else { return nil }
+        let current = cache ? loadMessagesFromDisk(chatId: chatId) : []
+        let read = Set(current.lazy.filter { $0.isRead == true }.map(\.id))
+        let page = rows.compactMap { row -> ChatMessage? in
+            guard !isMessageDeletedLocally(row.id) else { return nil }
+            var item = row
+            item.deliveryStatus = .sent
+            if read.contains(row.id) { item.isRead = true }
+            return item
+        }
+        if cache {
+            let merged = HistoryQuery.merge(baseline: baseline, current: current, page: page)
+            saveMessagesToDisk(merged, chatId: chatId)
+            if let time = page.map(\.timestampMs).max() { updateMonotonicBaseline(with: time) }
+        }
+        return page
     }
 
     // MARK: - Read Receipts (isRead Sync)
@@ -2054,7 +2080,10 @@ public final class MessengerRepository: ObservableObject {
                     reactionVersions[path] = nil
                 }
             }
-            guard accountScope == uid, let url = await makeURL(path: path), accountScope == uid else { return }
+            guard accountScope == uid, let url = await makeURL(path: path), accountScope == uid else {
+                if accountScope == uid && reactionVersions[path] == version { completed(false) }
+                return
+            }
             let saved = await confirmedWrite(url, method: desired == nil ? "DELETE" : "PUT", body: desired)
             guard accountScope == uid else { return }
             if saved && channel {
@@ -2906,25 +2935,22 @@ public final class MessengerRepository: ObservableObject {
         return (url, etag, row, raw)
     }
 
-    public func fetchChannelPosts(channelId: String) async -> [ChannelPost] {
+    func refreshChannelPosts(channelId: String) async -> Bool {
+        await catchUp(destination: channelId, channel: true) { query in
+            await self.channelPage(channelId: channelId, query: query)?.map(\.id)
+        }
+    }
+
+    func channelPage(channelId: String, query: HistoryQuery) async -> [ChannelPost]? {
         let uid = accountScope
         let baseline = loadChannelPostsFromDisk(channelId: channelId)
-        guard MessageMutation.validKey(channelId), let url = await makeURL(path: "channel_posts/\(channelId)"),
-              let (data, response) = try? await URLSession.shared.data(for: URLRequest(url: url, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 12)),
-              (response as? HTTPURLResponse)?.statusCode == 200, !Task.isCancelled, uid == accountScope,
-              let object = try? JSONSerialization.jsonObject(with: data, options: .fragmentsAllowed),
-              object is NSNull || object is [String: Any] else { return loadChannelPostsFromDisk(channelId: channelId) }
-        let raw = object as? [String: Any] ?? [:]
-        let remote = raw.compactMap { id, value -> ChannelPost? in
-            guard let dict = value as? [String: Any], let row = parseChannelPostDict(dict, fallbackId: id),
-                  row.id == id, row.channelId == channelId else { return nil }
-            return row
-        }
+        guard MessageMutation.validKey(channelId),
+              let page = await timelinePage(path: "channel_posts/\(channelId)", query: query, type: ChannelPost.self),
+              accountScope == uid, !Task.isCancelled, page.allSatisfy({ $0.channelId == channelId }) else { return nil }
         let current = loadChannelPostsFromDisk(channelId: channelId)
-        guard remote.count == raw.count else { return current }
-        let merged = MessengerTimelinePolicy.reconcile(baseline: baseline, current: current, remote: remote, pending: { _ in false })
+        let merged = HistoryQuery.merge(baseline: baseline, current: current, page: page)
         saveChannelPostsToDisk(merged, channelId: channelId)
-        return loadChannelPostsFromDisk(channelId: channelId)
+        return page
     }
 
     public func publishChannelPost(_ proposal: ChannelPost) async -> ChannelPost? {

@@ -75,3 +75,64 @@ struct ComposerBuffer<Attachment: Codable & Equatable> {
         }
     }
 }
+
+// Firebase key ranges are inclusive. Keep the overlap for reconciliation,
+// but never use it as evidence that another page exists.
+enum HistoryQuery: Equatable {
+    case latest, before(String), after(String)
+    static let size = 60
+
+    var items: [URLQueryItem]? {
+        var items = [URLQueryItem(name: "orderBy", value: "\"$key\"")]
+        switch self {
+        case .latest:
+            items.append(.init(name: "limitToLast", value: String(Self.size)))
+        case .before(let id), .after(let id):
+            guard MessageMutation.validKey(id) else { return nil }
+            let earlier = self == .before(id)
+            items.append(.init(name: earlier ? "endAt" : "startAt", value: "\"\(id)\""))
+            items.append(.init(name: earlier ? "limitToLast" : "limitToFirst", value: String(Self.size + 1)))
+        }
+        return items
+    }
+
+    static func merge<Row: Identifiable & Equatable>(baseline: [Row], current: [Row], page: [Row]) -> [Row] {
+        let start = Dictionary(baseline.map { ($0.id, $0) }, uniquingKeysWith: { _, row in row })
+        var rows = Dictionary(current.map { ($0.id, $0) }, uniquingKeysWith: { _, row in row })
+        for item in page where start[item.id] == rows[item.id] { rows[item.id] = item }
+        return Array(rows.values)
+    }
+}
+
+struct HistoryWindow {
+    var lower: String?
+    var upper: String?
+    var exhausted = false
+
+    mutating func select<Row: Identifiable>(_ cache: [Row]) -> [Row] where Row.ID == String {
+        if lower == nil { lower = cache.suffix(HistoryQuery.size).map(\.id).min() }
+        return cache.filter { row in
+            (lower.map { row.id >= $0 } ?? true) && (upper.map { row.id <= $0 } ?? true)
+        }
+    }
+
+    mutating func expand(_ ids: [String], earlier: Bool) {
+        if earlier {
+            let previous = lower
+            lower = ids.min() ?? lower
+            exhausted = previous == lower || ids.count < HistoryQuery.size + 1
+        } else {
+            upper = ids.count < HistoryQuery.size + 1 ? nil : ids.max()
+        }
+    }
+}
+
+extension HistoryWindow {
+    static func around<Row: Identifiable>(_ id: String, in rows: [Row]) -> Self? where Row.ID == String {
+        let ids = rows.map(\.id).sorted()
+        guard let index = ids.firstIndex(of: id) else { return nil }
+        let radius = HistoryQuery.size / 2
+        let end = min(ids.count - 1, index + radius)
+        return Self(lower: ids[max(0, index - radius)], upper: end == ids.count - 1 ? nil : ids[end])
+    }
+}

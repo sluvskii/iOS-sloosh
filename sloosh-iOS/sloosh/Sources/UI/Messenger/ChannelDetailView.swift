@@ -51,7 +51,11 @@ public struct ChannelDetailView: View {
     @ObservedObject private var connection = MessengerConnectionMonitor.shared
     @Environment(\.scenePhase) private var scenePhase
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
-    @State private var atBottom = true
+    @State private var viewport = MessengerTimelineViewport()
+    @State private var history = HistoryWindow()
+    @State private var loadingPage = false
+    @State private var loadFailed = false
+    @State private var position = ScrollPosition(idType: String.self)
 
     @FocusState private var isInputFocused: Bool
     @Environment(\.colorScheme) private var colorScheme
@@ -60,7 +64,9 @@ public struct ChannelDetailView: View {
         self.channel = channel
         _composer = State(initialValue: ComposerBuffer(owner: AuthRepository.shared.currentUser?.id ?? "", kind: "channel", destination: channel.id))
         self._currentChannel = State(initialValue: channel)
-        self._posts = State(initialValue: MessengerRepository.shared.loadChannelPostsFromDisk(channelId: channel.id))
+        var window = HistoryWindow()
+        _posts = State(initialValue: window.select(MessengerRepository.shared.loadChannelPostsFromDisk(channelId: channel.id)))
+        _history = State(initialValue: window)
         self._isMuted = State(initialValue: MessengerRepository.shared.isChannelMuted(channelId: channel.id))
     }
 
@@ -280,7 +286,8 @@ public struct ChannelDetailView: View {
             SlooshRealtimeClient.shared.subscribeChannels(ids: [currentChannel.id])
             while !Task.isCancelled {
                 await loadPosts()
-                try? await Task.sleep(for: .seconds(connection.state == .live ? 20 : 2.5))
+                if connection.state == .live && !loadFailed { return }
+                try? await Task.sleep(for: .seconds(4))
             }
         }
         .onReceive(repo.realtimeChannelEventPublisher) { event in
@@ -374,8 +381,9 @@ public struct ChannelDetailView: View {
                             PinnedPostBar(
                                 post: pinned,
                                 onTap: { postId in
-                                    withAnimation {
-                                        proxy.scrollTo(postId, anchor: .center)
+                                    viewport.beginJump(postId)
+                                    withAnimation(reduceMotion ? nil : .smooth(duration: 0.25)) {
+                                        position.scrollTo(id: postId, anchor: .center)
                                     }
                                 },
                                 onUnpin: isOwner ? {
@@ -396,6 +404,10 @@ public struct ChannelDetailView: View {
                             Spacer(minLength: 0)
 
                             LazyVStack(spacing: 8) {
+                                if !history.exhausted {
+                                    Button("Загрузить предыдущие", action: loadEarlier)
+                                        .frame(minHeight: 44).disabled(loadingPage)
+                                }
                                 ForEach(posts) { post in
                                     ChannelPostRowView(
                                         post: post,
@@ -412,17 +424,10 @@ public struct ChannelDetailView: View {
                                             toggleReaction(emoji: emoji, on: post)
                                         }
                                     )
-                                    .transition(
-                                        .asymmetric(
-                                            insertion: .move(edge: .bottom)
-                                                .combined(with: .opacity)
-                                                .combined(with: .scale(scale: 0.94, anchor: .bottomLeading)),
-                                            removal: .opacity.combined(with: .scale(scale: 0.92))
-                                        )
-                                    )
                                     .id(post.id)
                                 }
                             }
+                            .scrollTargetLayout()
                             .padding(.top, 8)
                             .padding(.bottom, 16)
                         }
@@ -432,20 +437,40 @@ public struct ChannelDetailView: View {
                 .scrollDismissesKeyboard(.interactively)
                 .scrollEdgeEffectStyle(.soft, for: .all)
                 .defaultScrollAnchor(.bottom, for: .initialOffset)
-                .defaultScrollAnchor(atBottom ? .bottom : nil, for: .sizeChanges)
+                .scrollPosition($position)
+                .defaultScrollAnchor(viewport.followsLatest ? .bottom : .top, for: .sizeChanges)
+                .onScrollPhaseChange { _, phase in
+                    switch phase {
+                    case .tracking, .interacting, .decelerating: viewport.beginNavigation()
+                    case .idle: viewport.endNavigation()
+                    default: break
+                    }
+                }
                 .onScrollGeometryChange(for: Bool.self) { scroll in
                     MessengerTimelinePolicy.nearBottom(distance: scroll.contentSize.height + scroll.contentInsets.bottom
                         - scroll.containerSize.height - scroll.contentOffset.y)
                 } action: { _, nearEnd in
-                    atBottom = nearEnd
+                    viewport.updateEndVisibility(nearEnd)
                 }
-                .onChange(of: posts.count) { oldCount, newCount in
-                    if newCount > oldCount, let lastPost = posts.last,
-                       MessengerTimelinePolicy.followAppend(atBottom: atBottom, outgoing: lastPost.authorId == currentUserId,
-                                                            initial: oldCount == 0) {
-                        withAnimation(reduceMotion || oldCount == 0 ? nil : .smooth(duration: 0.23)) {
-                            proxy.scrollTo(lastPost.id, anchor: .bottom)
+                .onChange(of: posts.last?.id) { previous, latest in
+                    guard latest != nil, viewport.target == nil,
+                          previous == nil || posts.contains(where: { $0.id == previous }),
+                          viewport.shouldRevealAppend(outgoing: false, initial: previous == nil) else { return }
+                    position.scrollTo(edge: .bottom)
+                }
+                .overlay(alignment: .bottomTrailing) {
+                    if !viewport.followsLatest {
+                        Button {
+                            viewport.returnToLatest()
+                            withAnimation(reduceMotion ? nil : .smooth(duration: 0.22)) { position.scrollTo(edge: .bottom) }
+                        } label: {
+                            Label("К новым", systemImage: "arrow.down").font(.subheadline.weight(.medium))
+                                .padding(.horizontal, 14).frame(minHeight: 44)
                         }
+                        .buttonStyle(.plain)
+                        .glassEffect(.regular.interactive(), in: Capsule())
+                        .padding(12)
+                        .transition(reduceMotion ? .opacity : .scale.combined(with: .opacity))
                     }
                 }
             }
@@ -581,7 +606,8 @@ public struct ChannelDetailView: View {
     private func syncPosts(remoteList: [ChannelPost]) {
         let uid = currentUserId
         var mergedRemote: [ChannelPost] = []
-        for remotePost in remoteList {
+        if viewport.followsLatest && posts.count < HistoryQuery.size { history.lower = nil }
+        for remotePost in history.select(remoteList) {
             var post = remotePost
             if let override = pendingReactionOverrides[post.id] {
                 var reactions = post.reactions ?? [:]
@@ -595,9 +621,24 @@ public struct ChannelDetailView: View {
     }
 
     private func loadPosts() async {
-        let list = await repo.fetchChannelPosts(channelId: currentChannel.id)
+        let success = await repo.refreshChannelPosts(channelId: currentChannel.id)
         guard !Task.isCancelled else { return }
-        syncPosts(remoteList: list)
+        loadFailed = !success
+        syncPosts(remoteList: repo.loadChannelPostsFromDisk(channelId: currentChannel.id))
+    }
+
+    private func loadEarlier() {
+        guard let edge = history.lower, !loadingPage else { return }
+        loadingPage = true
+        Task {
+            defer { loadingPage = false }
+            guard let rows = await repo.channelPage(channelId: currentChannel.id, query: .before(edge)) else {
+                ToastManager.shared.show(title: connection.state == .offline ? "Нет сети" : "История недоступна", icon: "exclamationmark.circle")
+                return
+            }
+            history.expand(rows.map(\.id), earlier: true)
+            syncPosts(remoteList: repo.loadChannelPostsFromDisk(channelId: currentChannel.id))
+        }
     }
 
     private func publishPostAction() {

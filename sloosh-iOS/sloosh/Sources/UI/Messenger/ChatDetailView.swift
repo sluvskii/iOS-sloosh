@@ -39,6 +39,14 @@ public struct ChatDetailView: View {
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @State private var viewport = MessengerTimelineViewport()
     @State private var composerHeight = ChatComposerLayout.singleLineHeight
+    @State private var history = HistoryWindow()
+    @State private var navigationTask: Task<Void, Never>?
+    @State private var loadingPage = false
+    @State private var pendingSearchID: String?
+    @State private var didRestore = false
+    private var bookmarkKey: String {
+        MessageReliability.key(owner: composer.owner, kind: "chat_position", destination: peerUser.id)
+    }
     @State private var scrollPosition = ScrollPosition(idType: String.self)
     @State private var visible = false
     @State private var refreshFailed = false
@@ -60,11 +68,13 @@ public struct ChatDetailView: View {
 
     private enum ChatSheetDestination: Identifiable {
         case movieSelector
+        case search
         case forward(ForwardPayload)
         case directPlay(MediaCardPayload)
 
         var id: String {
             switch self {
+            case .search: return "search"
             case .movieSelector:
                 return "movieSelector"
             case .forward(let payload):
@@ -135,7 +145,9 @@ public struct ChatDetailView: View {
         self.peerUser = peerUser
         _composer = State(initialValue: ComposerBuffer(owner: AuthRepository.shared.currentUser?.id ?? "", kind: "chat", destination: peerUser.id))
         let chatId = MessengerRepository.shared.getOrCreateChatId(peerUserId: peerUser.id)
-        _timeline = State(initialValue: Timeline(MessengerRepository.shared.loadMessagesFromDisk(chatId: chatId)))
+        var window = HistoryWindow()
+        _timeline = State(initialValue: Timeline(window.select(MessengerRepository.shared.loadMessagesFromDisk(chatId: chatId))))
+        _history = State(initialValue: window)
     }
 
     private var chatCanvasBackground: Color {
@@ -182,6 +194,13 @@ public struct ChatDetailView: View {
 
             ToolbarItem(placement: .topBarTrailing) {
                 Button {
+                    cancelNavigation()
+                    activeSheet = .search
+                } label: { Image(systemName: "magnifyingglass") }
+                .accessibilityLabel("Поиск по переписке")
+            }
+            ToolbarItem(placement: .topBarTrailing) {
+                Button {
                     isShowingInfo = true
                 } label: {
                     ChatPeerAvatar(peer: peerUser, connected: connection.state != .offline)
@@ -202,7 +221,10 @@ public struct ChatDetailView: View {
             DetailsView(movieId: movieId, navigationTransitionID: nil, navigationTransitionNamespace: nil)
         }
         .sheet(item: $activeSheet, onDismiss: {
-            if let pending = pendingPlayerConfig {
+            if let id = pendingSearchID {
+                pendingSearchID = nil
+                revealQuote(id)
+            } else if let pending = pendingPlayerConfig {
                 pendingPlayerConfig = nil
                 DispatchQueue.main.async {
                     activePlayerConfig = pending
@@ -210,6 +232,11 @@ public struct ChatDetailView: View {
             }
         }) { sheet in
             switch sheet {
+            case .search:
+                ConversationSearchView(chatId: currentChatId) { id in
+                    pendingSearchID = id
+                    activeSheet = nil
+                }
             case .movieSelector:
                 MovieSelectorSheet { selected in
                     sendMediaCard(selected)
@@ -252,10 +279,25 @@ public struct ChatDetailView: View {
         .onReceive(repo.realtimeChatEventPublisher) { event in
             guard event.chatId == currentChatId else { return }
             guard session.active else { return }
-            if event.action == "message" && event.senderUid == peerUser.id { fallbackTyping = false }
+            if event.action == "message" && event.senderUid == peerUser.id {
+                fallbackTyping = false
+                if history.upper != nil { viewport.noteNewMessages() }
+            }
             syncMessages(remoteList: repo.loadMessagesFromDisk(chatId: event.chatId))
         }
-        .onAppear { visible = true }
+        .onAppear {
+            visible = true
+            if !didRestore {
+                didRestore = true
+                if let row = UserDefaults.standard.string(forKey: bookmarkKey),
+                   let window = HistoryWindow.around(row, in: repo.loadMessagesFromDisk(chatId: currentChatId)) {
+                    viewport.beginJump(row)
+                    history = window
+                    syncMessages(remoteList: repo.loadMessagesFromDisk(chatId: currentChatId))
+                    scrollPosition.scrollTo(id: row, anchor: .top)
+                }
+            }
+        }
         .task(id: session) {
             let current = session
             guard current.active else { return }
@@ -299,7 +341,11 @@ public struct ChatDetailView: View {
             if !focused { UserPresenceService.shared.clearTyping(chatId: currentChatId, peerUserId: peerUser.id) }
         }
         .onDisappear {
+            let anchor = scrollPosition.viewID(type: String.self) ?? viewport.target
+            if viewport.followsLatest { UserDefaults.standard.removeObject(forKey: bookmarkKey) }
+            else if let anchor { UserDefaults.standard.set(anchor, forKey: bookmarkKey) }
             visible = false
+            cancelNavigation()
             repo.clearActiveChat(currentChatId)
             UserPresenceService.shared.clearTyping(chatId: currentChatId, peerUserId: peerUser.id)
             highlightResetTask?.cancel()
@@ -430,7 +476,7 @@ public struct ChatDetailView: View {
                             let bottom = content.frame(in: .named(ChatSpace.viewport)).maxY
                             return ChatEndPosition(distance: bottom - visibleBottom)
                         } action: { position in
-                            viewport.updateEndVisibility(position != .history)
+                            viewport.updateEndVisibility(position != .history && history.upper == nil)
                             if viewport.needsOpeningCorrection(position, hasMessages: !messages.isEmpty) {
                                 AppDiagnostics.shared.log("[Messenger] correcting initial scroll overshoot")
                                 scrollToLatest(animated: false)
@@ -439,7 +485,7 @@ public struct ChatDetailView: View {
                         }
                         .padding(.bottom, composerHeight)
                 }
-                .scrollPosition($scrollPosition)
+                .scrollPosition($scrollPosition, anchor: .top)
                 .defaultScrollAnchor(.bottom, for: .initialOffset)
                 .defaultScrollAnchor(.bottom, for: .alignment)
                 .defaultScrollAnchor(viewport.followsLatest ? .bottom : .top, for: .sizeChanges)
@@ -447,7 +493,7 @@ public struct ChatDetailView: View {
                 .scrollEdgeEffectStyle(.soft, for: .all)
                 .onScrollPhaseChange { _, phase in
                     switch phase {
-                    case .tracking: viewport.finishOpening()
+                    case .tracking: cancelNavigation(); viewport.finishOpening()
                     case .interacting, .decelerating: viewport.beginNavigation()
                     case .idle: viewport.endNavigation()
                     default: break
@@ -497,11 +543,14 @@ public struct ChatDetailView: View {
 
     private var latestButton: some View {
         Button {
+            cancelNavigation()
+            history = HistoryWindow()
             viewport.returnToLatest()
+            syncMessages(remoteList: repo.loadMessagesFromDisk(chatId: currentChatId))
             scrollToLatest(animated: true)
         } label: {
             HStack(spacing: 6) {
-                if viewport.hasNewMessages { Text("Новые").font(.subheadline.weight(.medium)) }
+                if viewport.hasNewMessages || history.upper != nil { Text("К новым").font(.subheadline.weight(.medium)) }
                 Image(systemName: "arrow.down").font(.body.weight(.semibold))
             }
             .padding(.horizontal, viewport.hasNewMessages ? 14 : 0)
@@ -520,6 +569,7 @@ public struct ChatDetailView: View {
 
     private func handleLastMessageChange(_ previous: String?, _ latest: String?) {
         guard latest != nil, let last = messages.last else { return }
+        guard viewport.target == nil, history.upper == nil else { return }
         if let previous, timeline.byId[previous] == nil { return } // deletion
         if viewport.shouldRevealAppend(outgoing: last.senderId == currentUserId, initial: previous == nil) {
             scrollToLatest(animated: previous != nil)
@@ -533,19 +583,80 @@ public struct ChatDetailView: View {
         }
     }
 
-    private func revealQuote(_ id: String) {
-        guard timeline.byId[id] != nil else { return }
-        viewport.beginNavigation()
-        withAnimation(reduceMotion ? nil : .smooth(duration: 0.32)) {
-            scrollPosition.scrollTo(id: id, anchor: .center)
+    private func cancelNavigation() {
+        navigationTask?.cancel()
+        navigationTask = nil
+        loadingPage = false
+        viewport.cancelJump()
+    }
+
+    private func pageButton(earlier: Bool) -> some View {
+        Button(earlier ? "Загрузить предыдущие" : "Загрузить следующие") {
+            guard let edge = earlier ? history.lower : history.upper else { return }
+            cancelNavigation()
+            loadingPage = true
+            let destination = currentChatId
+            navigationTask = Task {
+                let query: HistoryQuery = earlier ? .before(edge) : .after(edge)
+                let rows = await repo.messagePage(chatId: destination, query: query)
+                guard !Task.isCancelled, destination == currentChatId else { return }
+                loadingPage = false
+                guard let rows else {
+                    ToastManager.shared.show(title: connection.state == .offline ? "Нет сети" : "История недоступна", icon: "exclamationmark.circle")
+                    return
+                }
+                history.expand(rows.map(\.id), earlier: earlier)
+                syncMessages(remoteList: repo.loadMessagesFromDisk(chatId: destination))
+            }
         }
-        triggerHighlight(for: id)
+        .font(.subheadline).frame(minHeight: 44).disabled(loadingPage)
+    }
+
+    private func revealQuote(_ id: String) {
+        cancelNavigation()
+        let destination = currentChatId
+        navigationTask = Task {
+            if timeline.byId[id] == nil {
+                let cached = repo.loadMessagesFromDisk(chatId: destination)
+                if connection.state != .offline || !cached.contains(where: { $0.id == id }) {
+                    guard connection.state != .offline else {
+                        ToastManager.shared.show(title: "Нет сети", icon: "wifi.slash")
+                        return
+                    }
+                    guard let left = await repo.messagePage(chatId: destination, query: .before(id)),
+                          !Task.isCancelled else {
+                        if !Task.isCancelled { ToastManager.shared.show(title: "Не удалось загрузить оригинал", icon: "wifi.exclamationmark") }
+                        return
+                    }
+                    guard left.contains(where: { $0.id == id }) else {
+                        ToastManager.shared.show(title: "Оригинал недоступен", icon: "exclamationmark.circle")
+                        return
+                    }
+                    _ = await repo.messagePage(chatId: destination, query: .after(id))
+                }
+                guard !Task.isCancelled, currentChatId == destination else { return }
+                let rows = repo.loadMessagesFromDisk(chatId: destination)
+                guard let range = HistoryWindow.around(id, in: rows) else {
+                    ToastManager.shared.show(title: "Оригинал недоступен", icon: "exclamationmark.circle")
+                    return
+                }
+                viewport.beginJump(id)
+                history = range
+                syncMessages(remoteList: rows)
+            } else { viewport.beginJump(id) }
+            guard !Task.isCancelled, timeline.byId[id] != nil else { return }
+            withAnimation(reduceMotion ? nil : .smooth(duration: 0.32)) {
+                scrollPosition.scrollTo(id: id, anchor: .center)
+            }
+            triggerHighlight(for: id)
+        }
     }
 
     private var messageRows: some View {
         let stubs = timeline.stubs
         let byId = timeline.byId
         return LazyVStack(spacing: 0) {
+            if !history.exhausted && !messages.isEmpty { pageButton(earlier: true) }
             ForEach(messages.enumerated(), id: \.element.id) { index, message in
                 let isFromMe = message.senderId == currentUserId
                 let showMeta = MessengerGroupingPolicy.shouldShowMeta(at: index, in: stubs)
@@ -599,6 +710,7 @@ public struct ChatDetailView: View {
                     removal: .opacity
                 ))
             }
+            if history.upper != nil { pageButton(earlier: false) }
         }
     }
 
@@ -834,26 +946,11 @@ public struct ChatDetailView: View {
     // MARK: - Actions & Logic
 
     private func syncMessages(remoteList: [ChatMessage]) {
-        let filteredRemote = remoteList.filter { !repo.isMessageDeletedLocally($0.id) }
         let uid = currentUserId
-        let chatId = currentChatId
-        let remoteIds = Set(filteredRemote.map(\.id))
-
-
-
-        if let maxRemote = filteredRemote.map(\.timestampMs).max() {
-            repo.updateMonotonicBaseline(with: maxRemote)
+        if viewport.followsLatest && history.upper == nil && messages.count < HistoryQuery.size {
+            history.lower = nil
         }
-
-        // 1. Сохраняем свежие оптимистичные сообщения (только если не удалены локально!)
-        let pendingLocals = self.messages.filter { local in
-            local.senderId == uid &&
-            !repo.isMessageDeletedLocally(local.id) &&
-            (local.deliveryStatus == .sending || local.deliveryStatus == .failed || repo.isMessageInOutbox(chatId: chatId, messageId: local.id)) &&
-            !remoteIds.contains(local.id)
-        }
-
-        // 2. Умное слияние реакций и статуса доставки (без отката свежих реакций)
+        let filteredRemote = history.select(remoteList)
         var mergedRemote: [ChatMessage] = []
         for remoteMsg in filteredRemote {
             var msg = remoteMsg
@@ -867,17 +964,7 @@ public struct ChatDetailView: View {
             mergedRemote.append(msg)
         }
 
-        var merged = mergedRemote
-        merged.append(contentsOf: pendingLocals)
-        let sortedMerged = merged.sorted(by: { $0.timestampMs < $1.timestampMs || ($0.timestampMs == $1.timestampMs && $0.id < $1.id) })
-
-        if sortedMerged != self.messages {
-            let appended = !messages.isEmpty && sortedMerged.last?.id != messages.last?.id &&
-                sortedMerged.count > messages.count && viewport.followsLatest
-            withAnimation(appended && !reduceMotion ? .smooth(duration: 0.23) : nil) {
-                messages = sortedMerged
-            }
-        }
+        if mergedRemote != messages { messages = mergedRemote }
         markVisibleChatRead()
     }
 
@@ -893,8 +980,9 @@ public struct ChatDetailView: View {
             refreshFailed = !success
             if success { syncMessages(remoteList: repo.loadMessagesFromDisk(chatId: current.chatId)) }
 
+            if success && current.connection == .live { return }
             let base = NetworkMonitor.shared.adaptivePolicy.messengerPollIntervalSeconds
-            let seconds = success && current.connection == .live ? max(24, base * 6) : max(1.6, min(4, base * 0.55))
+            let seconds = max(1.6, min(6, base))
             try? await Task.sleep(for: .seconds(seconds))
         }
     }
@@ -908,7 +996,7 @@ public struct ChatDetailView: View {
     }
 
     private func markVisibleChatRead() {
-        guard session.active && viewport.isNearEnd else { return }
+        guard session.active && viewport.followsLatest && viewport.isNearEnd && history.upper == nil else { return }
         repo.markMessagesAsRead(chatId: currentChatId, peerUserId: peerUser.id)
     }
 
@@ -942,7 +1030,8 @@ public struct ChatDetailView: View {
         messageText = ""
         withAnimation(reduceMotion ? nil : .smooth(duration: 0.23)) {
             replyingMessage = nil
-            self.messages.append(optimisticMessage)
+            if history.upper == nil { self.messages.append(optimisticMessage) }
+            else { viewport.noteNewMessages() }
         }
 
     }
@@ -1007,7 +1096,8 @@ public struct ChatDetailView: View {
         withAnimation(reduceMotion ? nil : .smooth(duration: 0.23)) {
             replyingMessage = nil
             editingMessage = nil
-            self.messages.append(optimisticMessage)
+            if history.upper == nil { self.messages.append(optimisticMessage) }
+            else { viewport.noteNewMessages() }
         }
 
     }

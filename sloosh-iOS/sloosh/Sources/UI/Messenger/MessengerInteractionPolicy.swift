@@ -318,6 +318,21 @@ struct MessengerTimelineViewport: Equatable {
     private(set) var isNearEnd = true
     private(set) var hasNewMessages = false
     private var navigating = false
+    private(set) var target: String?
+
+    mutating func beginJump(_ id: String) {
+        finishOpening()
+        target = id
+        followsLatest = false
+        navigating = true
+    }
+
+    mutating func cancelJump() {
+        target = nil
+        navigating = false
+    }
+
+    mutating func noteNewMessages() { hasNewMessages = true }
     private var canCorrectOpeningGap = true
 
     mutating func finishOpening() {
@@ -333,18 +348,20 @@ struct MessengerTimelineViewport: Equatable {
     }
 
     mutating func beginNavigation() {
+        target = nil
         finishOpening()
         navigating = true
         if !isNearEnd { followsLatest = false }
     }
 
     mutating func endNavigation() {
+        target = nil
         navigating = false
     }
 
     mutating func updateEndVisibility(_ nearEnd: Bool) {
         isNearEnd = nearEnd
-        if nearEnd {
+        if nearEnd && target == nil {
             followsLatest = true
             hasNewMessages = false
         } else if navigating {
@@ -353,6 +370,7 @@ struct MessengerTimelineViewport: Equatable {
     }
 
     mutating func returnToLatest() {
+        target = nil
         navigating = false
         followsLatest = true
         hasNewMessages = false
@@ -380,7 +398,7 @@ enum MessengerTimelinePolicy {
     static func nearBottom(distance: CGFloat) -> Bool { distance <= 44 }
 
     static func followAppend(atBottom: Bool, outgoing: Bool, initial: Bool) -> Bool {
-        initial || outgoing || atBottom
+        initial || atBottom
     }
 
     // A GET is a snapshot. Replay only changes made since it started, including

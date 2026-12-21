@@ -51,6 +51,31 @@ struct MessengerReliabilityTests {
         }
         precondition(buffer("a", "b", "channel").value == .init())
         print("PASS failed publication and stable identity on retry")
+        let all = (0..<10000).map { Row(id: String(format: "msg_%013d", $0), text: "строка \($0)") }
+        var window = HistoryWindow()
+        let recent = window.select(all)
+        precondition(recent.count == 60 && recent.last == all.last)
+        var merged = recent
+        var pages = 0
+        while !window.exhausted {
+            let page = Array(all.prefix { $0.id <= window.lower! }.suffix(61))
+            window.expand(page.map(\.id), earlier: true)
+            merged = HistoryQuery.merge(baseline: merged, current: merged, page: page)
+            pages += 1
+            precondition(pages < 170)
+        }
+        precondition(merged.sorted { $0.id < $1.id } == all)
+        let quote = all[81]
+        var jump = HistoryWindow(lower: all[21].id, upper: all[141].id)
+        let context = jump.select(all)
+        precondition(context.count == 121 && context[60] == quote)
+        let updated = Row(id: recent[1].id, text: "updated")
+        let current = Array(recent.dropFirst(2)) + [updated]
+        let race = HistoryQuery.merge(baseline: recent, current: current, page: Array(recent.prefix(2)))
+        precondition(race.count == 59 && race.contains(updated) && !race.contains(recent[0]))
+        precondition(HistoryQuery.before("bad/key").items == nil)
+        precondition(HistoryQuery.before(quote.id).items?.last?.value == "61")
+        print("PASS 10,000 rows, \(pages) inclusive pages, old quote, edit and delete during fetch")
         var remote: [String: Row] = [:]
         for account in ["account-A", "account-B"] {
             var cache: [Row] = []

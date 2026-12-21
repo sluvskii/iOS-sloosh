@@ -108,8 +108,12 @@ public struct MessengerView: View {
     @State private var searchQuery = ""
     @ObservedObject private var connection = MessengerConnectionMonitor.shared
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
-    @State private var selectedPeerUser: SlooshUser?
-    @State private var selectedChannel: ChannelModel?
+    private enum Route: Hashable {
+        case chat(SlooshUser)
+        case channel(ChannelModel)
+    }
+    @State private var route: Route?
+    @State private var deferredRoute: Route?
     @State private var pendingPeerUser: SlooshUser?
     @State private var showAuthSheet = false
     @State private var showNewChatSheet = false
@@ -185,18 +189,17 @@ public struct MessengerView: View {
                 }
             }
         }
-        .navigationDestination(item: $selectedPeerUser) { peer in
-            ChatDetailView(peerUser: peer).id(peer.id)
-        }
-        .navigationDestination(item: $selectedChannel) { channel in
-            ChannelDetailView(channel: channel)
+        .navigationDestination(item: $route) { destination in
+            switch destination {
+            case .chat(let peer): ChatDetailView(peerUser: peer).id(peer.id)
+            case .channel(let channel): ChannelDetailView(channel: channel).id(channel.id)
+            }
         }
         .sheet(isPresented: $showNewChatSheet, onDismiss: {
-            // Push only after dismissal, not during the sheet's transition.
-            if let peer = pendingPeerUser {
-                pendingPeerUser = nil
-                selectedPeerUser = peer
-            }
+            if let deferredRoute { route = deferredRoute }
+            else if let peer = pendingPeerUser { route = .chat(peer) }
+            pendingPeerUser = nil
+            deferredRoute = nil
         }) {
             NewChatSheet { pendingPeerUser = $0 }
         }
@@ -235,10 +238,7 @@ public struct MessengerView: View {
         .task(id: query.text) { await searchPeople() }
         .onAppear {
             guard deepLinkManager.targetChatPeer != nil || deepLinkManager.targetChannel != nil else { return }
-            Task { @MainActor in
-                try? await Task.sleep(nanoseconds: 50_000_000)
-                consumeMessengerDeepLinkIfNeeded()
-            }
+            consumeMessengerDeepLinkIfNeeded()
         }
         .onChange(of: deepLinkManager.targetChatPeer) { _, _ in
             consumeMessengerDeepLinkIfNeeded()
@@ -250,8 +250,8 @@ public struct MessengerView: View {
             searchQuery = ""
             foundUsers = []
             pendingPeerUser = nil
-            selectedPeerUser = nil
-            selectedChannel = nil
+            route = nil
+            deferredRoute = nil
             showNewChatSheet = false
         }
         .fullWidthSwipeBack()
@@ -274,7 +274,7 @@ public struct MessengerView: View {
                     sectionTitle("Чаты")
                 }
                 ForEach(filteredConversations) { chat in
-                    Button { selectedPeerUser = chat.peerUser } label: {
+                    Button { route = .chat(chat.peerUser) } label: {
                         MessengerConversationRow(chat: chat, connected: connection.state != .offline)
                     }
                     .buttonStyle(PeakPressButtonStyle())
@@ -300,7 +300,7 @@ public struct MessengerView: View {
                 if !query.isEmpty && !newPeople.isEmpty {
                     sectionTitle("Пользователи")
                     ForEach(newPeople) { user in
-                        Button { selectedPeerUser = user } label: { MessengerUserRow(user: user) }
+                        Button { route = .chat(user) } label: { MessengerUserRow(user: user) }
                             .buttonStyle(PeakPressButtonStyle())
                         PeakDivider().padding(.leading, 86)
                     }
@@ -360,39 +360,19 @@ public struct MessengerView: View {
     private func consumeMessengerDeepLinkIfNeeded() {
         guard authRepo.isAuthenticated else { return }
 
+        let next: Route
         if let peer = deepLinkManager.targetChatPeer {
             deepLinkManager.clearChatTarget()
-            showNewChatSheet = false
-            selectedChannel = nil
-            if selectedPeerUser?.id == peer.id {
-                return
-            }
-            if selectedPeerUser != nil {
-                selectedPeerUser = nil
-                Task { @MainActor in
-                    try? await Task.sleep(nanoseconds: 120_000_000)
-                    selectedPeerUser = peer
-                }
-            } else {
-                selectedPeerUser = peer
-            }
+            next = .chat(peer)
         } else if let channel = deepLinkManager.targetChannel {
             deepLinkManager.clearChannelTarget()
+            next = .channel(channel)
+        } else { return }
+        pendingPeerUser = nil
+        if showNewChatSheet || deferredRoute != nil {
+            deferredRoute = next
             showNewChatSheet = false
-            selectedPeerUser = nil
-            if selectedChannel?.id == channel.id {
-                return
-            }
-            if selectedChannel != nil {
-                selectedChannel = nil
-                Task { @MainActor in
-                    try? await Task.sleep(nanoseconds: 120_000_000)
-                    selectedChannel = channel
-                }
-            } else {
-                selectedChannel = channel
-            }
-        }
+        } else { route = next }
     }
 
     @MainActor
