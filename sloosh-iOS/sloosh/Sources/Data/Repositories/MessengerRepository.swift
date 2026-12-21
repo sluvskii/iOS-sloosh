@@ -313,8 +313,18 @@ public final class MessengerRepository: ObservableObject {
                     convs.sort { $0.updatedAtMs > $1.updatedAtMs }
                     self.conversations = convs
                     saveConversationsToDisk(convs)
-                    if isFromOther && event.action == "message" && !wasAlreadyPresent && decoded.type != .watchParty {
-                        evaluateIncomingChatNotifications(conversations: convs, skipChatIds: [])
+                    if isFromOther && event.action == "message" && !wasAlreadyPresent {
+                        if decoded.type == .watchParty {
+                            // Run the existing freshness, host and deduplication checks on demand.
+                            Task { [weak self] in
+                                guard let self, self.accountScope == currentUserId else { return }
+                                if let inFlight = self.inFlightConversations { await inFlight.value }
+                                guard self.accountScope == currentUserId else { return }
+                                await self.fetchConversations()
+                            }
+                        } else {
+                            evaluateIncomingChatNotifications(conversations: convs, skipChatIds: [])
+                        }
                     }
                 } else if event.action == "message" {
                     Task { [weak self] in
@@ -1233,9 +1243,7 @@ public final class MessengerRepository: ObservableObject {
         conversationsPollingTask = Task { [weak self] in
             while !Task.isCancelled {
                 let policy = NetworkMonitor.shared.adaptivePolicy
-                let baseInterval = SlooshRealtimeClient.shared.isConnected
-                    ? max(25.0, policy.messengerPollIntervalSeconds * 6.0)
-                    : max(2.5, policy.messengerPollIntervalSeconds)
+                let baseInterval = max(2.5, policy.messengerPollIntervalSeconds)
                 let sleepNs = UInt64(baseInterval * 1_000_000_000)
                 try? await Task.sleep(nanoseconds: sleepNs)
                 if Task.isCancelled { break }

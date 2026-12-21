@@ -1,5 +1,6 @@
 import SwiftUI
 import UIKit
+import Combine
 
 public struct ChannelDetailView: View {
     public let channel: ChannelModel
@@ -72,6 +73,7 @@ public struct ChannelDetailView: View {
         self.channel = channel
         _composer = State(initialValue: ComposerBuffer(owner: AuthRepository.shared.currentUser?.id ?? "", kind: "channel", destination: channel.id))
         self._currentChannel = State(initialValue: channel)
+        _isSubscribed = State(initialValue: MessengerRepository.shared.isSubscribed(channelId: channel.id))
         var window = HistoryWindow()
         _posts = State(initialValue: window.select(MessengerRepository.shared.loadChannelPostsFromDisk(channelId: channel.id)))
         _history = State(initialValue: window)
@@ -87,9 +89,7 @@ public struct ChannelDetailView: View {
         return currentChannel.ownerId == currentUserId
     }
 
-    private var isSubscribed: Bool {
-        repo.isSubscribed(channelId: currentChannel.id)
-    }
+    @State private var isSubscribed: Bool
 
     private var currentUserId: String {
         authRepo.currentUser?.id ?? ""
@@ -311,9 +311,21 @@ public struct ChannelDetailView: View {
                 try? await Task.sleep(for: .seconds(4))
             }
         }
+        .onReceive(repo.$subscribedChannels
+            .map { channels in channels.contains { $0.id == channel.id } }
+            .removeDuplicates()) { subscribed in
+                isSubscribed = subscribed
+            }
         .onReceive(repo.realtimeChannelEventPublisher) { event in
             guard event.channelId == currentChannel.id else { return }
             let cached = repo.loadChannelPostsFromDisk(channelId: currentChannel.id)
+            if event.action == "pin" || event.action == "delete" {
+                if cached.first(where: { $0.id == event.postId })?.isPinned == true {
+                    currentChannel.pinnedPostId = event.postId
+                } else if currentChannel.pinnedPostId == event.postId {
+                    currentChannel.pinnedPostId = nil
+                }
+            }
             syncPosts(remoteList: cached)
         }
         .onAppear {
