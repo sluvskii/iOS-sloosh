@@ -9,7 +9,7 @@ enum MessageMutation {
 
     // No collection path and no decision based on the number of cached rows.
     static func rowPath(user: String, peer: String, chat: String, id: String) -> String? {
-        guard [user, peer, id].allSatisfy(validKey),
+        guard user != peer, [user, peer, id].allSatisfy(validKey),
               chat == [user, peer].sorted().joined(separator: "_") else { return nil }
         return "chats/\(chat)/messages/\(id)"
     }

@@ -10,11 +10,13 @@ public struct ChannelDetailView: View {
 
     private enum ChannelSheetDestination: Identifiable {
         case movieSelector
+        case search
         case forward(ForwardPayload)
         case directPlay(MediaCardPayload)
 
         var id: String {
             switch self {
+            case .search: return "search"
             case .movieSelector:
                 return "movieSelector"
             case .forward(let payload):
@@ -55,6 +57,8 @@ public struct ChannelDetailView: View {
     @State private var history = HistoryWindow()
     @State private var loadingPage = false
     @State private var loadFailed = false
+    @State private var pendingSearchID: String?
+    @State private var navigationTask: Task<Void, Never>?
     @State private var didRestore = false
     private var bookmarkKey: String {
         MessageReliability.key(owner: composer.owner, kind: "channel_position", destination: channel.id)
@@ -137,7 +141,7 @@ public struct ChannelDetailView: View {
                             .padding(.vertical, 8)
                             .glassEffect(.regular, in: RoundedRectangle(cornerRadius: 16, style: .continuous))
                             .padding(.horizontal, inputBarHorizontalPadding)
-                            .transition(.move(edge: .bottom).combined(with: .opacity))
+                            .transition(reduceMotion ? AnyTransition.opacity : .move(edge: .bottom).combined(with: .opacity))
                         }
                         if let editing = editingPost {
                             HStack(spacing: 10) {
@@ -169,7 +173,7 @@ public struct ChannelDetailView: View {
                             .padding(.vertical, 8)
                             .glassEffect(.regular, in: RoundedRectangle(cornerRadius: 16, style: .continuous))
                             .padding(.horizontal, inputBarHorizontalPadding)
-                            .transition(.move(edge: .bottom).combined(with: .opacity))
+                            .transition(reduceMotion ? AnyTransition.opacity : .move(edge: .bottom).combined(with: .opacity))
                         }
 
                         if isOwner {
@@ -218,6 +222,13 @@ public struct ChannelDetailView: View {
 
             ToolbarItem(placement: .topBarTrailing) {
                 Button {
+                    cancelNavigation()
+                    activeSheet = .search
+                } label: { Image(systemName: "magnifyingglass") }
+                .accessibilityLabel("Поиск по каналу")
+            }
+            ToolbarItem(placement: .topBarTrailing) {
+                Button {
                     isShowingInfo = true
                 } label: {
                     SlooshAvatarView(
@@ -243,7 +254,10 @@ public struct ChannelDetailView: View {
             DetailsView(movieId: movieId, navigationTransitionID: nil, navigationTransitionNamespace: nil)
         }
         .sheet(item: $activeSheet, onDismiss: {
-            if let pending = pendingPlayerConfig {
+            if let id = pendingSearchID {
+                pendingSearchID = nil
+                revealPost(id)
+            } else if let pending = pendingPlayerConfig {
                 pendingPlayerConfig = nil
                 DispatchQueue.main.async {
                     activePlayerConfig = pending
@@ -251,6 +265,11 @@ public struct ChannelDetailView: View {
             }
         }) { sheet in
             switch sheet {
+            case .search:
+                ConversationSearchView(source: .channel(currentChannel.id)) { id in
+                    pendingSearchID = id
+                    activeSheet = nil
+                }
             case .movieSelector:
                 MovieSelectorSheet { selected in
                     withAnimation(reduceMotion ? nil : .spring(duration: 0.3, bounce: 0.18)) {
@@ -297,9 +316,7 @@ public struct ChannelDetailView: View {
         .onReceive(repo.realtimeChannelEventPublisher) { event in
             guard event.channelId == currentChannel.id else { return }
             let cached = repo.loadChannelPostsFromDisk(channelId: currentChannel.id)
-            if !cached.isEmpty || event.action == "delete" {
-                syncPosts(remoteList: cached)
-            }
+            syncPosts(remoteList: cached)
         }
         .onAppear {
             repo.setActiveChannel(currentChannel.id)
@@ -308,7 +325,7 @@ public struct ChannelDetailView: View {
             let cached = repo.loadChannelPostsFromDisk(channelId: currentChannel.id)
             if let id = UserDefaults.standard.string(forKey: bookmarkKey), cached.contains(where: { $0.id == id }) {
                 viewport.beginJump(id)
-                history.lower = id
+                history = HistoryWindow.around(id, in: cached) ?? HistoryWindow()
                 syncPosts(remoteList: cached)
                 position.scrollTo(id: id, anchor: .top)
             }
@@ -318,6 +335,7 @@ public struct ChannelDetailView: View {
             else if let id = position.viewID(type: String.self) ?? viewport.target {
                 UserDefaults.standard.set(id, forKey: bookmarkKey)
             }
+            cancelNavigation()
             repo.clearActiveChannel(currentChannel.id)
         }
         .fullWidthSwipeBack()
@@ -396,12 +414,7 @@ public struct ChannelDetailView: View {
                     if let pinned = pinnedPost {
                         PinnedPostBar(
                             post: pinned,
-                            onTap: { postId in
-                                viewport.beginJump(postId)
-                                withAnimation(reduceMotion ? nil : .smooth(duration: 0.25)) {
-                                    position.scrollTo(id: postId, anchor: .center)
-                                }
-                            },
+                            onTap: { revealPost($0) },
                             onUnpin: isOwner ? {
                                 togglePin(post: pinned)
                             } : nil
@@ -422,7 +435,7 @@ public struct ChannelDetailView: View {
 
                         LazyVStack(spacing: 8) {
                             if !history.exhausted {
-                                Button("Загрузить предыдущие", action: loadEarlier)
+                                Button("Загрузить предыдущие") { loadPage(earlier: true) }
                                     .frame(minHeight: 44).disabled(loadingPage)
                             }
                             ForEach(posts) { post in
@@ -443,6 +456,10 @@ public struct ChannelDetailView: View {
                                 )
                                 .id(post.id)
                             }
+                            if history.upper != nil {
+                                Button("Загрузить следующие") { loadPage(earlier: false) }
+                                    .frame(minHeight: 44).disabled(loadingPage)
+                            }
                         }
                         .scrollTargetLayout()
                         .padding(.top, 8)
@@ -458,7 +475,8 @@ public struct ChannelDetailView: View {
             .defaultScrollAnchor(viewport.followsLatest ? .bottom : .top, for: .sizeChanges)
             .onScrollPhaseChange { _, phase in
                 switch phase {
-                case .tracking, .interacting, .decelerating: viewport.beginNavigation()
+                case .tracking: cancelNavigation(); viewport.beginNavigation()
+                case .interacting, .decelerating: viewport.beginNavigation()
                 case .idle: viewport.endNavigation()
                 default: break
                 }
@@ -467,28 +485,34 @@ public struct ChannelDetailView: View {
                 MessengerTimelinePolicy.nearBottom(distance: scroll.contentSize.height + scroll.contentInsets.bottom
                     - scroll.containerSize.height - scroll.contentOffset.y)
             } action: { _, nearEnd in
-                viewport.updateEndVisibility(nearEnd)
+                viewport.updateEndVisibility(nearEnd && history.upper == nil)
             }
             .onChange(of: posts.last?.id) { previous, latest in
-                guard latest != nil, viewport.target == nil,
+                guard latest != nil, viewport.target == nil, history.upper == nil,
                       previous == nil || posts.contains(where: { $0.id == previous }),
                       viewport.shouldRevealAppend(outgoing: false, initial: previous == nil) else { return }
                 position.scrollTo(edge: .bottom)
             }
             .overlay(alignment: .bottomTrailing) {
-                if !viewport.followsLatest {
-                    Button {
-                        viewport.returnToLatest()
-                        withAnimation(reduceMotion ? nil : .smooth(duration: 0.22)) { position.scrollTo(edge: .bottom) }
-                    } label: {
-                        Label("К новым", systemImage: "arrow.down").font(.subheadline.weight(.medium))
-                            .padding(.horizontal, 14).frame(minHeight: 44)
+                ZStack {
+                    if !viewport.followsLatest {
+                        Button {
+                            cancelNavigation()
+                            history = HistoryWindow()
+                            viewport.returnToLatest()
+                            syncPosts(remoteList: repo.loadChannelPostsFromDisk(channelId: currentChannel.id))
+                            withAnimation(reduceMotion ? nil : .smooth(duration: 0.22)) { position.scrollTo(edge: .bottom) }
+                        } label: {
+                            Label("К новым", systemImage: "arrow.down").font(.subheadline.weight(.medium))
+                                .padding(.horizontal, 14).frame(minHeight: 44)
+                        }
+                        .buttonStyle(.plain)
+                        .glassEffect(.regular.interactive(), in: Capsule())
+                        .padding(12)
+                        .transition(reduceMotion ? AnyTransition.opacity : .scale.combined(with: .opacity))
                     }
-                    .buttonStyle(.plain)
-                    .glassEffect(.regular.interactive(), in: Capsule())
-                    .padding(12)
-                    .transition(reduceMotion ? .opacity : .scale.combined(with: .opacity))
                 }
+                .animation(reduceMotion ? .easeOut(duration: 0.14) : .smooth(duration: 0.2), value: viewport.followsLatest)
             }
         }
     }
@@ -546,7 +570,7 @@ public struct ChannelDetailView: View {
                 }
                 .buttonStyle(.glassPress)
                 .transition(
-                    .asymmetric(
+                    reduceMotion ? AnyTransition.opacity : .asymmetric(
                         insertion: .scale(scale: 0.3).combined(with: .opacity).combined(with: .move(edge: .trailing)),
                         removal: .scale(scale: 0.3).combined(with: .opacity).combined(with: .move(edge: .trailing))
                     )
@@ -643,16 +667,57 @@ public struct ChannelDetailView: View {
         syncPosts(remoteList: repo.loadChannelPostsFromDisk(channelId: currentChannel.id))
     }
 
-    private func loadEarlier() {
-        guard let edge = history.lower, !loadingPage else { return }
+    private func cancelNavigation() {
+        navigationTask?.cancel()
+        navigationTask = nil
+        loadingPage = false
+        viewport.cancelJump()
+    }
+
+    private func revealPost(_ id: String) {
+        cancelNavigation()
+        let channelID = currentChannel.id
+        navigationTask = Task {
+            if !posts.contains(where: { $0.id == id }) {
+                if connection.state != .offline {
+                    let page = await repo.channelPage(channelId: channelID, query: .before(id))
+                    guard !Task.isCancelled else { return }
+                    guard page?.contains(where: { $0.id == id }) == true else {
+                        ToastManager.shared.show(title: page == nil ? "Не удалось загрузить пост" : "Пост недоступен", icon: "exclamationmark.circle")
+                        return
+                    }
+                    _ = await repo.channelPage(channelId: channelID, query: .after(id))
+                }
+                guard !Task.isCancelled else { return }
+                let cached = repo.loadChannelPostsFromDisk(channelId: channelID)
+                guard let context = HistoryWindow.around(id, in: cached) else {
+                    ToastManager.shared.show(title: connection.state == .offline ? "Нет сети" : "Пост недоступен", icon: "exclamationmark.circle")
+                    return
+                }
+                viewport.beginJump(id)
+                history = context
+                syncPosts(remoteList: cached)
+            } else { viewport.beginJump(id) }
+            withAnimation(reduceMotion ? nil : .smooth(duration: 0.25)) {
+                position.scrollTo(id: id, anchor: .center)
+            }
+        }
+    }
+
+    private func loadPage(earlier: Bool) {
+        guard let edge = earlier ? history.lower : history.upper, !loadingPage else { return }
+        cancelNavigation()
         loadingPage = true
-        Task {
-            defer { loadingPage = false }
-            guard let rows = await repo.channelPage(channelId: currentChannel.id, query: .before(edge)) else {
+        navigationTask = Task {
+            let query: HistoryQuery = earlier ? .before(edge) : .after(edge)
+            let rows = await repo.channelPage(channelId: currentChannel.id, query: query)
+            guard !Task.isCancelled else { return }
+            loadingPage = false
+            guard let rows else {
                 ToastManager.shared.show(title: connection.state == .offline ? "Нет сети" : "История недоступна", icon: "exclamationmark.circle")
                 return
             }
-            history.expand(rows.map(\.id), earlier: true)
+            history.expand(rows.map(\.id), earlier: earlier)
             syncPosts(remoteList: repo.loadChannelPostsFromDisk(channelId: currentChannel.id))
         }
     }

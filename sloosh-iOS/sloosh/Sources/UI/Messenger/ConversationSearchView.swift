@@ -1,11 +1,39 @@
 import SwiftUI
 
 struct ConversationSearchView: View {
-    let chatId: String
+    enum Source {
+        case chat(String)
+        case channel(String)
+
+        var title: String {
+            switch self {
+            case .chat: "Поиск в чате"
+            case .channel: "Поиск в канале"
+            }
+        }
+    }
+
+    private struct Hit: Identifiable {
+        let id: String
+        let timestampMs: Int64
+        let text: String
+        init(_ row: ChatMessage) {
+            id = row.id
+            timestampMs = row.timestampMs
+            text = [row.media?.title, row.watchParty?.title, row.text].compactMap { $0 }.joined(separator: "\n")
+        }
+        init(_ row: ChannelPost) {
+            id = row.id
+            timestampMs = row.timestampMs
+            text = [row.media?.title, row.text].compactMap { $0 }.joined(separator: "\n")
+        }
+    }
+
+    let source: Source
     let choose: (String) -> Void
     @Environment(\.dismiss) private var dismiss
     @State private var query = ""
-    @State private var results: [ChatMessage] = []
+    @State private var results: [Hit] = []
     @State private var cursor: String?
     @State private var busy = false
     @State private var failed = false
@@ -20,7 +48,7 @@ struct ConversationSearchView: View {
                 ForEach(results) { message in
                     Button { choose(message.id) } label: {
                         VStack(alignment: .leading, spacing: 4) {
-                            Text(verbatim: searchableText(message)).lineLimit(4)
+                            Text(verbatim: message.text).lineLimit(4)
                             Text(Date(timeIntervalSince1970: Double(message.timestampMs) / 1000), style: .date)
                                 .foregroundStyle(.secondary).font(.caption)
                         }
@@ -37,7 +65,7 @@ struct ConversationSearchView: View {
                     Button("Искать дальше") { generation += 1 }
                 } else if !term.isEmpty && results.isEmpty { Text("Совпадений нет") }
             }
-            .navigationTitle("Поиск в чате")
+            .navigationTitle(source.title)
             .navigationBarTitleDisplayMode(.inline)
             .searchable(text: $query, prompt: "Текст или название фильма")
             .toolbar { ToolbarItem(placement: .cancellationAction) { Button("Закрыть") { dismiss() } } }
@@ -49,8 +77,13 @@ struct ConversationSearchView: View {
 
     @State private var previous = ""
 
-    private func searchableText(_ message: ChatMessage) -> String {
-        [message.media?.title, message.watchParty?.title, message.text].compactMap { $0 }.joined(separator: "\n")
+    private func page(_ query: HistoryQuery) async -> [Hit]? {
+        switch source {
+        case .chat(let id):
+            return await repo.messagePage(chatId: id, query: query, cache: false)?.map(Hit.init)
+        case .channel(let id):
+            return await repo.channelPage(channelId: id, query: query, cache: false)?.map(Hit.init)
+        }
     }
 
     private func search(_ requested: String) async {
@@ -66,16 +99,24 @@ struct ConversationSearchView: View {
         do { try await Task.sleep(for: .milliseconds(260)) } catch { return }
         let owner = AuthRepository.shared.currentUser?.id
         var seen = Set(results.map(\.id))
-        func include(_ rows: [ChatMessage]) {
-            for row in rows.reversed() where seen.insert(row.id).inserted && searchableText(row).localizedStandardContains(requested) {
+        func include(_ rows: [Hit]) {
+            for row in rows.reversed() where seen.insert(row.id).inserted && row.text.localizedStandardContains(requested) {
                 results.append(row)
             }
         }
-        if cursor == nil { include(repo.loadMessagesFromDisk(chatId: chatId)) }
+        if cursor == nil {
+            switch source {
+            case .chat(let id):
+                let rows = repo.loadMessagesFromDisk(chatId: id)
+                include(rows.filter { !NetworkMonitor.shared.isConnected || $0.deliveryStatus == .sending || $0.deliveryStatus == .failed }.map(Hit.init))
+            case .channel(let id):
+                if !NetworkMonitor.shared.isConnected { include(repo.loadChannelPostsFromDisk(channelId: id).map(Hit.init)) }
+            }
+        }
         let start = results.count
         repeat {
             let query = cursor.map(HistoryQuery.before) ?? .latest
-            let rows = await repo.messagePage(chatId: chatId, query: query, cache: false)
+            let rows = await page(query)
             guard !Task.isCancelled, owner == AuthRepository.shared.currentUser?.id else { return }
             guard let rows else { failed = true; return }
             include(rows)

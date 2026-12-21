@@ -66,9 +66,9 @@ struct MessengerReliabilityTests {
         }
         precondition(merged.sorted { $0.id < $1.id } == all)
         let quote = all[81]
-        var jump = HistoryWindow(lower: all[21].id, upper: all[141].id)
+        var jump = HistoryWindow.around(quote.id, in: all)!
         let context = jump.select(all)
-        precondition(context.count == 121 && context[60] == quote)
+        precondition(context.count == 61 && context[30] == quote)
         let updated = Row(id: recent[1].id, text: "updated")
         let current = Array(recent.dropFirst(2)) + [updated]
         let race = HistoryQuery.merge(baseline: recent, current: current, page: Array(recent.prefix(2)))

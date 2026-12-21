@@ -1509,9 +1509,8 @@ public final class MessengerRepository: ObservableObject {
                 }
             }
             let merged = HistoryQuery.merge(baseline: baseline, current: current, page: page)
-            if merged.count != current.count || page.contains(where: { row in
-                current.first(where: { $0.id == row.id }) != row
-            }) {
+            let visible = Dictionary(current.map { ($0.id, $0) }, uniquingKeysWith: { _, row in row })
+            if merged.count != current.count || page.contains(where: { visible[$0.id] != $0 }) {
                 saveMessagesToDisk(merged, chatId: chatId)
             }
             if let time = page.map(\.timestampMs).max() { updateMonotonicBaseline(with: time) }
@@ -2949,14 +2948,33 @@ public final class MessengerRepository: ObservableObject {
         }
     }
 
-    func channelPage(channelId: String, query: HistoryQuery) async -> [ChannelPost]? {
+    func channelPage(channelId: String, query: HistoryQuery, cache: Bool = true) async -> [ChannelPost]? {
         let uid = accountScope
-        let baseline = loadChannelPostsFromDisk(channelId: channelId)
+        let baseline = cache ? loadChannelPostsFromDisk(channelId: channelId) : []
         guard MessageMutation.validKey(channelId),
               let page = await timelinePage(path: "channel_posts/\(channelId)", query: query, type: ChannelPost.self),
               accountScope == uid, !Task.isCancelled, page.allSatisfy({ $0.channelId == channelId }) else { return nil }
+        guard cache else { return page }
+        // A missing row on a page is only a reason to check its exact canonical
+        // path. Failed checks and changes during the check preserve local data.
+        let ids = Set(page.map(\.id))
+        let low = page.first?.id
+        let high = page.last?.id
+        var removed: [String: ChannelPost] = [:]
+        for old in baseline.suffix(HistoryQuery.size) where !ids.contains(old.id) {
+            switch query {
+            case .latest:
+                if page.count >= HistoryQuery.size, let low, old.id < low { continue }
+            case .before, .after:
+                guard let low, let high, old.id >= low, old.id <= high else { continue }
+            }
+            guard !Task.isCancelled, accountScope == uid else { return nil }
+            if let exact = await channelSnapshot(channelId, old.id), exact.row == nil { removed[old.id] = old }
+        }
+        guard !Task.isCancelled, accountScope == uid else { return nil }
         let current = loadChannelPostsFromDisk(channelId: channelId)
         let merged = HistoryQuery.merge(baseline: baseline, current: current, page: page)
+            .filter { removed[$0.id] != $0 }
         saveChannelPostsToDisk(merged, channelId: channelId)
         return page
     }

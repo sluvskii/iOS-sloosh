@@ -233,7 +233,7 @@ public struct ChatDetailView: View {
         }) { sheet in
             switch sheet {
             case .search:
-                ConversationSearchView(chatId: currentChatId) { id in
+                ConversationSearchView(source: .chat(currentChatId)) { id in
                     pendingSearchID = id
                     activeSheet = nil
                 }
@@ -820,14 +820,14 @@ public struct ChatDetailView: View {
                             Image(systemName: "xmark")
                                 .font(.system(size: 13.5, weight: .semibold))
                                 .foregroundColor(.secondary)
-                                .padding(8)
+                                .frame(width: 44, height: 44)
                                 .contentShape(Circle())
                         }
                         .buttonStyle(.plain)
                     }
                     .padding(.top, 10)
                     .padding(.bottom, 2)
-                    .transition(.asymmetric(
+                    .transition(reduceMotion ? AnyTransition.opacity : .asymmetric(
                         insertion: .opacity.combined(with: .move(edge: .bottom)),
                         removal: .opacity.combined(with: .move(edge: .bottom))
                     ))
@@ -862,14 +862,14 @@ public struct ChatDetailView: View {
                             Image(systemName: "xmark")
                                 .font(.system(size: 13.5, weight: .semibold))
                                 .foregroundColor(.secondary)
-                                .padding(8)
+                                .frame(width: 44, height: 44)
                                 .contentShape(Circle())
                         }
                         .buttonStyle(.plain)
                     }
                     .padding(.top, 10)
                     .padding(.bottom, 2)
-                    .transition(.asymmetric(
+                    .transition(reduceMotion ? AnyTransition.opacity : .asymmetric(
                         insertion: .opacity.combined(with: .move(edge: .bottom)),
                         removal: .opacity.combined(with: .move(edge: .bottom))
                     ))
@@ -927,7 +927,7 @@ public struct ChatDetailView: View {
                 }
                 .buttonStyle(.glassPress)
                 .transition(
-                    .asymmetric(
+                    reduceMotion ? AnyTransition.opacity : .asymmetric(
                         insertion: .scale(scale: 0.3).combined(with: .opacity).combined(with: .move(edge: .trailing)),
                         removal: .scale(scale: 0.3).combined(with: .opacity).combined(with: .move(edge: .trailing))
                     )

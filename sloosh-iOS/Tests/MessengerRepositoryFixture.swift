@@ -151,6 +151,19 @@ struct Scenarios {
         let rejected = await repository.deleteChannelPost(channelId: "c", postId: post.id)
         precondition(!rejected && repository.loadChannelPostsFromDisk(channelId: "c") == [post])
         print("PASS channel publish failure, confirmed retry, rejected delete")
+        for code in [503, 200] {
+            http.respond = { request in
+                switch request.url!.path {
+                case "/channel_posts/c.json": return (200, Data("null".utf8))
+                case "/channel_posts/c/post_1.json": return (code, Data("null".utf8))
+                default: fatalError("Unexpected mirror access")
+                }
+            }
+            let page = await repository.channelPage(channelId: "c", query: .latest)
+            precondition(page?.isEmpty == true)
+            precondition(repository.loadChannelPostsFromDisk(channelId: "c").isEmpty == (code == 200))
+        }
+        print("PASS missing post survives an unavailable exact check, confirmed null removes it")
 
         let first = ChatMessage(id: "msg_0001", senderId: "b", receiverId: "a", text: "1", timestampMs: 1)
         let second = ChatMessage(id: "msg_0002", senderId: "b", receiverId: "a", text: "2", timestampMs: 2)
@@ -222,5 +235,22 @@ struct Scenarios {
         precondition(repository.loadMessagesFromDisk(chatId: "a_b").last?.id == history.last?.id)
         repository.flush()
         print("PASS production paging queries, reconnect gap of 199, old quote, cached tail intact")
+        http.respond = { request in
+            precondition(request.httpMethod == "DELETE" && request.url?.path == "/user_chats/a/a_b.json")
+            return (200, Data())
+        }
+        let hidden = await repository.hideConversation(chatId: "a_b", peerUserId: "b")
+        precondition(hidden && !repository.loadMessagesFromDisk(chatId: "a_b").isEmpty)
+        http.respond = { request in
+            precondition(request.httpMethod == "PATCH" && request.url?.path == "/.json")
+            let changes = try! JSONSerialization.jsonObject(with: request.httpBody!) as! [String: Any]
+            precondition(Set(changes.keys) == ["user_chats/a/a_b", "user_chats/b/a_b", "chats/a_b"])
+            precondition(changes.values.allSatisfy { $0 is NSNull })
+            return (403, Data())
+        }
+        let deleted = await repository.deleteConfirmedConversation(chatId: "a_b", peerUserId: "b")
+        precondition(!deleted && !repository.loadMessagesFromDisk(chatId: "a_b").isEmpty)
+        repository.flush()
+        print("PASS hide targets only own index, rejected conversation deletion preserves history")
     }
 }
