@@ -28,7 +28,6 @@ public final class MessengerRepository: ObservableObject {
     private var deletingChats = Set<String>()
     private var drainingChats = Set<String>()
     private var outboxQueue: [String: [ChatMessage]] = [:]
-    private var hasUnreadIncomingByChat: [String: Bool] = [:]
     private var messagesMemoryCache: [String: [ChatMessage]] = [:]
     private var markedReadMessageIdsByChat: [String: Set<String>] = [:]
     private let diskPersistenceQueue = DispatchQueue(label: "sloosh.messenger.disk", qos: .utility)
@@ -101,7 +100,7 @@ public final class MessengerRepository: ObservableObject {
     }
 
     private func saveDeletedMessageIds() {
-        let array = Array(deletedMessageIds.suffix(1000))
+        let array = Array(deletedMessageIds)
         UserDefaults.standard.set(array, forKey: deletedMessageIdsKey)
     }
 
@@ -116,14 +115,16 @@ public final class MessengerRepository: ObservableObject {
         } else if let legacyData = UserDefaults.standard.data(forKey: legacyOutboxKey),
                   accountScope != "guest",
                   let decoded = try? JSONDecoder().decode([String: [ChatMessage]].self, from: legacyData) {
-            self.outboxQueue = decoded
+            self.outboxQueue = decoded.mapValues { rows in rows.filter { $0.senderId == accountScope } }
             saveOutboxToDisk()
-            UserDefaults.standard.removeObject(forKey: legacyOutboxKey)
         } else {
             self.outboxQueue = [:]
         }
         for (chat, rows) in outboxQueue {
-            let mine = rows.filter { $0.senderId == accountScope && !isMessageDeletedLocally($0.id) }
+            var seen = Set<String>()
+            let mine = rows.filter {
+                $0.senderId == accountScope && !isMessageDeletedLocally($0.id) && seen.insert($0.id).inserted
+            }
             outboxQueue[chat] = mine
             let restored = MessageReliability.restore(loadMessagesFromDisk(chatId: chat), pending: mine)
             saveMessagesToDisk(restored, chatId: chat)
@@ -252,7 +253,7 @@ public final class MessengerRepository: ObservableObject {
             if let dict = event.messageDict,
                let data = try? JSONSerialization.data(withJSONObject: dict),
                var decoded = try? JSONDecoder().decode(ChatMessage.self, from: data),
-               decoded.senderId == event.senderUid,
+               decoded.senderId == event.senderUid, decoded.receiverId == event.peerUid,
                !isMessageDeletedLocally(decoded.id) {
                 if decoded.deliveryStatus == nil {
                     decoded.deliveryStatus = .sent
@@ -357,19 +358,14 @@ public final class MessengerRepository: ObservableObject {
             }
 
         case "read":
-            if event.senderUid != currentUserId {
-                var changed = false
-                guard let cutoff = event.readUpToMs else { return }
-                for idx in list.indices {
-                    if list[idx].senderId == currentUserId && list[idx].timestampMs <= cutoff && list[idx].deliveryStatus != .sending && list[idx].deliveryStatus != .failed && list[idx].isRead != true {
-                        list[idx].isRead = true
-                        changed = true
-                    }
-                }
-                if changed {
-                    saveMessagesToDisk(list, chatId: chatId)
+            // A timestamp does not prove which rows in a partial page were seen.
+            guard event.senderUid != currentUserId else { return }
+            Task {
+                if await messagePage(chatId: chatId, query: .latest) != nil, accountScope == currentUserId {
+                    realtimeChatEventPublisher.send(event)
                 }
             }
+            return
 
         default:
             break
@@ -406,9 +402,9 @@ public final class MessengerRepository: ObservableObject {
         listState = .idle
         inFlightConversations?.cancel()
         inFlightConversations = nil
-        hasUnreadIncomingByChat.removeAll()
         messagesMemoryCache.removeAll()
         markedReadMessageIdsByChat.removeAll()
+        deferredRead.removeAll()
         lastProfileSyncAt = .distantPast
         lastProfileSyncUserId = nil
         activeChatId = nil
@@ -443,9 +439,9 @@ public final class MessengerRepository: ObservableObject {
         listState = .idle
         inFlightConversations?.cancel()
         inFlightConversations = nil
-        hasUnreadIncomingByChat.removeAll()
         messagesMemoryCache.removeAll()
         markedReadMessageIdsByChat.removeAll()
+        deferredRead.removeAll()
         knownUserFetchedAt.removeAll()
         lastProfileSyncAt = .distantPast
         lastProfileSyncUserId = nil
@@ -553,7 +549,6 @@ public final class MessengerRepository: ObservableObject {
             .filter { !deletedMessageIds.contains($0.id) }
             .sorted { $0.timestampMs < $1.timestampMs || ($0.timestampMs == $1.timestampMs && $0.id < $1.id) }
         messagesMemoryCache[key] = sorted
-        hasUnreadIncomingByChat[chatId] = sorted.contains(where: { $0.senderId != uid && $0.isRead != true })
         diskPersistenceQueue.async {
             if let data = try? JSONEncoder().encode(sorted) {
                 UserDefaults.standard.set(data, forKey: key)
@@ -566,19 +561,16 @@ public final class MessengerRepository: ObservableObject {
         let key = "sloosh_messenger_messages_v2_\(uid)_\(chatId)"
         if let cached = messagesMemoryCache[key] {
             let filtered = cached.filter { !deletedMessageIds.contains($0.id) }
-            hasUnreadIncomingByChat[chatId] = filtered.contains(where: { $0.senderId != uid && $0.isRead != true })
             return filtered
         }
         guard let data = UserDefaults.standard.data(forKey: key),
               let list = try? JSONDecoder().decode([ChatMessage].self, from: data) else {
-            hasUnreadIncomingByChat[chatId] = false
             return []
         }
         let sorted = list
             .filter { !deletedMessageIds.contains($0.id) }
             .sorted { $0.timestampMs < $1.timestampMs || ($0.timestampMs == $1.timestampMs && $0.id < $1.id) }
         messagesMemoryCache[key] = sorted
-        hasUnreadIncomingByChat[chatId] = sorted.contains(where: { $0.senderId != uid && $0.isRead != true })
         if let maxTs = sorted.map(\.timestampMs).max() {
             updateMonotonicBaseline(with: maxTs)
         }
@@ -1229,7 +1221,7 @@ public final class MessengerRepository: ObservableObject {
                 let sleepNs = UInt64(baseInterval * 1_000_000_000)
                 try? await Task.sleep(nanoseconds: sleepNs)
                 if Task.isCancelled { break }
-                guard NetworkMonitor.shared.isConnected else { continue }
+                guard NetworkMonitor.shared.isConnected, !SlooshRealtimeClient.shared.isConnected else { continue }
                 guard let self else { break }
                 await self.fetchConversations()
                 self.pollingTickCount += 1
@@ -1254,19 +1246,17 @@ public final class MessengerRepository: ObservableObject {
             let updatedAtMs: Int64
         }
 
-        let chatsDict = try JSONDecoder().decode([String: RawChatEntry]?.self, from: data) ?? [:]
+        let rawIndex = try JSONSerialization.jsonObject(with: data, options: .fragmentsAllowed)
+        guard rawIndex is NSNull || rawIndex is [String: Any] else { throw URLError(.cannotParseResponse) }
+        let entries = rawIndex as? [String: Any] ?? [:]
+        let chatsDict = entries.compactMapValues { value -> RawChatEntry? in
+            guard let data = try? JSONSerialization.data(withJSONObject: value, options: .fragmentsAllowed) else { return nil }
+            return try? JSONDecoder().decode(RawChatEntry.self, from: data)
+        }
+        guard !chatsDict.isEmpty || entries.isEmpty else { throw URLError(.cannotParseResponse) }
         let previousConvs = self.conversations
         let remote: [ChatConversation] = chatsDict.values.map { raw -> ChatConversation in
-            let hasUnreadIncoming: Bool
-            if let memo = self.hasUnreadIncomingByChat[raw.chatId] {
-                hasUnreadIncoming = memo
-            } else {
-                let cachedMsgs = self.loadMessagesFromDisk(chatId: raw.chatId, userId: targetUserId)
-                hasUnreadIncoming = cachedMsgs.contains(where: { $0.senderId != targetUserId && $0.isRead != true })
-            }
-            let serverUnread = raw.unreadCount ?? 0
-            let finalUnread = serverUnread > 0 ? serverUnread : (hasUnreadIncoming ? 1 : 0)
-
+            let finalUnread = max(0, raw.unreadCount ?? 0)
             return ChatConversation(
                 chatId: raw.chatId,
                 peerUser: raw.peerUser,
@@ -1276,8 +1266,9 @@ public final class MessengerRepository: ObservableObject {
             )
         }
 
+        let incomplete = previousConvs.filter { entries[$0.chatId] != nil && chatsDict[$0.chatId] == nil }
         var list: [ChatConversation] = MessengerTimelinePolicy.reconcile(
-            baseline: baseline, current: previousConvs, remote: remote,
+            baseline: baseline, current: previousConvs, remote: remote + incomplete,
             pending: { self.outboxQueue[$0.chatId]?.isEmpty == false }
         )
         for index in list.indices {
@@ -1312,6 +1303,7 @@ public final class MessengerRepository: ObservableObject {
                 if !self.conversations.isEmpty {
                     self.conversations = []
                 }
+                self.listState = .failed
                 return
             }
             let targetUserId = currentUser.id
@@ -1398,18 +1390,8 @@ public final class MessengerRepository: ObservableObject {
                                 priority: .urgent,
                                 duration: 8.0,
                                 actionLabel: "Войти",
-                                action: { [weak self] in
+                                action: {
                                     guard AuthRepository.shared.currentUser?.id == targetUserId else { return }
-                                    if let self, let idx = self.conversations.firstIndex(where: { $0.chatId == targetChatId }) {
-                                        let old = self.conversations[idx]
-                                        self.conversations[idx] = ChatConversation(
-                                            chatId: old.chatId,
-                                            peerUser: old.peerUser,
-                                            lastMessageText: old.lastMessageText,
-                                            unreadCount: 0,
-                                            updatedAtMs: old.updatedAtMs
-                                        )
-                                    }
                                     WatchPartyRepository.shared.acceptInviteFromChat(partyId: party.id, chatId: targetChatId)
                                 }
                             )
@@ -1516,8 +1498,22 @@ public final class MessengerRepository: ObservableObject {
             return item
         }
         if cache {
+            // Recover a lost acknowledgement (including a failed row after restart).
+            let confirmed = Set(page.lazy.filter { $0.senderId == uid }.map(\.id))
+            let resolved = (outboxQueue[chatId] ?? []).filter { confirmed.contains($0.id) }
+            if !resolved.isEmpty {
+                outboxQueue[chatId]?.removeAll { confirmed.contains($0.id) }
+                saveOutboxToDisk()
+                for row in resolved {
+                    messageDeliveryPublisher.send((chatId: chatId, messageId: row.id, status: .sent))
+                }
+            }
             let merged = HistoryQuery.merge(baseline: baseline, current: current, page: page)
-            saveMessagesToDisk(merged, chatId: chatId)
+            if merged.count != current.count || page.contains(where: { row in
+                current.first(where: { $0.id == row.id }) != row
+            }) {
+                saveMessagesToDisk(merged, chatId: chatId)
+            }
             if let time = page.map(\.timestampMs).max() { updateMonotonicBaseline(with: time) }
         }
         return page
@@ -1525,15 +1521,20 @@ public final class MessengerRepository: ObservableObject {
 
     // MARK: - Read Receipts (isRead Sync)
 
-    func markMessagesAsRead(chatId: String, peerUserId: String) {
+    private var deferredRead: [String: Set<String>] = [:]
+
+    func markMessagesAsRead(chatId: String, peerUserId: String, displayed: Set<String>) {
         guard let currentUserId = AuthRepository.shared.currentUser?.id,
               NetworkMonitor.shared.isConnected, activeChatId == chatId else { return }
         let messages = loadMessagesFromDisk(chatId: chatId)
 
         let inFlight = markedReadMessageIdsByChat[chatId] ?? []
-        guard inFlight.isEmpty else { return }
+        guard inFlight.isEmpty else {
+            deferredRead[chatId, default: []].formUnion(displayed.subtracting(inFlight))
+            return
+        }
         let rows = messages.filter {
-            $0.senderId == peerUserId && $0.receiverId == currentUserId && $0.isRead != true &&
+            displayed.contains($0.id) && $0.senderId == peerUserId && $0.receiverId == currentUserId && $0.isRead != true &&
                 MessageMutation.validKey($0.id)
         }
         guard let cutoff = rows.map(\.timestampMs).max() else { return }
@@ -1542,7 +1543,12 @@ public final class MessengerRepository: ObservableObject {
         let generation = listGeneration
         Task {
             defer {
-                if generation == listGeneration { markedReadMessageIdsByChat[chatId]?.subtract(ids) }
+                if generation == listGeneration {
+                    markedReadMessageIdsByChat[chatId]?.subtract(ids)
+                    if let queued = deferredRead.removeValue(forKey: chatId), !queued.isEmpty {
+                        markMessagesAsRead(chatId: chatId, peerUserId: peerUserId, displayed: queued)
+                    }
+                }
             }
             guard let token = await AuthRepository.shared.ensureFreshToken(), accountScope == currentUserId,
                   let url = makeURL(path: "chats/\(chatId)/messages", token: token) else { return }
@@ -1835,6 +1841,7 @@ public final class MessengerRepository: ObservableObject {
             guard let peerId = outboxQueue[chatId]?.first?.receiverId else { continue }
             let peer = conversations.first(where: { $0.chatId == chatId })?.peerUser
                 ?? getLocalKnownUsers()[peerId]
+                ?? SlooshUser(id: peerId, displayName: "")
             await drainChat(chatId, peerUser: peer)
         }
     }
@@ -1891,6 +1898,7 @@ public final class MessengerRepository: ObservableObject {
     ) async -> Bool {
         let uid = accountScope
         guard message.senderId == uid, message.receiverId == peerUser.id,
+              MessageMutation.rowPath(user: uid, peer: peerUser.id, chat: chatId, id: message.id) != nil,
               let text = message.text, MessengerTimelinePolicy.canSend(text),
               NetworkMonitor.shared.isConnected,
               let url = await makeURL(path: "chats/\(chatId)/messages/\(message.id)"),
@@ -2148,7 +2156,7 @@ public final class MessengerRepository: ObservableObject {
 
     func hideConversation(chatId: String, peerUserId: String) async -> Bool {
         let uid = accountScope
-        guard uid != "guest", MessageMutation.validKey(peerUserId), MessageMutation.validKey(uid),
+        guard uid != "guest", uid != peerUserId, MessageMutation.validKey(peerUserId), MessageMutation.validKey(uid),
               chatId == getOrCreateChatId(peerUserId: peerUserId), outboxQueue[chatId]?.isEmpty != false,
               let url = await makeURL(path: "user_chats/\(uid)/\(chatId)"), accountScope == uid,
               await confirmedWrite(url, method: "DELETE"), accountScope == uid else { return false }
@@ -2158,7 +2166,7 @@ public final class MessengerRepository: ObservableObject {
 
     func deleteConfirmedConversation(chatId: String, peerUserId: String) async -> Bool {
         let uid = accountScope
-        guard uid != "guest", MessageMutation.validKey(peerUserId), MessageMutation.validKey(uid),
+        guard uid != "guest", uid != peerUserId, MessageMutation.validKey(peerUserId), MessageMutation.validKey(uid),
               chatId == getOrCreateChatId(peerUserId: peerUserId), outboxQueue[chatId]?.isEmpty != false,
               deletingChats.insert(chatId).inserted else { return false }
         defer { deletingChats.remove(chatId) }

@@ -408,14 +408,15 @@ public struct ChatDetailView: View {
             )
         }
 
+        let queued = repo.isMessageInOutbox(chatId: currentChatId, messageId: message.id)
         list.append(
             MessageContextAction(
                 id: "delete",
-                title: repo.isMessageInOutbox(chatId: currentChatId, messageId: message.id) ? "Отменить отправку" : "Удалить у всех",
+                title: queued ? "Отменить отправку" : "Удалить у всех",
                 systemImage: "trash",
                 isDestructive: true
             ) {
-                if message.deliveryStatus == .sending || message.deliveryStatus == .failed {
+                if queued {
                     if repo.cancelQueuedMessage(chatId: currentChatId, id: message.id) {
                         messages.removeAll { $0.id == message.id }
                     } else {
@@ -997,7 +998,7 @@ public struct ChatDetailView: View {
 
     private func markVisibleChatRead() {
         guard session.active && viewport.followsLatest && viewport.isNearEnd && history.upper == nil else { return }
-        repo.markMessagesAsRead(chatId: currentChatId, peerUserId: peerUser.id)
+        repo.markMessagesAsRead(chatId: currentChatId, peerUserId: peerUser.id, displayed: Set(messages.map(\.id)))
     }
 
     private func sendMediaCard(_ media: MediaCardPayload) {
