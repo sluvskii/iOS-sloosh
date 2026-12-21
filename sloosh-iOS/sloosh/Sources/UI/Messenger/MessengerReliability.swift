@@ -124,6 +124,18 @@ struct HistoryWindow {
     var upper: String?
     var exhausted = false
 
+    mutating func confirmLatest(_ ids: [String]) {
+        // A short server page establishes the beginning only if this window
+        // actually includes it. A short *cache* says nothing about the server.
+        guard ids.count < HistoryQuery.size, let first = ids.min(), let lower else { return }
+        exhausted = lower <= first
+    }
+
+    func request(earlier: Bool) -> HistoryQuery? {
+        if earlier { return exhausted ? nil : lower.map(HistoryQuery.before) }
+        return upper.map(HistoryQuery.after)
+    }
+
     mutating func select<Row: Identifiable>(_ cache: [Row]) -> [Row] where Row.ID == String {
         if lower == nil { lower = cache.suffix(HistoryQuery.size).map(\.id).min() }
         return cache.filter { row in
@@ -149,5 +161,25 @@ extension HistoryWindow {
         let radius = HistoryQuery.size / 2
         let end = min(ids.count - 1, index + radius)
         return Self(lower: ids[max(0, index - radius)], upper: end == ids.count - 1 ? nil : ids[end])
+    }
+}
+
+// Quantize scroll updates to avoid a SwiftUI callback on every pixel.
+struct HistoryProximity: Equatable {
+    let offset: Int
+    let nearStart: Bool
+    let nearEnd: Bool
+
+    init(top: CGFloat, bottom: CGFloat) {
+        offset = Int(floor(top / 24))
+        nearStart = top < 280
+        nearEnd = bottom < 280
+    }
+
+    func direction(from old: Self, scrolling: Bool) -> Bool? {
+        guard scrolling else { return nil }
+        if nearStart && offset < old.offset { return true }
+        if nearEnd && offset > old.offset { return false }
+        return nil
     }
 }

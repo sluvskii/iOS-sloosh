@@ -41,7 +41,11 @@ public struct ChatDetailView: View {
     @State private var composerHeight = ChatComposerLayout.singleLineHeight
     @State private var history = HistoryWindow()
     @State private var navigationTask: Task<Void, Never>?
-    @State private var loadingPage = false
+    @State private var pageTask: Task<Void, Never>?
+    @State private var scrollingHistory = false
+    @State private var manualScrollGeneration = 0
+    @State private var pageFailed = false
+    @State private var expandedTail: String?
     @State private var didRestore = false
     @State private var isSearchingInChat = false
     @State private var searchState = InChatSearchState()
@@ -526,15 +530,27 @@ public struct ChatDetailView: View {
                 .defaultScrollAnchor(viewport.followsLatest ? .bottom : .top, for: .sizeChanges)
                 .scrollDismissesKeyboard(.interactively)
                 .scrollEdgeEffectStyle(.soft, for: .all)
+                .historyPaging(scrolling: scrollingHistory, load: loadPage)
                 .onScrollPhaseChange { _, phase in
+                    scrollingHistory = phase == .interacting || phase == .decelerating
                     switch phase {
-                    case .tracking: cancelNavigation(); viewport.finishOpening()
+                    case .tracking:
+                        manualScrollGeneration &+= 1
+                        pageFailed = false
+                        navigationTask?.cancel()
+                        navigationTask = nil
+                        viewport.cancelJump()
+                        viewport.finishOpening()
                     case .interacting, .decelerating: viewport.beginNavigation()
                     case .idle: viewport.endNavigation()
                     default: break
                     }
                 }
                 .onChange(of: messages.last?.id) { previous, latest in
+                    if let expandedTail {
+                        self.expandedTail = nil
+                        if latest == expandedTail { return }
+                    }
                     handleLastMessageChange(previous, latest)
                 }
                 .overlay {
@@ -661,6 +677,7 @@ public struct ChatDetailView: View {
     private var latestButton: some View {
         let badgeText = MessengerTimelineViewport.badgeText(for: viewport.newMessagesCount)
         return Button {
+            manualScrollGeneration &+= 1
             cancelNavigation()
             history = HistoryWindow()
             viewport.returnToLatest()
@@ -731,30 +748,32 @@ public struct ChatDetailView: View {
     private func cancelNavigation() {
         navigationTask?.cancel()
         navigationTask = nil
-        loadingPage = false
+        pageTask?.cancel()
+        pageTask = nil
+        scrollingHistory = false
+        pageFailed = false
         viewport.cancelJump()
     }
 
-    private func pageButton(earlier: Bool) -> some View {
-        Button(earlier ? "Загрузить предыдущие" : "Загрузить следующие") {
-            guard let edge = earlier ? history.lower : history.upper else { return }
-            cancelNavigation()
-            loadingPage = true
-            let destination = currentChatId
-            navigationTask = Task {
-                let query: HistoryQuery = earlier ? .before(edge) : .after(edge)
-                let rows = await repo.messagePage(chatId: destination, query: query)
-                guard !Task.isCancelled, destination == currentChatId else { return }
-                loadingPage = false
-                guard let rows else {
-                    ToastManager.shared.show(title: connection.state == .offline ? "Нет сети" : "История недоступна", icon: "exclamationmark.circle")
-                    return
-                }
-                history.expand(rows.map(\.id), earlier: earlier)
-                syncMessages(remoteList: repo.loadMessagesFromDisk(chatId: destination))
+    private func loadPage(earlier: Bool) {
+        guard pageTask == nil, !pageFailed, viewport.target == nil,
+              let query = history.request(earlier: earlier) else { return }
+        let destination = currentChatId
+        pageTask = Task {
+            defer { if !Task.isCancelled { pageTask = nil } }
+            let page = await repo.messagePage(chatId: destination, query: query)
+            guard !Task.isCancelled, destination == currentChatId,
+                  query == history.request(earlier: earlier) else { return }
+            guard let page else {
+                pageFailed = true
+                ToastManager.shared.show(title: connection.state == .offline ? "Нет сети" : "История недоступна", icon: "exclamationmark.circle")
+                return
             }
+            let previous = messages.last?.id
+            history.expand(page.map(\.id), earlier: earlier)
+            syncMessages(remoteList: repo.loadMessagesFromDisk(chatId: destination))
+            if !earlier && previous != messages.last?.id { expandedTail = messages.last?.id }
         }
-        .font(.subheadline).frame(minHeight: 44).disabled(loadingPage)
     }
 
     private func revealQuote(_ id: String, persistentHighlight: Bool = false) {
@@ -822,6 +841,9 @@ public struct ChatDetailView: View {
     }
 
     private func endInChatSearch() {
+        navigationTask?.cancel()
+        navigationTask = nil
+        viewport.cancelJump()
         searchTask?.cancel()
         searchTask = nil
         let searchHighlightId = searchState.activeHit?.id
@@ -839,6 +861,9 @@ public struct ChatDetailView: View {
     }
 
     private func clearInChatSearchQuery() {
+        navigationTask?.cancel()
+        navigationTask = nil
+        viewport.cancelJump()
         searchTask?.cancel()
         searchTask = nil
         let searchHighlightId = searchState.activeHit?.id
@@ -872,6 +897,9 @@ public struct ChatDetailView: View {
     }
 
     private func scheduleInChatSearch(debounce: Bool = true) {
+        navigationTask?.cancel()
+        navigationTask = nil
+        viewport.cancelJump()
         searchTask?.cancel()
         let term = searchState.term
         guard !term.isEmpty else {
@@ -898,6 +926,7 @@ public struct ChatDetailView: View {
 
         let destination = currentChatId
         let owner = currentUserId
+        let scrollGeneration = manualScrollGeneration
         searchTask = Task {
             if debounce {
                 do { try await Task.sleep(for: .milliseconds(220)) } catch { return }
@@ -913,7 +942,7 @@ public struct ChatDetailView: View {
             if offline {
                 searchState.applyBatch(localHits, nextCursor: nil, failed: false, isOffline: true, finished: true)
                 searchState.isSearching = false
-                if let activeId = searchState.activeHit?.id, activeId != prevActiveId {
+                if scrollGeneration == manualScrollGeneration, let activeId = searchState.activeHit?.id, activeId != prevActiveId {
                     revealQuote(activeId, persistentHighlight: true)
                 }
                 return
@@ -922,7 +951,7 @@ public struct ChatDetailView: View {
             // Show cached hits right away while remote history pages scan.
             if !localHits.isEmpty {
                 searchState.applyBatch(localHits, nextCursor: nil, failed: false, isOffline: false, finished: false)
-                if let activeId = searchState.activeHit?.id, activeId != prevActiveId {
+                if scrollGeneration == manualScrollGeneration, let activeId = searchState.activeHit?.id, activeId != prevActiveId {
                     revealQuote(activeId, persistentHighlight: true)
                 }
             }
@@ -960,10 +989,10 @@ public struct ChatDetailView: View {
             let olderCached = cursor.map { edge in localHits.filter { $0.id < edge } } ?? []
             let finalHits = ChatSearchMatcher.merge(olderCached, adding: collected)
             let beforeActive = searchState.activeHit?.id
-            searchState.applyBatch(finalHits, nextCursor: cursor, failed: false, isOffline: false, finished: true)
+            searchState.applyBatch(finalHits, nextCursor: cursor, failed: false, isOffline: false, finished: true, replacing: true)
             searchState.isSearching = false
 
-            if let activeId = searchState.activeHit?.id, activeId != beforeActive {
+            if scrollGeneration == manualScrollGeneration, let activeId = searchState.activeHit?.id, activeId != beforeActive {
                 revealQuote(activeId, persistentHighlight: true)
             }
         }
@@ -985,6 +1014,7 @@ public struct ChatDetailView: View {
         searchState.failed = false
 
         searchTask?.cancel()
+        let scrollGeneration = manualScrollGeneration
         searchTask = Task {
             defer {
                 if isSearchingInChat && searchState.term == term {
@@ -1018,7 +1048,7 @@ public struct ChatDetailView: View {
 
             searchState.applyBatch(newlyFound, nextCursor: cursor, failed: false, isOffline: false, finished: true)
 
-            if let previousActiveId {
+            if scrollGeneration == manualScrollGeneration, let previousActiveId, searchState.activeHit?.id == previousActiveId {
                 if let hit = searchState.stepOlder(), hit.id != previousActiveId {
                     revealQuote(hit.id, persistentHighlight: true)
                 } else if cursor == nil {
@@ -1080,11 +1110,6 @@ public struct ChatDetailView: View {
         let stubs = timeline.stubs
         let byId = timeline.byId
         return LazyVStack(spacing: 0) {
-            if !history.exhausted && !messages.isEmpty {
-                pageButton(earlier: true).overlay(alignment: .leading) {
-                    if loadingPage { ProgressView().offset(x: -26).accessibilityLabel("Загрузка истории") }
-                }
-            }
             ForEach(messages.enumerated(), id: \.element.id) { index, message in
                 let isFromMe = message.senderId == currentUserId
                 let showMeta = MessengerGroupingPolicy.shouldShowMeta(at: index, in: stubs)
@@ -1140,7 +1165,6 @@ public struct ChatDetailView: View {
                     removal: .opacity
                 ))
             }
-            if history.upper != nil { pageButton(earlier: false) }
         }
     }
 
@@ -1401,14 +1425,18 @@ public struct ChatDetailView: View {
     private func observeConversation(_ current: ChatSession) async {
         var lastOutcome: Bool?
         while !Task.isCancelled && session == current {
-            let success = await repo.refreshMessages(chatId: current.chatId)
+            var recent: [String] = []
+            let success = await repo.refreshMessages(chatId: current.chatId) { recent = $0 }
             guard !Task.isCancelled, session == current else { return }
             if lastOutcome != success {
                 AppDiagnostics.shared.log("[Messenger] history success=\(success) transport=\(current.connection)")
                 lastOutcome = success
             }
             refreshFailed = !success
-            if success { syncMessages(remoteList: repo.loadMessagesFromDisk(chatId: current.chatId)) }
+            if success {
+                syncMessages(remoteList: repo.loadMessagesFromDisk(chatId: current.chatId))
+                history.confirmLatest(recent)
+            }
 
             if success && current.connection == .live { return }
             let base = NetworkMonitor.shared.adaptivePolicy.messengerPollIntervalSeconds

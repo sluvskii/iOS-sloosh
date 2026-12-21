@@ -54,7 +54,11 @@ public struct ChannelDetailView: View {
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @State private var viewport = MessengerTimelineViewport()
     @State private var history = HistoryWindow()
-    @State private var loadingPage = false
+    @State private var pageTask: Task<Void, Never>?
+    @State private var scrollingHistory = false
+    @State private var manualScrollGeneration = 0
+    @State private var pageFailed = false
+    @State private var expandedTail: String?
     @State private var loadFailed = false
     @State private var navigationTask: Task<Void, Never>?
     @State private var didRestore = false
@@ -314,7 +318,6 @@ public struct ChannelDetailView: View {
         }
         .onAppear {
             repo.setActiveChannel(currentChannel.id)
-            markVisiblePostsRead()
             guard !didRestore else { return }
             didRestore = true
             let cached = repo.loadChannelPostsFromDisk(channelId: currentChannel.id)
@@ -440,19 +443,6 @@ public struct ChannelDetailView: View {
             ZStack(alignment: .bottomTrailing) {
                 ScrollView {
                     LazyVStack(spacing: 0) {
-                        if !history.exhausted && !posts.isEmpty {
-                            Button("Загрузить предыдущие") { loadPage(earlier: true) }
-                                .font(.subheadline)
-                                .frame(minHeight: 44)
-                                .disabled(loadingPage)
-                                .overlay(alignment: .leading) {
-                                    if loadingPage {
-                                        ProgressView()
-                                            .offset(x: -26)
-                                            .accessibilityLabel("Загрузка истории")
-                                    }
-                                }
-                        }
                         ForEach(posts.enumerated(), id: \.element.id) { index, post in
                             let showDate = MessengerGroupingPolicy.shouldShowDateSeparator(at: index, in: stubs)
                             VStack(spacing: 0) {
@@ -488,12 +478,6 @@ public struct ChannelDetailView: View {
                             }
                             .id(post.id)
                         }
-                        if history.upper != nil {
-                            Button("Загрузить следующие") { loadPage(earlier: false) }
-                                .font(.subheadline)
-                                .frame(minHeight: 44)
-                                .disabled(loadingPage)
-                        }
                     }
                     .scrollTargetLayout()
                     .padding(.vertical, 8)
@@ -517,15 +501,27 @@ public struct ChannelDetailView: View {
                 .defaultScrollAnchor(viewport.followsLatest ? .bottom : .top, for: .sizeChanges)
                 .scrollDismissesKeyboard(.interactively)
                 .scrollEdgeEffectStyle(.soft, for: .all)
+                .historyPaging(scrolling: scrollingHistory, load: loadPage)
                 .onScrollPhaseChange { _, phase in
+                    scrollingHistory = phase == .interacting || phase == .decelerating
                     switch phase {
-                    case .tracking: cancelNavigation(); viewport.finishOpening()
+                    case .tracking:
+                        manualScrollGeneration &+= 1
+                        pageFailed = false
+                        navigationTask?.cancel()
+                        navigationTask = nil
+                        viewport.cancelJump()
+                        viewport.finishOpening()
                     case .interacting, .decelerating: viewport.beginNavigation()
                     case .idle: viewport.endNavigation()
                     default: break
                     }
                 }
                 .onChange(of: posts.last?.id) { previous, latest in
+                    if let expandedTail {
+                        self.expandedTail = nil
+                        if latest == expandedTail { return }
+                    }
                     guard latest != nil, let last = posts.last, viewport.target == nil, history.upper == nil else { return }
                     if let previous, !posts.contains(where: { $0.id == previous }) { return }
                     let appendedIncomingCount: Int
@@ -679,6 +675,7 @@ public struct ChannelDetailView: View {
     private var latestButton: some View {
         let badgeText = MessengerTimelineViewport.badgeText(for: viewport.newMessagesCount)
         return Button {
+            manualScrollGeneration &+= 1
             cancelNavigation()
             history = HistoryWindow()
             viewport.returnToLatest()
@@ -957,11 +954,9 @@ public struct ChannelDetailView: View {
     // MARK: - Actions
 
     private func markVisiblePostsRead() {
-        guard history.upper == nil else { return }
-        let latestPostTs = posts.last?.timestampMs ?? liveChannel.lastPostTimestampMs ?? 0
-        if latestPostTs > 0 {
-            repo.markChannelAsRead(channelId: currentChannel.id, upToMs: latestPostTs)
-        }
+        guard scenePhase == .active, viewport.followsLatest, viewport.isNearEnd,
+              viewport.target == nil, history.upper == nil, let latest = posts.last else { return }
+        repo.markChannelAsRead(channelId: currentChannel.id, upToMs: latest.timestampMs)
     }
 
     private func syncPosts(remoteList: [ChannelPost]) {
@@ -982,10 +977,12 @@ public struct ChannelDetailView: View {
     }
 
     private func loadPosts() async {
-        let success = await repo.refreshChannelPosts(channelId: currentChannel.id)
+        var recent: [String] = []
+        let success = await repo.refreshChannelPosts(channelId: currentChannel.id) { recent = $0 }
         guard !Task.isCancelled else { return }
         loadFailed = !success
         syncPosts(remoteList: repo.loadChannelPostsFromDisk(channelId: currentChannel.id))
+        if success { history.confirmLatest(recent) }
         if viewport.isNearEnd && history.upper == nil {
             markVisiblePostsRead()
         }
@@ -994,7 +991,10 @@ public struct ChannelDetailView: View {
     private func cancelNavigation() {
         navigationTask?.cancel()
         navigationTask = nil
-        loadingPage = false
+        pageTask?.cancel()
+        pageTask = nil
+        scrollingHistory = false
+        pageFailed = false
         viewport.cancelJump()
     }
 
@@ -1073,6 +1073,9 @@ public struct ChannelDetailView: View {
     }
 
     private func endInChatSearch() {
+        navigationTask?.cancel()
+        navigationTask = nil
+        viewport.cancelJump()
         searchTask?.cancel()
         searchTask = nil
         let oldHighlight = searchState.activeHit?.id
@@ -1090,6 +1093,9 @@ public struct ChannelDetailView: View {
     }
 
     private func clearInChatSearchQuery() {
+        navigationTask?.cancel()
+        navigationTask = nil
+        viewport.cancelJump()
         searchTask?.cancel()
         searchTask = nil
         let oldHighlight = searchState.activeHit?.id
@@ -1123,6 +1129,9 @@ public struct ChannelDetailView: View {
     }
 
     private func scheduleInChatSearch(debounce: Bool = true) {
+        navigationTask?.cancel()
+        navigationTask = nil
+        viewport.cancelJump()
         searchTask?.cancel()
         let term = searchState.term
         guard !term.isEmpty else {
@@ -1148,6 +1157,7 @@ public struct ChannelDetailView: View {
         }
 
         let channelID = currentChannel.id
+        let scrollGeneration = manualScrollGeneration
         searchTask = Task {
             if debounce {
                 do { try await Task.sleep(for: .milliseconds(220)) } catch { return }
@@ -1162,7 +1172,7 @@ public struct ChannelDetailView: View {
 
             if offline {
                 searchState.applyBatch(localHits, nextCursor: nil, failed: false, isOffline: true, finished: true)
-                if let activeId = searchState.activeHit?.id, activeId != prevActiveId {
+                if scrollGeneration == manualScrollGeneration, let activeId = searchState.activeHit?.id, activeId != prevActiveId {
                     revealPost(activeId, persistentHighlight: true)
                 }
                 return
@@ -1170,7 +1180,7 @@ public struct ChannelDetailView: View {
 
             if !localHits.isEmpty {
                 searchState.applyBatch(localHits, nextCursor: nil, failed: false, isOffline: false, finished: false)
-                if let activeId = searchState.activeHit?.id, activeId != prevActiveId {
+                if scrollGeneration == manualScrollGeneration, let activeId = searchState.activeHit?.id, activeId != prevActiveId {
                     revealPost(activeId, persistentHighlight: true)
                 }
             }
@@ -1201,9 +1211,9 @@ public struct ChannelDetailView: View {
             let olderCached = cursor.map { edge in localHits.filter { $0.id < edge } } ?? []
             let finalHits = ChatSearchMatcher.merge(olderCached, adding: collected)
             let beforeActive = searchState.activeHit?.id
-            searchState.applyBatch(finalHits, nextCursor: cursor, failed: false, isOffline: false, finished: true)
+            searchState.applyBatch(finalHits, nextCursor: cursor, failed: false, isOffline: false, finished: true, replacing: true)
 
-            if let activeId = searchState.activeHit?.id, activeId != beforeActive {
+            if scrollGeneration == manualScrollGeneration, let activeId = searchState.activeHit?.id, activeId != beforeActive {
                 revealPost(activeId, persistentHighlight: true)
             }
         }
@@ -1224,6 +1234,7 @@ public struct ChannelDetailView: View {
         searchState.failed = false
 
         searchTask?.cancel()
+        let scrollGeneration = manualScrollGeneration
         searchTask = Task {
             defer {
                 if isSearchingInChannel && searchState.term == term {
@@ -1256,7 +1267,7 @@ public struct ChannelDetailView: View {
 
             searchState.applyBatch(newlyFound, nextCursor: cursor, failed: false, isOffline: false, finished: true)
 
-            if let previousActiveId {
+            if scrollGeneration == manualScrollGeneration, let previousActiveId, searchState.activeHit?.id == previousActiveId {
                 if let hit = searchState.stepOlder(), hit.id != previousActiveId {
                     revealPost(hit.id, persistentHighlight: true)
                 } else if cursor == nil {
@@ -1315,20 +1326,23 @@ public struct ChannelDetailView: View {
     }
 
     private func loadPage(earlier: Bool) {
-        guard let edge = earlier ? history.lower : history.upper, !loadingPage else { return }
-        cancelNavigation()
-        loadingPage = true
-        navigationTask = Task {
-            let query: HistoryQuery = earlier ? .before(edge) : .after(edge)
-            let rows = await repo.channelPage(channelId: currentChannel.id, query: query)
-            guard !Task.isCancelled else { return }
-            loadingPage = false
-            guard let rows else {
+        guard pageTask == nil, !pageFailed, viewport.target == nil,
+              let query = history.request(earlier: earlier) else { return }
+        let destination = currentChannel.id
+        pageTask = Task {
+            defer { if !Task.isCancelled { pageTask = nil } }
+            let page = await repo.channelPage(channelId: destination, query: query)
+            guard !Task.isCancelled, destination == currentChannel.id,
+                  query == history.request(earlier: earlier) else { return }
+            guard let page else {
+                pageFailed = true
                 ToastManager.shared.show(title: connection.state == .offline ? "Нет сети" : "История недоступна", icon: "exclamationmark.circle")
                 return
             }
-            history.expand(rows.map(\.id), earlier: earlier)
-            syncPosts(remoteList: repo.loadChannelPostsFromDisk(channelId: currentChannel.id))
+            let previous = posts.last?.id
+            history.expand(page.map(\.id), earlier: earlier)
+            syncPosts(remoteList: repo.loadChannelPostsFromDisk(channelId: destination))
+            if !earlier && previous != posts.last?.id { expandedTail = posts.last?.id }
         }
     }
 

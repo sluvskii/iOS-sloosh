@@ -1448,9 +1448,11 @@ public final class MessengerRepository: ObservableObject {
         return true
     }
 
-    func refreshMessages(chatId: String) async -> Bool {
+    func refreshMessages(chatId: String, onLatest: ([String]) -> Void = { _ in }) async -> Bool {
         await catchUp(destination: chatId, channel: false) { query in
-            await self.messagePage(chatId: chatId, query: query)?.map(\.id)
+            let ids = await self.messagePage(chatId: chatId, query: query)?.map(\.id)
+            if query == .latest, let ids, !Task.isCancelled { onLatest(ids) }
+            return ids
         }
     }
 
@@ -2919,9 +2921,11 @@ public final class MessengerRepository: ObservableObject {
         return (url, etag, row, raw)
     }
 
-    func refreshChannelPosts(channelId: String) async -> Bool {
+    func refreshChannelPosts(channelId: String, onLatest: ([String]) -> Void = { _ in }) async -> Bool {
         await catchUp(destination: channelId, channel: true) { query in
-            await self.channelPage(channelId: channelId, query: query)?.map(\.id)
+            let ids = await self.channelPage(channelId: channelId, query: query)?.map(\.id)
+            if query == .latest, let ids, !Task.isCancelled { onLatest(ids) }
+            return ids
         }
     }
 

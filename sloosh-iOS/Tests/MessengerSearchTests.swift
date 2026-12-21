@@ -330,6 +330,10 @@ struct MessengerSearchTests {
         search.removeHit(id: "msg_100")
         check(search.activeHit == nil && search.statusText == "Ничего не найдено", "Deleting final hit shows empty state")
 
+        search.applyBatch([hit3, hit2], nextCursor: nil, failed: false, isOffline: false, finished: false)
+        search.applyBatch([hit2], nextCursor: nil, failed: false, isOffline: false, finished: true, replacing: true)
+        check(search.hits.count == 1 && search.activeHit?.id == hit2.id, "Completed scan removes stale cached hit")
+
         var offlineSearch = InChatSearchState()
         offlineSearch.query = "тест"
         offlineSearch.resetForNewTerm()
@@ -426,6 +430,9 @@ struct MessengerSearchTests {
         check(!editorSource.contains(".ultraThinMaterial") && !editorSource.contains("design: .rounded"),
               "ChannelEditorSheet obeys UI design rules")
 
+        let longPreview = ChannelPolicy.formatPostPreview(text: String(repeating: "я", count: 1001), mediaTitle: nil)
+        check(longPreview.utf16.count == 1000 && longPreview.hasSuffix("…"), "Channel preview fits RTDB")
+        check(ChannelPolicy.formatPostPreview(text: nil, mediaTitle: String(repeating: "🎬", count: 700)).utf16.count <= 1000, "Movie preview respects UTF16 limit")
         print("PASS: \(count) messenger search, interaction, and contract cases")
     }
 }

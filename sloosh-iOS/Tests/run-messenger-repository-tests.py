@@ -27,7 +27,7 @@ for start, end in [("    public func toMovieClip()", "\n}"),
 parts = [
     ("    private let legacyDeletedMessageIdsKey", "    private var cancellables"),
     ("    private var deletedMessageIds:", "    public let messageDeliveryPublisher"),
-    ("    private var lastMonotonicTimestampMs", "    public var totalUnreadCount"),
+    ("    private var lastMonotonicTimestampMs", "    public var unreadDirectCount"),
     ("    public func isMessageDeletedLocally", "    public func clearSearchResults"),
     ("    public func saveConversationsToDisk", "    public func loadConversationsFromDisk"),
     ("    public func saveChannelPostsToDisk", "    // MARK: - Local Known Users"),

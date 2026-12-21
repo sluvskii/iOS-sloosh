@@ -45,7 +45,7 @@ final class RepositoryFixture {
     var activeChatId: String?
     var listGeneration = 0
     let messageDeliveryPublisher = DeliveryEvents()
-    func saveSubscribedChannelsToDisk(_ rows: [ChannelModel]) {}
+    func saveSubscribedChannelsToDisk(_ rows: [ChannelModel], userId: String? = nil) {}
     func savePublicChannelsToDisk(_ rows: [ChannelModel]) {}
     func getLocalKnownUsers() -> [String: SlooshUser] { [:] }
     func fetchConversations() async {}
@@ -137,6 +137,7 @@ struct Scenarios {
         let post = ChannelPost(id: "post_1", channelId: "c", authorId: "a", text: "подпись", media: film)
         var confirmed = false
         http.respond = { request in
+            if request.httpMethod == "PATCH" && ["/channels/c.json","/public_channels/c.json"].contains(request.url!.path) { return (200,Data()) }
             precondition(request.url!.path == "/channel_posts/c/post_1.json")
             if request.httpMethod == "GET" { return (200, Data("null".utf8)) }
             precondition(request.value(forHTTPHeaderField: "if-match") == "\"fixture\"")

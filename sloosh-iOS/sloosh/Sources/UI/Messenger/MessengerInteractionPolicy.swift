@@ -559,10 +559,11 @@ public struct InChatSearchState: Equatable, Sendable {
         nextCursor: String?,
         failed: Bool,
         isOffline: Bool,
-        finished: Bool
+        finished: Bool,
+        replacing: Bool = false
     ) {
         let previousActiveId = activeHit?.id
-        hits = ChatSearchMatcher.merge(hits, adding: incoming)
+        hits = ChatSearchMatcher.merge(replacing ? [] : hits, adding: incoming)
         cursor = nextCursor
         self.failed = failed
         self.isOffline = isOffline
@@ -686,12 +687,25 @@ public enum ChannelPolicy {
 
     public static func formatPostPreview(text: String?, mediaTitle: String?) -> String {
         if let title = mediaTitle?.trimmingCharacters(in: .whitespacesAndNewlines), !title.isEmpty {
-            return "🎬 \(title)"
+            return boundedPreview("🎬 \(title)")
         }
         let cleanText = (text ?? "")
             .replacingOccurrences(of: "\n", with: " ")
             .trimmingCharacters(in: .whitespacesAndNewlines)
-        return cleanText
+        return boundedPreview(cleanText)
+    }
+
+    // Channel summaries have a smaller RTDB limit than the post itself.
+    private static func boundedPreview(_ text: String) -> String {
+        guard text.utf16.count > 1000 else { return text }
+        var result = ""
+        var remaining = 999
+        for character in text {
+            remaining -= character.utf16.count
+            guard remaining >= 0 else { break }
+            result.append(character)
+        }
+        return result + "…"
     }
 
     public static func isUnread(
