@@ -513,9 +513,10 @@ public struct ChatDetailView: View {
                             return ChatEndPosition(distance: bottom - visibleBottom)
                         } action: { position in
                             viewport.updateEndVisibility(position != .history && history.upper == nil)
-                            if viewport.needsOpeningCorrection(position, hasMessages: !messages.isEmpty) {
+                            if let lastID = messages.last?.id,
+                               viewport.needsOpeningCorrection(position, hasMessages: true) {
                                 AppDiagnostics.shared.log("[Messenger] correcting initial scroll overshoot")
-                                scrollToLatest(animated: false)
+                                scrollPosition.scrollTo(id: lastID, anchor: .bottom)
                             }
                             if viewport.isNearEnd { markVisibleChatRead() }
                         }
@@ -579,12 +580,6 @@ public struct ChatDetailView: View {
                     )
                     .transition(.opacity)
                 }
-
-                if !isSearchingInChat {
-                    latestButtonOverlay
-                        .frame(maxWidth: .infinity, alignment: .trailing)
-                        .padding(.bottom, composerHeight)
-                }
             }
             // Only the composer owns the inset. iOS fades the scroll edge as
             // rows pass behind it. The floating arrow never grows that inset.
@@ -623,6 +618,12 @@ public struct ChatDetailView: View {
                 .onGeometryChange(for: CGFloat.self) { $0.size.height } action: { height in
                     composerHeight = height
                 }
+                .overlay(alignment: .topTrailing) {
+                    if !isSearchingInChat {
+                        latestButtonOverlay
+                            .alignmentGuide(.top) { $0[.bottom] }
+                    }
+                }
             }
             .coordinateSpace(name: ChatSpace.viewport)
             .safeAreaBar(edge: .top, spacing: 0) {
@@ -650,15 +651,13 @@ public struct ChatDetailView: View {
 
     private var latestButtonOverlay: some View {
         let show = !viewport.followsLatest && !messages.isEmpty
-        return ZStack {
-            if show {
-                latestButton
-                    .transition(reduceMotion ? AnyTransition.opacity : .scale(scale: 0.78, anchor: .bottom)
-                        .combined(with: .offset(y: 12)).combined(with: .opacity))
-            }
-        }
-        .allowsHitTesting(show)
-        .animation(reduceMotion ? .easeOut(duration: 0.14) : .spring(duration: 0.36, bounce: 0.14), value: show)
+        // A stable footprint keeps the arrow anchored while it fades in.
+        return latestButton
+            .opacity(show ? 1 : 0)
+            .scaleEffect(show || reduceMotion ? 1 : 0.84, anchor: .bottom)
+            .allowsHitTesting(show)
+            .accessibilityHidden(!show)
+            .animation(reduceMotion ? .easeOut(duration: 0.14) : .smooth(duration: 0.2), value: show)
     }
 
     private var latestButton: some View {
@@ -721,7 +720,7 @@ public struct ChatDetailView: View {
             initial: previous == nil,
             count: appendedIncomingCount
         ) {
-            scrollToLatest(animated: previous != nil)
+            scrollToLatest(animated: true)
         }
     }
 

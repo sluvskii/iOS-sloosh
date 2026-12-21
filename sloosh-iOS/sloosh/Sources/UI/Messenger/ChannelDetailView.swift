@@ -486,8 +486,9 @@ public struct ChannelDetailView: View {
                         return ChatEndPosition(distance: bottom - visibleBottom)
                     } action: { endPosition in
                         viewport.updateEndVisibility(endPosition != .history && history.upper == nil)
-                        if viewport.needsOpeningCorrection(endPosition, hasMessages: !posts.isEmpty) {
-                            scrollToLatest(animated: false)
+                        if let lastID = posts.last?.id,
+                           viewport.needsOpeningCorrection(endPosition, hasMessages: true) {
+                            position.scrollTo(id: lastID, anchor: .bottom)
                         }
                         if viewport.isNearEnd && history.upper == nil {
                             markVisiblePostsRead()
@@ -522,6 +523,7 @@ public struct ChannelDetailView: View {
                         if latest == expandedTail { return }
                     }
                     guard latest != nil, let last = posts.last, viewport.target == nil, history.upper == nil else { return }
+                    if previous == nil { markVisiblePostsRead() }
                     if let previous, !posts.contains(where: { $0.id == previous }) { return }
                     let appendedIncomingCount: Int
                     if let previous, let previousIndex = posts.lastIndex(where: { $0.id == previous }), previousIndex + 1 < posts.count {
@@ -534,7 +536,7 @@ public struct ChannelDetailView: View {
                         initial: previous == nil,
                         count: appendedIncomingCount
                     ) {
-                        scrollToLatest(animated: previous != nil)
+                        scrollToLatest(animated: true)
                         markVisiblePostsRead()
                     }
                 }
@@ -551,7 +553,6 @@ public struct ChannelDetailView: View {
                                 emptyStateView
                             }
                         }
-                        .padding(.bottom, composerHeight)
                     }
                 }
 
@@ -565,12 +566,6 @@ public struct ChannelDetailView: View {
                         onRetry: retryInChatSearch
                     )
                     .transition(.opacity)
-                }
-
-                if !isSearchingInChannel {
-                    latestButtonOverlay
-                        .frame(maxWidth: .infinity, alignment: .trailing)
-                        .padding(.bottom, composerHeight)
                 }
             }
             // Only the composer owns the inset. iOS fades the scroll edge as
@@ -603,6 +598,12 @@ public struct ChannelDetailView: View {
                 .fixedSize(horizontal: false, vertical: true)
                 .onGeometryChange(for: CGFloat.self) { $0.size.height } action: { height in
                     composerHeight = height
+                }
+                .overlay(alignment: .topTrailing) {
+                    if !isSearchingInChannel {
+                        latestButtonOverlay
+                            .alignmentGuide(.top) { $0[.bottom] }
+                    }
                 }
             }
             .coordinateSpace(name: ChannelSpace.viewport)
@@ -651,15 +652,13 @@ public struct ChannelDetailView: View {
 
     private var latestButtonOverlay: some View {
         let show = !viewport.followsLatest && !posts.isEmpty
-        return ZStack {
-            if show {
-                latestButton
-                    .transition(reduceMotion ? AnyTransition.opacity : .scale(scale: 0.78, anchor: .bottom)
-                        .combined(with: .offset(y: 12)).combined(with: .opacity))
-            }
-        }
-        .allowsHitTesting(show)
-        .animation(reduceMotion ? .easeOut(duration: 0.14) : .spring(duration: 0.36, bounce: 0.14), value: show)
+        // A stable footprint keeps the arrow anchored while it fades in.
+        return latestButton
+            .opacity(show ? 1 : 0)
+            .scaleEffect(show || reduceMotion ? 1 : 0.84, anchor: .bottom)
+            .allowsHitTesting(show)
+            .accessibilityHidden(!show)
+            .animation(reduceMotion ? .easeOut(duration: 0.14) : .smooth(duration: 0.2), value: show)
     }
 
     private var latestButton: some View {

@@ -386,7 +386,10 @@ struct MessengerTimelineViewport: Equatable {
     }
 
     mutating func shouldRevealAppend(outgoing: Bool, initial: Bool, count: Int = 1) -> Bool {
-        guard MessengerTimelinePolicy.followAppend(atBottom: followsLatest, outgoing: outgoing, initial: initial) else {
+        // The initial and size-change anchors already position the first batch.
+        // A simultaneous scrollTo(edge:) can overshoot by the new bar inset.
+        guard !initial else { return false }
+        guard followsLatest else {
             if !outgoing {
                 newMessagesCount += max(1, count)
             }
@@ -408,9 +411,6 @@ enum MessengerTimelinePolicy {
 
     static func nearBottom(distance: CGFloat) -> Bool { distance <= 44 }
 
-    static func followAppend(atBottom: Bool, outgoing: Bool, initial: Bool) -> Bool {
-        initial || atBottom
-    }
 
     // A GET is a snapshot. Replay only changes made since it started, including
     // deletes, read receipts and WebSocket deliveries. An unchanged local row

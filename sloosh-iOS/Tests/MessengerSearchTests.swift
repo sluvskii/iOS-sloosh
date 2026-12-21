@@ -139,9 +139,13 @@ struct MessengerSearchTests {
         check(MessengerConnection(network: false, socket: true) == .offline, "Reachability beats stale socket")
         check(MessengerConnection(network: true, socket: false) == .reconnecting, "Show connection in progress")
         check(MessengerConnection(network: true, socket: true).caption == nil, "Healthy transport shows peer status")
-        check(!MessengerTimelinePolicy.followAppend(atBottom: false, outgoing: false, initial: false), "Reading history keeps position")
-        check(!MessengerTimelinePolicy.followAppend(atBottom: false, outgoing: true, initial: false), "Outgoing append preserves history")
-        check(MessengerTimelinePolicy.followAppend(atBottom: false, outgoing: false, initial: true), "First load reveals the latest message")
+        var firstBatch = MessengerTimelineViewport()
+        check(!firstBatch.shouldRevealAppend(outgoing: false, initial: true, count: 60) &&
+              firstBatch.followsLatest && !firstBatch.hasNewMessages, "First page leaves scrolling to the native bottom anchor")
+        firstBatch.beginJump("saved")
+        check(!firstBatch.shouldRevealAppend(outgoing: true, initial: true) && firstBatch.target == "saved",
+              "A restored bookmark survives the initial page")
+        check(!firstBatch.shouldRevealAppend(outgoing: false, initial: false), "Reading history keeps position")
         check(MessengerTimelinePolicy.nearBottom(distance: -5) && !MessengerTimelinePolicy.nearBottom(distance: 100), "Bounce and history scroll")
         let restingBar = ChatComposerLayout.singleLineHeight
         let typingBar = ChatComposerLayout.topSpacing + ChatComposerLayout.controlSize + ChatComposerLayout.bottomMargin(focused: true)
@@ -258,9 +262,9 @@ struct MessengerSearchTests {
               chatSource.contains(".padding(.horizontal, ChatComposerLayout.horizontalMargin(focused: isInputFocused))") &&
               chatSource.contains(".padding(.bottom, ChatComposerLayout.bottomMargin(focused: isInputFocused))"),
               "Compact both margins while typing")
-        check(chatSource.contains(".padding(.bottom, composerHeight)") &&
+        check(!chatSource.contains(".padding(.bottom, composerHeight)") &&
               chatSource.contains("barHeight: composerHeight"),
-              "The jump button and end detection follow the actual bar height")
+              "Bar height only measures visibility, not button padding")
         check(chatSource.contains("GlassEffectContainer(spacing: 8) {\n                attachmentAndTextField") &&
               chatSource.components(separatedBy: "in: composerGlass)").count == 3,
               "Attachment and text field share the player-style glass container, leaving send independent")
@@ -420,7 +424,9 @@ struct MessengerSearchTests {
         for screen in [chatSource, channelSource] {
             check(screen.contains(".scrollEdgeEffectStyle(.soft, for: .all)") &&
                   screen.components(separatedBy: ".safeAreaBar(edge: .bottom, spacing: 0)").count == 2 &&
-                  screen.contains("latestButtonOverlay\n                        .frame(maxWidth: .infinity, alignment: .trailing)\n                        .padding(.bottom, composerHeight)") &&
+                  screen.contains(".alignmentGuide(.top) { $0[.bottom] }") &&
+                  !screen.contains(".padding(.bottom, composerHeight)") &&
+                  screen.contains(".scrollTo(id: lastID, anchor: .bottom)") &&
                   !screen.contains(".scrollEdgeEffectHidden(") &&
                   !screen.contains(".blurredBottomClearTop") &&
                   screen.contains(".glassEffectID(\"textField\", in: composerGlass)"),
