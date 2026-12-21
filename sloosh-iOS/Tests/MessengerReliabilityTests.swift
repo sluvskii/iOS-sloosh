@@ -59,6 +59,18 @@ struct MessengerReliabilityTests {
         precondition(bottom.direction(from: middle, scrolling: true) == false)
         precondition(top.direction(from: middle, scrolling: false) == nil)
         precondition(middle.direction(from: top, scrolling: true) == nil)
+        let slightDrag = HistoryProximity(top: 798, bottom: 2)
+        precondition(!slightDrag.showsBottomEdge(scrolling: false, readingHistory: false, wasVisible: false))
+        precondition(slightDrag.showsBottomEdge(scrolling: true, readingHistory: false, wasVisible: false))
+        precondition(slightDrag.showsBottomEdge(scrolling: false, readingHistory: false, wasVisible: true))
+        precondition(middle.showsBottomEdge(scrolling: false, readingHistory: true, wasVisible: false))
+        for end in [0.5, 0, -20] {
+            precondition(!HistoryProximity(top: 800, bottom: CGFloat(end))
+                .showsBottomEdge(scrolling: true, readingHistory: true, wasVisible: true))
+        }
+        precondition(!HistoryProximity(top: -30, bottom: 30)
+            .showsBottomEdge(scrolling: true, readingHistory: false, wasVisible: false))
+        print("PASS bottom edge at rest, first drag, pause, quote, return, bounce and short list")
         var short = HistoryWindow()
         let few = short.select(Array(all.prefix(4)))
         short.confirmLatest(few.map(\.id))

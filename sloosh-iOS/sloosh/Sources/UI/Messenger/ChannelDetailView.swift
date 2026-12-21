@@ -56,6 +56,7 @@ public struct ChannelDetailView: View {
     @State private var history = HistoryWindow()
     @State private var pageTask: Task<Void, Never>?
     @State private var scrollingHistory = false
+    @State private var bottomEdgeVisible = false
     @State private var manualScrollGeneration = 0
     @State private var pageFailed = false
     @State private var expandedTail: String?
@@ -501,7 +502,13 @@ public struct ChannelDetailView: View {
                 .defaultScrollAnchor(viewport.followsLatest ? .bottom : .top, for: .sizeChanges)
                 .scrollDismissesKeyboard(.interactively)
                 .scrollEdgeEffectStyle(.soft, for: .all)
-                .historyPaging(scrolling: scrollingHistory, load: loadPage)
+                .scrollEdgeEffectHidden(!bottomEdgeVisible, for: .bottom)
+                .historyPaging(
+                    scrolling: scrollingHistory,
+                    readingHistory: !viewport.followsLatest,
+                    bottomEdgeVisible: $bottomEdgeVisible,
+                    load: loadPage
+                )
                 .onScrollPhaseChange { _, phase in
                     scrollingHistory = phase == .interacting || phase == .decelerating
                     switch phase {

@@ -419,6 +419,7 @@ struct MessengerSearchTests {
               "Both chat and channel render the numeric unread counter badge over the circular arrow button")
         for screen in [chatSource, channelSource] {
             check(screen.contains(".scrollEdgeEffectStyle(.soft, for: .all)") &&
+                  screen.contains(".scrollEdgeEffectHidden(!bottomEdgeVisible, for: .bottom)") &&
                   !screen.contains(".blurredBottomClearTop") &&
                   screen.contains(".glassEffectID(\"textField\", in: composerGlass)"),
                   "Native soft scroll edge and glass composer without a second bottom blur")
