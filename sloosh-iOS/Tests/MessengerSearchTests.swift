@@ -284,6 +284,62 @@ struct MessengerSearchTests {
         check(repoSource.contains("func forwardMessage(") && repoSource.contains("func forwardChannelPost("), "MessengerRepository implements message and channel post forwarding")
         check(repoSource.contains("func editMessage("), "MessengerRepository implements synced message editing")
 
+        // MARK: - 7. Inline Telegram-Style In-Chat Search
+
+        check(ChatSearchMatcher.normalizedTerm("  Кино \n") == "Кино", "Search term trims whitespace")
+        check(ChatSearchMatcher.searchableText(text: "Смотрим?", mediaTitle: "Интерстеллар", watchPartyTitle: nil) == "Интерстеллар\nСмотрим?", "Searchable text includes media title and caption")
+        check(ChatSearchMatcher.matches("Интерстеллар\nСмотрим?", query: "интер"), "Case-insensitive Cyrillic match on media title")
+        check(!ChatSearchMatcher.matches("Привет", query: "   "), "Whitespace-only query never matches")
+
+        let hit1 = ChatSearchHit(id: "msg_100", senderId: "a", timestampMs: 100, text: "старый фильм")
+        let hit2 = ChatSearchHit(id: "msg_200", senderId: "b", timestampMs: 200, text: "средний фильм")
+        let hit3 = ChatSearchHit(id: "msg_300", senderId: "a", timestampMs: 300, text: "новый фильм")
+        let mergedHits = ChatSearchMatcher.merge([hit1, hit3], adding: [hit2, ChatSearchHit(id: "msg_100", senderId: "a", timestampMs: 100, text: "обновлённый фильм")])
+        check(mergedHits.map(\.id) == ["msg_300", "msg_200", "msg_100"], "Merged hits stay deduplicated and sorted newest-first")
+        check(mergedHits.last?.text == "обновлённый фильм", "Incoming remote hit supersedes older cached copy")
+
+        var search = InChatSearchState()
+        search.query = "фильм"
+        search.resetForNewTerm()
+        check(search.isSearching && search.statusText == "Поиск…", "Initial search shows progress text")
+        search.applyBatch([hit3, hit2], nextCursor: "msg_200", failed: false, isOffline: false, finished: false)
+        check(search.activeHit?.id == "msg_300" && search.statusText == "1 из 2+", "First match selects newest hit and marks pending history with +")
+        check(!search.canStepNewer && search.canStepOlder, "Newest match disables down arrow and enables up arrow")
+        check(search.stepOlder()?.id == "msg_200" && search.statusText == "2 из 2+", "Up arrow advances to older match")
+        check(search.stepOlder() == nil && search.canStepOlder, "Past oldest loaded hit triggers pagination when cursor exists")
+        search.applyBatch([hit1], nextCursor: nil, failed: false, isOffline: false, finished: true)
+        check(search.activeHit?.id == "msg_200" && search.statusText == "2 из 3", "Pagination preserves active hit and removes + at end")
+        check(search.stepOlder()?.id == "msg_100" && !search.canStepOlder, "Reaching final match disables up arrow")
+        check(search.stepNewer()?.id == "msg_200" && search.canStepNewer, "Down arrow steps back to newer match")
+        search.isShowingResultsList = true
+        check(search.select(hitId: "msg_300")?.id == "msg_300" && !search.isShowingResultsList, "Selecting hit from inline list jumps and closes list")
+        search.removeHit(id: "msg_300")
+        check(search.activeHit?.id == "msg_200" && search.hits.count == 2, "Deleting active hit clamps cleanly to next match")
+        search.removeHit(id: "msg_200")
+        search.removeHit(id: "msg_100")
+        check(search.activeHit == nil && search.statusText == "Ничего не найдено", "Deleting final hit shows empty state")
+
+        var offlineSearch = InChatSearchState()
+        offlineSearch.query = "тест"
+        offlineSearch.resetForNewTerm()
+        offlineSearch.applyBatch([], nextCursor: nil, failed: false, isOffline: true, finished: true)
+        offlineSearch.isSearching = false
+        check(offlineSearch.statusText == "Нет сети · в кэше пусто", "Offline empty search reports honest cache message")
+
+        // Inline search source contracts (no separate search sheet or toolbar magnifying glass in ChatDetailView)
+        check(!chatSource.contains("case search"), "ChatDetailView removes modal search sheet case")
+        check(!chatSource.contains("ConversationSearchView"), "ChatDetailView does not present ConversationSearchView sheet")
+        check(!chatSource.contains("Image(systemName: \"magnifyingglass\")"), "ChatDetailView removes trailing toolbar magnifying glass button")
+        check(chatSource.contains(".onLongPressGesture(minimumDuration: 0.42"), "Peer header long-press triggers inline search")
+        check(chatSource.contains(".safeAreaBar(edge: .top, spacing: 0)"), "Inline search bar uses native top safeAreaBar")
+        check(chatSource.contains("ChatInlineSearchBar(") && chatSource.contains("ChatInlineSearchFooter(") && chatSource.contains("ChatInlineSearchResultsOverlay("),
+              "ChatDetailView mounts inline bar, footer controls, and in-chat results overlay")
+        let inlineSearchSource = try String(contentsOfFile: "sloosh/Sources/UI/Messenger/ChatInlineSearchView.swift", encoding: .utf8)
+        check(!inlineSearchSource.contains(".ultraThinMaterial"), "ChatInlineSearchView never uses .ultraThinMaterial")
+        check(!inlineSearchSource.contains("design: .rounded"), "ChatInlineSearchView never uses rounded font design")
+        check(!inlineSearchSource.contains("UIImpactFeedbackGenerator") && !inlineSearchSource.contains("UISelectionFeedbackGenerator"),
+              "ChatInlineSearchView never uses raw haptic generators")
+
         print("PASS: \(count) messenger search, interaction, and contract cases")
     }
 }

@@ -42,8 +42,13 @@ public struct ChatDetailView: View {
     @State private var history = HistoryWindow()
     @State private var navigationTask: Task<Void, Never>?
     @State private var loadingPage = false
-    @State private var pendingSearchID: String?
     @State private var didRestore = false
+    @State private var isSearchingInChat = false
+    @State private var searchState = InChatSearchState()
+    @State private var lastSearchedTerm = ""
+    @State private var searchGeneration = 0
+    @State private var searchTask: Task<Void, Never>?
+    @State private var isPressingHeader = false
     private var bookmarkKey: String {
         MessageReliability.key(owner: composer.owner, kind: "chat_position", destination: peerUser.id)
     }
@@ -68,13 +73,11 @@ public struct ChatDetailView: View {
 
     private enum ChatSheetDestination: Identifiable {
         case movieSelector
-        case search
         case forward(ForwardPayload)
         case directPlay(MediaCardPayload)
 
         var id: String {
             switch self {
-            case .search: return "search"
             case .movieSelector:
                 return "movieSelector"
             case .forward(let payload):
@@ -137,6 +140,7 @@ public struct ChatDetailView: View {
 
     @Namespace private var composerGlass
     @FocusState private var isInputFocused: Bool
+    @FocusState private var isSearchFocused: Bool
     @Environment(\.dismiss) private var dismiss
     @Environment(\.scenePhase) private var scenePhase
     @Environment(\.colorScheme) private var colorScheme
@@ -174,33 +178,50 @@ public struct ChatDetailView: View {
         .navigationBarTitleDisplayMode(.inline)
         .toolbar {
             ToolbarItem(placement: .principal) {
-                Button {
-                    isShowingInfo = true
-                } label: {
-                    VStack(spacing: 1) {
-                        Text(peerUser.displayTitle)
-                            .font(.system(size: 16, weight: .semibold))
-                            .foregroundStyle(.primary)
-                            .lineLimit(1)
+                VStack(spacing: 1) {
+                    Text(peerUser.displayTitle)
+                        .font(.system(size: 16, weight: .semibold))
+                        .foregroundStyle(.primary)
+                        .lineLimit(1)
 
-                        ChatPeerStatus(peer: peerUser, chatId: currentChatId, connection: connection.displayState,
-                                       fallbackTyping: fallbackTyping, refreshFailed: refreshFailed)
-                    }
+                    ChatPeerStatus(peer: peerUser, chatId: currentChatId, connection: connection.displayState,
+                                   fallbackTyping: fallbackTyping, refreshFailed: refreshFailed)
                 }
-                .buttonStyle(.plain)
-                .accessibilityHint("Открыть профиль собеседника")
+                .padding(.horizontal, 12)
+                .padding(.vertical, 4)
+                .contentShape(Rectangle())
+                .scaleEffect(isPressingHeader && !reduceMotion ? 0.96 : 1.0)
+                .opacity(isPressingHeader ? 0.72 : 1.0)
+                .animation(reduceMotion ? nil : .easeOut(duration: 0.14), value: isPressingHeader)
+                .onTapGesture {
+                    isSearchFocused = false
+                    isShowingInfo = true
+                }
+                .onLongPressGesture(minimumDuration: 0.42, maximumDistance: 24) {
+                    isPressingHeader = false
+                    if isSearchingInChat {
+                        withAnimation(reduceMotion ? nil : .smooth(duration: 0.2)) {
+                            searchState.isShowingResultsList = false
+                        }
+                        isSearchFocused = true
+                    } else {
+                        beginInChatSearch()
+                    }
+                } onPressingChanged: { pressing in
+                    isPressingHeader = pressing
+                }
+                .accessibilityElement(children: .combine)
+                .accessibilityAddTraits(.isButton)
+                .accessibilityHint("Открыть профиль собеседника. Удерживайте для поиска в чате.")
+                .accessibilityAction(named: "Поиск в чате") {
+                    beginInChatSearch()
+                }
             }
             .sharedBackgroundVisibility(.hidden)
 
             ToolbarItem(placement: .topBarTrailing) {
                 Button {
-                    cancelNavigation()
-                    activeSheet = .search
-                } label: { Image(systemName: "magnifyingglass") }
-                .accessibilityLabel("Поиск по переписке")
-            }
-            ToolbarItem(placement: .topBarTrailing) {
-                Button {
+                    isSearchFocused = false
                     isShowingInfo = true
                 } label: {
                     ChatPeerAvatar(peer: peerUser, connected: connection.state != .offline)
@@ -221,20 +242,12 @@ public struct ChatDetailView: View {
             DetailsView(movieId: movieId, navigationTransitionID: nil, navigationTransitionNamespace: nil)
         }
         .sheet(item: $activeSheet, onDismiss: {
-            if let id = pendingSearchID {
-                pendingSearchID = nil
-                revealQuote(id)
-            } else if let pending = pendingPlayerConfig {
+            if let pending = pendingPlayerConfig {
                 pendingPlayerConfig = nil
                 activePlayerConfig = pending
             }
         }) { sheet in
             switch sheet {
-            case .search:
-                ConversationSearchView(source: .chat(currentChatId)) { id in
-                    pendingSearchID = id
-                    activeSheet = nil
-                }
             case .movieSelector:
                 MovieSelectorSheet { selected in
                     sendMediaCard(selected)
@@ -338,11 +351,22 @@ public struct ChatDetailView: View {
         .onChange(of: isInputFocused) { _, focused in
             if !focused { UserPresenceService.shared.clearTyping(chatId: currentChatId, peerUserId: peerUser.id) }
         }
+        .onChange(of: searchState.query) { _, _ in
+            guard isSearchingInChat else { return }
+            scheduleInChatSearch()
+        }
+        .onChange(of: searchGeneration) { _, _ in
+            guard isSearchingInChat else { return }
+            scheduleInChatSearch(debounce: false)
+        }
         .onDisappear {
             let anchor = scrollPosition.viewID(type: String.self) ?? viewport.target
             if viewport.followsLatest { UserDefaults.standard.removeObject(forKey: bookmarkKey) }
             else if let anchor { UserDefaults.standard.set(anchor, forKey: bookmarkKey) }
             visible = false
+            searchTask?.cancel()
+            searchTask = nil
+            isSearchFocused = false
             cancelNavigation()
             repo.clearActiveChat(currentChatId)
             UserPresenceService.shared.clearTyping(chatId: currentChatId, peerUserId: peerUser.id)
@@ -396,12 +420,18 @@ public struct ChatDetailView: View {
                     title: "Редактировать",
                     systemImage: "pencil"
                 ) {
+                    if isSearchingInChat {
+                        endInChatSearch()
+                    }
                     withAnimation(reduceMotion ? nil : .spring(response: 0.32, dampingFraction: 0.82)) {
                         editingMessage = message
                         replyingMessage = nil
                         composer.edit = .init(text: message.text ?? "")
                     }
-                    isInputFocused = true
+                    Task { @MainActor in
+                        await Task.yield()
+                        isInputFocused = true
+                    }
                 }
             )
         }
@@ -430,12 +460,18 @@ public struct ChatDetailView: View {
     }
 
     private func beginReply(to msg: ChatMessage) {
+        if isSearchingInChat {
+            endInChatSearch()
+        }
         withAnimation(reduceMotion ? nil : .spring(response: 0.32, dampingFraction: 0.82)) {
             replyingMessage = msg
             composer.edit = nil
             editingMessage = nil
         }
-        isInputFocused = true
+        Task { @MainActor in
+            await Task.yield()
+            isInputFocused = true
+        }
     }
 
     private func triggerHighlight(for messageId: String) {
@@ -513,18 +549,89 @@ public struct ChatDetailView: View {
                     }
                 }
 
-                VStack(spacing: 0) {
-                    latestButtonOverlay
-                        .frame(maxWidth: .infinity, alignment: .trailing)
-                    inputBar
-                        .fixedSize(horizontal: false, vertical: true)
-                        .onGeometryChange(for: CGFloat.self) { $0.size.height } action: { height in
-                            composerHeight = height
+                if isSearchingInChat && searchState.isShowingResultsList && !searchState.hits.isEmpty {
+                    ChatInlineSearchResultsOverlay(
+                        state: searchState,
+                        peerUser: peerUser,
+                        currentUserId: currentUserId,
+                        bottomInset: composerHeight,
+                        background: chatCanvasBackground,
+                        onSelectHit: { hitId in
+                            selectSearchHit(hitId)
+                        },
+                        onLoadMore: {
+                            loadMoreSearchResults(autoAdvanceFrom: nil)
+                        },
+                        onRetry: {
+                            retryInChatSearch()
                         }
+                    )
+                    .transition(.opacity)
+                }
+
+                VStack(spacing: 0) {
+                    if !isSearchingInChat {
+                        latestButtonOverlay
+                            .frame(maxWidth: .infinity, alignment: .trailing)
+                    }
+                    Group {
+                        if isSearchingInChat {
+                            ChatInlineSearchFooter(
+                                state: searchState,
+                                isSearchFocused: isSearchFocused,
+                                onToggleResultsList: {
+                                    SlooshHaptics.selection()
+                                    withAnimation(reduceMotion ? nil : .smooth(duration: 0.22)) {
+                                        searchState.isShowingResultsList.toggle()
+                                    }
+                                    if searchState.isShowingResultsList {
+                                        isSearchFocused = false
+                                    }
+                                },
+                                onStepOlder: {
+                                    stepSearchOlder()
+                                },
+                                onStepNewer: {
+                                    stepSearchNewer()
+                                },
+                                onRetry: {
+                                    retryInChatSearch()
+                                }
+                            )
+                            .transition(reduceMotion ? .opacity : .move(edge: .bottom).combined(with: .opacity))
+                        } else {
+                            inputBar
+                                .transition(reduceMotion ? .opacity : .move(edge: .bottom).combined(with: .opacity))
+                        }
+                    }
+                    .fixedSize(horizontal: false, vertical: true)
+                    .onGeometryChange(for: CGFloat.self) { $0.size.height } action: { height in
+                        composerHeight = height
+                    }
                 }
             }
             .coordinateSpace(name: ChatSpace.viewport)
+            .safeAreaBar(edge: .top, spacing: 0) {
+                if isSearchingInChat {
+                    ChatInlineSearchBar(
+                        query: $searchState.query,
+                        isBusy: searchState.isSearching || searchState.isLoadingMore,
+                        isFocused: $isSearchFocused,
+                        onSubmit: {
+                            handleSearchSubmit()
+                        },
+                        onClear: {
+                            clearInChatSearchQuery()
+                        },
+                        onCancel: {
+                            endInChatSearch()
+                        }
+                    )
+                    .transition(reduceMotion ? .opacity : .move(edge: .top).combined(with: .opacity))
+                }
+            }
         }
+        .animation(reduceMotion ? nil : .smooth(duration: 0.26), value: isSearchingInChat)
     }
 
     private var latestButtonOverlay: some View {
@@ -611,7 +718,7 @@ public struct ChatDetailView: View {
         .font(.subheadline).frame(minHeight: 44).disabled(loadingPage)
     }
 
-    private func revealQuote(_ id: String) {
+    private func revealQuote(_ id: String, persistentHighlight: Bool = false) {
         cancelNavigation()
         let destination = currentChatId
         navigationTask = Task {
@@ -642,12 +749,291 @@ public struct ChatDetailView: View {
                 viewport.beginJump(id)
                 history = range
                 syncMessages(remoteList: rows)
+                await Task.yield()
             } else { viewport.beginJump(id) }
             guard !Task.isCancelled, timeline.byId[id] != nil else { return }
             withAnimation(reduceMotion ? nil : .smooth(duration: 0.32)) {
                 scrollPosition.scrollTo(id: id, anchor: .center)
             }
-            triggerHighlight(for: id)
+            if persistentHighlight {
+                highlightResetTask?.cancel()
+                highlightResetTask = nil
+                withAnimation(reduceMotion ? nil : .easeOut(duration: 0.18)) {
+                    highlightedMessageId = id
+                }
+            } else {
+                triggerHighlight(for: id)
+            }
+        }
+    }
+
+    // MARK: - Inline Telegram-Style In-Chat Search
+
+    private func beginInChatSearch() {
+        SlooshHaptics.selection()
+        cancelNavigation()
+        searchTask?.cancel()
+        searchTask = nil
+        lastSearchedTerm = ""
+        isInputFocused = false
+        searchState = InChatSearchState()
+        withAnimation(reduceMotion ? nil : .spring(duration: 0.32, bounce: 0.12)) {
+            isSearchingInChat = true
+        }
+    }
+
+    private func endInChatSearch() {
+        searchTask?.cancel()
+        searchTask = nil
+        let searchHighlightId = searchState.activeHit?.id
+        isSearchFocused = false
+        lastSearchedTerm = ""
+        withAnimation(reduceMotion ? nil : .spring(duration: 0.26, bounce: 0.08)) {
+            isSearchingInChat = false
+            searchState = InChatSearchState()
+        }
+        if let searchHighlightId, highlightedMessageId == searchHighlightId {
+            withAnimation(reduceMotion ? nil : .easeOut(duration: 0.22)) {
+                highlightedMessageId = nil
+            }
+        }
+    }
+
+    private func clearInChatSearchQuery() {
+        searchTask?.cancel()
+        searchTask = nil
+        let searchHighlightId = searchState.activeHit?.id
+        lastSearchedTerm = ""
+        searchState = InChatSearchState()
+        if let searchHighlightId, highlightedMessageId == searchHighlightId {
+            highlightedMessageId = nil
+        }
+        isSearchFocused = true
+    }
+
+    private func handleSearchSubmit() {
+        let term = searchState.term
+        guard !term.isEmpty else {
+            isSearchFocused = false
+            return
+        }
+        if lastSearchedTerm != term {
+            scheduleInChatSearch(debounce: false)
+        } else if !searchState.hits.isEmpty {
+            isSearchFocused = false
+        }
+    }
+
+    private func retryInChatSearch() {
+        if searchState.cursor != nil && !searchState.hits.isEmpty {
+            loadMoreSearchResults(autoAdvanceFrom: nil)
+        } else {
+            searchGeneration += 1
+        }
+    }
+
+    private func scheduleInChatSearch(debounce: Bool = true) {
+        searchTask?.cancel()
+        let term = searchState.term
+        guard !term.isEmpty else {
+            let oldHighlight = searchState.activeHit?.id
+            lastSearchedTerm = ""
+            searchState.resetForNewTerm()
+            if let oldHighlight, highlightedMessageId == oldHighlight {
+                highlightedMessageId = nil
+            }
+            return
+        }
+
+        if lastSearchedTerm != term {
+            let oldHighlight = searchState.activeHit?.id
+            lastSearchedTerm = term
+            searchState.resetForNewTerm()
+            if let oldHighlight, highlightedMessageId == oldHighlight {
+                highlightedMessageId = nil
+            }
+        } else {
+            searchState.failed = false
+            searchState.isSearching = true
+        }
+
+        let destination = currentChatId
+        let owner = currentUserId
+        searchTask = Task {
+            if debounce {
+                do { try await Task.sleep(for: .milliseconds(220)) } catch { return }
+            }
+            guard !Task.isCancelled, isSearchingInChat, destination == currentChatId,
+                  owner == currentUserId, searchState.term == term else { return }
+
+            let offline = connection.state == .offline
+            let diskRows = repo.loadMessagesFromDisk(chatId: destination)
+            let localHits = makeSearchHits(from: diskRows, matching: term)
+            let prevActiveId = searchState.activeHit?.id
+
+            if offline {
+                searchState.applyBatch(localHits, nextCursor: nil, failed: false, isOffline: true, finished: true)
+                searchState.isSearching = false
+                if let activeId = searchState.activeHit?.id, activeId != prevActiveId {
+                    revealQuote(activeId, persistentHighlight: true)
+                }
+                return
+            }
+
+            // Show cached hits right away while remote history pages scan.
+            if !localHits.isEmpty {
+                searchState.applyBatch(localHits, nextCursor: nil, failed: false, isOffline: false, finished: false)
+                if let activeId = searchState.activeHit?.id, activeId != prevActiveId {
+                    revealQuote(activeId, persistentHighlight: true)
+                }
+            }
+
+            let pendingOnly = makeSearchHits(
+                from: diskRows.filter { $0.deliveryStatus == .sending || $0.deliveryStatus == .failed },
+                matching: term
+            )
+            var collected = pendingOnly
+            var seen = Set(collected.map(\.id))
+            var cursor: String? = nil
+            var pagesScanned = 0
+
+            repeat {
+                let query = cursor.map(HistoryQuery.before) ?? .latest
+                let page = await repo.messagePage(chatId: destination, query: query, cache: false)
+                guard !Task.isCancelled, isSearchingInChat, destination == currentChatId,
+                      owner == currentUserId, searchState.term == term else { return }
+                guard let page else {
+                    searchState.applyBatch(collected, nextCursor: cursor, failed: true, isOffline: connection.state == .offline, finished: false)
+                    searchState.isSearching = false
+                    return
+                }
+                pagesScanned += 1
+                let pageHits = makeSearchHits(from: page, matching: term)
+                for hit in pageHits where seen.insert(hit.id).inserted {
+                    collected.append(hit)
+                }
+                let next = page.first?.id
+                let full = page.count >= HistoryQuery.size + (cursor == nil ? 0 : 1)
+                cursor = full && next != cursor ? next : nil
+            } while cursor != nil && collected.count < ChatSearchMatcher.pageMatchBatch && pagesScanned < ChatSearchMatcher.maxPagesPerStep
+
+            // Remote scan is authoritative for keys >= cursor; keep queued outbox rows and strictly older cached rows.
+            let olderCached = cursor.map { edge in localHits.filter { $0.id < edge } } ?? []
+            let finalHits = ChatSearchMatcher.merge(olderCached, adding: collected)
+            let beforeActive = searchState.activeHit?.id
+            searchState.applyBatch(finalHits, nextCursor: cursor, failed: false, isOffline: false, finished: true)
+            searchState.isSearching = false
+
+            if let activeId = searchState.activeHit?.id, activeId != beforeActive {
+                revealQuote(activeId, persistentHighlight: true)
+            }
+        }
+    }
+
+    private func loadMoreSearchResults(autoAdvanceFrom previousActiveId: String?) {
+        guard !searchState.isLoadingMore, let startCursor = searchState.cursor else { return }
+        let term = searchState.term
+        guard !term.isEmpty else { return }
+        guard connection.state != .offline else {
+            searchState.isOffline = true
+            ToastManager.shared.show(title: "Нет сети", icon: "wifi.slash")
+            return
+        }
+
+        let destination = currentChatId
+        let owner = currentUserId
+        searchState.isLoadingMore = true
+        searchState.failed = false
+
+        searchTask?.cancel()
+        searchTask = Task {
+            defer {
+                if isSearchingInChat && searchState.term == term {
+                    searchState.isLoadingMore = false
+                }
+            }
+            var cursor: String? = startCursor
+            var newlyFound: [ChatSearchHit] = []
+            var seen = Set(searchState.hits.map(\.id))
+            var pagesScanned = 0
+
+            repeat {
+                guard let currentCursor = cursor else { break }
+                let page = await repo.messagePage(chatId: destination, query: .before(currentCursor), cache: false)
+                guard !Task.isCancelled, isSearchingInChat, destination == currentChatId,
+                      owner == currentUserId, searchState.term == term else { return }
+                guard let page else {
+                    searchState.cursor = cursor
+                    searchState.failed = true
+                    return
+                }
+                pagesScanned += 1
+                let pageHits = makeSearchHits(from: page, matching: term)
+                for hit in pageHits where seen.insert(hit.id).inserted {
+                    newlyFound.append(hit)
+                }
+                let next = page.first?.id
+                let full = page.count >= HistoryQuery.size + 1
+                cursor = full && next != currentCursor ? next : nil
+            } while cursor != nil && newlyFound.count < ChatSearchMatcher.pageMatchBatch && pagesScanned < ChatSearchMatcher.maxPagesPerStep
+
+            searchState.applyBatch(newlyFound, nextCursor: cursor, failed: false, isOffline: false, finished: true)
+
+            if let previousActiveId {
+                if let hit = searchState.stepOlder(), hit.id != previousActiveId {
+                    revealQuote(hit.id, persistentHighlight: true)
+                } else if cursor == nil {
+                    ToastManager.shared.show(title: "Больше совпадений нет", icon: "magnifyingglass")
+                } else {
+                    ToastManager.shared.show(title: "Пока не найдено · Нажмите ↑ ещё раз", icon: "magnifyingglass")
+                }
+            }
+        }
+    }
+
+    private func stepSearchOlder() {
+        SlooshHaptics.selection()
+        if let hit = searchState.stepOlder() {
+            revealQuote(hit.id, persistentHighlight: true)
+        } else if searchState.cursor != nil {
+            loadMoreSearchResults(autoAdvanceFrom: searchState.activeHit?.id)
+        }
+    }
+
+    private func stepSearchNewer() {
+        guard let hit = searchState.stepNewer() else { return }
+        SlooshHaptics.selection()
+        revealQuote(hit.id, persistentHighlight: true)
+    }
+
+    private func selectSearchHit(_ hitId: String) {
+        SlooshHaptics.selection()
+        isSearchFocused = false
+        var selected: ChatSearchHit?
+        withAnimation(reduceMotion ? nil : .smooth(duration: 0.22)) {
+            selected = searchState.select(hitId: hitId)
+        }
+        if let selected {
+            revealQuote(selected.id, persistentHighlight: true)
+        }
+    }
+
+    private func makeSearchHits(from rows: [ChatMessage], matching term: String) -> [ChatSearchHit] {
+        rows.compactMap { row in
+            let text = ChatSearchMatcher.searchableText(
+                text: row.text,
+                mediaTitle: row.media?.title,
+                watchPartyTitle: row.watchParty?.title
+            )
+            guard !text.isEmpty, ChatSearchMatcher.matches(text, query: term) else { return nil }
+            let hasBodyText = row.text?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty == false
+            return ChatSearchHit(
+                id: row.id,
+                senderId: row.senderId,
+                timestampMs: row.timestampMs,
+                text: text,
+                isMediaOnly: !hasBodyText && (row.media != nil || row.watchParty != nil)
+            )
         }
     }
 
@@ -679,6 +1065,8 @@ public struct ChatDetailView: View {
                         myCurrentReaction: message.reactions?[currentUserId],
                         contextActions: contextMenuActions(for: message, isFromMe: isFromMe),
                         isHighlighted: highlightedMessageId == message.id,
+                        searchHighlightQuery: (isSearchingInChat && !searchState.term.isEmpty) ? searchState.term : nil,
+                        isSearchActiveMatch: isSearchingInChat && searchState.activeHit?.id == message.id,
                         onOpenMovie: { movieId in
                             selectedMovieIdForDetails = movieId
                         },
@@ -1144,6 +1532,15 @@ public struct ChatDetailView: View {
             }
             SlooshHaptics.destructive()
             messages.removeAll { $0.id == msg.id }
+            if isSearchingInChat {
+                searchState.removeHit(id: msg.id)
+                if highlightedMessageId == msg.id {
+                    highlightedMessageId = searchState.activeHit?.id
+                    if let nextId = searchState.activeHit?.id {
+                        revealQuote(nextId, persistentHighlight: true)
+                    }
+                }
+            }
         }
     }
 
@@ -1233,6 +1630,8 @@ private struct PeakMessageBubbleContent: View {
     let repliedMessage: ChatMessage?
     let isHighlighted: Bool
     let isPreview: Bool
+    var searchHighlightQuery: String? = nil
+    var isSearchActiveMatch: Bool = false
     let onOpenMovie: (String) -> Void
     let onPlayDirectly: (MediaCardPayload) -> Void
     let onJumpToMessage: (String) -> Void
@@ -1358,7 +1757,9 @@ private struct PeakMessageBubbleContent: View {
                         }
                     })
                     if let caption = message.text, !caption.isEmpty {
-                        Text(verbatim: caption).font(.body).fixedSize(horizontal: false, vertical: true)
+                        highlightedBodyText(caption)
+                            .font(.body)
+                            .fixedSize(horizontal: false, vertical: true)
                     }
                 }
             } else {
@@ -1369,7 +1770,7 @@ private struct PeakMessageBubbleContent: View {
 
                     // Text content
                     if let text = message.text, !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-                        Text(verbatim: text)
+                        highlightedBodyText(text)
                             .font(.body)
                             .lineLimit(nil)
                             .fixedSize(horizontal: false, vertical: true)
@@ -1392,6 +1793,20 @@ private struct PeakMessageBubbleContent: View {
         .scaleEffect(isHighlighted && !reduceMotion ? 1.02 : 1.0)
         .animation(reduceMotion ? .easeOut(duration: 0.15) : .spring(duration: 0.28, bounce: 0.25), value: isHighlighted)
     }
+
+    @ViewBuilder
+    private func highlightedBodyText(_ text: String) -> some View {
+        if let query = searchHighlightQuery, !query.isEmpty {
+            Text(ChatSearchHighlight.attributed(
+                text,
+                query: query,
+                isDark: colorScheme == .dark,
+                isActiveMatch: isSearchActiveMatch
+            ))
+        } else {
+            Text(verbatim: text)
+        }
+    }
 }
 
 // MARK: - Peak Message Bubble View (Native iOS 26 Context Menu + Palette Reactions + Meta)
@@ -1405,6 +1820,8 @@ private struct PeakMessageBubbleView: View {
     let myCurrentReaction: String?
     let contextActions: [MessageContextAction]
     let isHighlighted: Bool
+    var searchHighlightQuery: String? = nil
+    var isSearchActiveMatch: Bool = false
     let onOpenMovie: (String) -> Void
     let onPlayDirectly: (MediaCardPayload) -> Void
     let onJumpToMessage: (String) -> Void
@@ -1458,6 +1875,8 @@ private struct PeakMessageBubbleView: View {
             repliedMessage: repliedMessage,
             isHighlighted: isHighlighted,
             isPreview: false,
+            searchHighlightQuery: searchHighlightQuery,
+            isSearchActiveMatch: isSearchActiveMatch,
             onOpenMovie: onOpenMovie,
             onPlayDirectly: onPlayDirectly,
             onJumpToMessage: onJumpToMessage

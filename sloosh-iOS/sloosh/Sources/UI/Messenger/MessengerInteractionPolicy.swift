@@ -417,3 +417,197 @@ enum MessengerTimelinePolicy {
         return Array(result.values)
     }
 }
+
+// MARK: - In-Chat Search Policy (Inline Telegram-Style Search)
+
+public struct ChatSearchHit: Identifiable, Equatable, Sendable {
+    public let id: String
+    public let senderId: String
+    public let timestampMs: Int64
+    public let text: String
+    public let isMediaOnly: Bool
+
+    public init(
+        id: String,
+        senderId: String,
+        timestampMs: Int64,
+        text: String,
+        isMediaOnly: Bool = false
+    ) {
+        self.id = id
+        self.senderId = senderId
+        self.timestampMs = timestampMs
+        self.text = text
+        self.isMediaOnly = isMediaOnly
+    }
+}
+
+public enum ChatSearchMatcher {
+    public static let pageMatchBatch = 25
+    public static let maxPagesPerStep = 5
+
+    public static func normalizedTerm(_ raw: String) -> String {
+        raw.trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
+    public static func searchableText(
+        text: String?,
+        mediaTitle: String?,
+        watchPartyTitle: String?
+    ) -> String {
+        [mediaTitle, watchPartyTitle, text]
+            .compactMap { value -> String? in
+                guard let trimmed = value?.trimmingCharacters(in: .whitespacesAndNewlines),
+                      !trimmed.isEmpty else {
+                    return nil
+                }
+                return trimmed
+            }
+            .joined(separator: "\n")
+    }
+
+    public static func matches(_ candidate: String, query: String) -> Bool {
+        let term = normalizedTerm(query)
+        guard !term.isEmpty else { return false }
+        return candidate.localizedStandardContains(term)
+    }
+
+    /// Merges discovered hits deduplicated by message ID, sorted newest-first.
+    public static func merge(_ existing: [ChatSearchHit], adding incoming: [ChatSearchHit]) -> [ChatSearchHit] {
+        var map = Dictionary(uniqueKeysWithValues: existing.map { ($0.id, $0) })
+        for hit in incoming {
+            map[hit.id] = hit
+        }
+        return map.values.sorted { lhs, rhs in
+            if lhs.timestampMs != rhs.timestampMs { return lhs.timestampMs > rhs.timestampMs }
+            return lhs.id > rhs.id
+        }
+    }
+}
+
+public struct InChatSearchState: Equatable, Sendable {
+    public var query: String = ""
+    public var hits: [ChatSearchHit] = []
+    /// 0 = newest match (`hits.first`), `hits.count - 1` = oldest loaded match (`hits.last`).
+    public var activeIndex: Int? = nil
+    public var cursor: String? = nil
+    public var isSearching: Bool = false
+    public var isLoadingMore: Bool = false
+    public var failed: Bool = false
+    public var isOffline: Bool = false
+    public var didFinishInitialScan: Bool = false
+    public var isShowingResultsList: Bool = false
+
+    public init() {}
+
+    public var term: String { ChatSearchMatcher.normalizedTerm(query) }
+
+    public var activeHit: ChatSearchHit? {
+        guard let activeIndex, hits.indices.contains(activeIndex) else { return nil }
+        return hits[activeIndex]
+    }
+
+    public var canStepNewer: Bool {
+        guard let activeIndex else { return false }
+        return activeIndex > 0
+    }
+
+    public var canStepOlder: Bool {
+        guard let activeIndex else { return !hits.isEmpty || cursor != nil }
+        return activeIndex + 1 < hits.count || cursor != nil
+    }
+
+    public var statusText: String {
+        guard !term.isEmpty else { return "" }
+        if !hits.isEmpty {
+            let current = (activeIndex ?? 0) + 1
+            return "\(current) из \(hits.count)\(cursor != nil ? "+" : "")"
+        }
+        if isSearching { return "Поиск…" }
+        if isOffline { return "Нет сети · в кэше пусто" }
+        if failed { return "Не удалось загрузить" }
+        if didFinishInitialScan { return "Ничего не найдено" }
+        return ""
+    }
+
+    public mutating func resetForNewTerm() {
+        hits = []
+        activeIndex = nil
+        cursor = nil
+        failed = false
+        isOffline = false
+        didFinishInitialScan = false
+        isLoadingMore = false
+        isShowingResultsList = false
+        isSearching = !term.isEmpty
+    }
+
+    public mutating func applyBatch(
+        _ incoming: [ChatSearchHit],
+        nextCursor: String?,
+        failed: Bool,
+        isOffline: Bool,
+        finished: Bool
+    ) {
+        let previousActiveId = activeHit?.id
+        hits = ChatSearchMatcher.merge(hits, adding: incoming)
+        cursor = nextCursor
+        self.failed = failed
+        self.isOffline = isOffline
+        didFinishInitialScan = finished
+        if let previousActiveId, let restored = hits.firstIndex(where: { $0.id == previousActiveId }) {
+            activeIndex = restored
+        } else if !hits.isEmpty {
+            activeIndex = 0
+        } else {
+            activeIndex = nil
+        }
+    }
+
+    /// Moves to a newer match (toward index 0).
+    @discardableResult
+    public mutating func stepNewer() -> ChatSearchHit? {
+        guard let activeIndex, activeIndex > 0 else { return nil }
+        let next = activeIndex - 1
+        self.activeIndex = next
+        return hits[next]
+    }
+
+    /// Moves to an older match (toward higher indices). Returns `nil` when caller should fetch older history via `cursor`.
+    @discardableResult
+    public mutating func stepOlder() -> ChatSearchHit? {
+        guard !hits.isEmpty else { return nil }
+        guard let activeIndex else {
+            self.activeIndex = 0
+            return hits[0]
+        }
+        let next = activeIndex + 1
+        guard hits.indices.contains(next) else { return nil }
+        self.activeIndex = next
+        return hits[next]
+    }
+
+    @discardableResult
+    public mutating func select(hitId: String) -> ChatSearchHit? {
+        guard let index = hits.firstIndex(where: { $0.id == hitId }) else { return nil }
+        activeIndex = index
+        isShowingResultsList = false
+        return hits[index]
+    }
+
+    public mutating func removeHit(id: String) {
+        guard let removedIndex = hits.firstIndex(where: { $0.id == id }) else { return }
+        hits.remove(at: removedIndex)
+        if hits.isEmpty {
+            activeIndex = nil
+            isShowingResultsList = false
+            return
+        }
+        guard let current = activeIndex else { return }
+        if removedIndex < current {
+            activeIndex = current - 1
+        } else if removedIndex == current {
+            activeIndex = min(current, hits.count - 1)
+        }
+    }
+}
