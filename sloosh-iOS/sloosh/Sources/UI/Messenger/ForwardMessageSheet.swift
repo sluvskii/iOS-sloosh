@@ -85,6 +85,7 @@ public struct ForwardMessageSheet: View {
     @State private var isSending: Bool = false
     @State private var sentIDs: [String: String] = [:]
     @State private var outcomes: [String: MessageDeliveryStatus] = [:]
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     public init(payload: ForwardPayload, onForwarded: ((Int) -> Void)? = nil) {
         self.payload = payload
@@ -135,33 +136,33 @@ public struct ForwardMessageSheet: View {
                                 }.padding()
                             }
                         } else {
-                        if isSearching {
-                            HStack(spacing: 8) {
-                                ProgressView().controlSize(.small)
-                                Text("Поиск пользователей…")
-                                    .font(.subheadline)
-                                    .foregroundStyle(.secondary)
-                                Spacer()
+                            if isSearching {
+                                HStack(spacing: 8) {
+                                    ProgressView().controlSize(.small)
+                                    Text("Поиск пользователей…")
+                                        .font(.subheadline)
+                                        .foregroundStyle(.secondary)
+                                    Spacer()
+                                }
+                                .padding(.horizontal, 16)
+                                .padding(.vertical, 10)
                             }
-                            .padding(.horizontal, 16)
-                            .padding(.vertical, 10)
-                        }
 
-                        if !recentPeers.isEmpty {
-                            sectionHeader(query.isEmpty ? "Недавние чаты" : "Чаты")
-                            ForEach(recentPeers) { user in
-                                recipientRow(user: user)
-                                PeakDivider().padding(.leading, 82)
+                            if !recentPeers.isEmpty {
+                                sectionHeader(query.isEmpty ? "Недавние чаты" : "Чаты")
+                                ForEach(recentPeers) { user in
+                                    recipientRow(user: user)
+                                    PeakDivider().padding(.leading, 82)
+                                }
                             }
-                        }
 
-                        if !extraSearchUsers.isEmpty {
-                            sectionHeader("Пользователи")
-                            ForEach(extraSearchUsers) { user in
-                                recipientRow(user: user)
-                                PeakDivider().padding(.leading, 82)
+                            if !extraSearchUsers.isEmpty {
+                                sectionHeader("Пользователи")
+                                ForEach(extraSearchUsers) { user in
+                                    recipientRow(user: user)
+                                    PeakDivider().padding(.leading, 82)
+                                }
                             }
-                        }
                         }
                     }
                     .padding(.bottom, selectedUsers.isEmpty ? 20 : 88)
@@ -213,7 +214,7 @@ public struct ForwardMessageSheet: View {
                 }
             }
         }
-        .animation(.spring(duration: 0.3, bounce: 0.2), value: selectedUsers.count)
+        .animation(reduceMotion ? nil : .spring(duration: 0.3, bounce: 0.2), value: selectedUsers.count)
         .task(id: query.text) {
             await performSearch()
         }
@@ -304,10 +305,10 @@ public struct ForwardMessageSheet: View {
                         Image(systemName: "checkmark")
                             .font(.system(size: 12, weight: .bold))
                             .foregroundStyle(colorScheme == .dark ? Color.black : Color.white)
-                            .transition(.scale(scale: 0.4).combined(with: .opacity))
+                            .transition(reduceMotion ? .opacity : .scale(scale: 0.4).combined(with: .opacity))
                     }
                 }
-                .animation(.spring(duration: 0.24, bounce: 0.35), value: isSelected)
+                .animation(reduceMotion ? nil : .spring(duration: 0.24, bounce: 0.35), value: isSelected)
             }
             .padding(.horizontal, 16)
             .padding(.vertical, 10)

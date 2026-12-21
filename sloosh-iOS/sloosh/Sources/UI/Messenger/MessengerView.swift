@@ -8,6 +8,8 @@ final class MessengerConnectionMonitor: ObservableObject {
     static let shared = MessengerConnectionMonitor()
     @Published private(set) var state: MessengerConnection
     @Published private(set) var delayed = false
+    @Published private(set) var showingReconnect = false
+    var displayState: MessengerConnection { state == .reconnecting && !showingReconnect ? .live : state }
     private var delayTask: Task<Void, Never>?
     private var stateSubscription: AnyCancellable?
 
@@ -24,9 +26,12 @@ final class MessengerConnectionMonitor: ObservableObject {
             guard let self else { return }
             self.delayTask?.cancel()
             self.delayed = false
+            self.showingReconnect = false
             guard next == .reconnecting else { return }
             self.delayTask = Task { [weak self] in
-                try? await Task.sleep(for: .seconds(6))
+                do { try await Task.sleep(for: .milliseconds(500)) } catch { return }
+                self?.showingReconnect = true
+                try? await Task.sleep(for: .milliseconds(5500))
                 guard !Task.isCancelled, let self, self.state == .reconnecting else { return }
                 self.delayed = true
             }
@@ -168,7 +173,8 @@ public struct MessengerView: View {
                                 .font(.caption)
                                 .foregroundStyle(.secondary)
                         } else {
-                            MessengerConnectionLabel(state: connection.state)
+                            MessengerConnectionLabel(state: connection.displayState)
+                                .frame(minHeight: 16)
                         }
                     }
                 }
@@ -275,7 +281,7 @@ public struct MessengerView: View {
                 }
                 ForEach(filteredConversations) { chat in
                     Button { route = .chat(chat.peerUser) } label: {
-                        MessengerConversationRow(chat: chat, connected: connection.state != .offline)
+                        MessengerConversationRow(chat: chat, connected: connection.state != .offline).equatable()
                     }
                     .buttonStyle(PeakPressButtonStyle())
                     .contextMenu {
@@ -392,15 +398,20 @@ public struct MessengerView: View {
 
 // MARK: - Conversation row
 
-private struct MessengerConversationRow: View {
+private struct MessengerConversationRow: View, Equatable {
+    nonisolated static func == (lhs: Self, rhs: Self) -> Bool {
+        lhs.chat == rhs.chat && lhs.connected == rhs.connected
+    }
+
     let chat: ChatConversation
     let connected: Bool
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
-    @ObservedObject private var presenceService = UserPresenceService.shared
+    @State private var online: Bool?
+    @State private var typing = false
 
     var body: some View {
-        let isLiveOnline = presenceService.getCachedPresence(userId: chat.peerUser.id)?.isOnline ?? chat.peerUser.isCurrentlyOnline
-        let liveTyping = connected && presenceService.liveTypingState(chatId: chat.chatId, peerUserId: chat.peerUser.id) == true
+        let isLiveOnline = online ?? chat.peerUser.isCurrentlyOnline
+        let liveTyping = connected && typing
 
         HStack(spacing: 14) {
             SlooshAvatarView(
@@ -416,7 +427,7 @@ private struct MessengerConversationRow: View {
             VStack(alignment: .leading, spacing: 5) {
                 HStack(alignment: .firstTextBaseline) {
                     Text(chat.peerUser.displayTitle)
-                        .font(.system(size: 17, weight: .bold))
+                        .font(.body.bold())
                         .foregroundColor(.primary)
                         .lineLimit(1)
 
@@ -437,7 +448,7 @@ private struct MessengerConversationRow: View {
                                 .lineLimit(1)
                         }
                     }
-                    .font(.system(size: 15))
+                    .font(.subheadline)
                     .animation(reduceMotion ? nil : .easeInOut(duration: 0.18), value: liveTyping)
 
                     Spacer()
@@ -456,6 +467,17 @@ private struct MessengerConversationRow: View {
         .padding(.horizontal, 16)
         .padding(.vertical, 10)
         .contentShape(Rectangle())
+        .onReceive(UserPresenceService.shared.$presenceCache
+            .map { $0[chat.peerUser.id]?.isOnline }.removeDuplicates()) { value in
+                if online != value { online = value }
+            }
+        .onReceive(UserPresenceService.shared.$wsTypingState
+            .map { state in
+                guard let entry = state["\(chat.chatId)|\(chat.peerUser.id)"] else { return false }
+                return entry.isTyping && entry.expiresAt > Date()
+            }.removeDuplicates()) { value in
+                if typing != value { typing = value }
+            }
     }
 
     private static let timeFormatter: DateFormatter = {

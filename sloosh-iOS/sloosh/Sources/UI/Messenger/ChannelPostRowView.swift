@@ -65,7 +65,7 @@ public struct ChannelPostBubbleContent: View {
 
                 if let text = post.text, !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
                     Text(verbatim: text)
-                        .font(.system(size: 16))
+                        .font(.body)
                         .lineLimit(nil)
                         .fixedSize(horizontal: false, vertical: true)
                         .foregroundColor(.primary)
@@ -82,6 +82,7 @@ public struct ChannelPostBubbleContent: View {
 }
 
 public struct ChannelPostRowView: View {
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
     public let post: ChannelPost
     public let isAuthor: Bool
     public let currentUserId: String
@@ -131,7 +132,7 @@ public struct ChannelPostRowView: View {
 
                     if let postReactions = post.reactions, !postReactions.isEmpty {
                         reactionsOverlay(postReactions)
-                            .transition(.scale(scale: 0.01, anchor: .bottomLeading).combined(with: .opacity))
+                            .transition(reduceMotion ? .opacity : .scale(scale: 0.01, anchor: .bottomLeading).combined(with: .opacity))
                     }
                 }
                 .padding(.bottom, (post.reactions?.isEmpty == false) ? 10 : 0)
@@ -235,7 +236,7 @@ public struct ChannelPostRowView: View {
                     )
                 }
                 .buttonStyle(PeakPressButtonStyle())
-                .transition(.scale(scale: 0.01, anchor: .center).combined(with: .opacity))
+                .transition(reduceMotion ? .opacity : .scale(scale: 0.01, anchor: .center).combined(with: .opacity))
             }
         }
         .offset(y: 11)

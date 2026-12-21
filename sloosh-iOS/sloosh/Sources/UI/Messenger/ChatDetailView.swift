@@ -183,7 +183,7 @@ public struct ChatDetailView: View {
                             .foregroundStyle(.primary)
                             .lineLimit(1)
 
-                        ChatPeerStatus(peer: peerUser, chatId: currentChatId, connection: connection.state,
+                        ChatPeerStatus(peer: peerUser, chatId: currentChatId, connection: connection.displayState,
                                        fallbackTyping: fallbackTyping, refreshFailed: refreshFailed)
                     }
                 }
@@ -208,7 +208,7 @@ public struct ChatDetailView: View {
                         .contentShape(Circle())
                 }
                 .buttonStyle(.plain)
-                .frame(width: 36, height: 36)
+                .frame(width: 44, height: 44)
                 .accessibilityLabel("Профиль: \(peerUser.displayTitle)")
             }
             .sharedBackgroundVisibility(.hidden)
@@ -398,7 +398,7 @@ public struct ChatDetailView: View {
                     title: "Редактировать",
                     systemImage: "pencil"
                 ) {
-                    withAnimation(.spring(response: 0.32, dampingFraction: 0.82)) {
+                    withAnimation(reduceMotion ? nil : .spring(response: 0.32, dampingFraction: 0.82)) {
                         editingMessage = message
                         replyingMessage = nil
                         composer.edit = .init(text: message.text ?? "")
@@ -432,7 +432,7 @@ public struct ChatDetailView: View {
     }
 
     private func beginReply(to msg: ChatMessage) {
-        withAnimation(.spring(response: 0.32, dampingFraction: 0.82)) {
+        withAnimation(reduceMotion ? nil : .spring(response: 0.32, dampingFraction: 0.82)) {
             replyingMessage = msg
             composer.edit = nil
             editingMessage = nil
@@ -785,7 +785,7 @@ public struct ChatDetailView: View {
                 .buttonStyle(.glassPress)
                 .glassEffect(.regular.interactive(), in: .circle)
                 .glassEffectID("attachment", in: composerGlass)
-                .transition(.scale(scale: 0.6).combined(with: .opacity))
+                .transition(reduceMotion ? .opacity : .scale(scale: 0.6).combined(with: .opacity))
                 .accessibilityLabel("Прикрепить фильм или выбрать вдвоём")
             }
 
@@ -813,7 +813,7 @@ public struct ChatDetailView: View {
                         Spacer(minLength: 8)
 
                         Button {
-                            withAnimation(.spring(response: 0.32, dampingFraction: 0.82)) {
+                            withAnimation(reduceMotion ? nil : .spring(response: 0.32, dampingFraction: 0.82)) {
                                 replyingMessage = nil
                             }
                         } label: {
@@ -854,7 +854,7 @@ public struct ChatDetailView: View {
                         Spacer(minLength: 8)
 
                         Button {
-                            withAnimation(.spring(response: 0.32, dampingFraction: 0.82)) {
+                            withAnimation(reduceMotion ? nil : .spring(response: 0.32, dampingFraction: 0.82)) {
                                 editingMessage = nil
                                 composer.edit = nil
                             }
@@ -1190,7 +1190,7 @@ private struct ChatPeerStatus: View {
         }
         .font(.system(size: 12, weight: .medium))
         .lineLimit(1)
-        .frame(height: 16)
+        .frame(minHeight: 16)
         .animation(reduceMotion ? nil : .easeInOut(duration: 0.18), value: typing)
         .animation(reduceMotion ? nil : .easeInOut(duration: 0.18), value: connection)
     }
@@ -1236,6 +1236,8 @@ private struct PeakMessageBubbleContent: View {
     let onJumpToMessage: (String) -> Void
 
     @Environment(\.colorScheme) private var colorScheme
+
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     private var outgoingTextColor: Color {
         colorScheme == .dark ? .white : .primary
@@ -1292,7 +1294,7 @@ private struct PeakMessageBubbleContent: View {
                     .foregroundColor(isFromMe ? outgoingTextColor : .primary)
                     .lineLimit(1)
                 Text(verbatim: repliedMessage.map(repliedPreviewText) ?? "Перейти к оригиналу")
-                    .font(.system(size: 13))
+                    .font(.footnote)
                     .foregroundColor(isFromMe ? outgoingMetaColor : .secondary)
                     .lineLimit(2)
             }
@@ -1366,7 +1368,7 @@ private struct PeakMessageBubbleContent: View {
                     // Text content
                     if let text = message.text, !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
                         Text(verbatim: text)
-                            .font(.system(size: 16))
+                            .font(.body)
                             .lineLimit(nil)
                             .fixedSize(horizontal: false, vertical: true)
                             .foregroundColor(isFromMe ? outgoingTextColor : .primary)
@@ -1385,8 +1387,8 @@ private struct PeakMessageBubbleContent: View {
             RoundedRectangle(cornerRadius: 20, style: .continuous)
                 .stroke(Color.primary.opacity(isHighlighted ? 0.55 : 0), lineWidth: 2)
         )
-        .scaleEffect(isHighlighted ? 1.02 : 1.0)
-        .animation(.spring(duration: 0.28, bounce: 0.25), value: isHighlighted)
+        .scaleEffect(isHighlighted && !reduceMotion ? 1.02 : 1.0)
+        .animation(reduceMotion ? .easeOut(duration: 0.15) : .spring(duration: 0.28, bounce: 0.25), value: isHighlighted)
     }
 }
 
@@ -1413,6 +1415,8 @@ private struct PeakMessageBubbleView: View {
         colorScheme == .dark ? Color.white.opacity(0.65) : .secondary
     }
 
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+
     private var outgoingReadCheckmarkColor: Color {
         colorScheme == .dark ? .white : .primary
     }
@@ -1427,7 +1431,7 @@ private struct PeakMessageBubbleView: View {
 
                     if let msgReactions = message.reactions, !msgReactions.isEmpty {
                         reactionsOverlay(msgReactions)
-                            .transition(.scale(scale: 0.01, anchor: isFromMe ? .bottomTrailing : .bottomLeading).combined(with: .opacity))
+                            .transition(reduceMotion ? .opacity : .scale(scale: 0.01, anchor: isFromMe ? .bottomTrailing : .bottomLeading).combined(with: .opacity))
                     }
                 }
                 .padding(.bottom, (message.reactions?.isEmpty == false) ? 10 : 0)
@@ -1484,7 +1488,7 @@ private struct PeakMessageBubbleView: View {
     private var metaRow: some View {
         HStack(spacing: 4) {
             Text(formatTime(ms: message.timestampMs))
-                .font(.system(size: 11))
+                .font(.caption2)
                 .foregroundColor(isFromMe ? outgoingMetaColor : .secondary)
 
             if isFromMe {
@@ -1507,8 +1511,9 @@ private struct PeakMessageBubbleView: View {
                                 .font(.system(size: 10, weight: .medium))
                                 .foregroundColor(.red)
                         }
+                        .frame(minHeight: 44)
+                        .contentShape(Rectangle())
                     }
-                    .frame(minHeight: 44)
                     .buttonStyle(.plain)
                 case .sent, .none:
                     Image(systemName: message.isRead == true ? "checkmark.circle.fill" : "checkmark.circle")
@@ -1521,7 +1526,7 @@ private struct PeakMessageBubbleView: View {
 
             if message.isEdited == true {
                 Text("изм.")
-                    .font(.system(size: 11))
+                    .font(.caption2)
                     .foregroundColor(isFromMe ? outgoingMetaColor : .secondary)
             }
         }
@@ -1555,7 +1560,7 @@ private struct PeakMessageBubbleView: View {
                     )
                 }
                 .buttonStyle(PeakPressButtonStyle())
-                .transition(.scale(scale: 0.01, anchor: .center).combined(with: .opacity))
+                .transition(reduceMotion ? .opacity : .scale(scale: 0.01, anchor: .center).combined(with: .opacity))
             }
         }
         .offset(y: 11)
