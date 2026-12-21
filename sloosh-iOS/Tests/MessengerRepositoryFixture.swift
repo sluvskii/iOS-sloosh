@@ -1,0 +1,226 @@
+import Foundation
+#if canImport(FoundationNetworking)
+import FoundationNetworking
+#endif
+
+private let suiteName = "fixture." + UUID().uuidString
+private let testStore = UserDefaults(suiteName: suiteName)!
+
+@MainActor
+final class FakeHTTP {
+    static let shared = FakeHTTP()
+    var requests: [URLRequest] = []
+    var respond: (URLRequest) -> (Int, Data) = { _ in (403, Data()) }
+    func data(for request: URLRequest) async throws -> (Data, URLResponse) {
+        precondition(request.url?.host == "fixture.invalid")
+        requests.append(request)
+        let (status, data) = respond(request)
+        return (data, HTTPURLResponse(url: request.url!, statusCode: status,
+            httpVersion: nil, headerFields: ["ETag": "\"fixture\""])!)
+    }
+}
+
+final class SlooshRealtimeClient {
+    static let shared = SlooshRealtimeClient()
+    // @events
+}
+final class NetworkMonitor {
+    static let shared = NetworkMonitor()
+    var isConnected = false
+}
+final class AuthRepository {
+    static let shared = AuthRepository()
+    var currentUser: UserProfile?
+    func ensureFreshToken() async -> String? { "test-only" }
+}
+struct DeliveryEvents {
+    func send(_ event: (chatId: String, messageId: String, status: MessageDeliveryStatus)) {}
+}
+
+@MainActor
+final class RepositoryFixture {
+    var conversations: [ChatConversation] = []
+    var subscribedChannels: [ChannelModel] = []
+    var publicChannels: [ChannelModel] = []
+    var activeChatId: String?
+    var listGeneration = 0
+    let messageDeliveryPublisher = DeliveryEvents()
+    func saveSubscribedChannelsToDisk(_ rows: [ChannelModel]) {}
+    func savePublicChannelsToDisk(_ rows: [ChannelModel]) {}
+    func getLocalKnownUsers() -> [String: SlooshUser] { [:] }
+    func fetchConversations() async {}
+    func makeURL(path: String, token: String? = nil) -> URL? { URL(string: "https://fixture.invalid/\(path).json") }
+    func makeURL(path: String) async -> URL? { makeURL(path: path, token: nil) }
+    // @methods
+    func restore() { loadDeletedMessageIds(); loadOutboxFromDisk() }
+    func flush() { diskPersistenceQueue.sync {} }
+    func finishReaction() async { for task in reactionWrites.values { await task.value } }
+    func finishReading() async {
+        while markedReadMessageIdsByChat.values.contains(where: { !$0.isEmpty }) { await Task.yield() }
+    }
+}
+
+@main
+struct Scenarios {
+    @MainActor static func main() async throws {
+        defer { testStore.removePersistentDomain(forName: suiteName) }
+        let http = FakeHTTP.shared
+        AuthRepository.shared.currentUser = UserProfile(id: "a", displayName: "A", isAnonymous: false)
+        let peer = SlooshUser(id: "b", displayName: "B")
+        let repository = RepositoryFixture()
+        let msg = ChatMessage(id: "msg_1", senderId: "a", receiverId: "b", text: "test")
+        repository.saveMessagesToDisk([msg], chatId: "a_b")
+        for code in [403, 503, 200] {
+            http.respond = { _ in (code, Data()) }
+            let success = await repository.deleteMessage(chatId: "a_b", messageId: msg.id, peerUser: peer)
+            precondition(success == (code == 200))
+            precondition(repository.loadMessagesFromDisk(chatId: "a_b").isEmpty == success)
+        }
+        precondition(http.requests.count == 3 && http.requests.allSatisfy {
+            $0.url?.path == "/chats/a_b/messages/msg_1.json" && $0.httpMethod == "DELETE"
+        })
+        repository.flush()
+        print("PASS repository deletion on partial cache, 403/503/200, exactly one row path")
+
+        let film = MediaCardPayload(mediaId: "movie", type: "movie", title: "Тест")
+        let source = ChatMessage(senderId: "a", receiverId: "b", type: .media, text: "подпись", media: film)
+        var server: [String: Data] = [:]
+        var increments = 0
+        http.respond = { request in
+            let path = request.url!.path
+            if request.httpMethod == "GET" { return (200, server[path] ?? Data("null".utf8)) }
+            precondition(path == "/.json" && request.httpMethod == "PATCH")
+            let update = try! JSONSerialization.jsonObject(with: request.httpBody!) as! [String: Any]
+            let key = update.keys.first { $0.hasPrefix("chats/") }!
+            let data = try! JSONSerialization.data(withJSONObject: update[key]!)
+            let row = try! JSONDecoder().decode(ChatMessage.self, from: data)
+            precondition(row.text == "подпись" && row.media == film && row.deliveryStatus == .sent)
+            precondition(update["user_chats/\(row.receiverId)/a_b/unreadCount"] != nil)
+            precondition(server["/\(key).json"] == nil)
+            server["/\(key).json"] = data
+            increments += 1
+            return (increments == 1 ? 503 : 200, Data()) // First ack lost after successful commit.
+        }
+        var expected: [String: Set<String>] = [:]
+        for cycle in 0..<20 {
+            for (sender, recipient) in [("a", "b"), ("b", "a")] {
+                AuthRepository.shared.currentUser = UserProfile(id: sender, displayName: sender, isAnonymous: false)
+                let destination = SlooshUser(id: recipient, displayName: recipient)
+                NetworkMonitor.shared.isConnected = false
+                let before = RepositoryFixture()
+                before.restore()
+                let queued = before.forwardMessage(source, fromAuthorName: "Автор", toPeerUsers: [destination])
+                let id = queued[recipient]!
+                expected[sender, default: []].insert(id)
+                let cancel = ChatMessage(id: "cancel_\(cycle)", senderId: sender, receiverId: recipient, text: "cancel")
+                precondition(before.sendMessage(toPeerUser: destination, message: cancel))
+                precondition(before.cancelQueuedMessage(chatId: "a_b", id: cancel.id))
+                await Task.yield()
+                before.flush()
+                let after = RepositoryFixture()
+                after.restore()
+                precondition(after.isMessageInOutbox(chatId: "a_b", messageId: id))
+                NetworkMonitor.shared.isConnected = true
+                await after.drainOutboxQueue()
+                await after.drainOutboxQueue()
+                after.flush()
+                let rows = after.loadMessagesFromDisk(chatId: "a_b")
+                precondition(rows.count == cycle + 1 && Set(rows.map(\.id)) == expected[sender])
+                precondition(rows.allSatisfy { $0.deliveryStatus == .sent && $0.senderId == sender && $0.media == film })
+                precondition(!after.isMessageInOutbox(chatId: "a_b", messageId: id))
+            }
+        }
+        precondition(increments == 40 && server.count == 40)
+        print("PASS 40 offline queue/recreate/drain cycles, two accounts, cancel, film + caption, lost ack")
+
+        AuthRepository.shared.currentUser = UserProfile(id: "a", displayName: "A", isAnonymous: false)
+        let post = ChannelPost(id: "post_1", channelId: "c", authorId: "a", text: "подпись", media: film)
+        var confirmed = false
+        http.respond = { request in
+            precondition(request.url!.path == "/channel_posts/c/post_1.json")
+            if request.httpMethod == "GET" { return (200, Data("null".utf8)) }
+            precondition(request.value(forHTTPHeaderField: "if-match") == "\"fixture\"")
+            return (confirmed ? 200 : 503, Data())
+        }
+        let failed = await repository.publishChannelPost(post)
+        precondition(failed == nil && repository.loadChannelPostsFromDisk(channelId: "c").isEmpty)
+        confirmed = true
+        let sent = await repository.publishChannelPost(post)
+        precondition(sent == post && repository.loadChannelPostsFromDisk(channelId: "c") == [post])
+        http.respond = { _ in (403, Data()) }
+        let rejected = await repository.deleteChannelPost(channelId: "c", postId: post.id)
+        precondition(!rejected && repository.loadChannelPostsFromDisk(channelId: "c") == [post])
+        print("PASS channel publish failure, confirmed retry, rejected delete")
+
+        let first = ChatMessage(id: "msg_0001", senderId: "b", receiverId: "a", text: "1", timestampMs: 1)
+        let second = ChatMessage(id: "msg_0002", senderId: "b", receiverId: "a", text: "2", timestampMs: 2)
+        repository.activeChatId = "a_b"
+        repository.saveMessagesToDisk([first], chatId: "a_b")
+        repository.conversations = [.init(chatId: "a_b", peerUser: peer, lastMessageText: "1", unreadCount: 1, updatedAtMs: 1)]
+        http.respond = { request in
+            switch request.httpMethod {
+            case "PATCH":
+                let flags = try! JSONDecoder().decode([String: Bool].self, from: request.httpBody!)
+                precondition(flags == ["msg_0001/isRead": true])
+                return (200, Data())
+            case "GET": return (200, Data(#"{"updatedAtMs":1,"unreadCount":1}"#.utf8))
+            case "PUT":
+                precondition(request.value(forHTTPHeaderField: "if-match") == "\"fixture\"")
+                repository.saveMessagesToDisk([first, second], chatId: "a_b")
+                repository.conversations = [.init(chatId: "a_b", peerUser: peer, lastMessageText: "2", unreadCount: 2, updatedAtMs: 2)]
+                return (412, Data())
+            default: fatalError()
+            }
+        }
+        repository.markMessagesAsRead(chatId: "a_b", peerUserId: "b", displayed: [first.id])
+        await repository.finishReading()
+        precondition(repository.conversations[0].unreadCount == 2)
+        precondition(repository.loadMessagesFromDisk(chatId: "a_b").last?.isRead != true)
+        print("PASS late read conflicts with concurrent incoming write without clearing badge")
+
+        var outcomes: [Bool] = []
+        http.respond = { request in
+            precondition(request.url!.path.hasSuffix("/msg_0001/reactions/a.json"))
+            return (200, Data())
+        }
+        for emoji in ["👍", "🔥", "❤️"] {
+            repository.setReaction(conversation: "a_b", id: first.id, channel: false, desired: emoji) { outcomes.append($0) }
+        }
+        await repository.finishReaction()
+        precondition(outcomes == [true] && repository.loadMessagesFromDisk(chatId: "a_b").first?.reactions?["a"] == "❤️")
+        http.respond = { _ in (403, Data()) }
+        repository.setReaction(conversation: "a_b", id: first.id, channel: false, desired: nil) { outcomes.append($0) }
+        await repository.finishReaction()
+        precondition(outcomes == [true, false] && repository.loadMessagesFromDisk(chatId: "a_b").first?.reactions?["a"] == "❤️")
+        print("PASS last reaction wins and failed removal reports failure")
+
+        let history = (0..<10000).map { ChatMessage(id: String(format: "msg_%05d", $0), senderId: "b",
+            receiverId: "a", text: "text", timestampMs: Int64($0)) }
+        var end = 9801
+        var pages = 0
+        http.respond = { request in
+            precondition(request.url!.path == "/chats/a_b/messages.json")
+            let params = URLComponents(url: request.url!, resolvingAgainstBaseURL: false)!.queryItems!
+            let args = Dictionary(uniqueKeysWithValues: params.map { ($0.name, $0.value!) })
+            precondition(args["orderBy"] == "\"$key\"")
+            let last = args["endAt"].map { String($0.dropFirst().dropLast()) }
+            let limit = Int(args["limitToLast"]!)!
+            precondition(limit == 60 || limit == 61)
+            let slice = history.prefix(end).prefix { item in last.map { item.id <= $0 } ?? true }.suffix(limit)
+            pages += 1
+            return (200, try! JSONEncoder().encode(Dictionary(uniqueKeysWithValues: slice.map { ($0.id, $0) })))
+        }
+        repository.saveMessagesToDisk([], chatId: "a_b")
+        let initial = await repository.refreshMessages(chatId: "a_b")
+        precondition(initial && pages == 1 && repository.loadMessagesFromDisk(chatId: "a_b").count == 60)
+        end = 10000
+        let reconnected = await repository.refreshMessages(chatId: "a_b")
+        let recovered = repository.loadMessagesFromDisk(chatId: "a_b")
+        precondition(reconnected && recovered.map(\.id) == history.suffix(259).map(\.id))
+        let page = await repository.messagePage(chatId: "a_b", query: .before(history[81].id))
+        precondition(page?.last?.id == history[81].id)
+        precondition(repository.loadMessagesFromDisk(chatId: "a_b").last?.id == history.last?.id)
+        repository.flush()
+        print("PASS production paging queries, reconnect gap of 199, old quote, cached tail intact")
+    }
+}
