@@ -183,10 +183,10 @@ public struct ChannelPostRowView: View {
                 metaRow
             }
 
-            Spacer(minLength: 40)
+            Spacer(minLength: 56)
         }
-        .padding(.horizontal, 14)
-        .padding(.vertical, 3)
+        .padding(.horizontal, 12)
+        .padding(.vertical, 3.5)
         .onAppear {
             MessengerRepository.shared.recordChannelPostView(channelId: post.channelId, postId: post.id)
         }

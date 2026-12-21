@@ -187,7 +187,7 @@ public struct MessengerView: View {
         if connection.displayState == .reconnecting {
             return connection.delayed ? "Обновления с задержкой" : "Подключение"
         }
-        return "Чаты"
+        return nil
     }
 
     private var filteredConversations: [ChatConversation] {

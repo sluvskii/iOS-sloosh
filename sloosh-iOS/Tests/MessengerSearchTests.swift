@@ -377,6 +377,8 @@ struct MessengerSearchTests {
               "MessengerView uses Home-style category menu and horizontal swipe engine")
         check(messengerSource.contains("ChannelEditorSheet(") && messengerSource.contains("MessengerChannelRow("),
               "MessengerView integrates unified channel creation and channel rows")
+        check(!messengerSource.contains("return \"Чаты\""),
+              "MessengerView hides redundant Чаты subtitle under the category header when connected")
 
         let channelInfoSource = try String(contentsOfFile: "sloosh/Sources/UI/Messenger/ChannelInfoView.swift", encoding: .utf8)
         check(channelInfoSource.contains("repo.setChannelMuted(") && channelInfoSource.contains("ChannelEditorSheet("),
@@ -387,6 +389,12 @@ struct MessengerSearchTests {
               "ChannelDetailView replaces modal search sheet with inline search")
         check(channelSource.contains("ChatInlineSearchBar(") && channelSource.contains("onChannelDeleted:"),
               "ChannelDetailView uses inline search and pops cleanly on deletion")
+        check(channelSource.contains(".ignoresSafeArea(.container, edges: .bottom)") &&
+              channelSource.contains("ChatComposerLayout.horizontalMargin(focused: isInputFocused)") &&
+              channelSource.contains("ChatComposerLayout.bottomMargin(focused: isInputFocused)") &&
+              channelSource.contains("GlassEffectContainer(spacing: 8) {\n                attachmentAndTextField") &&
+              channelSource.contains("Image(systemName: \"arrow.down\").font(.body.weight(.semibold))"),
+              "ChannelDetailView matches ChatDetailView layout, composer margins, and scroll-to-latest arrow button")
 
         let pinnedSource = try String(contentsOfFile: "sloosh/Sources/UI/Messenger/PinnedPostBar.swift", encoding: .utf8)
         check(!pinnedSource.contains("Color.white.opacity(0.06)"), "PinnedPostBar removes redundant dark-only backing fill under Liquid Glass")

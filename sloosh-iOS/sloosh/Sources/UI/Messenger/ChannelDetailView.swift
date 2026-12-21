@@ -58,7 +58,8 @@ public struct ChannelDetailView: View {
     @State private var loadFailed = false
     @State private var navigationTask: Task<Void, Never>?
     @State private var didRestore = false
-    @State private var bottomBarHeight: CGFloat = 60
+    @State private var composerHeight = ChatComposerLayout.singleLineHeight
+    @Namespace private var composerGlass
 
     // Inline Telegram-style search state
     @State private var isSearchingInChannel = false
@@ -126,7 +127,9 @@ public struct ChannelDetailView: View {
         !inputText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || attachedMedia != nil
     }
 
-    private let inputBarHorizontalPadding: CGFloat = 12
+    private var isExpandedInput: Bool {
+        attachedMedia != nil || editingPost != nil
+    }
 
     private var postStubs: [MessengerMessageStub] {
         posts.map { post in
@@ -145,76 +148,9 @@ public struct ChannelDetailView: View {
         ZStack {
             channelCanvasBackground.ignoresSafeArea()
 
+            // Extend to the device edge while keeping native keyboard avoidance, matching ChatDetailView.
             postsFeed(activeChannel: activeChannel)
-                .safeAreaBar(edge: .top, spacing: 0) {
-                    VStack(spacing: 6) {
-                        if isSearchingInChannel {
-                            ChatInlineSearchBar(
-                                query: $searchState.query,
-                                isBusy: searchState.isSearching || searchState.isLoadingMore,
-                                isFocused: $isSearchFocused,
-                                onSubmit: handleSearchSubmit,
-                                onClear: clearInChatSearchQuery,
-                                onCancel: endInChatSearch
-                            )
-                            .transition(reduceMotion ? .opacity : .move(edge: .top).combined(with: .opacity))
-                        } else if let pinned = pinnedPost {
-                            PinnedPostBar(
-                                post: pinned,
-                                onTap: { revealPost($0) },
-                                onUnpin: isOwner ? {
-                                    togglePin(post: pinned)
-                                } : nil
-                            )
-                            .padding(.horizontal, 12)
-                            .padding(.top, 4)
-                            .padding(.bottom, 6)
-                            .transition(reduceMotion ? .opacity : .move(edge: .top).combined(with: .opacity))
-                        } else if let id = activeChannel.pinnedPostId {
-                            Button { revealPost(id) } label: {
-                                Label("К закреплённому посту", systemImage: "pin")
-                                    .font(.subheadline.weight(.medium))
-                                    .foregroundStyle(.primary)
-                                    .glassForeground()
-                                    .padding(.horizontal, 16)
-                                    .frame(height: 38)
-                            }
-                            .buttonStyle(.glassPress)
-                            .glassEffect(.regular.interactive(), in: Capsule())
-                            .padding(.top, 4)
-                            .padding(.bottom, 6)
-                        }
-                    }
-                }
-                .safeAreaInset(edge: .bottom, spacing: 0) {
-                    Group {
-                        if isSearchingInChannel {
-                            ChatInlineSearchFooter(
-                                state: searchState,
-                                isSearchFocused: isSearchFocused,
-                                onToggleResultsList: {
-                                    SlooshHaptics.selection()
-                                    withAnimation(reduceMotion ? nil : .smooth(duration: 0.22)) {
-                                        searchState.isShowingResultsList.toggle()
-                                    }
-                                    if searchState.isShowingResultsList {
-                                        isSearchFocused = false
-                                    }
-                                },
-                                onStepOlder: stepSearchOlder,
-                                onStepNewer: stepSearchNewer,
-                                onRetry: retryInChatSearch
-                            )
-                            .transition(reduceMotion ? .opacity : .move(edge: .bottom).combined(with: .opacity))
-                        } else {
-                            bottomComposerArea
-                                .transition(reduceMotion ? .opacity : .move(edge: .bottom).combined(with: .opacity))
-                        }
-                    }
-                    .onGeometryChange(for: CGFloat.self) { $0.size.height } action: { height in
-                        bottomBarHeight = height
-                    }
-                }
+                .ignoresSafeArea(.container, edges: .bottom)
         }
         .animation(reduceMotion ? nil : .smooth(duration: 0.24), value: isSearchingInChannel)
         .navigationTitle("")
@@ -403,77 +339,17 @@ public struct ChannelDetailView: View {
         .tint(Color.primary)
     }
 
-    // MARK: - Bottom Composer Area
+    // MARK: - Bottom Composer Area (Exact ChatDetailView Layout Parity)
 
     private var bottomComposerArea: some View {
         VStack(spacing: 6) {
-            if let media = attachedMedia {
-                HStack(spacing: 10) {
-                    Image(systemName: "film")
-                        .font(.system(size: 14, weight: .semibold))
-                        .foregroundStyle(.primary)
-                    Text(media.title)
-                        .font(.system(size: 13.5, weight: .semibold))
-                        .lineLimit(1)
-                    Spacer()
-                    Button {
-                        withAnimation(reduceMotion ? nil : .spring(duration: 0.28, bounce: 0.16)) {
-                            attachedMedia = nil
-                        }
-                    } label: {
-                        Image(systemName: "xmark")
-                            .font(.system(size: 12, weight: .semibold))
-                            .foregroundStyle(.secondary)
-                            .padding(6)
-                            .contentShape(Circle())
-                    }
-                    .buttonStyle(.plain)
-                }
-                .padding(.horizontal, 14)
-                .padding(.vertical, 8)
-                .glassEffect(.regular, in: RoundedRectangle(cornerRadius: 16, style: .continuous))
-                .padding(.horizontal, inputBarHorizontalPadding)
-                .transition(reduceMotion ? AnyTransition.opacity : .move(edge: .bottom).combined(with: .opacity))
-            }
-            if let editing = editingPost {
-                HStack(spacing: 10) {
-                    Capsule()
-                        .fill(colorScheme == .dark ? Color.white : Color.black)
-                        .frame(width: 2.5, height: 32)
-                    VStack(alignment: .leading, spacing: 2) {
-                        Text("Редактирование поста")
-                            .font(.system(size: 12.5, weight: .semibold))
-                            .foregroundStyle(.primary)
-                        Text(editing.text ?? "Медиа пост")
-                            .font(.system(size: 13))
-                            .foregroundStyle(.secondary)
-                            .lineLimit(1)
-                    }
-                    Spacer()
-                    Button {
-                        cancelEditing()
-                    } label: {
-                        Image(systemName: "xmark")
-                            .font(.system(size: 12, weight: .semibold))
-                            .foregroundStyle(.secondary)
-                            .padding(6)
-                            .contentShape(Circle())
-                    }
-                    .buttonStyle(.plain)
-                }
-                .padding(.horizontal, 14)
-                .padding(.vertical, 8)
-                .glassEffect(.regular, in: RoundedRectangle(cornerRadius: 16, style: .continuous))
-                .padding(.horizontal, inputBarHorizontalPadding)
-                .transition(reduceMotion ? AnyTransition.opacity : .move(edge: .bottom).combined(with: .opacity))
-            }
-
             if isOwner {
                 if publishing {
                     ProgressView("Публикация…").font(.footnote)
                 } else if publicationFailed || (editingPost == nil && composer.draft.publicationID != nil) {
                     Button("Нет подтверждения · Повторить") { publishPostAction() }
-                        .font(.subheadline).frame(minHeight: 44)
+                        .font(.subheadline)
+                        .frame(minHeight: 44)
                 }
                 authorBroadcastingBar
             } else {
@@ -482,8 +358,6 @@ public struct ChannelDetailView: View {
         }
         .disabled(publishing)
         .onChange(of: composer.value) { _, _ in publicationFailed = false }
-        .animation(reduceMotion ? nil : .spring(duration: 0.3, bounce: 0.18), value: attachedMedia?.id)
-        .animation(reduceMotion ? nil : .spring(duration: 0.3, bounce: 0.18), value: editingPost?.id)
     }
 
     // MARK: - Context Menu Actions
@@ -552,153 +426,131 @@ public struct ChannelDetailView: View {
         return list
     }
 
-    // MARK: - Posts Feed
+    // MARK: - Posts Feed (Exact ChatDetailView Layout, Scroll Physics & Jump Button Parity)
+
+    private enum ChannelSpace: Hashable { case viewport }
 
     private func postsFeed(activeChannel: ChannelModel) -> some View {
         let stubs = postStubs
-        return GeometryReader { geometry in
-            ZStack {
+        return GeometryReader { bounds in
+            let visibleBottom = ChatComposerLayout.visibleBottom(height: bounds.size.height, barHeight: composerHeight)
+            ZStack(alignment: .bottomTrailing) {
                 ScrollView {
-                    VStack(spacing: 0) {
-                        if posts.isEmpty {
-                            Group {
-                                if connection.state == .offline {
-                                    Text("Нет сети")
-                                        .foregroundStyle(.secondary)
-                                } else if loadFailed {
-                                    Button("Повторить загрузку") { Task { await loadPosts() } }
-                                        .buttonStyle(.glass)
-                                } else {
-                                    emptyStateView
-                                }
-                            }
-                            .frame(minHeight: max(200, geometry.size.height - 120))
-                        } else {
-                            Spacer(minLength: 0)
-
-                            LazyVStack(spacing: 4) {
-                                if !history.exhausted {
-                                    Button("Загрузить предыдущие") { loadPage(earlier: true) }
-                                        .font(.subheadline)
-                                        .frame(minHeight: 44)
-                                        .disabled(loadingPage)
-                                        .overlay(alignment: .leading) {
-                                            if loadingPage {
-                                                ProgressView()
-                                                    .offset(x: -26)
-                                                    .accessibilityLabel("Загрузка истории")
-                                            }
-                                        }
-                                }
-                                ForEach(posts.enumerated(), id: \.element.id) { index, post in
-                                    let showDate = MessengerGroupingPolicy.shouldShowDateSeparator(at: index, in: stubs)
-                                    VStack(spacing: 0) {
-                                        if showDate {
-                                            Text(MessengerGroupingPolicy.formatDateHeader(timestampMs: post.timestampMs))
-                                                .font(.system(size: 12, weight: .semibold))
-                                                .foregroundStyle(.secondary)
-                                                .padding(.horizontal, 12)
-                                                .padding(.vertical, 5)
-                                                .glassEffect(.regular, in: Capsule())
-                                                .padding(.top, 12)
-                                                .padding(.bottom, 6)
-                                        }
-
-                                        ChannelPostRowView(
-                                            post: post,
-                                            isAuthor: isOwner,
-                                            currentUserId: currentUserId,
-                                            contextActions: contextMenuActions(for: post),
-                                            isHighlighted: highlightedPostId == post.id,
-                                            searchHighlightQuery: (isSearchingInChannel && !searchState.term.isEmpty) ? searchState.term : nil,
-                                            isSearchActiveMatch: isSearchingInChannel && searchState.activeHit?.id == post.id,
-                                            onOpenDetails: { movieId in
-                                                selectedMovieIdForDetails = movieId
-                                            },
-                                            onPlayDirectly: { media in
-                                                activeSheet = .directPlay(media)
-                                            },
-                                            onToggleReaction: { emoji in
-                                                toggleReaction(emoji: emoji, on: post)
-                                            }
-                                        )
+                    LazyVStack(spacing: 0) {
+                        if !history.exhausted && !posts.isEmpty {
+                            Button("Загрузить предыдущие") { loadPage(earlier: true) }
+                                .font(.subheadline)
+                                .frame(minHeight: 44)
+                                .disabled(loadingPage)
+                                .overlay(alignment: .leading) {
+                                    if loadingPage {
+                                        ProgressView()
+                                            .offset(x: -26)
+                                            .accessibilityLabel("Загрузка истории")
                                     }
-                                    .id(post.id)
                                 }
-                                if history.upper != nil {
-                                    Button("Загрузить следующие") { loadPage(earlier: false) }
-                                        .font(.subheadline)
-                                        .frame(minHeight: 44)
-                                        .disabled(loadingPage)
+                        }
+                        ForEach(posts.enumerated(), id: \.element.id) { index, post in
+                            let showDate = MessengerGroupingPolicy.shouldShowDateSeparator(at: index, in: stubs)
+                            VStack(spacing: 0) {
+                                if showDate {
+                                    Text(MessengerGroupingPolicy.formatDateHeader(timestampMs: post.timestampMs))
+                                        .font(.system(size: 12, weight: .semibold))
+                                        .foregroundStyle(.secondary)
+                                        .padding(.horizontal, 12)
+                                        .padding(.vertical, 5)
+                                        .glassEffect(.regular, in: Capsule())
+                                        .padding(.top, 12)
+                                        .padding(.bottom, 8)
                                 }
+
+                                ChannelPostRowView(
+                                    post: post,
+                                    isAuthor: isOwner,
+                                    currentUserId: currentUserId,
+                                    contextActions: contextMenuActions(for: post),
+                                    isHighlighted: highlightedPostId == post.id,
+                                    searchHighlightQuery: (isSearchingInChannel && !searchState.term.isEmpty) ? searchState.term : nil,
+                                    isSearchActiveMatch: isSearchingInChannel && searchState.activeHit?.id == post.id,
+                                    onOpenDetails: { movieId in
+                                        selectedMovieIdForDetails = movieId
+                                    },
+                                    onPlayDirectly: { media in
+                                        activeSheet = .directPlay(media)
+                                    },
+                                    onToggleReaction: { emoji in
+                                        toggleReaction(emoji: emoji, on: post)
+                                    }
+                                )
                             }
-                            .scrollTargetLayout()
-                            .padding(.top, 8)
-                            .padding(.bottom, 16)
+                            .id(post.id)
+                        }
+                        if history.upper != nil {
+                            Button("Загрузить следующие") { loadPage(earlier: false) }
+                                .font(.subheadline)
+                                .frame(minHeight: 44)
+                                .disabled(loadingPage)
                         }
                     }
-                    .frame(minHeight: geometry.size.height)
+                    .scrollTargetLayout()
+                    .padding(.vertical, 8)
+                    .onGeometryChange(for: ChatEndPosition.self) { content in
+                        let bottom = content.frame(in: .named(ChannelSpace.viewport)).maxY
+                        return ChatEndPosition(distance: bottom - visibleBottom)
+                    } action: { endPosition in
+                        viewport.updateEndVisibility(endPosition != .history && history.upper == nil)
+                        if viewport.needsOpeningCorrection(endPosition, hasMessages: !posts.isEmpty) {
+                            scrollToLatest(animated: false)
+                        }
+                        if viewport.isNearEnd && history.upper == nil {
+                            markVisiblePostsRead()
+                        }
+                    }
+                    .padding(.bottom, composerHeight)
                 }
+                .scrollPosition($position, anchor: .top)
+                .defaultScrollAnchor(.bottom, for: .initialOffset)
+                .defaultScrollAnchor(.bottom, for: .alignment)
+                .defaultScrollAnchor(viewport.followsLatest ? .bottom : .top, for: .sizeChanges)
                 .scrollDismissesKeyboard(.interactively)
                 .scrollEdgeEffectStyle(.soft, for: .all)
-                .defaultScrollAnchor(.bottom, for: .initialOffset)
-                .scrollPosition($position, anchor: .top)
-                .defaultScrollAnchor(viewport.followsLatest ? .bottom : .top, for: .sizeChanges)
                 .onScrollPhaseChange { _, phase in
                     switch phase {
-                    case .tracking: cancelNavigation(); viewport.beginNavigation()
+                    case .tracking: cancelNavigation(); viewport.finishOpening()
                     case .interacting, .decelerating: viewport.beginNavigation()
                     case .idle: viewport.endNavigation()
                     default: break
-                    }
-                }
-                .onScrollGeometryChange(for: Bool.self) { scroll in
-                    MessengerTimelinePolicy.nearBottom(distance: scroll.contentSize.height + scroll.contentInsets.bottom
-                        - scroll.containerSize.height - scroll.contentOffset.y)
-                } action: { _, nearEnd in
-                    viewport.updateEndVisibility(nearEnd && history.upper == nil)
-                    if viewport.isNearEnd && history.upper == nil {
-                        markVisiblePostsRead()
                     }
                 }
                 .onChange(of: posts.last?.id) { previous, latest in
                     guard latest != nil, viewport.target == nil, history.upper == nil,
                           previous == nil || posts.contains(where: { $0.id == previous }),
                           viewport.shouldRevealAppend(outgoing: false, initial: previous == nil) else { return }
-                    position.scrollTo(edge: .bottom)
+                    scrollToLatest(animated: previous != nil)
                     markVisiblePostsRead()
                 }
-                .overlay(alignment: .bottomTrailing) {
-                    ZStack {
-                        if !viewport.followsLatest && !isSearchingInChannel {
-                            Button {
-                                cancelNavigation()
-                                history = HistoryWindow()
-                                viewport.returnToLatest()
-                                syncPosts(remoteList: repo.loadChannelPostsFromDisk(channelId: currentChannel.id))
-                                withAnimation(reduceMotion ? nil : .smooth(duration: 0.22)) { position.scrollTo(edge: .bottom) }
-                            } label: {
-                                Label("К новым", systemImage: "arrow.down")
-                                    .font(.subheadline.weight(.medium))
-                                    .foregroundStyle(.primary)
-                                    .glassForeground()
-                                    .padding(.horizontal, 14)
-                                    .frame(minHeight: 44)
+                .overlay {
+                    if posts.isEmpty {
+                        Group {
+                            if connection.state == .offline {
+                                Text("Нет сети")
+                                    .foregroundStyle(.secondary)
+                            } else if loadFailed {
+                                Button("Повторить загрузку") { Task { await loadPosts() } }
+                                    .buttonStyle(.glass)
+                            } else {
+                                emptyStateView
                             }
-                            .buttonStyle(.glassPress)
-                            .glassEffect(.regular.interactive(), in: Capsule())
-                            .padding(12)
-                            .transition(reduceMotion ? AnyTransition.opacity : .scale.combined(with: .opacity))
                         }
+                        .padding(.bottom, composerHeight)
                     }
-                    .animation(reduceMotion ? .easeOut(duration: 0.14) : .smooth(duration: 0.2), value: viewport.followsLatest)
                 }
 
                 if isSearchingInChannel && searchState.isShowingResultsList && !searchState.hits.isEmpty {
                     ChatInlineSearchResultsOverlay(
                         state: searchState,
                         channel: activeChannel,
-                        bottomInset: 12,
+                        bottomInset: composerHeight,
                         background: channelCanvasBackground,
                         onSelectHit: selectSearchHit,
                         onLoadMore: { loadMoreSearchResults(autoAdvanceFrom: nil) },
@@ -706,13 +558,137 @@ public struct ChannelDetailView: View {
                     )
                     .transition(.opacity)
                 }
+
+                VStack(spacing: 0) {
+                    if !isSearchingInChannel {
+                        latestButtonOverlay
+                            .frame(maxWidth: .infinity, alignment: .trailing)
+                    }
+                    Group {
+                        if isSearchingInChannel {
+                            ChatInlineSearchFooter(
+                                state: searchState,
+                                isSearchFocused: isSearchFocused,
+                                onToggleResultsList: {
+                                    SlooshHaptics.selection()
+                                    withAnimation(reduceMotion ? nil : .smooth(duration: 0.22)) {
+                                        searchState.isShowingResultsList.toggle()
+                                    }
+                                    if searchState.isShowingResultsList {
+                                        isSearchFocused = false
+                                    }
+                                },
+                                onStepOlder: stepSearchOlder,
+                                onStepNewer: stepSearchNewer,
+                                onRetry: retryInChatSearch
+                            )
+                            .transition(reduceMotion ? .opacity : .move(edge: .bottom).combined(with: .opacity))
+                        } else {
+                            bottomComposerArea
+                                .transition(reduceMotion ? .opacity : .move(edge: .bottom).combined(with: .opacity))
+                        }
+                    }
+                    .fixedSize(horizontal: false, vertical: true)
+                    .onGeometryChange(for: CGFloat.self) { $0.size.height } action: { height in
+                        composerHeight = height
+                    }
+                }
+            }
+            .coordinateSpace(name: ChannelSpace.viewport)
+            .safeAreaBar(edge: .top, spacing: 0) {
+                VStack(spacing: 6) {
+                    if isSearchingInChannel {
+                        ChatInlineSearchBar(
+                            query: $searchState.query,
+                            isBusy: searchState.isSearching || searchState.isLoadingMore,
+                            isFocused: $isSearchFocused,
+                            onSubmit: handleSearchSubmit,
+                            onClear: clearInChatSearchQuery,
+                            onCancel: endInChatSearch
+                        )
+                        .transition(reduceMotion ? .opacity : .move(edge: .top).combined(with: .opacity))
+                    } else if let pinned = pinnedPost {
+                        PinnedPostBar(
+                            post: pinned,
+                            onTap: { revealPost($0) },
+                            onUnpin: isOwner ? {
+                                togglePin(post: pinned)
+                            } : nil
+                        )
+                        .padding(.horizontal, 12)
+                        .padding(.top, 4)
+                        .padding(.bottom, 6)
+                        .transition(reduceMotion ? .opacity : .move(edge: .top).combined(with: .opacity))
+                    } else if let id = activeChannel.pinnedPostId {
+                        Button { revealPost(id) } label: {
+                            Label("К закреплённому посту", systemImage: "pin")
+                                .font(.subheadline.weight(.medium))
+                                .foregroundStyle(.primary)
+                                .glassForeground()
+                                .padding(.horizontal, 16)
+                                .frame(height: 38)
+                        }
+                        .buttonStyle(.glassPress)
+                        .glassEffect(.regular.interactive(), in: Capsule())
+                        .padding(.top, 4)
+                        .padding(.bottom, 6)
+                    }
+                }
             }
         }
     }
 
-    // MARK: - Author Broadcasting Bar
+    private var latestButtonOverlay: some View {
+        let show = !viewport.followsLatest && !posts.isEmpty
+        return ZStack {
+            if show {
+                latestButton
+                    .transition(reduceMotion ? AnyTransition.opacity : .scale(scale: 0.78, anchor: .bottom)
+                        .combined(with: .offset(y: 12)).combined(with: .opacity))
+            }
+        }
+        .allowsHitTesting(show)
+        .animation(reduceMotion ? .easeOut(duration: 0.14) : .spring(duration: 0.36, bounce: 0.14), value: show)
+    }
 
-    private var authorBroadcastingBar: some View {
+    private var latestButton: some View {
+        Button {
+            cancelNavigation()
+            history = HistoryWindow()
+            viewport.returnToLatest()
+            syncPosts(remoteList: repo.loadChannelPostsFromDisk(channelId: currentChannel.id))
+            scrollToLatest(animated: true)
+            markVisiblePostsRead()
+        } label: {
+            HStack(spacing: 6) {
+                if viewport.hasNewMessages || history.upper != nil {
+                    Text("К новым").font(.subheadline.weight(.medium))
+                }
+                Image(systemName: "arrow.down").font(.body.weight(.semibold))
+            }
+            .padding(.horizontal, viewport.hasNewMessages || history.upper != nil ? 14 : 0)
+            .frame(minWidth: 44, minHeight: 44)
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .glassEffect(.regular.interactive(), in: Capsule())
+        .contentShape(Rectangle())
+        .accessibilityLabel(viewport.hasNewMessages ? "К новым постам" : "К последнему посту")
+        .padding(.horizontal, ChatComposerLayout.horizontalMargin(focused: isInputFocused))
+        .animation(reduceMotion ? nil : .smooth(duration: 0.2), value: isInputFocused)
+        .padding(.bottom, 8)
+        .animation(reduceMotion ? nil : .smooth(duration: 0.2), value: viewport.hasNewMessages)
+    }
+
+    private func scrollToLatest(animated: Bool) {
+        withAnimation(animated && !reduceMotion ? .smooth(duration: 0.23) : nil) {
+            position.scrollTo(edge: .bottom)
+        }
+    }
+
+    // MARK: - Author Broadcasting Bar (Exact ChatDetailView Input Bar Parity)
+
+    private var attachmentAndTextField: some View {
         HStack(alignment: .bottom, spacing: 8) {
             Button {
                 isInputFocused = false
@@ -720,31 +696,122 @@ public struct ChannelDetailView: View {
                 activeSheet = .movieSelector
             } label: {
                 Image(systemName: attachedMedia != nil ? "film.fill" : "film")
-                    .font(.system(size: 16, weight: .semibold))
+                    .font(.system(size: 18, weight: .medium))
                     .foregroundStyle(.primary)
                     .glassForeground()
-                    .frame(width: 44, height: 44)
+                    .frame(width: ChatComposerLayout.controlSize, height: ChatComposerLayout.controlSize)
                     .contentShape(Circle())
-                    .glassEffect(.regular.interactive(), in: Circle())
             }
             .buttonStyle(.glassPress)
+            .glassEffect(.regular.interactive(), in: .circle)
+            .glassEffectID("attachment", in: composerGlass)
             .accessibilityLabel("Прикрепить фильм")
 
-            HStack(alignment: .bottom, spacing: 8) {
-                TextField("Опубликовать пост...", text: $composer.value.text, axis: .vertical)
-                    .font(.body)
+            VStack(alignment: .leading, spacing: 0) {
+                if let editing = editingPost {
+                    HStack(spacing: 8) {
+                        Capsule()
+                            .fill(colorScheme == .dark ? Color.white : Color.black)
+                            .frame(width: 2.5, height: 36)
+
+                        VStack(alignment: .leading, spacing: 3) {
+                            Text("Редактирование поста")
+                                .font(.system(size: 13.5, weight: .semibold))
+                                .foregroundStyle(colorScheme == .dark ? .white : .primary)
+                                .lineLimit(1)
+
+                            Text(editing.text?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty == false ? (editing.text ?? "") : "Медиа пост")
+                                .font(.system(size: 13.5))
+                                .foregroundStyle(.secondary)
+                                .lineLimit(1)
+                        }
+
+                        Spacer(minLength: 8)
+
+                        Button {
+                            withAnimation(reduceMotion ? nil : .spring(response: 0.32, dampingFraction: 0.82)) {
+                                cancelEditing()
+                            }
+                        } label: {
+                            Image(systemName: "xmark")
+                                .font(.system(size: 13.5, weight: .semibold))
+                                .foregroundStyle(.secondary)
+                                .frame(width: 44, height: 44)
+                                .contentShape(Circle())
+                        }
+                        .buttonStyle(.plain)
+                    }
+                    .padding(.top, 10)
+                    .padding(.bottom, 2)
+                    .transition(reduceMotion ? AnyTransition.opacity : .asymmetric(
+                        insertion: .opacity.combined(with: .move(edge: .bottom)),
+                        removal: .opacity.combined(with: .move(edge: .bottom))
+                    ))
+                } else if let media = attachedMedia {
+                    HStack(spacing: 8) {
+                        Capsule()
+                            .fill(colorScheme == .dark ? Color.white : Color.black)
+                            .frame(width: 2.5, height: 36)
+
+                        VStack(alignment: .leading, spacing: 3) {
+                            Text("Прикреплённый фильм")
+                                .font(.system(size: 13.5, weight: .semibold))
+                                .foregroundStyle(colorScheme == .dark ? .white : .primary)
+                                .lineLimit(1)
+
+                            Text(media.title)
+                                .font(.system(size: 13.5))
+                                .foregroundStyle(.secondary)
+                                .lineLimit(1)
+                        }
+
+                        Spacer(minLength: 8)
+
+                        Button {
+                            withAnimation(reduceMotion ? nil : .spring(response: 0.32, dampingFraction: 0.82)) {
+                                attachedMedia = nil
+                            }
+                        } label: {
+                            Image(systemName: "xmark")
+                                .font(.system(size: 13.5, weight: .semibold))
+                                .foregroundStyle(.secondary)
+                                .frame(width: 44, height: 44)
+                                .contentShape(Circle())
+                        }
+                        .buttonStyle(.plain)
+                    }
+                    .padding(.top, 10)
+                    .padding(.bottom, 2)
+                    .transition(reduceMotion ? AnyTransition.opacity : .asymmetric(
+                        insertion: .opacity.combined(with: .move(edge: .bottom)),
+                        removal: .opacity.combined(with: .move(edge: .bottom))
+                    ))
+                }
+
+                TextField("Опубликовать пост", text: $composer.value.text, axis: .vertical)
+                    .textFieldStyle(.plain)
+                    .font(.system(size: 17))
                     .foregroundStyle(.primary)
                     .tint(colorScheme == .dark ? Color.white : Color.black)
                     .lineLimit(1...6)
                     .focused($isInputFocused)
-                    .padding(.vertical, 10)
-                    .padding(.horizontal, 16)
-                    .frame(minHeight: 40)
+                    .padding(.vertical, 9)
+                    .frame(maxWidth: .infinity, minHeight: ChatComposerLayout.controlSize, alignment: .leading)
             }
+            .padding(.horizontal, 14)
             .glassEffect(
                 .regular.interactive(),
-                in: RoundedRectangle(cornerRadius: 21, style: .continuous)
+                in: RoundedRectangle(cornerRadius: ChatComposerLayout.controlSize / 2, style: .continuous)
             )
+            .glassEffectID("textField", in: composerGlass)
+        }
+    }
+
+    private var authorBroadcastingBar: some View {
+        HStack(alignment: .bottom, spacing: 8) {
+            GlassEffectContainer(spacing: 8) {
+                attachmentAndTextField
+            }
 
             if hasTextToSending {
                 Button {
@@ -754,7 +821,7 @@ public struct ChannelDetailView: View {
                         .font(.system(size: 17, weight: .bold))
                         .foregroundStyle(colorScheme == .dark ? .black : .white)
                         .glassForeground(isInverted: true)
-                        .frame(width: 44, height: 44)
+                        .frame(width: ChatComposerLayout.controlSize, height: ChatComposerLayout.controlSize)
                         .background(
                             Circle()
                                 .fill(colorScheme == .dark ? Color.white : Color.black)
@@ -772,12 +839,15 @@ public struct ChannelDetailView: View {
                 .accessibilityLabel(editingPost == nil ? "Опубликовать" : "Сохранить")
             }
         }
-        .padding(.horizontal, inputBarHorizontalPadding)
-        .padding(.vertical, 6)
+        .padding(.top, ChatComposerLayout.topSpacing)
+        .padding(.horizontal, ChatComposerLayout.horizontalMargin(focused: isInputFocused))
+        .padding(.bottom, ChatComposerLayout.bottomMargin(focused: isInputFocused))
+        .animation(reduceMotion ? nil : .smooth(duration: 0.2), value: isInputFocused)
         .animation(reduceMotion ? nil : .smooth(duration: 0.2), value: hasTextToSending)
+        .animation(reduceMotion ? nil : .smooth(duration: 0.2), value: isExpandedInput)
     }
 
-    // MARK: - Subscriber Action Bar
+    // MARK: - Subscriber Action Bar (Exact ChatComposerLayout Margins)
 
     private var subscriberActionBar: some View {
         HStack(spacing: 12) {
@@ -794,7 +864,7 @@ public struct ChannelDetailView: View {
                     .foregroundStyle(.primary)
                     .glassForeground()
                     .frame(maxWidth: .infinity)
-                    .frame(height: 48)
+                    .frame(height: ChatComposerLayout.controlSize)
                     .contentShape(Capsule())
                 }
                 .buttonStyle(.glassPress)
@@ -817,7 +887,7 @@ public struct ChannelDetailView: View {
                     .foregroundStyle(.primary)
                     .glassForeground()
                     .frame(maxWidth: .infinity)
-                    .frame(height: 48)
+                    .frame(height: ChatComposerLayout.controlSize)
                     .contentShape(Capsule())
                 }
                 .disabled(isSubscriptionBusy)
@@ -825,8 +895,9 @@ public struct ChannelDetailView: View {
                 .glassEffect(.regular.interactive(), in: Capsule())
             }
         }
-        .padding(.horizontal, 24)
-        .padding(.vertical, 6)
+        .padding(.top, ChatComposerLayout.topSpacing)
+        .padding(.horizontal, ChatComposerLayout.horizontalMargin(focused: false))
+        .padding(.bottom, ChatComposerLayout.bottomMargin(focused: false))
     }
 
     // MARK: - Empty State
