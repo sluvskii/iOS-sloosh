@@ -96,6 +96,21 @@ enum HistoryQuery: Equatable {
         return items
     }
 
+    func candidates<Row: Identifiable>(cache: [Row], page: [Row]) -> [Row] where Row.ID == String {
+        let ids = Set(page.map(\.id))
+        let low = ids.min()
+        let high = ids.max()
+        return cache.reversed().lazy.filter { row in
+            guard !ids.contains(row.id) else { return false }
+            switch self {
+            case .latest: return page.count < Self.size || (low.map { row.id >= $0 } ?? false)
+            case .before, .after:
+                guard let low, let high else { return false }
+                return row.id >= low && row.id <= high
+            }
+        }.prefix(Self.size).map { $0 }
+    }
+
     static func merge<Row: Identifiable & Equatable>(baseline: [Row], current: [Row], page: [Row]) -> [Row] {
         let start = Dictionary(baseline.map { ($0.id, $0) }, uniquingKeysWith: { _, row in row })
         var rows = Dictionary(current.map { ($0.id, $0) }, uniquingKeysWith: { _, row in row })

@@ -234,7 +234,10 @@ struct Scenarios {
         precondition(page?.last?.id == history[81].id)
         precondition(repository.loadMessagesFromDisk(chatId: "a_b").last?.id == history.last?.id)
         repository.flush()
-        print("PASS production paging queries, reconnect gap of 199, old quote, cached tail intact")
+        let cold = RepositoryFixture()
+        precondition(cold.recentMessages(chatId: "a_b").count == 60)
+        precondition(cold.loadMessagesFromDisk(chatId: "a_b").count == 320)
+        print("PASS production paging queries, reconnect gap of 199, old quote, 60 cached rows without truncation")
         http.respond = { request in
             precondition(request.httpMethod == "DELETE" && request.url?.path == "/user_chats/a/a_b.json")
             return (200, Data())

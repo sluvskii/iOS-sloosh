@@ -259,9 +259,7 @@ public struct ChannelDetailView: View {
                 revealPost(id)
             } else if let pending = pendingPlayerConfig {
                 pendingPlayerConfig = nil
-                DispatchQueue.main.async {
-                    activePlayerConfig = pending
-                }
+                activePlayerConfig = pending
             }
         }) { sheet in
             switch sheet {
@@ -421,6 +419,11 @@ public struct ChannelDetailView: View {
                         )
                         .padding(.horizontal, 16)
                         .padding(.top, 4)
+                    } else if let id = currentChannel.pinnedPostId {
+                        Button { revealPost(id) } label: {
+                            Label("К закреплённому посту", systemImage: "pin")
+                                .font(.subheadline).frame(minHeight: 44)
+                        }
                     }
 
                     if posts.isEmpty {
@@ -790,6 +793,7 @@ public struct ChannelDetailView: View {
             if await repo.deleteChannelPost(channelId: currentChannel.id, postId: post.id) {
                 syncPosts(remoteList: repo.loadChannelPostsFromDisk(channelId: currentChannel.id))
                 if editingPost?.id == post.id { cancelEditing() }
+                if currentChannel.pinnedPostId == post.id { currentChannel.pinnedPostId = nil }
             } else {
                 ToastManager.shared.show(title: "Удаление не подтверждено", icon: "exclamationmark.circle")
             }

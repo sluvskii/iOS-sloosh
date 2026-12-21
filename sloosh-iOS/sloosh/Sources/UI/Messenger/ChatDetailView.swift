@@ -146,7 +146,7 @@ public struct ChatDetailView: View {
         _composer = State(initialValue: ComposerBuffer(owner: AuthRepository.shared.currentUser?.id ?? "", kind: "chat", destination: peerUser.id))
         let chatId = MessengerRepository.shared.getOrCreateChatId(peerUserId: peerUser.id)
         var window = HistoryWindow()
-        _timeline = State(initialValue: Timeline(window.select(MessengerRepository.shared.loadMessagesFromDisk(chatId: chatId))))
+        _timeline = State(initialValue: Timeline(window.select(MessengerRepository.shared.recentMessages(chatId: chatId))))
         _history = State(initialValue: window)
     }
 
@@ -226,9 +226,7 @@ public struct ChatDetailView: View {
                 revealQuote(id)
             } else if let pending = pendingPlayerConfig {
                 pendingPlayerConfig = nil
-                DispatchQueue.main.async {
-                    activePlayerConfig = pending
-                }
+                activePlayerConfig = pending
             }
         }) { sheet in
             switch sheet {
@@ -657,7 +655,11 @@ public struct ChatDetailView: View {
         let stubs = timeline.stubs
         let byId = timeline.byId
         return LazyVStack(spacing: 0) {
-            if !history.exhausted && !messages.isEmpty { pageButton(earlier: true) }
+            if !history.exhausted && !messages.isEmpty {
+                pageButton(earlier: true).overlay(alignment: .leading) {
+                    if loadingPage { ProgressView().offset(x: -26).accessibilityLabel("Загрузка истории") }
+                }
+            }
             ForEach(messages.enumerated(), id: \.element.id) { index, message in
                 let isFromMe = message.senderId == currentUserId
                 let showMeta = MessengerGroupingPolicy.shouldShowMeta(at: index, in: stubs)
@@ -948,7 +950,7 @@ public struct ChatDetailView: View {
 
     private func syncMessages(remoteList: [ChatMessage]) {
         let uid = currentUserId
-        if viewport.followsLatest && history.upper == nil && messages.count < HistoryQuery.size {
+        if viewport.followsLatest && history.upper == nil && messages.count < HistoryQuery.size && !history.exhausted {
             history.lower = nil
         }
         let filteredRemote = history.select(remoteList)

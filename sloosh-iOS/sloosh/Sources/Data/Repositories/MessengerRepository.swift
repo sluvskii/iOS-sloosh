@@ -121,6 +121,7 @@ public final class MessengerRepository: ObservableObject {
             self.outboxQueue = [:]
         }
         for (chat, rows) in outboxQueue {
+            guard !rows.isEmpty else { continue }
             var seen = Set<String>()
             let mine = rows.filter {
                 $0.senderId == accountScope && !isMessageDeletedLocally($0.id) && seen.insert($0.id).inserted
@@ -133,7 +134,7 @@ public final class MessengerRepository: ObservableObject {
 
     @discardableResult
     private func saveOutboxToDisk() -> Bool {
-        guard let data = try? JSONEncoder().encode(outboxQueue) else { return false }
+        guard let data = try? JSONEncoder().encode(outboxQueue.filter { !$0.value.isEmpty }) else { return false }
         UserDefaults.standard.set(data, forKey: outboxKey)
         return true
     }
@@ -552,8 +553,25 @@ public final class MessengerRepository: ObservableObject {
         diskPersistenceQueue.async {
             if let data = try? JSONEncoder().encode(sorted) {
                 UserDefaults.standard.set(data, forKey: key)
+                let recent = Array(sorted.suffix(HistoryQuery.size))
+                if let preview = try? JSONEncoder().encode(recent) {
+                    UserDefaults.standard.set(preview, forKey: "recent_" + key)
+                }
             }
         }
+    }
+
+    // Display-only snapshot. Never use a suffix as the basis for a disk write.
+    func recentMessages(chatId: String) -> [ChatMessage] {
+        let key = "sloosh_messenger_messages_v2_\(accountScope)_\(chatId)"
+        if let memory = messagesMemoryCache[key] {
+            return memory.suffix(HistoryQuery.size).filter { !deletedMessageIds.contains($0.id) }
+        }
+        if let data = UserDefaults.standard.data(forKey: "recent_" + key),
+           let rows = try? JSONDecoder().decode([ChatMessage].self, from: data) {
+            return rows.filter { !deletedMessageIds.contains($0.id) }
+        }
+        return Array(loadMessagesFromDisk(chatId: chatId).suffix(HistoryQuery.size))
     }
 
     public func loadMessagesFromDisk(chatId: String, userId: String? = nil) -> [ChatMessage] {
@@ -1488,6 +1506,22 @@ public final class MessengerRepository: ObservableObject {
               accountScope == uid, !Task.isCancelled,
               rows.allSatisfy({ ($0.senderId == uid || $0.receiverId == uid) &&
                 [$0.senderId, $0.receiverId].sorted().joined(separator: "_") == chatId }) else { return nil }
+        var removed: [String: ChatMessage] = [:]
+        for old in query.candidates(cache: baseline, page: rows) {
+            guard !Task.isCancelled, uid == accountScope else { return nil }
+            guard old.deliveryStatus != .sending, old.deliveryStatus != .failed,
+                  !isMessageInOutbox(chatId: chatId, messageId: old.id),
+                  MessageMutation.validKey(old.id),
+                  let url = await makeURL(path: "chats/\(chatId)/messages/\(old.id)"),
+                  uid == accountScope else { continue }
+            let check = URLRequest(url: url, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 8)
+            if let (bytes, response) = try? await URLSession.shared.data(for: check),
+               (response as? HTTPURLResponse)?.statusCode == 200,
+               String(decoding: bytes, as: UTF8.self).trimmingCharacters(in: .whitespacesAndNewlines) == "null" {
+                removed[old.id] = old
+            }
+        }
+        guard !Task.isCancelled, uid == accountScope else { return nil }
         let current = cache ? loadMessagesFromDisk(chatId: chatId) : []
         let read = Set(current.lazy.filter { $0.isRead == true }.map(\.id))
         let page = rows.compactMap { row -> ChatMessage? in
@@ -1509,6 +1543,7 @@ public final class MessengerRepository: ObservableObject {
                 }
             }
             let merged = HistoryQuery.merge(baseline: baseline, current: current, page: page)
+                .filter { removed[$0.id] != $0 }
             let visible = Dictionary(current.map { ($0.id, $0) }, uniquingKeysWith: { _, row in row })
             if merged.count != current.count || page.contains(where: { visible[$0.id] != $0 }) {
                 saveMessagesToDisk(merged, chatId: chatId)
@@ -2957,17 +2992,8 @@ public final class MessengerRepository: ObservableObject {
         guard cache else { return page }
         // A missing row on a page is only a reason to check its exact canonical
         // path. Failed checks and changes during the check preserve local data.
-        let ids = Set(page.map(\.id))
-        let low = page.first?.id
-        let high = page.last?.id
         var removed: [String: ChannelPost] = [:]
-        for old in baseline.suffix(HistoryQuery.size) where !ids.contains(old.id) {
-            switch query {
-            case .latest:
-                if page.count >= HistoryQuery.size, let low, old.id < low { continue }
-            case .before, .after:
-                guard let low, let high, old.id >= low, old.id <= high else { continue }
-            }
+        for old in query.candidates(cache: baseline, page: page) {
             guard !Task.isCancelled, accountScope == uid else { return nil }
             if let exact = await channelSnapshot(channelId, old.id), exact.row == nil { removed[old.id] = old }
         }
