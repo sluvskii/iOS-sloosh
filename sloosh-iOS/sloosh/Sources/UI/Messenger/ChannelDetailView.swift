@@ -299,6 +299,9 @@ public struct ChannelDetailView: View {
                     currentChannel.pinnedPostId = nil
                 }
             }
+            if event.action == "post", event.actorUid != currentUserId, history.upper != nil {
+                viewport.noteNewMessages()
+            }
             syncPosts(remoteList: cached)
         }
         .onChange(of: searchState.query) { _, _ in
@@ -523,11 +526,22 @@ public struct ChannelDetailView: View {
                     }
                 }
                 .onChange(of: posts.last?.id) { previous, latest in
-                    guard latest != nil, viewport.target == nil, history.upper == nil,
-                          previous == nil || posts.contains(where: { $0.id == previous }),
-                          viewport.shouldRevealAppend(outgoing: false, initial: previous == nil) else { return }
-                    scrollToLatest(animated: previous != nil)
-                    markVisiblePostsRead()
+                    guard latest != nil, let last = posts.last, viewport.target == nil, history.upper == nil else { return }
+                    if let previous, !posts.contains(where: { $0.id == previous }) { return }
+                    let appendedIncomingCount: Int
+                    if let previous, let previousIndex = posts.lastIndex(where: { $0.id == previous }), previousIndex + 1 < posts.count {
+                        appendedIncomingCount = posts[(previousIndex + 1)...].filter { $0.authorId != currentUserId }.count
+                    } else {
+                        appendedIncomingCount = last.authorId == currentUserId ? 0 : 1
+                    }
+                    if viewport.shouldRevealAppend(
+                        outgoing: last.authorId == currentUserId && appendedIncomingCount == 0,
+                        initial: previous == nil,
+                        count: appendedIncomingCount
+                    ) {
+                        scrollToLatest(animated: previous != nil)
+                        markVisiblePostsRead()
+                    }
                 }
                 .overlay {
                     if posts.isEmpty {
@@ -558,6 +572,17 @@ public struct ChannelDetailView: View {
                     )
                     .transition(.opacity)
                 }
+
+                VariableBlurView(
+                    maxBlurRadius: 3.5,
+                    direction: .blurredBottomClearTop,
+                    tintColor: channelCanvasBackground,
+                    tintOpacity: 0.92,
+                    haloIntensity: 0.65
+                )
+                .frame(maxWidth: .infinity)
+                .frame(height: composerHeight + ChatComposerLayout.bottomBlurOverflow)
+                .allowsHitTesting(false)
 
                 VStack(spacing: 0) {
                     if !isSearchingInChannel {
@@ -652,7 +677,8 @@ public struct ChannelDetailView: View {
     }
 
     private var latestButton: some View {
-        Button {
+        let badgeText = MessengerTimelineViewport.badgeText(for: viewport.newMessagesCount)
+        return Button {
             cancelNavigation()
             history = HistoryWindow()
             viewport.returnToLatest()
@@ -660,24 +686,39 @@ public struct ChannelDetailView: View {
             scrollToLatest(animated: true)
             markVisiblePostsRead()
         } label: {
-            HStack(spacing: 6) {
-                if viewport.hasNewMessages || history.upper != nil {
-                    Text("К новым").font(.subheadline.weight(.medium))
-                }
-                Image(systemName: "arrow.down").font(.body.weight(.semibold))
-            }
-            .padding(.horizontal, viewport.hasNewMessages || history.upper != nil ? 14 : 0)
-            .frame(minWidth: 44, minHeight: 44)
-            .contentShape(Rectangle())
+            Image(systemName: "arrow.down").font(.body.weight(.semibold))
+                .foregroundStyle(.primary)
+                .glassForeground()
+                .frame(width: 44, height: 44)
+                .contentShape(Circle())
         }
-        .buttonStyle(.plain)
-        .glassEffect(.regular.interactive(), in: Capsule())
-        .contentShape(Rectangle())
-        .accessibilityLabel(viewport.hasNewMessages ? "К новым постам" : "К последнему посту")
+        .buttonStyle(.glassPress)
+        .glassEffect(.regular.interactive(), in: Circle())
+        .overlay(alignment: .top) {
+            if let badgeText {
+                Text(badgeText)
+                    .font(.system(size: 11, weight: .bold))
+                    .monospacedDigit()
+                    .contentTransition(.numericText())
+                    .foregroundStyle(Color(UIColor.systemBackground))
+                    .padding(.horizontal, badgeText.count > 1 ? 6 : 5)
+                    .frame(minWidth: 20, minHeight: 20)
+                    .background(Capsule().fill(Color.primary))
+                    .offset(y: -10)
+                    .allowsHitTesting(false)
+                    .transition(reduceMotion ? .opacity : .scale(scale: 0.6).combined(with: .opacity))
+            }
+        }
+        .accessibilityLabel(
+            viewport.newMessagesCount > 0
+                ? "К новым постам: \(viewport.newMessagesCount)"
+                : "К последнему посту"
+        )
+        .padding(.top, 10)
         .padding(.horizontal, ChatComposerLayout.horizontalMargin(focused: isInputFocused))
         .animation(reduceMotion ? nil : .smooth(duration: 0.2), value: isInputFocused)
         .padding(.bottom, 8)
-        .animation(reduceMotion ? nil : .smooth(duration: 0.2), value: viewport.hasNewMessages)
+        .animation(reduceMotion ? nil : .spring(duration: 0.28, bounce: 0.2), value: viewport.newMessagesCount)
     }
 
     private func scrollToLatest(animated: Bool) {

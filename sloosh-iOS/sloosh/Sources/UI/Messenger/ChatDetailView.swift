@@ -569,6 +569,17 @@ public struct ChatDetailView: View {
                     .transition(.opacity)
                 }
 
+                VariableBlurView(
+                    maxBlurRadius: 3.5,
+                    direction: .blurredBottomClearTop,
+                    tintColor: chatCanvasBackground,
+                    tintOpacity: 0.92,
+                    haloIntensity: 0.65
+                )
+                .frame(maxWidth: .infinity)
+                .frame(height: composerHeight + ChatComposerLayout.bottomBlurOverflow)
+                .allowsHitTesting(false)
+
                 VStack(spacing: 0) {
                     if !isSearchingInChat {
                         latestButtonOverlay
@@ -648,36 +659,64 @@ public struct ChatDetailView: View {
     }
 
     private var latestButton: some View {
-        Button {
+        let badgeText = MessengerTimelineViewport.badgeText(for: viewport.newMessagesCount)
+        return Button {
             cancelNavigation()
             history = HistoryWindow()
             viewport.returnToLatest()
             syncMessages(remoteList: repo.loadMessagesFromDisk(chatId: currentChatId))
             scrollToLatest(animated: true)
         } label: {
-            HStack(spacing: 6) {
-                if viewport.hasNewMessages || history.upper != nil { Text("К новым").font(.subheadline.weight(.medium)) }
-                Image(systemName: "arrow.down").font(.body.weight(.semibold))
-            }
-            .padding(.horizontal, viewport.hasNewMessages ? 14 : 0)
-            .frame(minWidth: 44, minHeight: 44)
-            .contentShape(Rectangle())
+            Image(systemName: "arrow.down").font(.body.weight(.semibold))
+                .foregroundStyle(.primary)
+                .glassForeground()
+                .frame(width: 44, height: 44)
+                .contentShape(Circle())
         }
-        .buttonStyle(.plain)
-        .glassEffect(.regular.interactive(), in: Capsule())
-        .contentShape(Rectangle())
-        .accessibilityLabel(viewport.hasNewMessages ? "К новым сообщениям" : "К последнему сообщению")
+        .buttonStyle(.glassPress)
+        .glassEffect(.regular.interactive(), in: Circle())
+        .overlay(alignment: .top) {
+            if let badgeText {
+                Text(badgeText)
+                    .font(.system(size: 11, weight: .bold))
+                    .monospacedDigit()
+                    .contentTransition(.numericText())
+                    .foregroundStyle(Color(UIColor.systemBackground))
+                    .padding(.horizontal, badgeText.count > 1 ? 6 : 5)
+                    .frame(minWidth: 20, minHeight: 20)
+                    .background(Capsule().fill(Color.primary))
+                    .offset(y: -10)
+                    .allowsHitTesting(false)
+                    .transition(reduceMotion ? .opacity : .scale(scale: 0.6).combined(with: .opacity))
+            }
+        }
+        .accessibilityLabel(
+            viewport.newMessagesCount > 0
+                ? "К новым сообщениям: \(viewport.newMessagesCount)"
+                : "К последнему сообщению"
+        )
+        .padding(.top, 10)
         .padding(.horizontal, ChatComposerLayout.horizontalMargin(focused: isInputFocused))
         .animation(reduceMotion ? nil : .smooth(duration: 0.2), value: isInputFocused)
         .padding(.bottom, 8)
-        .animation(reduceMotion ? nil : .smooth(duration: 0.2), value: viewport.hasNewMessages)
+        .animation(reduceMotion ? nil : .spring(duration: 0.28, bounce: 0.2), value: viewport.newMessagesCount)
     }
 
     private func handleLastMessageChange(_ previous: String?, _ latest: String?) {
         guard latest != nil, let last = messages.last else { return }
         guard viewport.target == nil, history.upper == nil else { return }
         if let previous, timeline.byId[previous] == nil { return } // deletion
-        if viewport.shouldRevealAppend(outgoing: last.senderId == currentUserId, initial: previous == nil) {
+        let appendedIncomingCount: Int
+        if let previous, let previousIndex = messages.lastIndex(where: { $0.id == previous }), previousIndex + 1 < messages.count {
+            appendedIncomingCount = messages[(previousIndex + 1)...].filter { $0.senderId != currentUserId }.count
+        } else {
+            appendedIncomingCount = last.senderId == currentUserId ? 0 : 1
+        }
+        if viewport.shouldRevealAppend(
+            outgoing: last.senderId == currentUserId && appendedIncomingCount == 0,
+            initial: previous == nil,
+            count: appendedIncomingCount
+        ) {
             scrollToLatest(animated: previous != nil)
         }
     }

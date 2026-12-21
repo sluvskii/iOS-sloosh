@@ -287,6 +287,7 @@ enum ChatComposerLayout {
     static func horizontalMargin(focused: Bool) -> CGFloat { focused ? 16 : 26 }
     static let controlSize: CGFloat = 44
     static let topSpacing: CGFloat = 6
+    static let bottomBlurOverflow: CGFloat = 32
     static let singleLineHeight = topSpacing + controlSize + bottomMargin(focused: false)
 
     static func bottomMargin(focused: Bool) -> CGFloat {
@@ -316,9 +317,15 @@ enum ChatEndPosition: Equatable {
 struct MessengerTimelineViewport: Equatable {
     private(set) var followsLatest = true
     private(set) var isNearEnd = true
-    private(set) var hasNewMessages = false
+    private(set) var newMessagesCount = 0
+    var hasNewMessages: Bool { newMessagesCount > 0 }
     private var navigating = false
     private(set) var target: String?
+
+    static func badgeText(for count: Int) -> String? {
+        guard count > 0 else { return nil }
+        return count > 99 ? "99+" : "\(count)"
+    }
 
     mutating func beginJump(_ id: String) {
         finishOpening()
@@ -332,7 +339,10 @@ struct MessengerTimelineViewport: Equatable {
         navigating = false
     }
 
-    mutating func noteNewMessages() { hasNewMessages = true }
+    mutating func noteNewMessages(_ count: Int = 1) {
+        guard count > 0 else { return }
+        newMessagesCount += count
+    }
     private var canCorrectOpeningGap = true
 
     mutating func finishOpening() {
@@ -363,7 +373,7 @@ struct MessengerTimelineViewport: Equatable {
         isNearEnd = nearEnd
         if nearEnd && target == nil {
             followsLatest = true
-            hasNewMessages = false
+            newMessagesCount = 0
         } else if navigating {
             followsLatest = false
         }
@@ -373,12 +383,14 @@ struct MessengerTimelineViewport: Equatable {
         target = nil
         navigating = false
         followsLatest = true
-        hasNewMessages = false
+        newMessagesCount = 0
     }
 
-    mutating func shouldRevealAppend(outgoing: Bool, initial: Bool) -> Bool {
+    mutating func shouldRevealAppend(outgoing: Bool, initial: Bool, count: Int = 1) -> Bool {
         guard MessengerTimelinePolicy.followAppend(atBottom: followsLatest, outgoing: outgoing, initial: initial) else {
-            hasNewMessages = true
+            if !outgoing {
+                newMessagesCount += max(1, count)
+            }
             return false
         }
         returnToLatest()

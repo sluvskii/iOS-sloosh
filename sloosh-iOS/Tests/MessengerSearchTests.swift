@@ -187,16 +187,27 @@ struct MessengerSearchTests {
         viewport.updateEndVisibility(false)
         viewport.endNavigation()
         check(!viewport.followsLatest && !viewport.isNearEnd, "Scroll into history detaches from the bottom")
-        check(!viewport.shouldRevealAppend(outgoing: false, initial: false) && viewport.hasNewMessages,
-              "Incoming messages preserve the reader's position and show a badge")
+        check(!viewport.shouldRevealAppend(outgoing: false, initial: false) && viewport.hasNewMessages && viewport.newMessagesCount == 1,
+              "Incoming messages preserve the reader's position and increment the counter badge")
+        check(!viewport.shouldRevealAppend(outgoing: false, initial: false, count: 3) && viewport.newMessagesCount == 4,
+              "Batched incoming appends accumulate the exact unread count")
+        viewport.noteNewMessages(2)
+        check(viewport.newMessagesCount == 6 && MessengerTimelineViewport.badgeText(for: viewport.newMessagesCount) == "6",
+              "Windowed real-time arrivals increment the numeric badge")
+        check(MessengerTimelineViewport.badgeText(for: 0) == nil &&
+              MessengerTimelineViewport.badgeText(for: 99) == "99" &&
+              MessengerTimelineViewport.badgeText(for: 100) == "99+",
+              "Counter badge formats 1...99 and caps at 99+")
         viewport.returnToLatest()
-        check(viewport.followsLatest && !viewport.hasNewMessages && !viewport.isNearEnd, "Arrow reattaches but does not signal a read before arrival")
+        check(viewport.followsLatest && !viewport.hasNewMessages && viewport.newMessagesCount == 0 && !viewport.isNearEnd,
+              "Arrow reattaches, clears the counter badge, and does not signal a read before arrival")
         viewport.updateEndVisibility(true)
         viewport.beginNavigation() // quote
         viewport.updateEndVisibility(false)
         viewport.endNavigation()
         check(!viewport.followsLatest, "Quote jumps can leave the bottom")
-        check(!viewport.shouldRevealAppend(outgoing: true, initial: false) && !viewport.followsLatest, "Replying from history preserves the visible row")
+        check(!viewport.shouldRevealAppend(outgoing: true, initial: false) && !viewport.followsLatest && viewport.newMessagesCount == 0,
+              "Replying from history preserves the visible row without showing a fake incoming badge")
         viewport.beginJump("first")
         viewport.beginJump("second")
         viewport.updateEndVisibility(true)
@@ -395,6 +406,18 @@ struct MessengerSearchTests {
               channelSource.contains("GlassEffectContainer(spacing: 8) {\n                attachmentAndTextField") &&
               channelSource.contains("Image(systemName: \"arrow.down\").font(.body.weight(.semibold))"),
               "ChannelDetailView matches ChatDetailView layout, composer margins, and scroll-to-latest arrow button")
+        check(!chatSource.contains("Text(\"К новым\")") && !channelSource.contains("Text(\"К новым\")") &&
+              chatSource.contains(".glassEffect(.regular.interactive(), in: Circle())") &&
+              channelSource.contains(".glassEffect(.regular.interactive(), in: Circle())"),
+              "Scroll-to-latest arrow stays circular with numeric badge only, never expanding with text")
+        check(chatSource.contains("MessengerTimelineViewport.badgeText(for: viewport.newMessagesCount)") &&
+              channelSource.contains("MessengerTimelineViewport.badgeText(for: viewport.newMessagesCount)"),
+              "Both chat and channel render the numeric unread counter badge over the circular arrow button")
+        check(chatSource.contains("VariableBlurView(") && chatSource.contains("direction: .blurredBottomClearTop") &&
+              chatSource.contains("tintColor: chatCanvasBackground") &&
+              channelSource.contains("VariableBlurView(") && channelSource.contains("direction: .blurredBottomClearTop") &&
+              channelSource.contains("tintColor: channelCanvasBackground"),
+              "Both chat and channel restore progressive bottom blur behind the floating composer bar")
 
         let pinnedSource = try String(contentsOfFile: "sloosh/Sources/UI/Messenger/PinnedPostBar.swift", encoding: .utf8)
         check(!pinnedSource.contains("Color.white.opacity(0.06)"), "PinnedPostBar removes redundant dark-only backing fill under Liquid Glass")
