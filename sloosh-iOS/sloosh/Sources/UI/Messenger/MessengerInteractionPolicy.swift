@@ -555,6 +555,9 @@ public struct InChatSearchState: Equatable, Sendable {
         self.failed = failed
         self.isOffline = isOffline
         didFinishInitialScan = finished
+        if finished || failed {
+            isSearching = false
+        }
         if let previousActiveId, let restored = hits.firstIndex(where: { $0.id == previousActiveId }) {
             activeIndex = restored
         } else if !hits.isEmpty {
