@@ -261,6 +261,10 @@ public enum MessengerGroupingPolicy {
 }
 
 
+enum MessengerListState: Equatable {
+    case idle, loading, ready, failed
+}
+
 enum MessengerConnection: Equatable {
     case offline, reconnecting, live
 
@@ -320,7 +324,7 @@ struct MessengerTimelineViewport: Equatable {
         canCorrectOpeningGap = false
     }
 
-    // The safe-area bar can settle after the initial bottom anchor. Correct
+    // Navigation can settle after the initial bottom anchor. Correct
     // this once, never during a user's rubber-band gesture or a quote jump.
     mutating func needsOpeningCorrection(_ position: ChatEndPosition, hasMessages: Bool) -> Bool {
         guard canCorrectOpeningGap, hasMessages, position == .gap else { return false }

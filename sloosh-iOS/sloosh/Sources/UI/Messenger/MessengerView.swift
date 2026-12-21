@@ -7,6 +7,9 @@ import Combine
 final class MessengerConnectionMonitor: ObservableObject {
     static let shared = MessengerConnectionMonitor()
     @Published private(set) var state: MessengerConnection
+    @Published private(set) var delayed = false
+    private var delayTask: Task<Void, Never>?
+    private var stateSubscription: AnyCancellable?
 
     private init() {
         let network = NetworkMonitor.shared
@@ -16,6 +19,18 @@ final class MessengerConnectionMonitor: ObservableObject {
             .map { MessengerConnection(network: $0.0, socket: $0.1) }
             .removeDuplicates()
             .assign(to: &$state)
+
+        stateSubscription = $state.removeDuplicates().sink { [weak self] next in
+            guard let self else { return }
+            self.delayTask?.cancel()
+            self.delayed = false
+            guard next == .reconnecting else { return }
+            self.delayTask = Task { [weak self] in
+                try? await Task.sleep(for: .seconds(6))
+                guard !Task.isCancelled, let self, self.state == .reconnecting else { return }
+                self.delayed = true
+            }
+        }
     }
 }
 
@@ -55,23 +70,25 @@ struct MessengerTypingLabel: View {
 
 struct MessengerConnectionLabel: View {
     let state: MessengerConnection
+    @ObservedObject private var monitor = MessengerConnectionMonitor.shared
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     var body: some View {
         if let caption = state.caption {
+            let limited = state == .reconnecting && monitor.delayed
             HStack(spacing: 5) {
                 if state == .offline {
                     Image(systemName: "wifi.slash")
                         .imageScale(.small)
                         .accessibilityHidden(true)
-                } else if !reduceMotion {
+                } else if !limited && !reduceMotion {
                     ProgressView()
                         .controlSize(.mini)
                         .tint(Color.secondary)
                         .frame(width: 12, height: 12)
                         .accessibilityHidden(true)
                 }
-                Text(caption)
+                Text(limited ? "Обновления с задержкой" : caption)
             }
             .font(.system(size: 12, weight: .medium))
             .foregroundStyle(.secondary)
@@ -142,7 +159,13 @@ public struct MessengerView: View {
                 VStack(spacing: 0) {
                     ToolbarScreenTitle("Чаты")
                     if authRepo.isAuthenticated {
-                        MessengerConnectionLabel(state: connection.state)
+                        if repo.listState == .failed && connection.state != .offline && !repo.conversations.isEmpty {
+                            Text("Не удалось обновить чаты")
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                        } else {
+                            MessengerConnectionLabel(state: connection.state)
+                        }
                     }
                 }
                 .animation(reduceMotion ? nil : .easeInOut(duration: 0.18), value: connection.state)
@@ -196,12 +219,14 @@ public struct MessengerView: View {
         }
         .task(id: authRepo.currentUser?.id) {
             guard authRepo.isAuthenticated else { return }
-            await repo.syncCurrentUserProfile()
+            SlooshRealtimeClient.shared.connectIfNeeded()
+            async let profile: Void = repo.syncCurrentUserProfile()
             await repo.fetchConversations()
+            _ = await profile
         }
         .autoRetryOnReconnect(when: authRepo.isAuthenticated) {
             await repo.fetchConversations()
-            await repo.fetchSubscribedChannels()
+            _ = await repo.fetchSubscribedChannels()
         }
         .task(id: query.text) { await searchPeople() }
         .onAppear {
@@ -280,7 +305,15 @@ public struct MessengerView: View {
                         icon: "wifi.slash", title: "Нет сети",
                         description: "Чаты появятся, когда соединение восстановится."
                     )
-                } else if repo.isLoading {
+                } else if repo.listState == .failed {
+                    AppEmptyStateView(
+                        icon: "exclamationmark.bubble", title: "Не удалось загрузить чаты",
+                        description: "Проверьте соединение и попробуйте ещё раз.",
+                        action: .init(label: "Повторить", handler: {
+                            Task { await repo.retryConversations() }
+                        })
+                    )
+                } else if repo.listState == .loading || repo.listState == .idle {
                     ProgressView("Загрузка чатов…")
                 } else {
                     AppEmptyStateView(

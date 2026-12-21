@@ -292,7 +292,7 @@ public final class UserPresenceService: ObservableObject {
 
         // 1. Check user_profiles/{userId}
         if let url = await makeURL(path: "user_profiles/\(userId)"),
-           let (data, response) = try? await URLSession.shared.data(from: url),
+           let (data, response) = try? await URLSession.shared.data(for: URLRequest(url: url, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 4)),
            let http = response as? HTTPURLResponse, (200...299).contains(http.statusCode),
            !data.isEmpty, String(data: data, encoding: .utf8) != "null",
            let dict = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any] {
@@ -313,7 +313,7 @@ public final class UserPresenceService: ObservableObject {
 
         // 2. Fallback check users/{userId}/presence
         if let url2 = await makeURL(path: "users/\(userId)/presence"),
-           let (data, response) = try? await URLSession.shared.data(from: url2),
+           let (data, response) = try? await URLSession.shared.data(for: URLRequest(url: url2, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 4)),
            let http = response as? HTTPURLResponse, (200...299).contains(http.statusCode),
            !data.isEmpty, String(data: data, encoding: .utf8) != "null",
            let dict = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any] {
@@ -420,7 +420,7 @@ public final class UserPresenceService: ObservableObject {
             return live
         }
         guard let url = await makeURL(path: "chats/\(chatId)/typing/\(peerUserId)") else { return false }
-        guard let (data, response) = try? await URLSession.shared.data(from: url),
+        guard let (data, response) = try? await URLSession.shared.data(for: URLRequest(url: url, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 4)),
               let http = response as? HTTPURLResponse, (200...299).contains(http.statusCode),
               !data.isEmpty,
               let str = String(data: data, encoding: .utf8)?.trimmingCharacters(in: .whitespacesAndNewlines),

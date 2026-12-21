@@ -234,9 +234,9 @@ struct MessengerSearchTests {
               "End visibility is measured above the composer without counting safe-area insets twice")
         check(chatSource.contains(".scrollTargetLayout()") && chatSource.contains("scrollPosition.scrollTo(id: id, anchor: .center)"),
               "Quotes still address their individual rows")
-        check(chatSource.contains(".safeAreaBar(edge: .bottom, spacing: 0)") &&
-              chatSource.contains(".scrollEdgeEffectStyle(.soft, for: .all)"),
-              "The native bottom bar lets messages scroll behind the glass")
+        check(!chatSource.contains(".safeAreaBar(edge: .bottom") && !chatSource.contains(".safeAreaInset(edge: .bottom") &&
+              chatSource.components(separatedBy: ".padding(.bottom, composerHeight)").count == 2,
+              "The glass bar is reserved once inside the scrollable content, never as a second navigation inset")
         check(chatSource.contains(".ignoresSafeArea(.container, edges: .bottom)") &&
               chatSource.contains(".padding(.horizontal, ChatComposerLayout.horizontalMargin(focused: isInputFocused))") &&
               chatSource.contains(".padding(.bottom, ChatComposerLayout.bottomMargin(focused: isInputFocused))"),
@@ -263,6 +263,17 @@ struct MessengerSearchTests {
         check(overlaySource.contains("UIGestureRecognizerRepresentable"), "Swipe-to-reply uses native UIKit pan gesture so ScrollView never wobbles or sticks")
 
         let repoSource = try String(contentsOfFile: "sloosh/Sources/Data/Repositories/MessengerRepository.swift", encoding: .utf8)
+        let socketSource = try String(contentsOfFile: "sloosh/Sources/Data/Network/SlooshRealtimeClient.swift", encoding: .utf8)
+        check(socketSource.contains("!isConnecting, webSocketTask == nil") &&
+              socketSource.contains("guard !Task.isCancelled, self.webSocketTask === task else { return }"),
+              "Repeated connects preserve the active handshake and stale receives are ignored")
+        check(socketSource.contains("Task.sleep(for: .seconds(12))") &&
+              socketSource.contains("error: URLError(.timedOut)"), "The first hello has a bounded wait")
+        let polling = chatSource.components(separatedBy: "private func observeConversation(").last?.components(separatedBy: "private func observePeer(").first ?? ""
+        check(polling.contains("repo.refreshMessages") && !polling.contains("UserPresenceService"),
+              "Presence and typing do not delay the next message refresh")
+        check(repoSource.contains("self.listState = .failed") && repoSource.contains("self.listState = .ready"),
+              "The conversation list has distinct failure and success outcomes")
         check(repoSource.contains("messageDeliveryPublisher"), "MessengerRepository publishes instant delivery confirmation")
         check(repoSource.contains("func forwardMessage(") && repoSource.contains("func forwardChannelPost("), "MessengerRepository implements message and channel post forwarding")
         check(repoSource.contains("func editMessage("), "MessengerRepository implements synced message editing")

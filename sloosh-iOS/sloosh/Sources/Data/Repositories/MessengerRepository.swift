@@ -38,6 +38,8 @@ public final class MessengerRepository: ObservableObject {
     private var lastProfileSyncAt: Date = .distantPast
     private var lastProfileSyncUserId: String?
     private var inFlightConversations: Task<Void, Never>?
+    private var listGeneration = 0
+    @Published private(set) var listState: MessengerListState = .idle
     public private(set) var activeChatId: String? = nil
     public private(set) var activeChannelId: String? = nil
     private var hasSeededChatNotificationBaseline: Bool = false
@@ -424,6 +426,8 @@ public final class MessengerRepository: ObservableObject {
         guard newId != lastKnownUserId else { return }
         lastKnownUserId = newId
 
+        listGeneration &+= 1
+        listState = .idle
         inFlightConversations?.cancel()
         inFlightConversations = nil
         hasUnreadIncomingByChat.removeAll()
@@ -459,6 +463,8 @@ public final class MessengerRepository: ObservableObject {
 
     public func resetSessionForAccountChange() {
         stopConversationsPolling()
+        listGeneration &+= 1
+        listState = .idle
         inFlightConversations?.cancel()
         inFlightConversations = nil
         hasUnreadIncomingByChat.removeAll()
@@ -1351,14 +1357,20 @@ public final class MessengerRepository: ObservableObject {
         return list
     }
 
+    func retryConversations() async {
+        if listState == .failed { listState = .loading }
+        await fetchConversations()
+    }
+
     public func fetchConversations() async {
         if let existing = inFlightConversations {
             await existing.value
             return
         }
 
+        let generation = listGeneration
         let task = Task<Void, Never> { [weak self] in
-            guard let self else { return }
+            guard let self, self.listGeneration == generation, !Task.isCancelled else { return }
             guard let currentUser = AuthRepository.shared.currentUser, !currentUser.isAnonymous else {
                 if !self.conversations.isEmpty {
                     self.conversations = []
@@ -1375,23 +1387,29 @@ public final class MessengerRepository: ObservableObject {
             }
 
             let baseline = self.conversations
-            guard let url = await self.makeURL(path: "user_chats/\(targetUserId)") else { return }
-
-            if self.conversations.isEmpty {
-                self.isLoading = true
+            if self.listState == .idle { self.listState = .loading }
+            guard let url = await self.makeURL(path: "user_chats/\(targetUserId)"),
+                  !Task.isCancelled, self.listGeneration == generation else {
+                if self.listGeneration == generation { self.listState = .failed }
+                return
             }
-            defer { self.isLoading = false }
-
             do {
-                let (data, response) = try await URLSession.shared.data(from: url)
+                let request = URLRequest(url: url, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 12)
+                let (data, response) = try await URLSession.shared.data(for: request)
                 guard !Task.isCancelled, AuthRepository.shared.currentUser?.id == targetUserId else { return }
                 self.syncServerTime(from: response)
                 guard let httpResp = response as? HTTPURLResponse, (200...299).contains(httpResp.statusCode) else {
+                    AppDiagnostics.shared.log("[Messenger] list http=\((response as? HTTPURLResponse)?.statusCode ?? 0)")
+                    self.listState = .failed
                     return
                 }
 
                 let previousConvs = self.conversations
                 let list = try self.reconcileConversations(data: data, baseline: baseline, targetUserId: targetUserId)
+                if self.listState != .ready {
+                    AppDiagnostics.shared.log("[Messenger] list ready count=\(list.count)")
+                    self.listState = .ready
+                }
                 if list != previousConvs {
                     self.conversations = list
                     self.saveConversationsToDisk(list, userId: targetUserId)
@@ -1478,12 +1496,14 @@ public final class MessengerRepository: ObservableObject {
                 }
                 SlooshRealtimeClient.shared.subscribePresence(uids: list.map(\.peerUser.id))
             } catch {
-                AppDiagnostics.shared.log("MessengerRepository fetchConversations error: \(error.localizedDescription)")
+                guard !Task.isCancelled, self.listGeneration == generation else { return }
+                self.listState = .failed
+                AppDiagnostics.shared.log("[Messenger] list failed code=\((error as NSError).code)")
             }
         }
         inFlightConversations = task
         await task.value
-        inFlightConversations = nil
+        if generation == listGeneration { inFlightConversations = nil }
     }
 
     // MARK: - Messages
@@ -1505,8 +1525,11 @@ public final class MessengerRepository: ObservableObject {
         do {
             let request = URLRequest(url: url, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 12)
             let (data, response) = try await URLSession.shared.data(for: request)
-            guard !Task.isCancelled, accountScope == uid,
-                  let http = response as? HTTPURLResponse, (200...299).contains(http.statusCode) else { return false }
+            guard !Task.isCancelled, accountScope == uid else { return false }
+            guard let http = response as? HTTPURLResponse, (200...299).contains(http.statusCode) else {
+                AppDiagnostics.shared.log("[Messenger] history http=\((response as? HTTPURLResponse)?.statusCode ?? 0)")
+                return false
+            }
             syncServerTime(from: response)
             let decoded = try JSONDecoder().decode([String: ChatMessage]?.self, from: data) ?? [:]
             let current = loadMessagesFromDisk(chatId: chatId)
@@ -1532,7 +1555,7 @@ public final class MessengerRepository: ObservableObject {
             if merged != current { saveMessagesToDisk(merged, chatId: chatId) }
             return true
         } catch {
-            if !Task.isCancelled { AppDiagnostics.shared.log("Messenger history: \(error.localizedDescription)") }
+            if !Task.isCancelled { AppDiagnostics.shared.log("[Messenger] history failed code=\((error as NSError).code)") }
             return false
         }
     }

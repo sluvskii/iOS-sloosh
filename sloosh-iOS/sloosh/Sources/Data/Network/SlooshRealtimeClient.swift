@@ -189,7 +189,9 @@ public final class SlooshRealtimeClient: ObservableObject {
 
     public func connectIfNeeded() {
         shouldStayConnected = true
-        guard !isConnected, !isConnecting else { return }
+        // openConnection returns before the server sends hello. Repeated
+        // foreground/config callbacks must not replace a pending handshake.
+        guard !isConnected, !isConnecting, webSocketTask == nil else { return }
         guard NetworkMonitor.shared.isConnected else { return }
         guard let user = AuthRepository.shared.currentUser, !user.isAnonymous, !user.id.isEmpty else {
             return
@@ -243,7 +245,7 @@ public final class SlooshRealtimeClient: ObservableObject {
             disconnect(permanent: false)
             return
         }
-        if activeSocketURL == nextURL && (isConnected || isConnecting) {
+        if activeSocketURL == nextURL && webSocketTask != nil {
             return
         }
         disconnect(permanent: false)
@@ -267,8 +269,8 @@ public final class SlooshRealtimeClient: ObservableObject {
         }
 
         let token = await AuthRepository.shared.ensureFreshToken(force: forceTokenRefreshOnNextConnect)
-        forceTokenRefreshOnNextConnect = false
         guard generation == connectionGeneration, shouldStayConnected else { return }
+        forceTokenRefreshOnNextConnect = false
         guard let token, !token.isEmpty else {
             scheduleReconnect(immediate: false)
             return
@@ -290,6 +292,15 @@ public final class SlooshRealtimeClient: ObservableObject {
         self.connectSentAtMs = Int64(Date().timeIntervalSince1970 * 1000)
         self.lastInboundFrameAt = Date()
         task.resume()
+        AppDiagnostics.shared.log("[Messenger] socket starting, retry=\(reconnectAttempt)")
+        // The URL request timeout only covers the upgrade, not the server's
+        // first application frame. On hello the regular ping loop replaces this.
+        pingTask = Task { [weak self, weak task] in
+            try? await Task.sleep(for: .seconds(12))
+            guard !Task.isCancelled, let self, let task, self.webSocketTask === task,
+                  !self.isConnected else { return }
+            self.handleSocketFailure(task: task, error: URLError(.timedOut))
+        }
 
         receiveTask = Task { [weak self] in
             await self?.receiveLoop(for: task)
@@ -300,6 +311,7 @@ public final class SlooshRealtimeClient: ObservableObject {
         while !Task.isCancelled, self.webSocketTask === task {
             do {
                 let message = try await task.receive()
+                guard !Task.isCancelled, self.webSocketTask === task else { return }
                 let text: String?
                 switch message {
                 case .string(let s):
@@ -321,6 +333,10 @@ public final class SlooshRealtimeClient: ObservableObject {
     }
 
     private func handleSocketFailure(task: URLSessionWebSocketTask, error: Error) {
+        guard webSocketTask === task else { return }
+        let status = (task.response as? HTTPURLResponse)?.statusCode ?? 0
+        AppDiagnostics.shared.log("[Messenger] socket failure code=\((error as NSError).code) http=\(status) live=\(isConnected)")
+        task.cancel(with: .goingAway, reason: nil)
         let isTransportTimeoutOrReachabilityError: Bool = {
             guard let urlErr = error as? URLError else { return false }
             switch urlErr.code {
@@ -385,7 +401,6 @@ public final class SlooshRealtimeClient: ObservableObject {
                 try? await Task.sleep(nanoseconds: UInt64(intervalSec * 1_000_000_000))
                 guard !Task.isCancelled, let self, self.webSocketTask === task else { break }
                 if Date().timeIntervalSince(self.lastInboundFrameAt) > staleTimeoutSec {
-                    task.cancel(with: .goingAway, reason: nil)
                     self.handleSocketFailure(task: task, error: URLError(.timedOut))
                     break
                 }
@@ -415,6 +430,7 @@ public final class SlooshRealtimeClient: ObservableObject {
 
         switch type {
         case "hello":
+            AppDiagnostics.shared.log("[Messenger] socket ready")
             let receiveMs = Int64(Date().timeIntervalSince1970 * 1000)
             if let serverNow = (json["serverNowMs"] as? NSNumber)?.int64Value, connectSentAtMs > 0 {
                 clockEstimator.recordSample(clientSendMs: connectSentAtMs, serverNowMs: serverNow, clientReceiveMs: receiveMs)

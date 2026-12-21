@@ -261,6 +261,21 @@ public struct ChatDetailView: View {
             if current.connection == .live { SlooshRealtimeClient.shared.queryPresence(uids: [peerUser.id]) }
             await observeConversation(current)
         }
+        .task(id: session) {
+            let current = session
+            guard current.active, current.connection != .offline else { return }
+            await observePeer(current)
+        }
+        .task(id: session) {
+            let current = session
+            guard current.active, current.connection == .reconnecting else { return }
+            while !Task.isCancelled && session == current {
+                let typing = await UserPresenceService.shared.isPeerTyping(chatId: current.chatId, peerUserId: peerUser.id)
+                guard !Task.isCancelled, session == current else { return }
+                fallbackTyping = typing
+                try? await Task.sleep(for: .seconds(2))
+            }
+        }
         .onChange(of: session) { previous, next in
             fallbackTyping = false
             if !next.active || next.connection == .offline {
@@ -394,16 +409,21 @@ public struct ChatDetailView: View {
                     messageRows
                         .scrollTargetLayout()
                         .padding(.vertical, 8)
+                        // Reserve the bar once, inside the scrollable content. An
+                        // inset added during the navigation push can leave the
+                        // initial offset beyond the final scroll limit.
                         .onGeometryChange(for: ChatEndPosition.self) { content in
                             let bottom = content.frame(in: .named(ChatSpace.viewport)).maxY
                             return ChatEndPosition(distance: bottom - visibleBottom)
                         } action: { position in
                             viewport.updateEndVisibility(position != .history)
                             if viewport.needsOpeningCorrection(position, hasMessages: !messages.isEmpty) {
+                                AppDiagnostics.shared.log("[Messenger] correcting initial scroll overshoot")
                                 scrollToLatest(animated: false)
                             }
                             if viewport.isNearEnd { markVisibleChatRead() }
                         }
+                        .padding(.bottom, composerHeight)
                 }
                 .scrollPosition($scrollPosition)
                 .defaultScrollAnchor(.bottom, for: .initialOffset)
@@ -422,15 +442,6 @@ public struct ChatDetailView: View {
                 .onChange(of: messages.last?.id) { previous, latest in
                     handleLastMessageChange(previous, latest)
                 }
-                // Keep the scroll surface behind the glass. The bar supplies the
-                // actual scroll inset; its measurement only positions the arrow
-                // and determines which messages are visible above the input.
-                .safeAreaBar(edge: .bottom, spacing: 0) {
-                    inputBar
-                        .onGeometryChange(for: CGFloat.self) { $0.size.height } action: { height in
-                            composerHeight = height
-                        }
-                }
                 .overlay {
                     if messages.isEmpty && (refreshFailed || connection.state == .offline) {
                         if connection.state == .offline {
@@ -443,8 +454,15 @@ public struct ChatDetailView: View {
                     }
                 }
 
-                latestButtonOverlay
-                    .padding(.bottom, composerHeight)
+                VStack(spacing: 0) {
+                    latestButtonOverlay
+                        .frame(maxWidth: .infinity, alignment: .trailing)
+                    inputBar
+                        .fixedSize(horizontal: false, vertical: true)
+                        .onGeometryChange(for: CGFloat.self) { $0.size.height } action: { height in
+                            composerHeight = height
+                        }
+                }
             }
             .coordinateSpace(name: ChatSpace.viewport)
         }
@@ -860,25 +878,28 @@ public struct ChatDetailView: View {
     }
 
     private func observeConversation(_ current: ChatSession) async {
+        var lastOutcome: Bool?
         while !Task.isCancelled && session == current {
             let success = await repo.refreshMessages(chatId: current.chatId)
             guard !Task.isCancelled, session == current else { return }
+            if lastOutcome != success {
+                AppDiagnostics.shared.log("[Messenger] history success=\(success) transport=\(current.connection)")
+                lastOutcome = success
+            }
             refreshFailed = !success
             if success { syncMessages(remoteList: repo.loadMessagesFromDisk(chatId: current.chatId)) }
-
-            if current.connection == .reconnecting {
-                async let presence = UserPresenceService.shared.fetchUserPresence(userId: peerUser.id)
-                let typing = await UserPresenceService.shared.isPeerTyping(chatId: current.chatId, peerUserId: peerUser.id)
-                _ = await presence
-                guard !Task.isCancelled, session == current else { return }
-                fallbackTyping = typing
-            } else {
-                _ = await UserPresenceService.shared.fetchUserPresence(userId: peerUser.id)
-            }
 
             let base = NetworkMonitor.shared.adaptivePolicy.messengerPollIntervalSeconds
             let seconds = success && current.connection == .live ? max(24, base * 6) : max(1.6, min(4, base * 0.55))
             try? await Task.sleep(for: .seconds(seconds))
+        }
+    }
+
+    // A slow presence endpoint must never block the next history request.
+    private func observePeer(_ current: ChatSession) async {
+        while !Task.isCancelled && session == current {
+            _ = await UserPresenceService.shared.fetchUserPresence(userId: peerUser.id)
+            try? await Task.sleep(for: .seconds(current.connection == .live ? 25 : 15))
         }
     }
 
