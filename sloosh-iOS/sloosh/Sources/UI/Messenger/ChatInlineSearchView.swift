@@ -270,13 +270,65 @@ struct ChatInlineSearchFooter: View {
 
 struct ChatInlineSearchResultsOverlay: View {
     let state: InChatSearchState
-    let peerUser: SlooshUser
-    let currentUserId: String
     let bottomInset: CGFloat
     let background: Color
+    let senderInfo: (ChatSearchHit) -> (name: String, avatarSource: String?, fallback: String, isChannel: Bool)
     let onSelectHit: (String) -> Void
     let onLoadMore: () -> Void
     let onRetry: () -> Void
+
+    init(
+        state: InChatSearchState,
+        peerUser: SlooshUser,
+        currentUserId: String,
+        bottomInset: CGFloat,
+        background: Color,
+        onSelectHit: @escaping (String) -> Void,
+        onLoadMore: @escaping () -> Void,
+        onRetry: @escaping () -> Void
+    ) {
+        self.state = state
+        self.bottomInset = bottomInset
+        self.background = background
+        self.senderInfo = { hit in
+            let isFromMe = hit.senderId == currentUserId
+            let currentUser = AuthRepository.shared.currentUser
+            return (
+                name: isFromMe ? "Вы" : peerUser.displayTitle,
+                avatarSource: isFromMe ? currentUser?.photoURL : peerUser.avatarUrl,
+                fallback: isFromMe ? (currentUser?.displayTitle ?? "Я") : peerUser.displayTitle,
+                isChannel: false
+            )
+        }
+        self.onSelectHit = onSelectHit
+        self.onLoadMore = onLoadMore
+        self.onRetry = onRetry
+    }
+
+    init(
+        state: InChatSearchState,
+        channel: ChannelModel,
+        bottomInset: CGFloat,
+        background: Color,
+        onSelectHit: @escaping (String) -> Void,
+        onLoadMore: @escaping () -> Void,
+        onRetry: @escaping () -> Void
+    ) {
+        self.state = state
+        self.bottomInset = bottomInset
+        self.background = background
+        self.senderInfo = { _ in
+            (
+                name: channel.name,
+                avatarSource: channel.avatarUrl,
+                fallback: channel.name,
+                isChannel: true
+            )
+        }
+        self.onSelectHit = onSelectHit
+        self.onLoadMore = onLoadMore
+        self.onRetry = onRetry
+    }
 
     @Environment(\.colorScheme) private var colorScheme
 
@@ -285,11 +337,10 @@ struct ChatInlineSearchResultsOverlay: View {
             LazyVStack(spacing: 0) {
                 ForEach(state.hits) { hit in
                     let isActive = state.activeHit?.id == hit.id
-                    let isFromMe = hit.senderId == currentUserId
                     Button {
                         onSelectHit(hit.id)
                     } label: {
-                        rowContent(hit: hit, isFromMe: isFromMe, isActive: isActive)
+                        rowContent(hit: hit, isActive: isActive)
                     }
                     .buttonStyle(.plain)
 
@@ -335,24 +386,22 @@ struct ChatInlineSearchResultsOverlay: View {
         .scrollEdgeEffectStyle(.soft, for: .all)
     }
 
-    private func rowContent(hit: ChatSearchHit, isFromMe: Bool, isActive: Bool) -> some View {
-        let currentUser = AuthRepository.shared.currentUser
-        let senderName = isFromMe ? "Вы" : peerUser.displayTitle
-        let avatarSource = isFromMe ? currentUser?.photoURL : peerUser.avatarUrl
-        let avatarFallback = isFromMe ? (currentUser?.displayTitle ?? "Я") : peerUser.displayTitle
+    private func rowContent(hit: ChatSearchHit, isActive: Bool) -> some View {
+        let sender = senderInfo(hit)
 
         return HStack(alignment: .top, spacing: 12) {
             SlooshAvatarView(
-                avatarSource: avatarSource,
-                fallbackText: avatarFallback,
+                avatarSource: sender.avatarSource,
+                fallbackText: sender.fallback,
                 size: 36,
+                isChannel: sender.isChannel,
                 showOnline: false
             )
             .padding(.top, 2)
 
             VStack(alignment: .leading, spacing: 3) {
                 HStack(spacing: 8) {
-                    Text(senderName)
+                    Text(sender.name)
                         .font(.system(size: 14, weight: .semibold))
                         .foregroundStyle(.primary)
                         .lineLimit(1)

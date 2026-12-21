@@ -9,6 +9,8 @@ public final class MessengerRepository: ObservableObject {
     @Published public private(set) var conversations: [ChatConversation] = []
     @Published public private(set) var subscribedChannels: [ChannelModel] = []
     @Published public private(set) var publicChannels: [ChannelModel] = []
+    @Published public private(set) var channelMutedIds: Set<String> = []
+    @Published public private(set) var channelLastReadMs: [String: Int64] = [:]
     @Published public var searchResults: [SlooshUser] = []
     @Published public private(set) var isLoading: Bool = false
 
@@ -20,6 +22,7 @@ public final class MessengerRepository: ObservableObject {
     private var accountScope: String { AuthRepository.shared.currentUser?.id ?? "guest" }
     private var deletedMessageIdsKey: String { "sloosh_messenger_deleted_message_ids_v2_\(accountScope)" }
     private var outboxKey: String { "sloosh_messenger_outbox_queue_v2_\(accountScope)" }
+    private var pendingSubscriptionChannelIds: Set<String> = []
 
     private var cancellables = Set<AnyCancellable>()
     private var lastKnownUserId: String? = nil
@@ -74,8 +77,49 @@ public final class MessengerRepository: ObservableObject {
     }()
     private var serverClockOffsetMs: Int64 = 0
 
-    public var totalUnreadCount: Int {
+    public var unreadDirectCount: Int {
         conversations.reduce(0) { $0 + $1.unreadCount }
+    }
+
+    public var unreadChannelCount: Int {
+        let uid = accountScope
+        guard uid != "guest" else { return 0 }
+        return subscribedChannels.reduce(0) { total, channel in
+            let unread = ChannelPolicy.isUnread(
+                lastPostTimestampMs: channel.lastPostTimestampMs,
+                lastReadMs: channelLastReadMs[channel.id] ?? 0,
+                ownerId: channel.ownerId,
+                currentUserId: uid
+            )
+            let count = ChannelPolicy.shouldCountTowardBadge(
+                isUnread: unread,
+                isMuted: isChannelMuted(channelId: channel.id)
+            ) ? 1 : 0
+            return total + count
+        }
+    }
+
+    public var totalUnreadCount: Int {
+        unreadDirectCount + unreadChannelCount
+    }
+
+    public func hasUnreadPosts(channel: ChannelModel) -> Bool {
+        ChannelPolicy.isUnread(
+            lastPostTimestampMs: channel.lastPostTimestampMs,
+            lastReadMs: channelLastReadMs[channel.id] ?? 0,
+            ownerId: channel.ownerId,
+            currentUserId: accountScope
+        )
+    }
+
+    public func categoryUnreadCounts() -> [MessengerCategory: Int] {
+        let direct = unreadDirectCount
+        let channels = unreadChannelCount
+        return [
+            .all: direct + channels,
+            .direct: direct,
+            .channels: channels
+        ]
     }
 
     public func isMessageDeletedLocally(_ messageId: String) -> Bool {
@@ -188,6 +232,7 @@ public final class MessengerRepository: ObservableObject {
         self.conversations = loadConversationsFromDisk(userId: currentId)
         self.subscribedChannels = loadSubscribedChannelsFromDisk(userId: currentId)
         self.publicChannels = loadPublicChannelsFromDisk()
+        loadChannelPreferencesFromDisk(userId: currentId)
         loadDeletedMessageIds()
         loadOutboxFromDisk()
 
@@ -420,6 +465,8 @@ public final class MessengerRepository: ObservableObject {
         lastProfileSyncUserId = nil
         activeChatId = nil
         activeChannelId = nil
+        viewedPostsInSession.removeAll()
+        pendingSubscriptionChannelIds.removeAll()
         hasSeededChatNotificationBaseline = false
         hasSeededChannelNotificationBaseline = false
         knownNotifiedChatTimestamps.removeAll()
@@ -429,6 +476,7 @@ public final class MessengerRepository: ObservableObject {
         // Clear in-memory user-specific state & reload scoped data
         loadDeletedMessageIds()
         loadOutboxFromDisk()
+        loadChannelPreferencesFromDisk(userId: newId)
         self.conversations = loadConversationsFromDisk(userId: newId)
         self.subscribedChannels = loadSubscribedChannelsFromDisk(userId: newId)
         self.searchResults = []
@@ -438,6 +486,7 @@ public final class MessengerRepository: ObservableObject {
                 Task { await self.drainOutboxQueue() }
                 await self.syncCurrentUserProfile(force: true)
                 await self.fetchConversations()
+                _ = await self.fetchSubscribedChannels()
             }
         } else {
             stopConversationsPolling()
@@ -458,6 +507,10 @@ public final class MessengerRepository: ObservableObject {
         lastProfileSyncUserId = nil
         activeChatId = nil
         activeChannelId = nil
+        viewedPostsInSession.removeAll()
+        pendingSubscriptionChannelIds.removeAll()
+        channelMutedIds.removeAll()
+        channelLastReadMs.removeAll()
         hasSeededChatNotificationBaseline = false
         hasSeededChannelNotificationBaseline = false
         knownNotifiedChatTimestamps.removeAll()
@@ -655,13 +708,13 @@ public final class MessengerRepository: ObservableObject {
         }
 
         guard let url = await makeURL(path: "channelTags/\(clean)") else {
-            return (true, "Тег доступен")
+            return (false, "Не удалось проверить тег")
         }
 
         do {
             let (data, response) = try await URLSession.shared.data(from: url)
             guard let httpResp = response as? HTTPURLResponse, (200...299).contains(httpResp.statusCode) else {
-                return (true, "Тег свободен")
+                return (false, "Не удалось проверить тег")
             }
             if data.isEmpty || String(data: data, encoding: .utf8) == "null" {
                 return (true, "Тег свободен")
@@ -673,7 +726,7 @@ public final class MessengerRepository: ObservableObject {
                 return (false, "Тег @\(clean) уже занят")
             }
         } catch {
-            return (true, "Тег свободен")
+            return (false, "Нет сети · не удалось проверить тег")
         }
     }
 
@@ -707,22 +760,19 @@ public final class MessengerRepository: ObservableObject {
         }
     }
 
-    public func claimChannelTag(_ tag: String, channelId: String) async {
+    @discardableResult
+    public func claimChannelTag(_ tag: String, channelId: String) async -> Bool {
         let clean = TagValidator.sanitize(tag)
-        guard !clean.isEmpty, let url = await makeURL(path: "channelTags/\(clean)") else { return }
-        var req = URLRequest(url: url)
-        req.httpMethod = "PUT"
-        req.setValue("application/json", forHTTPHeaderField: "Content-Type")
-        req.httpBody = try? JSONEncoder().encode(channelId)
-        _ = try? await URLSession.shared.data(for: req)
+        guard !clean.isEmpty, MessageMutation.validKey(channelId),
+              let url = await makeURL(path: "channelTags/\(clean)") else { return false }
+        return await confirmedWrite(url, method: "PUT", body: channelId)
     }
 
-    public func releaseChannelTag(_ tag: String) async {
+    @discardableResult
+    public func releaseChannelTag(_ tag: String) async -> Bool {
         let clean = TagValidator.sanitize(tag)
-        guard !clean.isEmpty, let url = await makeURL(path: "channelTags/\(clean)") else { return }
-        var req = URLRequest(url: url)
-        req.httpMethod = "DELETE"
-        _ = try? await URLSession.shared.data(for: req)
+        guard !clean.isEmpty, let url = await makeURL(path: "channelTags/\(clean)") else { return false }
+        return await confirmedWrite(url, method: "DELETE")
     }
 
     @discardableResult
@@ -977,80 +1027,11 @@ public final class MessengerRepository: ObservableObject {
             _ = try? await URLSession.shared.data(for: req)
         }
 
-        // 3. Also push all owned channels to Firebase to ensure they exist on the server
-        await syncOwnedChannelsToFirebase()
+        // Never auto-upload cached channels back over canonical server state (prevents resurrecting deleted channels).
     }
 
     public func syncOwnedChannelsToFirebase() async {
-        guard let currentUser = AuthRepository.shared.currentUser, !currentUser.isAnonymous else { return }
-
-        let myChannels = (self.subscribedChannels + self.publicChannels).filter { $0.ownerId == currentUser.id }
-        var uniqueMap: [String: ChannelModel] = [:]
-        for ch in myChannels {
-            var mutable = ch
-            // Auto-migrate synthetic tags to clean name tag if available
-            if mutable.tag.hasPrefix("channel_") || mutable.tag.isEmpty {
-                let nameTag = TagValidator.sanitize(mutable.name)
-                if nameTag.count >= 3 {
-                    mutable.tag = nameTag
-                }
-            }
-            uniqueMap[mutable.id] = mutable
-        }
-
-        // Save updated channels locally
-        let updatedSubs = self.subscribedChannels.map { uniqueMap[$0.id] ?? $0 }
-        self.subscribedChannels = updatedSubs
-        saveSubscribedChannelsToDisk(updatedSubs)
-
-        let updatedPubs = self.publicChannels.map { uniqueMap[$0.id] ?? $0 }
-        self.publicChannels = updatedPubs
-        savePublicChannelsToDisk(updatedPubs)
-
-        for (_, channel) in uniqueMap {
-            let encodedData = try? JSONEncoder().encode(channel)
-
-            // 1. Root /channels/{id}
-            if let url = await makeURL(path: "channels/\(channel.id)") {
-                var req = URLRequest(url: url)
-                req.httpMethod = "PUT"
-                req.setValue("application/json", forHTTPHeaderField: "Content-Type")
-                req.httpBody = encodedData
-                _ = try? await URLSession.shared.data(for: req)
-            }
-
-            // 2. /public_channels/{id}
-            if let url = await makeURL(path: "public_channels/\(channel.id)") {
-                var req = URLRequest(url: url)
-                req.httpMethod = "PUT"
-                req.setValue("application/json", forHTTPHeaderField: "Content-Type")
-                req.httpBody = encodedData
-                _ = try? await URLSession.shared.data(for: req)
-            }
-
-            // 3. /users/{uid}/channels/{id}
-            if let url = await makeURL(path: "users/\(currentUser.id)/channels/\(channel.id)") {
-                var req = URLRequest(url: url)
-                req.httpMethod = "PUT"
-                req.setValue("application/json", forHTTPHeaderField: "Content-Type")
-                req.httpBody = encodedData
-                _ = try? await URLSession.shared.data(for: req)
-            }
-
-            // 4. Claim tag in /channelTags
-            let clean = TagValidator.sanitize(channel.tag)
-            if !clean.isEmpty {
-                await claimChannelTag(clean, channelId: channel.id)
-            }
-
-            // 5. Also claim name tag if different and valid
-            let cleanName = TagValidator.sanitize(channel.name)
-            if !cleanName.isEmpty && cleanName != clean && cleanName.count >= 3 {
-                await claimChannelTag(cleanName, channelId: channel.id)
-            }
-
-            // A cached page is never a source of writes.
-        }
+        // Kept as a no-op for API compatibility: cached pages must never overwrite canonical server channels.
     }
 
     public func searchUsers(query: String, publishResults: Bool = true) async -> [SlooshUser] {
@@ -2224,29 +2205,31 @@ public final class MessengerRepository: ObservableObject {
         guard let currentUser = AuthRepository.shared.currentUser, !currentUser.isAnonymous else {
             return nil
         }
+        guard NetworkMonitor.shared.isConnected else { return nil }
+
+        let trimmedName = name.trimmingCharacters(in: .whitespacesAndNewlines)
+        let trimmedDescription = description.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard ChannelPolicy.validateName(trimmedName).isValid,
+              ChannelPolicy.validateDescription(trimmedDescription).isValid else { return nil }
 
         let cleanTag = TagValidator.sanitize(tag)
-        let validation = TagValidator.validate(cleanTag)
-        guard validation.isValid else { return nil }
+        guard TagValidator.validate(cleanTag).isValid else { return nil }
 
-        // Check availability
-        let check = await checkChannelTagAvailability(tag: cleanTag)
-        guard check.isAvailable else { return nil }
+        let availability = await checkChannelTagAvailability(tag: cleanTag)
+        guard availability.isAvailable else { return nil }
 
         let now = Int64(Date().timeIntervalSince1970 * 1000)
         let channelId = "ch_\(now)_\(UUID().uuidString.prefix(6).lowercased())"
-        let creatorName = currentUser.displayTitle
-
         let channel = ChannelModel(
             id: channelId,
             tag: cleanTag,
-            name: name.trimmingCharacters(in: .whitespacesAndNewlines),
-            description: description.trimmingCharacters(in: .whitespacesAndNewlines),
+            name: trimmedName,
+            description: trimmedDescription,
             avatarEmoji: nil,
             avatarUrl: avatarUrl,
             accentColorHex: accentColorHex,
             ownerId: currentUser.id,
-            ownerName: creatorName,
+            ownerName: currentUser.displayTitle,
             createdAtMs: now,
             updatedAtMs: now,
             subscriberCount: 1,
@@ -2256,95 +2239,124 @@ public final class MessengerRepository: ObservableObject {
             lastPostTimestampMs: nil
         )
 
-        // 1. Optimistically insert into subscribedChannels & publicChannels & disk cache
-        var currentSubscribed = self.subscribedChannels
+        guard let encodedData = try? JSONEncoder().encode(channel),
+              let channelDict = try? JSONSerialization.jsonObject(with: encodedData),
+              let channelUrl = await makeURL(path: "channels/\(channelId)"),
+              accountScope == currentUser.id else { return nil }
+
+        // 1. Create canonical /channels/{channelId} first (anchor for ownerId RTDB rules).
+        guard await confirmedWrite(channelUrl, method: "PUT", body: channelDict),
+              accountScope == currentUser.id else { return nil }
+
+        // 2. Claim unique @tag. If another user won the race, roll back cleanly.
+        guard await claimChannelTag(cleanTag, channelId: channelId),
+              accountScope == currentUser.id else {
+            _ = await confirmedWrite(channelUrl, method: "DELETE")
+            return nil
+        }
+
+        // 3. Mirror to legacy public_channels and register lightweight subscription (no duplicated base64 channel copy).
+        if let pubUrl = await makeURL(path: "public_channels/\(channelId)") {
+            _ = await confirmedWrite(pubUrl, method: "PUT", body: channelDict)
+        }
+        if let subUrl = await makeURL(path: "user_channel_subscriptions/\(currentUser.id)/\(channelId)") {
+            let subPayload: [String: Any] = [
+                "channelId": channelId,
+                "subscribedAtMs": now,
+                "isMuted": false
+            ]
+            _ = await confirmedWrite(subUrl, method: "PUT", body: subPayload)
+        }
+        if let subscriberUrl = await makeURL(path: "channel_subscribers/\(channelId)/\(currentUser.id)") {
+            _ = await confirmedWrite(subscriberUrl, method: "PUT", body: ["subscribedAtMs": now])
+        }
+
+        guard accountScope == currentUser.id else { return nil }
+
+        // 4. Update local state only after canonical creation succeeded.
+        var currentSubscribed = self.subscribedChannels.filter { $0.id != channel.id }
         currentSubscribed.insert(channel, at: 0)
         self.subscribedChannels = currentSubscribed
-        saveSubscribedChannelsToDisk(currentSubscribed)
+        saveSubscribedChannelsToDisk(currentSubscribed, userId: currentUser.id)
 
-        var currentPublic = self.publicChannels
-        if !currentPublic.contains(where: { $0.id == channel.id }) {
-            currentPublic.insert(channel, at: 0)
-            self.publicChannels = currentPublic
-            savePublicChannelsToDisk(currentPublic)
-        }
+        var currentPublic = self.publicChannels.filter { $0.id != channel.id }
+        currentPublic.insert(channel, at: 0)
+        self.publicChannels = currentPublic
+        savePublicChannelsToDisk(currentPublic)
 
-        // 2. Firebase REST Calls
-        let encodedData = try? JSONEncoder().encode(channel)
-
-        // 2a. PUT /channels/{channelId}.json (must precede channelTags so ownerId rule passes)
-        if let channelUrl = await makeURL(path: "channels/\(channelId)") {
-            var req = URLRequest(url: channelUrl)
-            req.httpMethod = "PUT"
-            req.setValue("application/json", forHTTPHeaderField: "Content-Type")
-            req.httpBody = encodedData
-            _ = try? await URLSession.shared.data(for: req)
-        }
-
-        // 2b. Claim tag index after /channels/{channelId} exists with ownerId == auth.uid
-        await claimChannelTag(cleanTag, channelId: channelId)
-
-        // 3b. PUT /public_channels/{channelId}.json
-        if let pubUrl = await makeURL(path: "public_channels/\(channelId)") {
-            var req = URLRequest(url: pubUrl)
-            req.httpMethod = "PUT"
-            req.setValue("application/json", forHTTPHeaderField: "Content-Type")
-            req.httpBody = encodedData
-            _ = try? await URLSession.shared.data(for: req)
-        }
-
-        // 3c. PUT /users/{userId}/channels/{channelId}.json (Guaranteed write permission)
-        if let userChanUrl = await makeURL(path: "users/\(currentUser.id)/channels/\(channelId)") {
-            var req = URLRequest(url: userChanUrl)
-            req.httpMethod = "PUT"
-            req.setValue("application/json", forHTTPHeaderField: "Content-Type")
-            req.httpBody = encodedData
-            _ = try? await URLSession.shared.data(for: req)
-        }
-
-        // 3d. PUT /user_channel_subscriptions/{userId}/{channelId}.json
-        let subscription = ChannelSubscription(
-            channelId: channelId,
-            channel: channel,
-            subscribedAtMs: now,
-            isMuted: false
-        )
-        if let subUrl = await makeURL(path: "user_channel_subscriptions/\(currentUser.id)/\(channelId)") {
-            var req = URLRequest(url: subUrl)
-            req.httpMethod = "PUT"
-            req.setValue("application/json", forHTTPHeaderField: "Content-Type")
-            req.httpBody = try? JSONEncoder().encode(subscription)
-            _ = try? await URLSession.shared.data(for: req)
-        }
-
-        // 3e. PUT /channel_subscribers/{channelId}/{userId}.json
-        if let subscriberUrl = await makeURL(path: "channel_subscribers/\(channelId)/\(currentUser.id)") {
-            var req = URLRequest(url: subscriberUrl)
-            req.httpMethod = "PUT"
-            req.setValue("application/json", forHTTPHeaderField: "Content-Type")
-            let subPayload: [String: Any] = ["subscribedAtMs": now]
-            req.httpBody = try? JSONSerialization.data(withJSONObject: subPayload)
-            _ = try? await URLSession.shared.data(for: req)
-        }
-
+        SlooshRealtimeClient.shared.subscribeChannels(ids: [channel.id])
         return channel
     }
 
     public func updateChannelMetadata(channel: ChannelModel, oldTag: String? = nil) async -> Bool {
-        var updated = channel
-        updated.updatedAtMs = Int64(Date().timeIntervalSince1970 * 1000)
+        guard let currentUser = AuthRepository.shared.currentUser, !currentUser.isAnonymous,
+              currentUser.id == channel.ownerId,
+              MessageMutation.validKey(channel.id),
+              NetworkMonitor.shared.isConnected else { return false }
 
-        if let old = oldTag, !old.isEmpty && old != updated.tag {
-            await releaseChannelTag(old)
-            await claimChannelTag(updated.tag, channelId: updated.id)
+        let trimmedName = channel.name.trimmingCharacters(in: .whitespacesAndNewlines)
+        let trimmedDescription = channel.description.trimmingCharacters(in: .whitespacesAndNewlines)
+        let cleanTag = TagValidator.sanitize(channel.tag)
+        guard ChannelPolicy.validateName(trimmedName).isValid,
+              ChannelPolicy.validateDescription(trimmedDescription).isValid,
+              TagValidator.validate(cleanTag).isValid else { return false }
+
+        let normalizedOldTag = oldTag.map(TagValidator.sanitize)
+        let tagChanged = (normalizedOldTag?.isEmpty == false && normalizedOldTag != cleanTag)
+
+        // 1. If changing tag, claim the NEW tag BEFORE touching metadata or releasing the old tag.
+        if tagChanged {
+            guard await claimChannelTag(cleanTag, channelId: channel.id),
+                  accountScope == currentUser.id else { return false }
         }
 
-        // 1. Optimistic update
+        let updatedAtMs = Int64(Date().timeIntervalSince1970 * 1000)
+        var updated = channel
+        updated.name = trimmedName
+        updated.description = trimmedDescription
+        updated.tag = cleanTag
+        updated.updatedAtMs = updatedAtMs
+
+        // PATCH only metadata fields so concurrent subscriberCount / lastPost / pinnedPostId are preserved.
+        var patch: [String: Any] = [
+            "name": trimmedName,
+            "description": trimmedDescription,
+            "tag": cleanTag,
+            "updatedAtMs": updatedAtMs,
+            "isPublic": updated.isPublic
+        ]
+        if let avatar = updated.avatarUrl {
+            patch["avatarUrl"] = avatar
+        } else {
+            patch["avatarUrl"] = NSNull()
+        }
+
+        guard let channelUrl = await makeURL(path: "channels/\(channel.id)"),
+              await confirmedWrite(channelUrl, method: "PATCH", body: patch),
+              accountScope == currentUser.id else {
+            if tagChanged {
+                _ = await releaseChannelTag(cleanTag)
+            }
+            return false
+        }
+
+        // Best-effort sync to legacy public_channels and release old tag after canonical PATCH succeeds.
+        if let pubUrl = await makeURL(path: "public_channels/\(channel.id)") {
+            _ = await confirmedWrite(pubUrl, method: "PATCH", body: patch)
+        }
+        if tagChanged, let old = normalizedOldTag {
+            _ = await releaseChannelTag(old)
+        }
+
         var subs = self.subscribedChannels
         if let sIdx = subs.firstIndex(where: { $0.id == channel.id }) {
+            updated.subscriberCount = subs[sIdx].subscriberCount
+            updated.pinnedPostId = subs[sIdx].pinnedPostId
+            updated.lastPostText = subs[sIdx].lastPostText
+            updated.lastPostTimestampMs = subs[sIdx].lastPostTimestampMs
             subs[sIdx] = updated
             self.subscribedChannels = subs
-            saveSubscribedChannelsToDisk(subs)
+            saveSubscribedChannelsToDisk(subs, userId: currentUser.id)
         }
 
         var pubs = self.publicChannels
@@ -2354,114 +2366,54 @@ public final class MessengerRepository: ObservableObject {
             savePublicChannelsToDisk(pubs)
         }
 
-        let updatedData = try? JSONEncoder().encode(updated)
-
-        // 2. PUT /channels/{channelId}.json
-        if let channelUrl = await makeURL(path: "channels/\(channel.id)") {
-            var req = URLRequest(url: channelUrl)
-            req.httpMethod = "PUT"
-            req.setValue("application/json", forHTTPHeaderField: "Content-Type")
-            req.httpBody = updatedData
-            _ = try? await URLSession.shared.data(for: req)
-        }
-
-        // 3. PUT /public_channels/{channelId}.json
-        if let pubUrl = await makeURL(path: "public_channels/\(channel.id)") {
-            var req = URLRequest(url: pubUrl)
-            req.httpMethod = "PUT"
-            req.setValue("application/json", forHTTPHeaderField: "Content-Type")
-            req.httpBody = updatedData
-            _ = try? await URLSession.shared.data(for: req)
-        }
-
-        // 4. PUT /users/{ownerId}/channels/{channelId}.json
-        if let userChanUrl = await makeURL(path: "users/\(channel.ownerId)/channels/\(channel.id)") {
-            var req = URLRequest(url: userChanUrl)
-            req.httpMethod = "PUT"
-            req.setValue("application/json", forHTTPHeaderField: "Content-Type")
-            req.httpBody = updatedData
-            _ = try? await URLSession.shared.data(for: req)
-        }
-
-        // 5. PUT /user_channel_subscriptions/{ownerId}/{channelId}/channel.json
-        if let subUrl = await makeURL(path: "user_channel_subscriptions/\(channel.ownerId)/\(channel.id)/channel") {
-            var req = URLRequest(url: subUrl)
-            req.httpMethod = "PUT"
-            req.setValue("application/json", forHTTPHeaderField: "Content-Type")
-            req.httpBody = updatedData
-            _ = try? await URLSession.shared.data(for: req)
-        }
-
         return true
     }
 
     public func deleteChannel(channelId: String) async -> Bool {
-        guard let currentUser = AuthRepository.shared.currentUser, !currentUser.isAnonymous else {
+        guard let currentUser = AuthRepository.shared.currentUser, !currentUser.isAnonymous,
+              MessageMutation.validKey(channelId),
+              NetworkMonitor.shared.isConnected else {
             return false
         }
 
         let existingTag = subscribedChannels.first(where: { $0.id == channelId })?.tag
             ?? publicChannels.first(where: { $0.id == channelId })?.tag
 
-        // 1. Remove from local collections and disk caches
+        // Remove dependent nodes BEFORE /channels/{channelId} so ownerId RTDB rules succeed.
+        if let tag = existingTag, !tag.isEmpty {
+            _ = await releaseChannelTag(tag)
+        }
+        if let postsUrl = await makeURL(path: "channel_posts/\(channelId)") {
+            _ = await confirmedWrite(postsUrl, method: "DELETE")
+        }
+        if let subsUrl = await makeURL(path: "channel_subscribers/\(channelId)") {
+            _ = await confirmedWrite(subsUrl, method: "DELETE")
+        }
+        if let pubUrl = await makeURL(path: "public_channels/\(channelId)") {
+            _ = await confirmedWrite(pubUrl, method: "DELETE")
+        }
+        if let userChanUrl = await makeURL(path: "users/\(currentUser.id)/channels/\(channelId)") {
+            _ = await confirmedWrite(userChanUrl, method: "DELETE")
+        }
+        if let userSubUrl = await makeURL(path: "user_channel_subscriptions/\(currentUser.id)/\(channelId)") {
+            _ = await confirmedWrite(userSubUrl, method: "DELETE")
+        }
+
+        // Delete canonical /channels/{channelId} LAST and confirm before clearing local state.
+        guard let channelUrl = await makeURL(path: "channels/\(channelId)"),
+              await confirmedWrite(channelUrl, method: "DELETE"),
+              accountScope == currentUser.id else {
+            return false
+        }
+
         self.subscribedChannels.removeAll(where: { $0.id == channelId })
-        saveSubscribedChannelsToDisk(self.subscribedChannels)
+        saveSubscribedChannelsToDisk(self.subscribedChannels, userId: currentUser.id)
 
         self.publicChannels.removeAll(where: { $0.id == channelId })
         savePublicChannelsToDisk(self.publicChannels)
 
         saveChannelPostsToDisk([], channelId: channelId)
-
-        // 2. REST deletions — remove dependent nodes BEFORE /channels/{channelId}
-        // so RTDB rules verifying channels/{channelId}/ownerId == auth.uid succeed.
-        Task {
-            if let tag = existingTag, !tag.isEmpty {
-                await releaseChannelTag(tag)
-            }
-
-            // DELETE /channel_posts/{channelId}.json
-            if let postsUrl = await makeURL(path: "channel_posts/\(channelId)") {
-                var req = URLRequest(url: postsUrl)
-                req.httpMethod = "DELETE"
-                _ = try? await URLSession.shared.data(for: req)
-            }
-
-            // DELETE /channel_subscribers/{channelId}.json
-            if let subsUrl = await makeURL(path: "channel_subscribers/\(channelId)") {
-                var req = URLRequest(url: subsUrl)
-                req.httpMethod = "DELETE"
-                _ = try? await URLSession.shared.data(for: req)
-            }
-
-            // DELETE /public_channels/{channelId}.json
-            if let pubUrl = await makeURL(path: "public_channels/\(channelId)") {
-                var req = URLRequest(url: pubUrl)
-                req.httpMethod = "DELETE"
-                _ = try? await URLSession.shared.data(for: req)
-            }
-
-            // DELETE /users/{userId}/channels/{channelId}.json
-            if let userChanUrl = await makeURL(path: "users/\(currentUser.id)/channels/\(channelId)") {
-                var req = URLRequest(url: userChanUrl)
-                req.httpMethod = "DELETE"
-                _ = try? await URLSession.shared.data(for: req)
-            }
-
-            // DELETE /user_channel_subscriptions/{userId}/{channelId}.json
-            if let userSubUrl = await makeURL(path: "user_channel_subscriptions/\(currentUser.id)/\(channelId)") {
-                var req = URLRequest(url: userSubUrl)
-                req.httpMethod = "DELETE"
-                _ = try? await URLSession.shared.data(for: req)
-            }
-
-            // DELETE /channels/{channelId}.json LAST (anchor for ownerId security checks)
-            if let channelUrl = await makeURL(path: "channels/\(channelId)") {
-                var req = URLRequest(url: channelUrl)
-                req.httpMethod = "DELETE"
-                _ = try? await URLSession.shared.data(for: req)
-            }
-        }
-
+        clearChannelLocalPreferences(channelId: channelId, userId: currentUser.id)
         return true
     }
 
@@ -2475,73 +2427,110 @@ public final class MessengerRepository: ObservableObject {
         guard let currentUser = AuthRepository.shared.currentUser, !currentUser.isAnonymous else {
             return self.subscribedChannels
         }
+        let targetUid = currentUser.id
 
         if self.subscribedChannels.isEmpty {
-            self.subscribedChannels = loadSubscribedChannelsFromDisk(userId: currentUser.id)
+            self.subscribedChannels = loadSubscribedChannelsFromDisk(userId: targetUid)
         }
 
-        var combinedMap: [String: ChannelModel] = [:]
-        // Pre-fill with cached channels owned by this user
-        for ch in self.subscribedChannels where ch.ownerId == currentUser.id {
-            combinedMap[ch.id] = ch
-        }
-
-        // 1. Fetch user subscriptions from /user_channel_subscriptions/{userId}.json
-        if let subUrl = await makeURL(path: "user_channel_subscriptions/\(currentUser.id)"),
+        // 1. Read user's subscription IDs and per-channel mute flags.
+        var subscribedIds = Set<String>()
+        var remoteMutedIds = Set<String>()
+        var didFetchSubscriptions = false
+        if let subUrl = await makeURL(path: "user_channel_subscriptions/\(targetUid)"),
            let (data, response) = try? await URLSession.shared.data(from: subUrl),
            let httpResp = response as? HTTPURLResponse, (200...299).contains(httpResp.statusCode),
-           !data.isEmpty && String(data: data, encoding: .utf8) != "null",
-           let subDict = try? JSONDecoder().decode([String: ChannelSubscription].self, from: data) {
-            for (chId, sub) in subDict {
-                if let ch = sub.channel {
-                    combinedMap[ch.id] = ch
-                } else if !chId.isEmpty {
-                    if let direct = await lookupChannelByTag(chId) {
-                        combinedMap[direct.id] = direct
+           accountScope == targetUid {
+            didFetchSubscriptions = true
+            let trimmed = String(data: data, encoding: .utf8)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+            if !data.isEmpty && trimmed != "null",
+               let rawDict = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any] {
+                for (chId, val) in rawDict where MessageMutation.validKey(chId) {
+                    subscribedIds.insert(chId)
+                    if let obj = val as? [String: Any], (obj["isMuted"] as? Bool) == true {
+                        remoteMutedIds.insert(chId)
                     }
                 }
             }
         }
 
-        // 2. Fetch owned channels from /users/{userId}/channels.json
-        if let ownedUrl = await makeURL(path: "users/\(currentUser.id)/channels"),
-           let (ownedData, ownedResp) = try? await URLSession.shared.data(from: ownedUrl),
-           let httpOwnedResp = ownedResp as? HTTPURLResponse, (200...299).contains(httpOwnedResp.statusCode),
-           !ownedData.isEmpty && String(data: ownedData, encoding: .utf8) != "null" {
-            if let ownedDict = try? JSONDecoder().decode([String: ChannelModel].self, from: ownedData) {
-                for (_, ch) in ownedDict {
-                    combinedMap[ch.id] = ch
-                }
-            } else if let rawDict = (try? JSONSerialization.jsonObject(with: ownedData)) as? [String: Any] {
-                for (chId, val) in rawDict {
-                    if let chDict = val as? [String: Any],
-                       let ch = parseChannelDict(chDict, fallbackId: chId) {
-                        combinedMap[ch.id] = ch
-                    }
-                }
-            }
-        }
-
-        // 3. Fetch from /channels.json and find any channels owned by this user
+        // 2. Read canonical /channels once to hydrate both subscribedChannels and publicChannels.
+        var canonicalById: [String: ChannelModel] = [:]
+        var didFetchChannels = false
         if let allChannelsUrl = await makeURL(path: "channels"),
            let (channelsData, resp2) = try? await URLSession.shared.data(from: allChannelsUrl),
            let httpResp2 = resp2 as? HTTPURLResponse, (200...299).contains(httpResp2.statusCode),
-           !channelsData.isEmpty && String(data: channelsData, encoding: .utf8) != "null",
-           let rawDict = (try? JSONSerialization.jsonObject(with: channelsData)) as? [String: Any] {
-            for (chId, val) in rawDict {
-                if let chDict = val as? [String: Any],
-                   let ch = parseChannelDict(chDict, fallbackId: chId) {
-                    if ch.ownerId == currentUser.id || combinedMap[ch.id] != nil {
-                        combinedMap[ch.id] = ch
+           accountScope == targetUid {
+            didFetchChannels = true
+            let trimmed = String(data: channelsData, encoding: .utf8)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+            if !channelsData.isEmpty && trimmed != "null",
+               let rawDict = (try? JSONSerialization.jsonObject(with: channelsData)) as? [String: Any] {
+                for (chId, val) in rawDict {
+                    if let chDict = val as? [String: Any],
+                       let ch = parseChannelDict(chDict, fallbackId: chId) {
+                        canonicalById[ch.id] = ch
                     }
                 }
             }
         }
 
-        let sorted = Array(combinedMap.values).sorted { ($0.lastPostTimestampMs ?? $0.updatedAtMs) > ($1.lastPostTimestampMs ?? $1.updatedAtMs) }
+        guard accountScope == targetUid else { return [] }
+
+        if didFetchChannels {
+            let publicList = canonicalById.values
+                .filter(\.isPublic)
+                .sorted { $0.subscriberCount > $1.subscriberCount }
+            self.publicChannels = publicList
+            savePublicChannelsToDisk(publicList)
+        }
+
+        guard didFetchSubscriptions || didFetchChannels else {
+            return self.subscribedChannels
+        }
+
+        if didFetchSubscriptions {
+            var nextMuted = Set<String>()
+            for chId in subscribedIds {
+                let muted = remoteMutedIds.contains(chId)
+                if muted { nextMuted.insert(chId) }
+                UserDefaults.standard.set(muted, forKey: ChannelPolicy.muteDefaultsKey(accountId: targetUid, channelId: chId))
+            }
+            self.channelMutedIds = nextMuted
+        }
+
+        var combinedMap: [String: ChannelModel] = [:]
+        if didFetchChannels {
+            // Prune deleted channels that no longer exist in canonical /channels.
+            for (chId, ch) in canonicalById {
+                if ch.ownerId == targetUid || subscribedIds.contains(chId) {
+                    combinedMap[chId] = ch
+                }
+            }
+            if didFetchSubscriptions {
+                for orphanId in subscribedIds where canonicalById[orphanId] == nil {
+                    if let subUrl = await makeURL(path: "user_channel_subscriptions/\(targetUid)/\(orphanId)") {
+                        _ = await confirmedWrite(subUrl, method: "DELETE")
+                    }
+                }
+            }
+        } else {
+            for ch in self.subscribedChannels where ch.ownerId == targetUid || subscribedIds.contains(ch.id) {
+                combinedMap[ch.id] = ch
+            }
+        }
+
+        let sorted = combinedMap.values.sorted {
+            let lhs = $0.lastPostTimestampMs ?? $0.updatedAtMs
+            let rhs = $1.lastPostTimestampMs ?? $1.updatedAtMs
+            if lhs != rhs { return lhs > rhs }
+            return $0.id < $1.id
+        }
         self.subscribedChannels = sorted
-        saveSubscribedChannelsToDisk(sorted, userId: currentUser.id)
-        self.evaluateIncomingChannelNotifications(channels: sorted, currentUserId: currentUser.id)
+        saveSubscribedChannelsToDisk(sorted, userId: targetUid)
+        if !sorted.isEmpty && SlooshRealtimeClient.shared.isConnected {
+            SlooshRealtimeClient.shared.subscribeChannels(ids: sorted.map(\.id))
+        }
+        self.evaluateIncomingChannelNotifications(channels: sorted, currentUserId: targetUid)
         return sorted
     }
 
@@ -2756,10 +2745,15 @@ public final class MessengerRepository: ObservableObject {
     }
 
     public func subscribeToChannel(channel: ChannelModel) async -> Bool {
-        guard let currentUser = AuthRepository.shared.currentUser, !currentUser.isAnonymous else {
+        guard let currentUser = AuthRepository.shared.currentUser, !currentUser.isAnonymous,
+              MessageMutation.validKey(channel.id),
+              NetworkMonitor.shared.isConnected else {
             return false
         }
+        guard pendingSubscriptionChannelIds.insert(channel.id).inserted else { return false }
+        defer { pendingSubscriptionChannelIds.remove(channel.id) }
 
+        let targetUid = currentUser.id
         let now = Int64(Date().timeIntervalSince1970 * 1000)
         let wasSubscribed = isSubscribed(channelId: channel.id)
         var updatedChannel = channel
@@ -2767,13 +2761,34 @@ public final class MessengerRepository: ObservableObject {
             updatedChannel.subscriberCount += 1
         }
 
-        // 1. Optimistic local update
-        var subs = self.subscribedChannels
-        if !subs.contains(where: { $0.id == channel.id }) {
-            subs.insert(updatedChannel, at: 0)
+        // Write lightweight subscription metadata first (no duplicated base64 channel copy).
+        let subPayload: [String: Any] = [
+            "channelId": channel.id,
+            "subscribedAtMs": now,
+            "isMuted": isChannelMuted(channelId: channel.id)
+        ]
+        guard let subUrl = await makeURL(path: "user_channel_subscriptions/\(targetUid)/\(channel.id)"),
+              await confirmedWrite(subUrl, method: "PUT", body: subPayload),
+              accountScope == targetUid else {
+            return false
         }
+
+        guard let subscriberUrl = await makeURL(path: "channel_subscribers/\(channel.id)/\(targetUid)"),
+              await confirmedWrite(subscriberUrl, method: "PUT", body: ["subscribedAtMs": now]),
+              accountScope == targetUid else {
+            _ = await confirmedWrite(subUrl, method: "DELETE")
+            return false
+        }
+
+        if !wasSubscribed, let countUrl = await makeURL(path: "channels/\(channel.id)/subscriberCount") {
+            _ = await confirmedWrite(countUrl, method: "PUT", body: [".sv": ["increment": 1]])
+        }
+
+        var subs = self.subscribedChannels.filter { $0.id != channel.id }
+        subs.insert(updatedChannel, at: 0)
+        subs.sort { ($0.lastPostTimestampMs ?? $0.updatedAtMs) > ($1.lastPostTimestampMs ?? $1.updatedAtMs) }
         self.subscribedChannels = subs
-        saveSubscribedChannelsToDisk(subs)
+        saveSubscribedChannelsToDisk(subs, userId: targetUid)
 
         var pubs = self.publicChannels
         if let pIdx = pubs.firstIndex(where: { $0.id == channel.id }) {
@@ -2782,54 +2797,48 @@ public final class MessengerRepository: ObservableObject {
             savePublicChannelsToDisk(pubs)
         }
 
-        // 2. PUT to user_channel_subscriptions/{userId}/{channelId}.json
-        let subscription = ChannelSubscription(
-            channelId: channel.id,
-            channel: updatedChannel,
-            subscribedAtMs: now,
-            isMuted: false
-        )
-        if let subUrl = await makeURL(path: "user_channel_subscriptions/\(currentUser.id)/\(channel.id)") {
-            var req = URLRequest(url: subUrl)
-            req.httpMethod = "PUT"
-            req.setValue("application/json", forHTTPHeaderField: "Content-Type")
-            req.httpBody = try? JSONEncoder().encode(subscription)
-            _ = try? await URLSession.shared.data(for: req)
+        // Avoid lighting up an unread dot for old posts right when subscribing.
+        if let latest = updatedChannel.lastPostTimestampMs, latest > 0 {
+            markChannelAsRead(channelId: channel.id, upToMs: latest)
         }
-
-        // 3. PUT to channel_subscribers/{channelId}/{userId}.json
-        if let subscriberUrl = await makeURL(path: "channel_subscribers/\(channel.id)/\(currentUser.id)") {
-            var req = URLRequest(url: subscriberUrl)
-            req.httpMethod = "PUT"
-            req.setValue("application/json", forHTTPHeaderField: "Content-Type")
-            let subPayload: [String: Any] = ["subscribedAtMs": now]
-            req.httpBody = try? JSONSerialization.data(withJSONObject: subPayload)
-            _ = try? await URLSession.shared.data(for: req)
-        }
-
-        // 4. Atomically increment subscriberCount on /channels/{channelId}/subscriberCount.json
-        if !wasSubscribed, let countUrl = await makeURL(path: "channels/\(channel.id)/subscriberCount") {
-            _ = await confirmedWrite(countUrl, method: "PUT", body: [".sv": ["increment": 1]])
-        }
-
+        SlooshRealtimeClient.shared.subscribeChannels(ids: [channel.id])
         return true
     }
 
     public func unsubscribeFromChannel(channelId: String) async -> Bool {
-        guard let currentUser = AuthRepository.shared.currentUser, !currentUser.isAnonymous else {
+        guard let currentUser = AuthRepository.shared.currentUser, !currentUser.isAnonymous,
+              MessageMutation.validKey(channelId),
+              NetworkMonitor.shared.isConnected else {
+            return false
+        }
+        guard pendingSubscriptionChannelIds.insert(channelId).inserted else { return false }
+        defer { pendingSubscriptionChannelIds.remove(channelId) }
+
+        let targetUid = currentUser.id
+        let wasSubscribed = subscribedChannels.contains(where: { $0.id == channelId })
+
+        guard let subUrl = await makeURL(path: "user_channel_subscriptions/\(targetUid)/\(channelId)"),
+              await confirmedWrite(subUrl, method: "DELETE"),
+              accountScope == targetUid else {
             return false
         }
 
-        // 1. Optimistic local update
+        if let subscriberUrl = await makeURL(path: "channel_subscribers/\(channelId)/\(targetUid)") {
+            _ = await confirmedWrite(subscriberUrl, method: "DELETE")
+        }
+
+        if wasSubscribed, let countUrl = await makeURL(path: "channels/\(channelId)/subscriberCount") {
+            _ = await confirmedWrite(countUrl, method: "PUT", body: [".sv": ["increment": -1]])
+        }
+
         var subs = self.subscribedChannels
-        let wasSubscribed = subs.contains(where: { $0.id == channelId })
         var updatedCount = 0
         if let idx = subs.firstIndex(where: { $0.id == channelId }) {
             updatedCount = max(0, subs[idx].subscriberCount - 1)
             subs.remove(at: idx)
         }
         self.subscribedChannels = subs
-        saveSubscribedChannelsToDisk(subs)
+        saveSubscribedChannelsToDisk(subs, userId: targetUid)
 
         var pubs = self.publicChannels
         if let pIdx = pubs.firstIndex(where: { $0.id == channelId }) {
@@ -2838,25 +2847,7 @@ public final class MessengerRepository: ObservableObject {
             savePublicChannelsToDisk(pubs)
         }
 
-        // 2. DELETE /user_channel_subscriptions/{userId}/{channelId}.json
-        if let subUrl = await makeURL(path: "user_channel_subscriptions/\(currentUser.id)/\(channelId)") {
-            var req = URLRequest(url: subUrl)
-            req.httpMethod = "DELETE"
-            _ = try? await URLSession.shared.data(for: req)
-        }
-
-        // 3. DELETE /channel_subscribers/{channelId}/{userId}.json
-        if let subscriberUrl = await makeURL(path: "channel_subscribers/\(channelId)/\(currentUser.id)") {
-            var req = URLRequest(url: subscriberUrl)
-            req.httpMethod = "DELETE"
-            _ = try? await URLSession.shared.data(for: req)
-        }
-
-        // 4. Atomically decrement subscriberCount on /channels/{channelId}/subscriberCount.json
-        if wasSubscribed, let countUrl = await makeURL(path: "channels/\(channelId)/subscriberCount") {
-            _ = await confirmedWrite(countUrl, method: "PUT", body: [".sv": ["increment": -1]])
-        }
-
+        clearChannelLocalPreferences(channelId: channelId, userId: targetUid)
         return true
     }
 
@@ -2987,11 +2978,22 @@ public final class MessengerRepository: ObservableObject {
         }
         saveChannelPostsToDisk(currentPosts, channelId: channelId)
 
-        let previewText: String
-        if let media = post.media {
-            previewText = "🎬 \(media.title)"
-        } else {
-            previewText = post.text ?? ""
+        let previewText = ChannelPolicy.formatPostPreview(text: post.text, mediaTitle: post.media?.title)
+
+        // Persist lastPost metadata on canonical /channels/{id} so subscribers receive notifications and fresh feed order.
+        var summaryPatch: [String: Any] = [
+            "lastPostText": previewText,
+            "lastPostTimestampMs": post.timestampMs,
+            "updatedAtMs": post.timestampMs
+        ]
+        if post.isPinned {
+            summaryPatch["pinnedPostId"] = post.id
+        }
+        if let channelUrl = await makeURL(path: "channels/\(channelId)") {
+            _ = await confirmedWrite(channelUrl, method: "PATCH", body: summaryPatch)
+        }
+        if let pubUrl = await makeURL(path: "public_channels/\(channelId)") {
+            _ = await confirmedWrite(pubUrl, method: "PATCH", body: summaryPatch)
         }
 
         var subs = self.subscribedChannels
@@ -3003,7 +3005,7 @@ public final class MessengerRepository: ObservableObject {
                 subs[idx].pinnedPostId = post.id
             }
             self.subscribedChannels = subs
-            saveSubscribedChannelsToDisk(subs)
+            saveSubscribedChannelsToDisk(subs, userId: proposal.authorId)
         }
 
         var pubs = self.publicChannels
@@ -3075,6 +3077,22 @@ public final class MessengerRepository: ObservableObject {
         var posts = loadChannelPostsFromDisk(channelId: channelId)
         if let index = posts.firstIndex(where: { $0.id == postId }) { posts[index] = updated }
         saveChannelPostsToDisk(posts, channelId: channelId)
+        if posts.sorted(by: { $0.timestampMs < $1.timestampMs }).last?.id == postId {
+            let previewText = ChannelPolicy.formatPostPreview(text: updated.text, mediaTitle: updated.media?.title)
+            let patch: [String: Any] = ["lastPostText": previewText]
+            if let chUrl = await makeURL(path: "channels/\(channelId)") {
+                _ = await confirmedWrite(chUrl, method: "PATCH", body: patch)
+            }
+            if let pubUrl = await makeURL(path: "public_channels/\(channelId)") {
+                _ = await confirmedWrite(pubUrl, method: "PATCH", body: patch)
+            }
+            var subs = self.subscribedChannels
+            if let idx = subs.firstIndex(where: { $0.id == channelId }) {
+                subs[idx].lastPostText = previewText
+                self.subscribedChannels = subs
+                saveSubscribedChannelsToDisk(subs, userId: uid)
+            }
+        }
         SlooshRealtimeClient.shared.sendChannelEvent(channelId: channelId, postId: postId, action: "edit", post: updated)
         return true
     }
@@ -3095,9 +3113,30 @@ public final class MessengerRepository: ObservableObject {
                 || publicChannels.first(where: { $0.id == channelId })?.pinnedPostId == postId
         }
 
-        let lastPost = currentPosts.last
-        let previewText: String? = lastPost?.media != nil ? "🎬 \(lastPost!.media!.title)" : lastPost?.text
+        let lastPost = currentPosts.sorted(by: { $0.timestampMs < $1.timestampMs }).last
+        let previewText: String? = lastPost.map { ChannelPolicy.formatPostPreview(text: $0.text, mediaTitle: $0.media?.title) }
         let previewTime = lastPost?.timestampMs
+
+        var summaryPatch: [String: Any] = [:]
+        if let previewText {
+            summaryPatch["lastPostText"] = previewText
+        } else {
+            summaryPatch["lastPostText"] = NSNull()
+        }
+        if let previewTime {
+            summaryPatch["lastPostTimestampMs"] = previewTime
+        } else {
+            summaryPatch["lastPostTimestampMs"] = NSNull()
+        }
+        if wasPinned {
+            summaryPatch["pinnedPostId"] = NSNull()
+        }
+        if let channelUrl = await makeURL(path: "channels/\(channelId)") {
+            _ = await confirmedWrite(channelUrl, method: "PATCH", body: summaryPatch)
+        }
+        if let pubUrl = await makeURL(path: "public_channels/\(channelId)") {
+            _ = await confirmedWrite(pubUrl, method: "PATCH", body: summaryPatch)
+        }
 
         var subs = self.subscribedChannels
         if let sIdx = subs.firstIndex(where: { $0.id == channelId }) {
@@ -3107,7 +3146,7 @@ public final class MessengerRepository: ObservableObject {
                 subs[sIdx].pinnedPostId = nil
             }
             self.subscribedChannels = subs
-            saveSubscribedChannelsToDisk(subs)
+            saveSubscribedChannelsToDisk(subs, userId: uid)
         }
 
         var pubs = self.publicChannels
@@ -3189,22 +3228,82 @@ public final class MessengerRepository: ObservableObject {
         }
     }
 
-    // MARK: - Channel Notifications (Mute / Unmute)
+    // MARK: - Channel Notifications, Mute & Read State (Account-Scoped)
 
-    public func isChannelMuted(channelId: String) -> Bool {
-        UserDefaults.standard.bool(forKey: "sloosh_channel_muted_\(channelId)")
+    private func loadChannelPreferencesFromDisk(userId: String) {
+        guard userId != "guest" else {
+            channelMutedIds = []
+            channelLastReadMs = [:]
+            return
+        }
+        let readKey = ChannelPolicy.lastReadDefaultsKey(accountId: userId)
+        if let dict = UserDefaults.standard.dictionary(forKey: readKey) {
+            var parsed: [String: Int64] = [:]
+            for (k, v) in dict {
+                if let n = v as? NSNumber { parsed[k] = n.int64Value }
+            }
+            channelLastReadMs = parsed
+        } else {
+            channelLastReadMs = [:]
+        }
+
+        var muted = Set<String>()
+        for ch in loadSubscribedChannelsFromDisk(userId: userId) {
+            let scopedKey = ChannelPolicy.muteDefaultsKey(accountId: userId, channelId: ch.id)
+            if UserDefaults.standard.object(forKey: scopedKey) != nil {
+                if UserDefaults.standard.bool(forKey: scopedKey) { muted.insert(ch.id) }
+            } else if UserDefaults.standard.bool(forKey: "sloosh_channel_muted_\(ch.id)") {
+                muted.insert(ch.id)
+                UserDefaults.standard.set(true, forKey: scopedKey)
+            }
+        }
+        channelMutedIds = muted
     }
 
-    public func setChannelMuted(channelId: String, isMuted: Bool) async {
-        UserDefaults.standard.set(isMuted, forKey: "sloosh_channel_muted_\(channelId)")
+    private func clearChannelLocalPreferences(channelId: String, userId: String) {
+        channelMutedIds.remove(channelId)
+        channelLastReadMs.removeValue(forKey: channelId)
+        UserDefaults.standard.removeObject(forKey: ChannelPolicy.muteDefaultsKey(accountId: userId, channelId: channelId))
+        let stored = channelLastReadMs.mapValues { NSNumber(value: $0) }
+        UserDefaults.standard.set(stored, forKey: ChannelPolicy.lastReadDefaultsKey(accountId: userId))
+    }
 
-        guard let currentUser = AuthRepository.shared.currentUser, !currentUser.isAnonymous else { return }
-        if let subUrl = await makeURL(path: "user_channel_subscriptions/\(currentUser.id)/\(channelId)/isMuted") {
-            var req = URLRequest(url: subUrl)
-            req.httpMethod = "PUT"
-            req.setValue("application/json", forHTTPHeaderField: "Content-Type")
-            req.httpBody = (isMuted ? "true" : "false").data(using: .utf8)
-            _ = try? await URLSession.shared.data(for: req)
+    public func markChannelAsRead(channelId: String, upToMs: Int64) {
+        let uid = accountScope
+        guard uid != "guest", upToMs > 0 else { return }
+        let prev = channelLastReadMs[channelId] ?? 0
+        guard upToMs > prev else { return }
+        channelLastReadMs[channelId] = upToMs
+        let stored = channelLastReadMs.mapValues { NSNumber(value: $0) }
+        UserDefaults.standard.set(stored, forKey: ChannelPolicy.lastReadDefaultsKey(accountId: uid))
+    }
+
+    public func isChannelMuted(channelId: String) -> Bool {
+        if channelMutedIds.contains(channelId) { return true }
+        let uid = accountScope
+        guard uid != "guest" else { return false }
+        let scopedKey = ChannelPolicy.muteDefaultsKey(accountId: uid, channelId: channelId)
+        if UserDefaults.standard.object(forKey: scopedKey) != nil {
+            return UserDefaults.standard.bool(forKey: scopedKey)
         }
+        return false
+    }
+
+    @discardableResult
+    public func setChannelMuted(channelId: String, isMuted: Bool) async -> Bool {
+        let uid = accountScope
+        guard uid != "guest", MessageMutation.validKey(channelId) else { return false }
+        let scopedKey = ChannelPolicy.muteDefaultsKey(accountId: uid, channelId: channelId)
+        UserDefaults.standard.set(isMuted, forKey: scopedKey)
+        if isMuted {
+            channelMutedIds.insert(channelId)
+        } else {
+            channelMutedIds.remove(channelId)
+        }
+
+        guard let subUrl = await makeURL(path: "user_channel_subscriptions/\(uid)/\(channelId)/isMuted") else {
+            return false
+        }
+        return await confirmedWrite(subUrl, method: "PUT", body: isMuted)
     }
 }

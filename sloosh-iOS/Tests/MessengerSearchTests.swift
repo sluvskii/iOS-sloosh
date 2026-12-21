@@ -340,6 +340,61 @@ struct MessengerSearchTests {
         check(!inlineSearchSource.contains("UIImpactFeedbackGenerator") && !inlineSearchSource.contains("UISelectionFeedbackGenerator"),
               "ChatInlineSearchView never uses raw haptic generators")
 
+        // MARK: - 8. Messenger Categories & Channel Refactoring Contracts
+
+        check(MessengerCategory.allCases == [.all, .direct, .channels], "Messenger exposes Все, Личные, Каналы categories")
+        check(!ChannelPolicy.validateName("   ").isValid, "Blank channel name is rejected")
+        check(!ChannelPolicy.validateName(String(repeating: "а", count: 121)).isValid, "Channel name respects 120 char RTDB limit")
+        check(ChannelPolicy.validateName("Киноклуб sloosh").isValid, "Valid channel name passes")
+        check(!ChannelPolicy.validateDescription(String(repeating: "б", count: 1001)).isValid, "Channel description respects 1000 char RTDB limit")
+        check(ChannelPolicy.formatSubscriberCount(0) == "0 подписчиков", "Zero subscribers declension")
+        check(ChannelPolicy.formatSubscriberCount(1) == "1 подписчик", "Singular subscriber declension")
+        check(ChannelPolicy.formatSubscriberCount(3) == "3 подписчика", "Few subscribers declension")
+        check(ChannelPolicy.formatSubscriberCount(12) == "12 подписчиков", "Teens subscribers declension")
+        check(ChannelPolicy.formatSubscriberCount(21) == "21 подписчик", "21 subscribers declension")
+        check(ChannelPolicy.formatPostPreview(text: "Текст", mediaTitle: "Интерстеллар") == "🎬 Интерстеллар", "Media post preview takes precedence")
+        check(ChannelPolicy.formatPostPreview(text: "Первая\nвторая", mediaTitle: nil) == "Первая вторая", "Text post preview flattens newlines")
+
+        check(ChannelPolicy.isUnread(lastPostTimestampMs: 200, lastReadMs: 100, ownerId: "other", currentUserId: "me"), "Newer post from another owner is unread")
+        check(!ChannelPolicy.isUnread(lastPostTimestampMs: 200, lastReadMs: 100, ownerId: "me", currentUserId: "me"), "Own channel posts never count as unread")
+        check(!ChannelPolicy.isUnread(lastPostTimestampMs: 100, lastReadMs: 100, ownerId: "other", currentUserId: "me"), "Already read channel post is not unread")
+        check(!ChannelPolicy.shouldCountTowardBadge(isUnread: true, isMuted: true), "Muted channel never inflates tab bar badge")
+        check(ChannelPolicy.shouldCountTowardBadge(isUnread: true, isMuted: false), "Unmuted unread channel counts toward badge")
+        check(ChannelPolicy.muteDefaultsKey(accountId: "u1", channelId: "c1") != ChannelPolicy.muteDefaultsKey(accountId: "u2", channelId: "c1"),
+              "Channel mute preferences are isolated per account")
+
+        let stubsFeed: [ChannelPolicy.FeedStub] = [
+            .init(id: "chat_old", isChannel: false, timestampMs: 100),
+            .init(id: "ch_mid", isChannel: true, timestampMs: 200),
+            .init(id: "chat_new", isChannel: false, timestampMs: 300),
+        ]
+        check(ChannelPolicy.orderedFeed(stubsFeed, for: .all).map(\.id) == ["chat_new", "ch_mid", "chat_old"], "Unified feed interleaves chats and channels chronologically")
+        check(ChannelPolicy.orderedFeed(stubsFeed, for: .direct).map(\.id) == ["chat_new", "chat_old"], "Direct tab shows only chats")
+        check(ChannelPolicy.orderedFeed(stubsFeed, for: .channels).map(\.id) == ["ch_mid"], "Channels tab shows only channels")
+
+        let messengerSource = try String(contentsOfFile: "sloosh/Sources/UI/Messenger/MessengerView.swift", encoding: .utf8)
+        check(messengerSource.contains("ToolbarSectionMenu(") && messengerSource.contains("HorizontalGallerySwipeAttachment("),
+              "MessengerView uses Home-style category menu and horizontal swipe engine")
+        check(messengerSource.contains("ChannelEditorSheet(") && messengerSource.contains("MessengerChannelRow("),
+              "MessengerView integrates unified channel creation and channel rows")
+
+        let channelInfoSource = try String(contentsOfFile: "sloosh/Sources/UI/Messenger/ChannelInfoView.swift", encoding: .utf8)
+        check(channelInfoSource.contains("repo.setChannelMuted(") && channelInfoSource.contains("ChannelEditorSheet("),
+              "ChannelInfoView persists mute state and reuses unified ChannelEditorSheet")
+        check(!channelInfoSource.contains("func declensionSubscribers("), "Duplicate subscriber declension removed from ChannelInfoView")
+
+        check(!channelSource.contains("ConversationSearchView") && !channelSource.contains("case search"),
+              "ChannelDetailView replaces modal search sheet with inline search")
+        check(channelSource.contains("ChatInlineSearchBar(") && channelSource.contains("onChannelDeleted:"),
+              "ChannelDetailView uses inline search and pops cleanly on deletion")
+
+        let pinnedSource = try String(contentsOfFile: "sloosh/Sources/UI/Messenger/PinnedPostBar.swift", encoding: .utf8)
+        check(!pinnedSource.contains("Color.white.opacity(0.06)"), "PinnedPostBar removes redundant dark-only backing fill under Liquid Glass")
+
+        let editorSource = try String(contentsOfFile: "sloosh/Sources/UI/Messenger/ChannelEditorSheet.swift", encoding: .utf8)
+        check(!editorSource.contains(".ultraThinMaterial") && !editorSource.contains("design: .rounded"),
+              "ChannelEditorSheet obeys UI design rules")
+
         print("PASS: \(count) messenger search, interaction, and contract cases")
     }
 }

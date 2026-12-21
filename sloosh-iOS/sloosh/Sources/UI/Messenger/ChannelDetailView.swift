@@ -6,18 +6,16 @@ public struct ChannelDetailView: View {
     public let channel: ChannelModel
 
     @ObservedObject private var authRepo = AuthRepository.shared
-    private let repo = MessengerRepository.shared
+    @ObservedObject private var repo = MessengerRepository.shared
     @Environment(\.dismiss) private var dismiss
 
     private enum ChannelSheetDestination: Identifiable {
         case movieSelector
-        case search
         case forward(ForwardPayload)
         case directPlay(MediaCardPayload)
 
         var id: String {
             switch self {
-            case .search: return "search"
             case .movieSelector:
                 return "movieSelector"
             case .forward(let payload):
@@ -40,7 +38,7 @@ public struct ChannelDetailView: View {
     }
     @State private var editingPost: ChannelPost? = nil
     @State private var isShowingInfo: Bool = false
-    @State private var isMuted: Bool = false
+    @State private var isSubscriptionBusy: Bool = false
 
     @State private var selectedMovieIdForDetails: String? = nil
     @State private var activeSheet: ChannelSheetDestination? = nil
@@ -58,26 +56,42 @@ public struct ChannelDetailView: View {
     @State private var history = HistoryWindow()
     @State private var loadingPage = false
     @State private var loadFailed = false
-    @State private var pendingSearchID: String?
     @State private var navigationTask: Task<Void, Never>?
     @State private var didRestore = false
+    @State private var bottomBarHeight: CGFloat = 60
+
+    // Inline Telegram-style search state
+    @State private var isSearchingInChannel = false
+    @State private var searchState = InChatSearchState()
+    @State private var lastSearchedTerm = ""
+    @State private var searchGeneration = 0
+    @State private var searchTask: Task<Void, Never>?
+    @State private var isPressingHeader = false
+    @State private var highlightedPostId: String? = nil
+    @State private var highlightResetTask: Task<Void, Never>? = nil
+
     private var bookmarkKey: String {
         MessageReliability.key(owner: composer.owner, kind: "channel_position", destination: channel.id)
     }
     @State private var position = ScrollPosition(idType: String.self)
 
     @FocusState private var isInputFocused: Bool
+    @FocusState private var isSearchFocused: Bool
     @Environment(\.colorScheme) private var colorScheme
 
     public init(channel: ChannelModel) {
         self.channel = channel
         _composer = State(initialValue: ComposerBuffer(owner: AuthRepository.shared.currentUser?.id ?? "", kind: "channel", destination: channel.id))
-        self._currentChannel = State(initialValue: channel)
-        _isSubscribed = State(initialValue: MessengerRepository.shared.isSubscribed(channelId: channel.id))
+        _currentChannel = State(initialValue: channel)
         var window = HistoryWindow()
         _posts = State(initialValue: window.select(MessengerRepository.shared.loadChannelPostsFromDisk(channelId: channel.id)))
         _history = State(initialValue: window)
-        self._isMuted = State(initialValue: MessengerRepository.shared.isChannelMuted(channelId: channel.id))
+    }
+
+    private var liveChannel: ChannelModel {
+        repo.subscribedChannels.first(where: { $0.id == currentChannel.id })
+            ?? repo.publicChannels.first(where: { $0.id == currentChannel.id })
+            ?? currentChannel
     }
 
     private var channelCanvasBackground: Color {
@@ -86,17 +100,23 @@ public struct ChannelDetailView: View {
 
     private var isOwner: Bool {
         guard let currentUserId = authRepo.currentUser?.id else { return false }
-        return currentChannel.ownerId == currentUserId
+        return liveChannel.ownerId == currentUserId
     }
 
-    @State private var isSubscribed: Bool
+    private var isSubscribed: Bool {
+        repo.isSubscribed(channelId: liveChannel.id)
+    }
+
+    private var isMuted: Bool {
+        repo.isChannelMuted(channelId: liveChannel.id)
+    }
 
     private var currentUserId: String {
         authRepo.currentUser?.id ?? ""
     }
 
     private var pinnedPost: ChannelPost? {
-        if let pinnedId = currentChannel.pinnedPostId, let found = posts.first(where: { $0.id == pinnedId }) {
+        if let pinnedId = liveChannel.pinnedPostId, let found = posts.first(where: { $0.id == pinnedId }) {
             return found
         }
         return posts.first(where: { $0.isPinned })
@@ -108,166 +128,188 @@ public struct ChannelDetailView: View {
 
     private let inputBarHorizontalPadding: CGFloat = 12
 
+    private var postStubs: [MessengerMessageStub] {
+        posts.map { post in
+            MessengerMessageStub(
+                id: post.id,
+                senderId: post.authorId,
+                timestampMs: post.timestampMs,
+                hasReactions: false,
+                isPendingOrFailed: false
+            )
+        }
+    }
+
     public var body: some View {
+        let activeChannel = liveChannel
         ZStack {
             channelCanvasBackground.ignoresSafeArea()
 
-            postsFeed
-                .safeAreaInset(edge: .bottom, spacing: 0) {
+            postsFeed(activeChannel: activeChannel)
+                .safeAreaBar(edge: .top, spacing: 0) {
                     VStack(spacing: 6) {
-                        if let media = attachedMedia {
-                            HStack(spacing: 10) {
-                                Image(systemName: "film")
-                                    .font(.system(size: 14, weight: .semibold))
+                        if isSearchingInChannel {
+                            ChatInlineSearchBar(
+                                query: $searchState.query,
+                                isBusy: searchState.isSearching || searchState.isLoadingMore,
+                                isFocused: $isSearchFocused,
+                                onSubmit: handleSearchSubmit,
+                                onClear: clearInChatSearchQuery,
+                                onCancel: endInChatSearch
+                            )
+                            .transition(reduceMotion ? .opacity : .move(edge: .top).combined(with: .opacity))
+                        } else if let pinned = pinnedPost {
+                            PinnedPostBar(
+                                post: pinned,
+                                onTap: { revealPost($0) },
+                                onUnpin: isOwner ? {
+                                    togglePin(post: pinned)
+                                } : nil
+                            )
+                            .padding(.horizontal, 12)
+                            .padding(.top, 4)
+                            .padding(.bottom, 6)
+                            .transition(reduceMotion ? .opacity : .move(edge: .top).combined(with: .opacity))
+                        } else if let id = activeChannel.pinnedPostId {
+                            Button { revealPost(id) } label: {
+                                Label("К закреплённому посту", systemImage: "pin")
+                                    .font(.subheadline.weight(.medium))
                                     .foregroundStyle(.primary)
-                                Text(media.title)
-                                    .font(.system(size: 13.5, weight: .semibold))
-                                    .lineLimit(1)
-                                Spacer()
-                                Button {
-                                    withAnimation(reduceMotion ? nil : .spring(duration: 0.28, bounce: 0.16)) {
-                                        attachedMedia = nil
-                                    }
-                                } label: {
-                                    Image(systemName: "xmark")
-                                        .font(.system(size: 12, weight: .semibold))
-                                        .foregroundStyle(.secondary)
-                                        .padding(6)
-                                        .contentShape(Circle())
-                                }
-                                .buttonStyle(.plain)
+                                    .glassForeground()
+                                    .padding(.horizontal, 16)
+                                    .frame(height: 38)
                             }
-                            .padding(.horizontal, 14)
-                            .padding(.vertical, 8)
-                            .glassEffect(.regular, in: RoundedRectangle(cornerRadius: 16, style: .continuous))
-                            .padding(.horizontal, inputBarHorizontalPadding)
-                            .transition(reduceMotion ? AnyTransition.opacity : .move(edge: .bottom).combined(with: .opacity))
-                        }
-                        if let editing = editingPost {
-                            HStack(spacing: 10) {
-                                Capsule()
-                                    .fill(colorScheme == .dark ? Color.white : Color.black)
-                                    .frame(width: 2.5, height: 32)
-                                VStack(alignment: .leading, spacing: 2) {
-                                    Text("Редактирование поста")
-                                        .font(.system(size: 12.5, weight: .semibold))
-                                        .foregroundStyle(.primary)
-                                    Text(editing.text ?? "Медиа пост")
-                                        .font(.system(size: 13))
-                                        .foregroundStyle(.secondary)
-                                        .lineLimit(1)
-                                }
-                                Spacer()
-                                Button {
-                                    cancelEditing()
-                                } label: {
-                                    Image(systemName: "xmark")
-                                        .font(.system(size: 12, weight: .semibold))
-                                        .foregroundStyle(.secondary)
-                                        .padding(6)
-                                        .contentShape(Circle())
-                                }
-                                .buttonStyle(.plain)
-                            }
-                            .padding(.horizontal, 14)
-                            .padding(.vertical, 8)
-                            .glassEffect(.regular, in: RoundedRectangle(cornerRadius: 16, style: .continuous))
-                            .padding(.horizontal, inputBarHorizontalPadding)
-                            .transition(reduceMotion ? AnyTransition.opacity : .move(edge: .bottom).combined(with: .opacity))
-                        }
-
-                        if isOwner {
-                            if publishing {
-                                ProgressView("Публикация…").font(.footnote)
-                            } else if publicationFailed || (editingPost == nil && composer.draft.publicationID != nil) {
-                                Button("Нет подтверждения · Повторить") { publishPostAction() }
-                                    .font(.subheadline).frame(minHeight: 44)
-                            }
-                            authorBroadcastingBar
-                        } else {
-                            subscriberActionBar
+                            .buttonStyle(.glassPress)
+                            .glassEffect(.regular.interactive(), in: Capsule())
+                            .padding(.top, 4)
+                            .padding(.bottom, 6)
                         }
                     }
-                    .disabled(publishing)
-                    .onChange(of: composer.value) { _, _ in publicationFailed = false }
-                    .animation(reduceMotion ? nil : .spring(duration: 0.3, bounce: 0.18), value: attachedMedia?.id)
-                    .animation(reduceMotion ? nil : .spring(duration: 0.3, bounce: 0.18), value: editingPost?.id)
+                }
+                .safeAreaInset(edge: .bottom, spacing: 0) {
+                    Group {
+                        if isSearchingInChannel {
+                            ChatInlineSearchFooter(
+                                state: searchState,
+                                isSearchFocused: isSearchFocused,
+                                onToggleResultsList: {
+                                    SlooshHaptics.selection()
+                                    withAnimation(reduceMotion ? nil : .smooth(duration: 0.22)) {
+                                        searchState.isShowingResultsList.toggle()
+                                    }
+                                    if searchState.isShowingResultsList {
+                                        isSearchFocused = false
+                                    }
+                                },
+                                onStepOlder: stepSearchOlder,
+                                onStepNewer: stepSearchNewer,
+                                onRetry: retryInChatSearch
+                            )
+                            .transition(reduceMotion ? .opacity : .move(edge: .bottom).combined(with: .opacity))
+                        } else {
+                            bottomComposerArea
+                                .transition(reduceMotion ? .opacity : .move(edge: .bottom).combined(with: .opacity))
+                        }
+                    }
+                    .onGeometryChange(for: CGFloat.self) { $0.size.height } action: { height in
+                        bottomBarHeight = height
+                    }
                 }
         }
+        .animation(reduceMotion ? nil : .smooth(duration: 0.24), value: isSearchingInChannel)
         .navigationTitle("")
         .navigationBarTitleDisplayMode(.inline)
         .toolbar {
             ToolbarItem(placement: .principal) {
-                Button {
-                    isShowingInfo = true
-                } label: {
-                    VStack(spacing: 1) {
-                        Text(currentChannel.name)
-                            .font(.system(size: 16, weight: .semibold))
-                            .foregroundStyle(.primary)
+                VStack(spacing: 1) {
+                    Text(activeChannel.name)
+                        .font(.system(size: 16, weight: .semibold))
+                        .foregroundStyle(.primary)
+                        .lineLimit(1)
+                    if connection.displayState == .live {
+                        Text(activeChannel.formattedSubscriberCount)
+                            .font(.system(size: 12))
+                            .foregroundStyle(.secondary)
                             .lineLimit(1)
-                        if connection.displayState == .live {
-                            Text(currentChannel.formattedSubscriberCount)
-                                .font(.system(size: 12))
-                                .foregroundStyle(.secondary)
-                                .lineLimit(1)
-                        } else {
-                            MessengerConnectionLabel(state: connection.displayState)
-                        }
+                    } else {
+                        MessengerConnectionLabel(state: connection.displayState)
                     }
                 }
-                .buttonStyle(.plain)
+                .padding(.horizontal, 12)
+                .padding(.vertical, 4)
+                .contentShape(Rectangle())
+                .scaleEffect(isPressingHeader && !reduceMotion ? 0.96 : 1.0)
+                .opacity(isPressingHeader ? 0.72 : 1.0)
+                .animation(reduceMotion ? nil : .easeOut(duration: 0.14), value: isPressingHeader)
+                .onTapGesture {
+                    isSearchFocused = false
+                    isShowingInfo = true
+                }
+                .onLongPressGesture(minimumDuration: 0.42, maximumDistance: 24) {
+                    isPressingHeader = false
+                    if isSearchingInChannel {
+                        withAnimation(reduceMotion ? nil : .smooth(duration: 0.2)) {
+                            searchState.isShowingResultsList = false
+                        }
+                        isSearchFocused = true
+                    } else {
+                        beginInChatSearch()
+                    }
+                } onPressingChanged: { pressing in
+                    isPressingHeader = pressing
+                }
+                .accessibilityElement(children: .combine)
+                .accessibilityAddTraits(.isButton)
+                .accessibilityHint("Открыть информацию о канале. Удерживайте для поиска постов.")
+                .accessibilityAction(named: "Поиск в канале") {
+                    beginInChatSearch()
+                }
             }
             .sharedBackgroundVisibility(.hidden)
 
             ToolbarItem(placement: .topBarTrailing) {
                 Button {
-                    cancelNavigation()
-                    activeSheet = .search
-                } label: { Image(systemName: "magnifyingglass") }
-                .accessibilityLabel("Поиск по каналу")
-            }
-            ToolbarItem(placement: .topBarTrailing) {
-                Button {
+                    isSearchFocused = false
                     isShowingInfo = true
                 } label: {
                     SlooshAvatarView(
-                        avatarSource: currentChannel.avatarUrl,
-                        fallbackText: currentChannel.name,
+                        avatarSource: activeChannel.avatarUrl,
+                        fallbackText: activeChannel.name,
                         size: 36,
-                        isChannel: false
+                        accentColor: activeChannel.displayAccentColor,
+                        isChannel: true
                     )
                     .frame(width: 36, height: 36)
                     .contentShape(Circle())
                 }
                 .buttonStyle(.plain)
                 .frame(width: 44, height: 44)
-                .accessibilityLabel("О канале: \(currentChannel.name)")
+                .accessibilityLabel("О канале: \(activeChannel.name)")
             }
             .sharedBackgroundVisibility(.hidden)
         }
         .toolbarVisibility(.hidden, for: .tabBar)
         .navigationDestination(isPresented: $isShowingInfo) {
-            ChannelInfoView(channel: currentChannel)
+            ChannelInfoView(
+                channel: activeChannel,
+                onChannelUpdated: { updated in
+                    self.currentChannel = updated
+                },
+                onChannelDeleted: {
+                    dismiss()
+                }
+            )
         }
         .navigationDestination(item: $selectedMovieIdForDetails) { movieId in
             DetailsView(movieId: movieId, navigationTransitionID: nil, navigationTransitionNamespace: nil)
         }
         .sheet(item: $activeSheet, onDismiss: {
-            if let id = pendingSearchID {
-                pendingSearchID = nil
-                revealPost(id)
-            } else if let pending = pendingPlayerConfig {
+            if let pending = pendingPlayerConfig {
                 pendingPlayerConfig = nil
                 activePlayerConfig = pending
             }
         }) { sheet in
             switch sheet {
-            case .search:
-                ConversationSearchView(source: .channel(currentChannel.id)) { id in
-                    pendingSearchID = id
-                    activeSheet = nil
-                }
             case .movieSelector:
                 MovieSelectorSheet { selected in
                     withAnimation(reduceMotion ? nil : .spring(duration: 0.3, bounce: 0.18)) {
@@ -311,11 +353,6 @@ public struct ChannelDetailView: View {
                 try? await Task.sleep(for: .seconds(4))
             }
         }
-        .onReceive(repo.$subscribedChannels
-            .map { channels in channels.contains { $0.id == channel.id } }
-            .removeDuplicates()) { subscribed in
-                isSubscribed = subscribed
-            }
         .onReceive(repo.realtimeChannelEventPublisher) { event in
             guard event.channelId == currentChannel.id else { return }
             let cached = repo.loadChannelPostsFromDisk(channelId: currentChannel.id)
@@ -328,8 +365,17 @@ public struct ChannelDetailView: View {
             }
             syncPosts(remoteList: cached)
         }
+        .onChange(of: searchState.query) { _, _ in
+            guard isSearchingInChannel else { return }
+            scheduleInChatSearch()
+        }
+        .onChange(of: searchGeneration) { _, _ in
+            guard isSearchingInChannel else { return }
+            scheduleInChatSearch(debounce: false)
+        }
         .onAppear {
             repo.setActiveChannel(currentChannel.id)
+            markVisiblePostsRead()
             guard !didRestore else { return }
             didRestore = true
             let cached = repo.loadChannelPostsFromDisk(channelId: currentChannel.id)
@@ -345,11 +391,99 @@ public struct ChannelDetailView: View {
             else if let id = position.viewID(type: String.self) ?? viewport.target {
                 UserDefaults.standard.set(id, forKey: bookmarkKey)
             }
+            searchTask?.cancel()
+            searchTask = nil
+            highlightResetTask?.cancel()
+            highlightResetTask = nil
+            isSearchFocused = false
             cancelNavigation()
             repo.clearActiveChannel(currentChannel.id)
         }
         .fullWidthSwipeBack()
         .tint(Color.primary)
+    }
+
+    // MARK: - Bottom Composer Area
+
+    private var bottomComposerArea: some View {
+        VStack(spacing: 6) {
+            if let media = attachedMedia {
+                HStack(spacing: 10) {
+                    Image(systemName: "film")
+                        .font(.system(size: 14, weight: .semibold))
+                        .foregroundStyle(.primary)
+                    Text(media.title)
+                        .font(.system(size: 13.5, weight: .semibold))
+                        .lineLimit(1)
+                    Spacer()
+                    Button {
+                        withAnimation(reduceMotion ? nil : .spring(duration: 0.28, bounce: 0.16)) {
+                            attachedMedia = nil
+                        }
+                    } label: {
+                        Image(systemName: "xmark")
+                            .font(.system(size: 12, weight: .semibold))
+                            .foregroundStyle(.secondary)
+                            .padding(6)
+                            .contentShape(Circle())
+                    }
+                    .buttonStyle(.plain)
+                }
+                .padding(.horizontal, 14)
+                .padding(.vertical, 8)
+                .glassEffect(.regular, in: RoundedRectangle(cornerRadius: 16, style: .continuous))
+                .padding(.horizontal, inputBarHorizontalPadding)
+                .transition(reduceMotion ? AnyTransition.opacity : .move(edge: .bottom).combined(with: .opacity))
+            }
+            if let editing = editingPost {
+                HStack(spacing: 10) {
+                    Capsule()
+                        .fill(colorScheme == .dark ? Color.white : Color.black)
+                        .frame(width: 2.5, height: 32)
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text("Редактирование поста")
+                            .font(.system(size: 12.5, weight: .semibold))
+                            .foregroundStyle(.primary)
+                        Text(editing.text ?? "Медиа пост")
+                            .font(.system(size: 13))
+                            .foregroundStyle(.secondary)
+                            .lineLimit(1)
+                    }
+                    Spacer()
+                    Button {
+                        cancelEditing()
+                    } label: {
+                        Image(systemName: "xmark")
+                            .font(.system(size: 12, weight: .semibold))
+                            .foregroundStyle(.secondary)
+                            .padding(6)
+                            .contentShape(Circle())
+                    }
+                    .buttonStyle(.plain)
+                }
+                .padding(.horizontal, 14)
+                .padding(.vertical, 8)
+                .glassEffect(.regular, in: RoundedRectangle(cornerRadius: 16, style: .continuous))
+                .padding(.horizontal, inputBarHorizontalPadding)
+                .transition(reduceMotion ? AnyTransition.opacity : .move(edge: .bottom).combined(with: .opacity))
+            }
+
+            if isOwner {
+                if publishing {
+                    ProgressView("Публикация…").font(.footnote)
+                } else if publicationFailed || (editingPost == nil && composer.draft.publicationID != nil) {
+                    Button("Нет подтверждения · Повторить") { publishPostAction() }
+                        .font(.subheadline).frame(minHeight: 44)
+                }
+                authorBroadcastingBar
+            } else {
+                subscriberActionBar
+            }
+        }
+        .disabled(publishing)
+        .onChange(of: composer.value) { _, _ in publicationFailed = false }
+        .animation(reduceMotion ? nil : .spring(duration: 0.3, bounce: 0.18), value: attachedMedia?.id)
+        .animation(reduceMotion ? nil : .spring(duration: 0.3, bounce: 0.18), value: editingPost?.id)
     }
 
     // MARK: - Context Menu Actions
@@ -362,7 +496,7 @@ public struct ChannelDetailView: View {
                 systemImage: "arrowshape.turn.up.right"
             ) {
                 isInputFocused = false
-                activeSheet = .forward(.channelPost(post: post, channelName: currentChannel.name))
+                activeSheet = .forward(.channelPost(post: post, channelName: liveChannel.name))
             }
         ]
 
@@ -396,6 +530,9 @@ public struct ChannelDetailView: View {
                     title: "Редактировать",
                     systemImage: "pencil"
                 ) {
+                    if isSearchingInChannel {
+                        endInChatSearch()
+                    }
                     startEditing(post: post)
                 }
             )
@@ -417,117 +554,158 @@ public struct ChannelDetailView: View {
 
     // MARK: - Posts Feed
 
-    private var postsFeed: some View {
-        GeometryReader { geometry in
-            ScrollView {
-                VStack(spacing: 0) {
-                    if let pinned = pinnedPost {
-                        PinnedPostBar(
-                            post: pinned,
-                            onTap: { revealPost($0) },
-                            onUnpin: isOwner ? {
-                                togglePin(post: pinned)
-                            } : nil
-                        )
-                        .padding(.horizontal, 16)
-                        .padding(.top, 4)
-                    } else if let id = currentChannel.pinnedPostId {
-                        Button { revealPost(id) } label: {
-                            Label("К закреплённому посту", systemImage: "pin")
-                                .font(.subheadline).frame(minHeight: 44)
-                        }
-                    }
-
-                    if posts.isEmpty {
-                        Group {
-                            if connection.state == .offline { Text("Нет сети") }
-                            else if loadFailed { Button("Повторить загрузку") { Task { await loadPosts() } } }
-                            else { emptyStateView }
-                        }
+    private func postsFeed(activeChannel: ChannelModel) -> some View {
+        let stubs = postStubs
+        return GeometryReader { geometry in
+            ZStack {
+                ScrollView {
+                    VStack(spacing: 0) {
+                        if posts.isEmpty {
+                            Group {
+                                if connection.state == .offline {
+                                    Text("Нет сети")
+                                        .foregroundStyle(.secondary)
+                                } else if loadFailed {
+                                    Button("Повторить загрузку") { Task { await loadPosts() } }
+                                        .buttonStyle(.glass)
+                                } else {
+                                    emptyStateView
+                                }
+                            }
                             .frame(minHeight: max(200, geometry.size.height - 120))
-                    } else {
-                        Spacer(minLength: 0)
+                        } else {
+                            Spacer(minLength: 0)
 
-                        LazyVStack(spacing: 8) {
-                            if !history.exhausted {
-                                Button("Загрузить предыдущие") { loadPage(earlier: true) }
-                                    .frame(minHeight: 44).disabled(loadingPage)
-                            }
-                            ForEach(posts) { post in
-                                ChannelPostRowView(
-                                    post: post,
-                                    isAuthor: isOwner,
-                                    currentUserId: currentUserId,
-                                    contextActions: contextMenuActions(for: post),
-                                    onOpenDetails: { movieId in
-                                        selectedMovieIdForDetails = movieId
-                                    },
-                                    onPlayDirectly: { media in
-                                        activeSheet = .directPlay(media)
-                                    },
-                                    onToggleReaction: { emoji in
-                                        toggleReaction(emoji: emoji, on: post)
+                            LazyVStack(spacing: 4) {
+                                if !history.exhausted {
+                                    Button("Загрузить предыдущие") { loadPage(earlier: true) }
+                                        .font(.subheadline)
+                                        .frame(minHeight: 44)
+                                        .disabled(loadingPage)
+                                        .overlay(alignment: .leading) {
+                                            if loadingPage {
+                                                ProgressView()
+                                                    .offset(x: -26)
+                                                    .accessibilityLabel("Загрузка истории")
+                                            }
+                                        }
+                                }
+                                ForEach(posts.enumerated(), id: \.element.id) { index, post in
+                                    let showDate = MessengerGroupingPolicy.shouldShowDateSeparator(at: index, in: stubs)
+                                    VStack(spacing: 0) {
+                                        if showDate {
+                                            Text(MessengerGroupingPolicy.formatDateHeader(timestampMs: post.timestampMs))
+                                                .font(.system(size: 12, weight: .semibold))
+                                                .foregroundStyle(.secondary)
+                                                .padding(.horizontal, 12)
+                                                .padding(.vertical, 5)
+                                                .glassEffect(.regular, in: Capsule())
+                                                .padding(.top, 12)
+                                                .padding(.bottom, 6)
+                                        }
+
+                                        ChannelPostRowView(
+                                            post: post,
+                                            isAuthor: isOwner,
+                                            currentUserId: currentUserId,
+                                            contextActions: contextMenuActions(for: post),
+                                            isHighlighted: highlightedPostId == post.id,
+                                            searchHighlightQuery: (isSearchingInChannel && !searchState.term.isEmpty) ? searchState.term : nil,
+                                            isSearchActiveMatch: isSearchingInChannel && searchState.activeHit?.id == post.id,
+                                            onOpenDetails: { movieId in
+                                                selectedMovieIdForDetails = movieId
+                                            },
+                                            onPlayDirectly: { media in
+                                                activeSheet = .directPlay(media)
+                                            },
+                                            onToggleReaction: { emoji in
+                                                toggleReaction(emoji: emoji, on: post)
+                                            }
+                                        )
                                     }
-                                )
-                                .id(post.id)
+                                    .id(post.id)
+                                }
+                                if history.upper != nil {
+                                    Button("Загрузить следующие") { loadPage(earlier: false) }
+                                        .font(.subheadline)
+                                        .frame(minHeight: 44)
+                                        .disabled(loadingPage)
+                                }
                             }
-                            if history.upper != nil {
-                                Button("Загрузить следующие") { loadPage(earlier: false) }
-                                    .frame(minHeight: 44).disabled(loadingPage)
-                            }
+                            .scrollTargetLayout()
+                            .padding(.top, 8)
+                            .padding(.bottom, 16)
                         }
-                        .scrollTargetLayout()
-                        .padding(.top, 8)
-                        .padding(.bottom, 16)
+                    }
+                    .frame(minHeight: geometry.size.height)
+                }
+                .scrollDismissesKeyboard(.interactively)
+                .scrollEdgeEffectStyle(.soft, for: .all)
+                .defaultScrollAnchor(.bottom, for: .initialOffset)
+                .scrollPosition($position, anchor: .top)
+                .defaultScrollAnchor(viewport.followsLatest ? .bottom : .top, for: .sizeChanges)
+                .onScrollPhaseChange { _, phase in
+                    switch phase {
+                    case .tracking: cancelNavigation(); viewport.beginNavigation()
+                    case .interacting, .decelerating: viewport.beginNavigation()
+                    case .idle: viewport.endNavigation()
+                    default: break
                     }
                 }
-                .frame(minHeight: geometry.size.height)
-            }
-            .scrollDismissesKeyboard(.interactively)
-            .scrollEdgeEffectStyle(.soft, for: .all)
-            .defaultScrollAnchor(.bottom, for: .initialOffset)
-            .scrollPosition($position, anchor: .top)
-            .defaultScrollAnchor(viewport.followsLatest ? .bottom : .top, for: .sizeChanges)
-            .onScrollPhaseChange { _, phase in
-                switch phase {
-                case .tracking: cancelNavigation(); viewport.beginNavigation()
-                case .interacting, .decelerating: viewport.beginNavigation()
-                case .idle: viewport.endNavigation()
-                default: break
-                }
-            }
-            .onScrollGeometryChange(for: Bool.self) { scroll in
-                MessengerTimelinePolicy.nearBottom(distance: scroll.contentSize.height + scroll.contentInsets.bottom
-                    - scroll.containerSize.height - scroll.contentOffset.y)
-            } action: { _, nearEnd in
-                viewport.updateEndVisibility(nearEnd && history.upper == nil)
-            }
-            .onChange(of: posts.last?.id) { previous, latest in
-                guard latest != nil, viewport.target == nil, history.upper == nil,
-                      previous == nil || posts.contains(where: { $0.id == previous }),
-                      viewport.shouldRevealAppend(outgoing: false, initial: previous == nil) else { return }
-                position.scrollTo(edge: .bottom)
-            }
-            .overlay(alignment: .bottomTrailing) {
-                ZStack {
-                    if !viewport.followsLatest {
-                        Button {
-                            cancelNavigation()
-                            history = HistoryWindow()
-                            viewport.returnToLatest()
-                            syncPosts(remoteList: repo.loadChannelPostsFromDisk(channelId: currentChannel.id))
-                            withAnimation(reduceMotion ? nil : .smooth(duration: 0.22)) { position.scrollTo(edge: .bottom) }
-                        } label: {
-                            Label("К новым", systemImage: "arrow.down").font(.subheadline.weight(.medium))
-                                .padding(.horizontal, 14).frame(minHeight: 44)
-                        }
-                        .buttonStyle(.plain)
-                        .glassEffect(.regular.interactive(), in: Capsule())
-                        .padding(12)
-                        .transition(reduceMotion ? AnyTransition.opacity : .scale.combined(with: .opacity))
+                .onScrollGeometryChange(for: Bool.self) { scroll in
+                    MessengerTimelinePolicy.nearBottom(distance: scroll.contentSize.height + scroll.contentInsets.bottom
+                        - scroll.containerSize.height - scroll.contentOffset.y)
+                } action: { _, nearEnd in
+                    viewport.updateEndVisibility(nearEnd && history.upper == nil)
+                    if viewport.isNearEnd && history.upper == nil {
+                        markVisiblePostsRead()
                     }
                 }
-                .animation(reduceMotion ? .easeOut(duration: 0.14) : .smooth(duration: 0.2), value: viewport.followsLatest)
+                .onChange(of: posts.last?.id) { previous, latest in
+                    guard latest != nil, viewport.target == nil, history.upper == nil,
+                          previous == nil || posts.contains(where: { $0.id == previous }),
+                          viewport.shouldRevealAppend(outgoing: false, initial: previous == nil) else { return }
+                    position.scrollTo(edge: .bottom)
+                    markVisiblePostsRead()
+                }
+                .overlay(alignment: .bottomTrailing) {
+                    ZStack {
+                        if !viewport.followsLatest && !isSearchingInChannel {
+                            Button {
+                                cancelNavigation()
+                                history = HistoryWindow()
+                                viewport.returnToLatest()
+                                syncPosts(remoteList: repo.loadChannelPostsFromDisk(channelId: currentChannel.id))
+                                withAnimation(reduceMotion ? nil : .smooth(duration: 0.22)) { position.scrollTo(edge: .bottom) }
+                            } label: {
+                                Label("К новым", systemImage: "arrow.down")
+                                    .font(.subheadline.weight(.medium))
+                                    .foregroundStyle(.primary)
+                                    .glassForeground()
+                                    .padding(.horizontal, 14)
+                                    .frame(minHeight: 44)
+                            }
+                            .buttonStyle(.glassPress)
+                            .glassEffect(.regular.interactive(), in: Capsule())
+                            .padding(12)
+                            .transition(reduceMotion ? AnyTransition.opacity : .scale.combined(with: .opacity))
+                        }
+                    }
+                    .animation(reduceMotion ? .easeOut(duration: 0.14) : .smooth(duration: 0.2), value: viewport.followsLatest)
+                }
+
+                if isSearchingInChannel && searchState.isShowingResultsList && !searchState.hits.isEmpty {
+                    ChatInlineSearchResultsOverlay(
+                        state: searchState,
+                        channel: activeChannel,
+                        bottomInset: 12,
+                        background: channelCanvasBackground,
+                        onSelectHit: selectSearchHit,
+                        onLoadMore: { loadMoreSearchResults(autoAdvanceFrom: nil) },
+                        onRetry: retryInChatSearch
+                    )
+                    .transition(.opacity)
+                }
             }
         }
     }
@@ -555,7 +733,7 @@ public struct ChannelDetailView: View {
             HStack(alignment: .bottom, spacing: 8) {
                 TextField("Опубликовать пост...", text: $composer.value.text, axis: .vertical)
                     .font(.body)
-                    .foregroundColor(.primary)
+                    .foregroundStyle(.primary)
                     .tint(colorScheme == .dark ? Color.white : Color.black)
                     .lineLimit(1...6)
                     .focused($isInputFocused)
@@ -574,7 +752,7 @@ public struct ChannelDetailView: View {
                 } label: {
                     Image(systemName: editingPost != nil ? "checkmark" : "arrow.up")
                         .font(.system(size: 17, weight: .bold))
-                        .foregroundColor(colorScheme == .dark ? .black : .white)
+                        .foregroundStyle(colorScheme == .dark ? .black : .white)
                         .glassForeground(isInverted: true)
                         .frame(width: 44, height: 44)
                         .background(
@@ -613,30 +791,38 @@ public struct ChannelDetailView: View {
                         Text(isMuted ? "Включить звук" : "Без звука")
                             .font(.system(size: 15, weight: .semibold))
                     }
-                    .foregroundColor(.primary)
+                    .foregroundStyle(.primary)
                     .glassForeground()
                     .frame(maxWidth: .infinity)
                     .frame(height: 48)
-                    .glassEffect(in: Capsule())
+                    .contentShape(Capsule())
                 }
-                .buttonStyle(PeakPressButtonStyle())
+                .buttonStyle(.glassPress)
+                .glassEffect(.regular.interactive(), in: Capsule())
             } else {
                 Button {
                     subscribeAction()
                 } label: {
                     HStack(spacing: 8) {
-                        Image(systemName: "plus")
-                            .font(.system(size: 15, weight: .bold))
+                        if isSubscriptionBusy {
+                            ProgressView()
+                                .controlSize(.small)
+                        } else {
+                            Image(systemName: "plus")
+                                .font(.system(size: 15, weight: .bold))
+                        }
                         Text("Подписаться")
                             .font(.system(size: 16, weight: .bold))
                     }
-                    .foregroundColor(.primary)
+                    .foregroundStyle(.primary)
                     .glassForeground()
                     .frame(maxWidth: .infinity)
                     .frame(height: 48)
-                    .glassEffect(in: Capsule())
+                    .contentShape(Capsule())
                 }
-                .buttonStyle(PeakPressButtonStyle())
+                .disabled(isSubscriptionBusy)
+                .buttonStyle(.glassPress)
+                .glassEffect(.regular.interactive(), in: Capsule())
             }
         }
         .padding(.horizontal, 24)
@@ -647,16 +833,24 @@ public struct ChannelDetailView: View {
 
     private var emptyStateView: some View {
         AppEmptyStateView(
-            icon: "bubble.left.and.bubble.right.fill",
+            icon: "megaphone.fill",
             title: "Пока нет постов",
             description: isOwner
-                ? "Опубликуйте ваш первый пост или прикрепите фильм для подписчиков!"
-                : "Автор канала скоро опубликует первые новости!",
+                ? "Опубликуйте первый пост или прикрепите фильм для подписчиков."
+                : "Автор канала скоро опубликует первые новости.",
             style: .compact
         )
     }
 
     // MARK: - Actions
+
+    private func markVisiblePostsRead() {
+        guard history.upper == nil else { return }
+        let latestPostTs = posts.last?.timestampMs ?? liveChannel.lastPostTimestampMs ?? 0
+        if latestPostTs > 0 {
+            repo.markChannelAsRead(channelId: currentChannel.id, upToMs: latestPostTs)
+        }
+    }
 
     private func syncPosts(remoteList: [ChannelPost]) {
         let uid = currentUserId
@@ -680,6 +874,9 @@ public struct ChannelDetailView: View {
         guard !Task.isCancelled else { return }
         loadFailed = !success
         syncPosts(remoteList: repo.loadChannelPostsFromDisk(channelId: currentChannel.id))
+        if viewport.isNearEnd && history.upper == nil {
+            markVisiblePostsRead()
+        }
     }
 
     private func cancelNavigation() {
@@ -689,7 +886,25 @@ public struct ChannelDetailView: View {
         viewport.cancelJump()
     }
 
-    private func revealPost(_ id: String) {
+    private func triggerHighlight(for postId: String) {
+        highlightResetTask?.cancel()
+        withAnimation(reduceMotion ? nil : .easeOut(duration: 0.18)) {
+            highlightedPostId = postId
+        }
+        highlightResetTask = Task {
+            try? await Task.sleep(nanoseconds: 1_100_000_000)
+            guard !Task.isCancelled else { return }
+            await MainActor.run {
+                withAnimation(reduceMotion ? nil : .easeOut(duration: 0.35)) {
+                    if highlightedPostId == postId {
+                        highlightedPostId = nil
+                    }
+                }
+            }
+        }
+    }
+
+    private func revealPost(_ id: String, persistentHighlight: Bool = false) {
         cancelNavigation()
         let channelID = currentChannel.id
         navigationTask = Task {
@@ -712,10 +927,278 @@ public struct ChannelDetailView: View {
                 viewport.beginJump(id)
                 history = context
                 syncPosts(remoteList: cached)
+                await Task.yield()
             } else { viewport.beginJump(id) }
+            guard !Task.isCancelled, posts.contains(where: { $0.id == id }) else { return }
             withAnimation(reduceMotion ? nil : .smooth(duration: 0.25)) {
                 position.scrollTo(id: id, anchor: .center)
             }
+            if persistentHighlight {
+                highlightResetTask?.cancel()
+                highlightResetTask = nil
+                withAnimation(reduceMotion ? nil : .easeOut(duration: 0.18)) {
+                    highlightedPostId = id
+                }
+            } else {
+                triggerHighlight(for: id)
+            }
+        }
+    }
+
+    // MARK: - Inline Channel Search
+
+    private func beginInChatSearch() {
+        SlooshHaptics.selection()
+        cancelNavigation()
+        searchTask?.cancel()
+        searchTask = nil
+        lastSearchedTerm = ""
+        isInputFocused = false
+        searchState = InChatSearchState()
+        withAnimation(reduceMotion ? nil : .spring(duration: 0.32, bounce: 0.12)) {
+            isSearchingInChannel = true
+        }
+    }
+
+    private func endInChatSearch() {
+        searchTask?.cancel()
+        searchTask = nil
+        let oldHighlight = searchState.activeHit?.id
+        isSearchFocused = false
+        lastSearchedTerm = ""
+        withAnimation(reduceMotion ? nil : .spring(duration: 0.26, bounce: 0.08)) {
+            isSearchingInChannel = false
+            searchState = InChatSearchState()
+        }
+        if let oldHighlight, highlightedPostId == oldHighlight {
+            withAnimation(reduceMotion ? nil : .easeOut(duration: 0.22)) {
+                highlightedPostId = nil
+            }
+        }
+    }
+
+    private func clearInChatSearchQuery() {
+        searchTask?.cancel()
+        searchTask = nil
+        let oldHighlight = searchState.activeHit?.id
+        lastSearchedTerm = ""
+        searchState = InChatSearchState()
+        if let oldHighlight, highlightedPostId == oldHighlight {
+            highlightedPostId = nil
+        }
+        isSearchFocused = true
+    }
+
+    private func handleSearchSubmit() {
+        let term = searchState.term
+        guard !term.isEmpty else {
+            isSearchFocused = false
+            return
+        }
+        if lastSearchedTerm != term {
+            scheduleInChatSearch(debounce: false)
+        } else if !searchState.hits.isEmpty {
+            isSearchFocused = false
+        }
+    }
+
+    private func retryInChatSearch() {
+        if searchState.cursor != nil && !searchState.hits.isEmpty {
+            loadMoreSearchResults(autoAdvanceFrom: nil)
+        } else {
+            searchGeneration += 1
+        }
+    }
+
+    private func scheduleInChatSearch(debounce: Bool = true) {
+        searchTask?.cancel()
+        let term = searchState.term
+        guard !term.isEmpty else {
+            let oldHighlight = searchState.activeHit?.id
+            lastSearchedTerm = ""
+            searchState.resetForNewTerm()
+            if let oldHighlight, highlightedPostId == oldHighlight {
+                highlightedPostId = nil
+            }
+            return
+        }
+
+        if lastSearchedTerm != term {
+            let oldHighlight = searchState.activeHit?.id
+            lastSearchedTerm = term
+            searchState.resetForNewTerm()
+            if let oldHighlight, highlightedPostId == oldHighlight {
+                highlightedPostId = nil
+            }
+        } else {
+            searchState.failed = false
+            searchState.isSearching = true
+        }
+
+        let channelID = currentChannel.id
+        searchTask = Task {
+            if debounce {
+                do { try await Task.sleep(for: .milliseconds(220)) } catch { return }
+            }
+            guard !Task.isCancelled, isSearchingInChannel, channelID == currentChannel.id,
+                  searchState.term == term else { return }
+
+            let offline = connection.state == .offline
+            let diskRows = repo.loadChannelPostsFromDisk(channelId: channelID)
+            let localHits = makeSearchHits(from: diskRows, matching: term)
+            let prevActiveId = searchState.activeHit?.id
+
+            if offline {
+                searchState.applyBatch(localHits, nextCursor: nil, failed: false, isOffline: true, finished: true)
+                if let activeId = searchState.activeHit?.id, activeId != prevActiveId {
+                    revealPost(activeId, persistentHighlight: true)
+                }
+                return
+            }
+
+            if !localHits.isEmpty {
+                searchState.applyBatch(localHits, nextCursor: nil, failed: false, isOffline: false, finished: false)
+                if let activeId = searchState.activeHit?.id, activeId != prevActiveId {
+                    revealPost(activeId, persistentHighlight: true)
+                }
+            }
+
+            var collected: [ChatSearchHit] = []
+            var seen = Set<String>()
+            var cursor: String? = nil
+            var pagesScanned = 0
+
+            repeat {
+                let query = cursor.map(HistoryQuery.before) ?? .latest
+                let page = await repo.channelPage(channelId: channelID, query: query, cache: false)
+                guard !Task.isCancelled, isSearchingInChannel, channelID == currentChannel.id,
+                      searchState.term == term else { return }
+                guard let page else {
+                    searchState.applyBatch(collected, nextCursor: cursor, failed: true, isOffline: connection.state == .offline, finished: false)
+                    return
+                }
+                pagesScanned += 1
+                for hit in makeSearchHits(from: page, matching: term) where seen.insert(hit.id).inserted {
+                    collected.append(hit)
+                }
+                let next = page.first?.id
+                let full = page.count >= HistoryQuery.size + (cursor == nil ? 0 : 1)
+                cursor = full && next != cursor ? next : nil
+            } while cursor != nil && collected.count < ChatSearchMatcher.pageMatchBatch && pagesScanned < ChatSearchMatcher.maxPagesPerStep
+
+            let olderCached = cursor.map { edge in localHits.filter { $0.id < edge } } ?? []
+            let finalHits = ChatSearchMatcher.merge(olderCached, adding: collected)
+            let beforeActive = searchState.activeHit?.id
+            searchState.applyBatch(finalHits, nextCursor: cursor, failed: false, isOffline: false, finished: true)
+
+            if let activeId = searchState.activeHit?.id, activeId != beforeActive {
+                revealPost(activeId, persistentHighlight: true)
+            }
+        }
+    }
+
+    private func loadMoreSearchResults(autoAdvanceFrom previousActiveId: String?) {
+        guard !searchState.isLoadingMore, let startCursor = searchState.cursor else { return }
+        let term = searchState.term
+        guard !term.isEmpty else { return }
+        guard connection.state != .offline else {
+            searchState.isOffline = true
+            ToastManager.shared.show(title: "Нет сети", icon: "wifi.slash")
+            return
+        }
+
+        let channelID = currentChannel.id
+        searchState.isLoadingMore = true
+        searchState.failed = false
+
+        searchTask?.cancel()
+        searchTask = Task {
+            defer {
+                if isSearchingInChannel && searchState.term == term {
+                    searchState.isLoadingMore = false
+                }
+            }
+            var cursor: String? = startCursor
+            var newlyFound: [ChatSearchHit] = []
+            var seen = Set(searchState.hits.map(\.id))
+            var pagesScanned = 0
+
+            repeat {
+                guard let currentCursor = cursor else { break }
+                let page = await repo.channelPage(channelId: channelID, query: .before(currentCursor), cache: false)
+                guard !Task.isCancelled, isSearchingInChannel, channelID == currentChannel.id,
+                      searchState.term == term else { return }
+                guard let page else {
+                    searchState.cursor = cursor
+                    searchState.failed = true
+                    return
+                }
+                pagesScanned += 1
+                for hit in makeSearchHits(from: page, matching: term) where seen.insert(hit.id).inserted {
+                    newlyFound.append(hit)
+                }
+                let next = page.first?.id
+                let full = page.count >= HistoryQuery.size + 1
+                cursor = full && next != currentCursor ? next : nil
+            } while cursor != nil && newlyFound.count < ChatSearchMatcher.pageMatchBatch && pagesScanned < ChatSearchMatcher.maxPagesPerStep
+
+            searchState.applyBatch(newlyFound, nextCursor: cursor, failed: false, isOffline: false, finished: true)
+
+            if let previousActiveId {
+                if let hit = searchState.stepOlder(), hit.id != previousActiveId {
+                    revealPost(hit.id, persistentHighlight: true)
+                } else if cursor == nil {
+                    ToastManager.shared.show(title: "Больше совпадений нет", icon: "magnifyingglass")
+                } else {
+                    ToastManager.shared.show(title: "Пока не найдено · Нажмите ↑ ещё раз", icon: "magnifyingglass")
+                }
+            }
+        }
+    }
+
+    private func stepSearchOlder() {
+        SlooshHaptics.selection()
+        if let hit = searchState.stepOlder() {
+            revealPost(hit.id, persistentHighlight: true)
+        } else if searchState.cursor != nil {
+            loadMoreSearchResults(autoAdvanceFrom: searchState.activeHit?.id)
+        }
+    }
+
+    private func stepSearchNewer() {
+        guard let hit = searchState.stepNewer() else { return }
+        SlooshHaptics.selection()
+        revealPost(hit.id, persistentHighlight: true)
+    }
+
+    private func selectSearchHit(_ hitId: String) {
+        SlooshHaptics.selection()
+        isSearchFocused = false
+        var selected: ChatSearchHit?
+        withAnimation(reduceMotion ? nil : .smooth(duration: 0.22)) {
+            selected = searchState.select(hitId: hitId)
+        }
+        if let selected {
+            revealPost(selected.id, persistentHighlight: true)
+        }
+    }
+
+    private func makeSearchHits(from rows: [ChannelPost], matching term: String) -> [ChatSearchHit] {
+        rows.compactMap { row in
+            let text = ChatSearchMatcher.searchableText(
+                text: row.text,
+                mediaTitle: row.media?.title,
+                watchPartyTitle: nil
+            )
+            guard !text.isEmpty, ChatSearchMatcher.matches(text, query: term) else { return nil }
+            let hasBodyText = row.text?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty == false
+            return ChatSearchHit(
+                id: row.id,
+                senderId: row.authorId,
+                timestampMs: row.timestampMs,
+                text: text,
+                isMediaOnly: !hasBodyText && row.media != nil
+            )
         }
     }
 
@@ -741,6 +1224,10 @@ public struct ChannelDetailView: View {
         let text = inputText.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !publishing, !text.isEmpty || attachedMedia != nil,
               let user = authRepo.currentUser, !user.isAnonymous, user.id == composer.owner else { return }
+        guard text.utf16.count <= ChannelPolicy.maxPostTextLength else {
+            ToastManager.shared.show(title: "Максимум 4 000 знаков", icon: "exclamationmark.circle")
+            return
+        }
         let editing = editingPost
         let destination = currentChannel.id
         if editing == nil && composer.draft.publicationID == nil {
@@ -780,7 +1267,10 @@ public struct ChannelDetailView: View {
         guard !publishing else { return }
         editingPost = post
         composer.edit = .init(text: post.text ?? "", media: post.media)
-        isInputFocused = true
+        Task { @MainActor in
+            await Task.yield()
+            isInputFocused = true
+        }
     }
 
     private func cancelEditing() {
@@ -800,12 +1290,21 @@ public struct ChannelDetailView: View {
     }
 
     private func deletePostAction(_ post: ChannelPost) {
-        SlooshHaptics.destructive()
         Task {
             if await repo.deleteChannelPost(channelId: currentChannel.id, postId: post.id) {
+                SlooshHaptics.destructive()
                 syncPosts(remoteList: repo.loadChannelPostsFromDisk(channelId: currentChannel.id))
                 if editingPost?.id == post.id { cancelEditing() }
                 if currentChannel.pinnedPostId == post.id { currentChannel.pinnedPostId = nil }
+                if isSearchingInChannel {
+                    searchState.removeHit(id: post.id)
+                    if highlightedPostId == post.id {
+                        highlightedPostId = searchState.activeHit?.id
+                        if let nextId = searchState.activeHit?.id {
+                            revealPost(nextId, persistentHighlight: true)
+                        }
+                    }
+                }
             } else {
                 ToastManager.shared.show(title: "Удаление не подтверждено", icon: "exclamationmark.circle")
             }
@@ -833,18 +1332,30 @@ public struct ChannelDetailView: View {
     }
 
     private func subscribeAction() {
-        SlooshHaptics.action()
+        guard !isSubscriptionBusy else { return }
+        let target = liveChannel
+        isSubscriptionBusy = true
         Task {
-            _ = await repo.subscribeToChannel(channel: currentChannel)
+            let ok = await repo.subscribeToChannel(channel: target)
+            isSubscriptionBusy = false
+            if ok {
+                SlooshHaptics.success()
+            } else {
+                SlooshHaptics.error()
+                ToastManager.shared.show(title: "Не удалось подписаться", icon: "exclamationmark.circle")
+            }
         }
     }
 
     private func toggleMuteAction() {
+        let targetId = liveChannel.id
+        let nextMuted = !isMuted
         SlooshHaptics.selection()
-        isMuted.toggle()
-        let newMuted = isMuted
         Task {
-            await repo.setChannelMuted(channelId: currentChannel.id, isMuted: newMuted)
+            let saved = await repo.setChannelMuted(channelId: targetId, isMuted: nextMuted)
+            if !saved {
+                ToastManager.shared.show(title: "Уведомления обновлены локально", icon: "bell.slash")
+            }
         }
     }
 }

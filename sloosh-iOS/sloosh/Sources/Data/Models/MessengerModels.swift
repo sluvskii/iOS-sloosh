@@ -464,16 +464,7 @@ public struct ChannelModel: Identifiable, Codable, Sendable, Equatable, Hashable
     }
 
     public var formattedSubscriberCount: String {
-        let count = max(0, subscriberCount)
-        let mod10 = count % 10
-        let mod100 = count % 100
-        if mod10 == 1 && mod100 != 11 {
-            return "\(count) подписчик"
-        } else if (2...4).contains(mod10) && !(12...14).contains(mod100) {
-            return "\(count) подписчика"
-        } else {
-            return "\(count) подписчиков"
-        }
+        ChannelPolicy.formatSubscriberCount(subscriberCount)
     }
 }
 

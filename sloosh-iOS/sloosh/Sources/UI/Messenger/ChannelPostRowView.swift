@@ -3,19 +3,29 @@ import SwiftUI
 public struct ChannelPostBubbleContent: View {
     public let post: ChannelPost
     public let isPreview: Bool
+    public var isHighlighted: Bool = false
+    public var searchHighlightQuery: String? = nil
+    public var isSearchActiveMatch: Bool = false
     public var onOpenDetails: ((String) -> Void)? = nil
     public var onPlayDirectly: ((MediaCardPayload) -> Void)? = nil
 
     @Environment(\.colorScheme) private var colorScheme
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     public init(
         post: ChannelPost,
         isPreview: Bool = false,
+        isHighlighted: Bool = false,
+        searchHighlightQuery: String? = nil,
+        isSearchActiveMatch: Bool = false,
         onOpenDetails: ((String) -> Void)? = nil,
         onPlayDirectly: ((MediaCardPayload) -> Void)? = nil
     ) {
         self.post = post
         self.isPreview = isPreview
+        self.isHighlighted = isHighlighted
+        self.searchHighlightQuery = searchHighlightQuery
+        self.isSearchActiveMatch = isSearchActiveMatch
         self.onOpenDetails = onOpenDetails
         self.onPlayDirectly = onPlayDirectly
     }
@@ -27,56 +37,80 @@ public struct ChannelPostBubbleContent: View {
     }
 
     public var body: some View {
-        if let media = post.media {
-            VStack(alignment: .leading, spacing: 6) {
-                MediaMessageCardView(
-                    media: media,
-                    onOpenDetails: { movieId in
-                        guard !isPreview else { return }
-                        onOpenDetails?(movieId)
-                    },
-                    onPlayDirectly: { payload in
-                        guard !isPreview else { return }
-                        onPlayDirectly?(payload)
-                    },
-                    onOpenTierList: { tierId in
-                        guard !isPreview else { return }
-                        if let url = DeepLinkManager.makeTierURL(id: tierId) {
-                            DeepLinkManager.shared.handleURL(url)
+        Group {
+            if let media = post.media {
+                VStack(alignment: .leading, spacing: 6) {
+                    MediaMessageCardView(
+                        media: media,
+                        onOpenDetails: { movieId in
+                            guard !isPreview else { return }
+                            onOpenDetails?(movieId)
+                        },
+                        onPlayDirectly: { payload in
+                            guard !isPreview else { return }
+                            onPlayDirectly?(payload)
+                        },
+                        onOpenTierList: { tierId in
+                            guard !isPreview else { return }
+                            if let url = DeepLinkManager.makeTierURL(id: tierId) {
+                                DeepLinkManager.shared.handleURL(url)
+                            }
                         }
+                    )
+                    if let caption = post.text, !caption.isEmpty {
+                        highlightedBodyText(caption)
+                            .font(.body)
+                            .fixedSize(horizontal: false, vertical: true)
                     }
-                )
-                if let caption = post.text, !caption.isEmpty {
-                    Text(verbatim: caption).font(.body).fixedSize(horizontal: false, vertical: true)
                 }
-            }
-        } else {
-            VStack(alignment: .leading, spacing: 4) {
-                if post.isPinned {
-                    HStack(spacing: 5) {
-                        Image(systemName: "pin.fill")
-                            .font(.system(size: 11, weight: .bold))
-                        Text("Закреплено")
-                            .font(.system(size: 11, weight: .bold))
-                    }
-                    .foregroundColor(.primary)
-                    .padding(.bottom, 2)
-                }
-
-                if let text = post.text, !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-                    Text(verbatim: text)
-                        .font(.body)
-                        .lineLimit(nil)
-                        .fixedSize(horizontal: false, vertical: true)
+            } else {
+                VStack(alignment: .leading, spacing: 4) {
+                    if post.isPinned {
+                        HStack(spacing: 5) {
+                            Image(systemName: "pin.fill")
+                                .font(.system(size: 11, weight: .bold))
+                            Text("Закреплено")
+                                .font(.system(size: 11, weight: .bold))
+                        }
                         .foregroundColor(.primary)
+                        .padding(.bottom, 2)
+                    }
+
+                    if let text = post.text, !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                        highlightedBodyText(text)
+                            .font(.body)
+                            .lineLimit(nil)
+                            .fixedSize(horizontal: false, vertical: true)
+                            .foregroundColor(.primary)
+                    }
                 }
+                .padding(.horizontal, 14)
+                .padding(.vertical, 10)
+                .background(
+                    RoundedRectangle(cornerRadius: 20, style: .continuous)
+                        .fill(postBubbleColor)
+                )
             }
-            .padding(.horizontal, 14)
-            .padding(.vertical, 10)
-            .background(
-                RoundedRectangle(cornerRadius: 20, style: .continuous)
-                    .fill(postBubbleColor)
-            )
+        }
+        .overlay(
+            RoundedRectangle(cornerRadius: 20, style: .continuous)
+                .stroke(Color.primary.opacity(isHighlighted ? 0.55 : 0), lineWidth: 2)
+        )
+        .scaleEffect(isHighlighted && !reduceMotion ? 1.02 : 1.0)
+        .animation(reduceMotion ? .easeOut(duration: 0.15) : .spring(duration: 0.28, bounce: 0.25), value: isHighlighted)
+    }
+
+    @ViewBuilder
+    private func highlightedBodyText(_ text: String) -> some View {
+        if let query = searchHighlightQuery, !query.isEmpty {
+            Text(ChatSearchHighlight.attributed(
+                text,
+                query: query,
+                isDark: colorScheme == .dark,
+                isActiveMatch: isSearchActiveMatch
+            ))
+        } else {
+            Text(verbatim: text)
         }
     }
 }
@@ -87,6 +121,9 @@ public struct ChannelPostRowView: View {
     public let isAuthor: Bool
     public let currentUserId: String
     public let contextActions: [MessageContextAction]
+    public var isHighlighted: Bool = false
+    public var searchHighlightQuery: String? = nil
+    public var isSearchActiveMatch: Bool = false
 
     public var onOpenDetails: ((String) -> Void)? = nil
     public var onPlayDirectly: ((MediaCardPayload) -> Void)? = nil
@@ -111,6 +148,9 @@ public struct ChannelPostRowView: View {
         isAuthor: Bool,
         currentUserId: String,
         contextActions: [MessageContextAction] = [],
+        isHighlighted: Bool = false,
+        searchHighlightQuery: String? = nil,
+        isSearchActiveMatch: Bool = false,
         onOpenDetails: ((String) -> Void)? = nil,
         onPlayDirectly: ((MediaCardPayload) -> Void)? = nil,
         onToggleReaction: ((String) -> Void)? = nil
@@ -119,6 +159,9 @@ public struct ChannelPostRowView: View {
         self.isAuthor = isAuthor
         self.currentUserId = currentUserId
         self.contextActions = contextActions
+        self.isHighlighted = isHighlighted
+        self.searchHighlightQuery = searchHighlightQuery
+        self.isSearchActiveMatch = isSearchActiveMatch
         self.onOpenDetails = onOpenDetails
         self.onPlayDirectly = onPlayDirectly
         self.onToggleReaction = onToggleReaction
@@ -154,6 +197,9 @@ public struct ChannelPostRowView: View {
         let content = ChannelPostBubbleContent(
             post: post,
             isPreview: false,
+            isHighlighted: isHighlighted,
+            searchHighlightQuery: searchHighlightQuery,
+            isSearchActiveMatch: isSearchActiveMatch,
             onOpenDetails: onOpenDetails,
             onPlayDirectly: onPlayDirectly
         )

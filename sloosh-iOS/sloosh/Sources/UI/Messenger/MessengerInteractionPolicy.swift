@@ -614,3 +614,124 @@ public struct InChatSearchState: Equatable, Sendable {
         }
     }
 }
+
+// MARK: - Messenger Categories & Channel Policy
+
+public enum MessengerCategory: String, CaseIterable, Hashable, Identifiable, Sendable {
+    case all = "Все"
+    case direct = "Личные"
+    case channels = "Каналы"
+
+    public var id: Self { self }
+    public var title: String { rawValue }
+
+    public var icon: String {
+        switch self {
+        case .all: return "bubble.left.and.bubble.right.fill"
+        case .direct: return "person.2.fill"
+        case .channels: return "megaphone.fill"
+        }
+    }
+}
+
+public enum ChannelPolicy {
+    // Match database.rules.json validation bounds.
+    public static let maxNameLength = 120
+    public static let maxDescriptionLength = 1000
+    public static let maxPostTextLength = 4000
+
+    public static func validateName(_ raw: String) -> (isValid: Bool, message: String?) {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        if trimmed.isEmpty {
+            return (false, "Введите название канала")
+        }
+        if trimmed.utf16.count > maxNameLength {
+            return (false, "Название не должно превышать \(maxNameLength) символов")
+        }
+        return (true, nil)
+    }
+
+    public static func validateDescription(_ raw: String) -> (isValid: Bool, message: String?) {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        if trimmed.utf16.count > maxDescriptionLength {
+            return (false, "Описание не должно превышать \(maxDescriptionLength) символов")
+        }
+        return (true, nil)
+    }
+
+    public static func formatSubscriberCount(_ count: Int) -> String {
+        let safe = max(0, count)
+        let mod10 = safe % 10
+        let mod100 = safe % 100
+        if mod10 == 1 && mod100 != 11 {
+            return "\(safe) подписчик"
+        } else if (2...4).contains(mod10) && !(12...14).contains(mod100) {
+            return "\(safe) подписчика"
+        } else {
+            return "\(safe) подписчиков"
+        }
+    }
+
+    public static func formatPostPreview(text: String?, mediaTitle: String?) -> String {
+        if let title = mediaTitle?.trimmingCharacters(in: .whitespacesAndNewlines), !title.isEmpty {
+            return "🎬 \(title)"
+        }
+        let cleanText = (text ?? "")
+            .replacingOccurrences(of: "\n", with: " ")
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        return cleanText
+    }
+
+    public static func isUnread(
+        lastPostTimestampMs: Int64?,
+        lastReadMs: Int64,
+        ownerId: String,
+        currentUserId: String
+    ) -> Bool {
+        guard !currentUserId.isEmpty, ownerId != currentUserId else { return false }
+        guard let ts = lastPostTimestampMs, ts > 0 else { return false }
+        return ts > lastReadMs
+    }
+
+    public static func shouldCountTowardBadge(isUnread: Bool, isMuted: Bool) -> Bool {
+        isUnread && !isMuted
+    }
+
+    public static func muteDefaultsKey(accountId: String, channelId: String) -> String {
+        "sloosh_channel_muted_v2_\(accountId.utf8.count):\(accountId)_\(channelId.utf8.count):\(channelId)"
+    }
+
+    public static func lastReadDefaultsKey(accountId: String) -> String {
+        "sloosh_channel_last_read_v1_\(accountId)"
+    }
+
+    public struct FeedStub: Identifiable, Equatable, Sendable {
+        public let id: String
+        public let isChannel: Bool
+        public let timestampMs: Int64
+
+        public init(id: String, isChannel: Bool, timestampMs: Int64) {
+            self.id = id
+            self.isChannel = isChannel
+            self.timestampMs = timestampMs
+        }
+    }
+
+    public static func orderedFeed(
+        _ items: [FeedStub],
+        for category: MessengerCategory
+    ) -> [FeedStub] {
+        items
+            .filter { item in
+                switch category {
+                case .all: return true
+                case .direct: return !item.isChannel
+                case .channels: return item.isChannel
+                }
+            }
+            .sorted { lhs, rhs in
+                if lhs.timestampMs != rhs.timestampMs { return lhs.timestampMs > rhs.timestampMs }
+                return lhs.id < rhs.id
+            }
+    }
+}
