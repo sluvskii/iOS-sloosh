@@ -40,6 +40,17 @@ struct MessengerReliabilityTests {
         precondition(buffer("b", "a").value.text.isEmpty && buffer("a", "c").value.text.isEmpty)
         precondition(buffer("a", "b", "channel").value.text.isEmpty)
         print("PASS draft account, destination, kind, edit cancellation and persistence")
+        var post = buffer("a", "b", "channel")
+        post.value = .init(text: "жанр", media: "film")
+        post.value.publicationID = "post_123"
+        post.value.timestamp = 123
+        for status in [503, 408, 200] {
+            post = buffer("a", "b", "channel")
+            precondition(post.value.publicationID == "post_123" && post.value.media == "film" && post.value.text == "жанр")
+            if MessageMutation.confirmed(status) { post.value = .init() }
+        }
+        precondition(buffer("a", "b", "channel").value == .init())
+        print("PASS failed publication and stable identity on retry")
         var remote: [String: Row] = [:]
         for account in ["account-A", "account-B"] {
             var cache: [Row] = []

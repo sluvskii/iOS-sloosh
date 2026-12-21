@@ -27,8 +27,14 @@ public struct ChannelDetailView: View {
 
     @State private var currentChannel: ChannelModel
     @State private var posts: [ChannelPost] = []
-    @State private var inputText: String = ""
-    @State private var attachedMedia: MediaCardPayload? = nil
+    @State private var composer: ComposerBuffer<MediaCardPayload>
+    @State private var publishing = false
+    @State private var publicationFailed = false
+    private var inputText: String { composer.value.text }
+    private var attachedMedia: MediaCardPayload? {
+        get { composer.value.media }
+        nonmutating set { composer.value.media = newValue }
+    }
     @State private var editingPost: ChannelPost? = nil
     @State private var isShowingInfo: Bool = false
     @State private var isMuted: Bool = false
@@ -52,6 +58,7 @@ public struct ChannelDetailView: View {
 
     public init(channel: ChannelModel) {
         self.channel = channel
+        _composer = State(initialValue: ComposerBuffer(owner: AuthRepository.shared.currentUser?.id ?? "", kind: "channel", destination: channel.id))
         self._currentChannel = State(initialValue: channel)
         self._posts = State(initialValue: MessengerRepository.shared.loadChannelPostsFromDisk(channelId: channel.id))
         self._isMuted = State(initialValue: MessengerRepository.shared.isChannelMuted(channelId: channel.id))
@@ -121,7 +128,8 @@ public struct ChannelDetailView: View {
                             .glassEffect(.regular, in: RoundedRectangle(cornerRadius: 16, style: .continuous))
                             .padding(.horizontal, inputBarHorizontalPadding)
                             .transition(.move(edge: .bottom).combined(with: .opacity))
-                        } else if let editing = editingPost {
+                        }
+                        if let editing = editingPost {
                             HStack(spacing: 10) {
                                 Capsule()
                                     .fill(colorScheme == .dark ? Color.white : Color.black)
@@ -155,12 +163,20 @@ public struct ChannelDetailView: View {
                         }
 
                         if isOwner {
+                            if publishing {
+                                ProgressView("Публикация…").font(.footnote)
+                            } else if publicationFailed || (editingPost == nil && composer.draft.publicationID != nil) {
+                                Button("Нет подтверждения · Повторить") { publishPostAction() }
+                                    .font(.subheadline).frame(minHeight: 44)
+                            }
                             authorBroadcastingBar
                         } else {
                             subscriberActionBar
                         }
                     }
-                    .animation(.spring(duration: 0.3, bounce: 0.18), value: attachedMedia?.id)
+                    .disabled(publishing)
+                    .onChange(of: composer.value) { _, _ in publicationFailed = false }
+                    .animation(reduceMotion ? nil : .spring(duration: 0.3, bounce: 0.18), value: attachedMedia?.id)
                     .animation(.spring(duration: 0.3, bounce: 0.18), value: editingPost?.id)
                 }
         }
@@ -272,11 +288,6 @@ public struct ChannelDetailView: View {
             let cached = repo.loadChannelPostsFromDisk(channelId: currentChannel.id)
             if !cached.isEmpty || event.action == "delete" {
                 syncPosts(remoteList: cached)
-            }
-            if event.action == "post" || event.action == "edit" {
-                Task {
-                    await loadPosts()
-                }
             }
         }
         .onAppear {
@@ -462,7 +473,7 @@ public struct ChannelDetailView: View {
             .accessibilityLabel("Прикрепить фильм")
 
             HStack(alignment: .bottom, spacing: 8) {
-                TextField("Опубликовать пост...", text: $inputText, axis: .vertical)
+                TextField("Опубликовать пост...", text: $composer.value.text, axis: .vertical)
                     .font(.system(size: 16))
                     .foregroundColor(.primary)
                     .tint(colorScheme == .dark ? Color.white : Color.black)
@@ -568,17 +579,7 @@ public struct ChannelDetailView: View {
     // MARK: - Actions
 
     private func syncPosts(remoteList: [ChannelPost]) {
-        let nowMs = Int64(Date().timeIntervalSince1970 * 1000)
         let uid = currentUserId
-        let now = Date()
-
-
-        let pendingOptimistic = self.posts.filter { local in
-            local.authorId == uid &&
-            (nowMs - local.timestampMs) < 15_000 &&
-            !remoteList.contains(where: { $0.id == local.id })
-        }
-
         var mergedRemote: [ChannelPost] = []
         for remotePost in remoteList {
             var post = remotePost
@@ -590,18 +591,7 @@ public struct ChannelDetailView: View {
             mergedRemote.append(post)
         }
 
-        var merged = mergedRemote
-        merged.append(contentsOf: pendingOptimistic)
-        let sorted = merged.sorted(by: { $0.timestampMs < $1.timestampMs })
-        if sorted != self.posts {
-            if !self.posts.isEmpty {
-                withAnimation(.spring(duration: 0.32, bounce: 0.12)) {
-                    self.posts = sorted
-                }
-            } else {
-                self.posts = sorted
-            }
-        }
+        if posts != mergedRemote { posts = mergedRemote }
     }
 
     private func loadPosts() async {
@@ -612,77 +602,53 @@ public struct ChannelDetailView: View {
 
     private func publishPostAction() {
         let text = inputText.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !text.isEmpty || attachedMedia != nil else { return }
-
-        SlooshHaptics.send()
-
-        if let editing = editingPost {
-            var updated = editing
-            updated.text = text.isEmpty ? nil : text
-            updated.media = attachedMedia
-            updated.isEdited = true
-
-            if let idx = self.posts.firstIndex(where: { $0.id == editing.id }) {
-                self.posts[idx] = updated
-            }
-
-            self.inputText = ""
-            self.attachedMedia = nil
-            self.editingPost = nil
-
-            Task {
-                _ = await repo.editChannelPost(
-                    channelId: currentChannel.id,
-                    postId: updated.id,
-                    newText: text,
-                    mediaPayload: updated.media
-                )
-            }
-        } else {
-            guard let currentUser = AuthRepository.shared.currentUser, !currentUser.isAnonymous else { return }
-            let maxExisting = self.posts.map(\.timestampMs).max() ?? 0
-            let now = repo.generateMonotonicTimestamp(after: maxExisting)
-            let postId = "post_\(now)_\(UUID().uuidString.prefix(6).lowercased())"
-            let optimisticPost = ChannelPost(
-                id: postId,
-                channelId: currentChannel.id,
-                authorId: currentUser.id,
-                text: text.isEmpty ? nil : text,
-                media: attachedMedia,
-                reactions: nil,
-                timestampMs: now,
-                isPinned: false,
-                isEdited: false,
-                viewsCount: 1
-            )
-
-            withAnimation(.spring(duration: 0.34, bounce: 0.16)) {
-                self.posts.append(optimisticPost)
-                self.attachedMedia = nil
-            }
-            self.inputText = ""
-
-            Task {
-                _ = await repo.publishChannelPost(optimisticPost)
+        guard !publishing, !text.isEmpty || attachedMedia != nil,
+              let user = authRepo.currentUser, !user.isAnonymous, user.id == composer.owner else { return }
+        let editing = editingPost
+        let destination = currentChannel.id
+        if editing == nil && composer.draft.publicationID == nil {
+            let time = repo.generateMonotonicTimestamp(after: posts.last?.timestampMs ?? 0)
+            var draft = composer.draft
+            draft.timestamp = time
+            draft.publicationID = "post_\(time)_\(UUID().uuidString.lowercased())"
+            composer.value = draft
+        }
+        let submitted = composer.value
+        publishing = true
+        publicationFailed = false
+        Task {
+            defer { publishing = false }
+            let saved: Bool
+            if let editing {
+                saved = await repo.editChannelPost(channelId: destination, postId: editing.id,
+                                                   newText: text.isEmpty ? nil : text, mediaPayload: submitted.media)
+            } else if let id = submitted.publicationID, let time = submitted.timestamp {
+                let post = ChannelPost(id: id, channelId: destination, authorId: user.id,
+                    text: text.isEmpty ? nil : text, media: submitted.media, reactions: nil,
+                    timestampMs: time, isPinned: false, isEdited: false, viewsCount: 1)
+                saved = await repo.publishChannelPost(post) != nil
+            } else { saved = false }
+            guard currentUserId == user.id else { return }
+            guard saved else { publicationFailed = true; return }
+            SlooshHaptics.send()
+            syncPosts(remoteList: repo.loadChannelPostsFromDisk(channelId: destination))
+            if composer.value == submitted && editing?.id == editingPost?.id {
+                if editing != nil { cancelEditing() }
+                else { composer.value = .init() }
             }
         }
     }
 
     private func startEditing(post: ChannelPost) {
-        withAnimation(.spring(duration: 0.3, bounce: 0.18)) {
-            editingPost = post
-            inputText = post.text ?? ""
-            attachedMedia = post.media
-        }
+        guard !publishing else { return }
+        editingPost = post
+        composer.edit = .init(text: post.text ?? "", media: post.media)
         isInputFocused = true
     }
 
     private func cancelEditing() {
-        withAnimation(.spring(duration: 0.28, bounce: 0.16)) {
-            editingPost = nil
-            inputText = ""
-            attachedMedia = nil
-        }
+        editingPost = nil
+        composer.edit = nil
     }
 
     private func togglePin(post: ChannelPost) {
@@ -694,12 +660,13 @@ public struct ChannelDetailView: View {
 
     private func deletePostAction(_ post: ChannelPost) {
         SlooshHaptics.destructive()
-        withAnimation(.easeInOut(duration: 0.22)) {
-            self.posts.removeAll(where: { $0.id == post.id })
-        }
-
         Task {
-            _ = await repo.deleteChannelPost(channelId: currentChannel.id, postId: post.id)
+            if await repo.deleteChannelPost(channelId: currentChannel.id, postId: post.id) {
+                syncPosts(remoteList: repo.loadChannelPostsFromDisk(channelId: currentChannel.id))
+                if editingPost?.id == post.id { cancelEditing() }
+            } else {
+                ToastManager.shared.show(title: "Удаление не подтверждено", icon: "exclamationmark.circle")
+            }
         }
     }
 

@@ -380,49 +380,20 @@ public final class MessengerRepository: ObservableObject {
 
     private func handleRealtimeChannelEvent(_ event: SlooshRealtimeChannelEvent) {
         let channelId = event.channelId
-        var posts = loadChannelPostsFromDisk(channelId: channelId)
-
-        switch event.action {
-        case "post", "edit":
-            if let dict = event.postDict,
-               let data = try? JSONSerialization.data(withJSONObject: dict),
-               let post = try? JSONDecoder().decode(ChannelPost.self, from: data) {
-                if let idx = posts.firstIndex(where: { $0.id == post.id }) {
-                    posts[idx] = post
-                } else {
-                    posts.append(post)
-                    posts.sort { $0.timestampMs < $1.timestampMs }
-                }
-                saveChannelPostsToDisk(posts, channelId: channelId)
-            }
-        case "delete":
-            posts.removeAll { $0.id == event.postId }
+        let uid = accountScope
+        let postId = event.postId
+        guard MessageMutation.validKey(channelId), MessageMutation.validKey(postId) else { return }
+        // Relay events are invalidations. Only the canonical row can confirm a delete or edit.
+        Task {
+            let baseline = loadChannelPostsFromDisk(channelId: channelId).first { $0.id == postId }
+            guard let snapshot = await channelSnapshot(channelId, postId), uid == accountScope else { return }
+            var posts = loadChannelPostsFromDisk(channelId: channelId)
+            guard posts.first(where: { $0.id == postId }) == baseline else { return }
+            posts.removeAll { $0.id == postId }
+            if let row = snapshot.row { posts.append(row) }
             saveChannelPostsToDisk(posts, channelId: channelId)
-        case "reaction":
-            if let idx = posts.firstIndex(where: { $0.id == event.postId }) {
-                var reactions = posts[idx].reactions ?? [:]
-                if let emoji = event.emoji, !emoji.isEmpty {
-                    reactions[event.actorUid] = emoji
-                } else {
-                    reactions.removeValue(forKey: event.actorUid)
-                }
-                posts[idx].reactions = reactions.isEmpty ? nil : reactions
-                saveChannelPostsToDisk(posts, channelId: channelId)
-            }
-        case "pin":
-            for i in posts.indices {
-                posts[i].isPinned = (posts[i].id == event.postId) ? true : false
-            }
-            saveChannelPostsToDisk(posts, channelId: channelId)
-        default:
-            break
-        }
-
-        realtimeChannelEventPublisher.send(event)
-        if activeChannelId != channelId {
-            Task { [weak self] in
-                _ = await self?.fetchSubscribedChannels()
-            }
+            realtimeChannelEventPublisher.send(event)
+            if activeChannelId != channelId { _ = await fetchSubscribedChannels() }
         }
     }
 
@@ -560,14 +531,14 @@ public final class MessengerRepository: ObservableObject {
     }
 
     public func saveChannelPostsToDisk(_ posts: [ChannelPost], channelId: String) {
-        let key = "sloosh_channel_posts_v2_\(channelId)"
+        let key = MessageReliability.key(owner: accountScope, kind: "channel_posts_v3", destination: channelId)
         if let data = try? JSONEncoder().encode(posts) {
             UserDefaults.standard.set(data, forKey: key)
         }
     }
 
     public func loadChannelPostsFromDisk(channelId: String) -> [ChannelPost] {
-        let key = "sloosh_channel_posts_v2_\(channelId)"
+        let key = MessageReliability.key(owner: accountScope, kind: "channel_posts_v3", destination: channelId)
         guard let data = UserDefaults.standard.data(forKey: key),
               let list = try? JSONDecoder().decode([ChannelPost].self, from: data) else {
             return []
@@ -1067,46 +1038,7 @@ public final class MessengerRepository: ObservableObject {
                 await claimChannelTag(cleanName, channelId: channel.id)
             }
 
-            // 6. Push all local channel posts to Firebase
-            let posts = loadChannelPostsFromDisk(channelId: channel.id)
-            for post in posts {
-                let postData = try? JSONEncoder().encode(post)
-                if let url = await makeURL(path: "channel_posts/\(channel.id)/\(post.id)") {
-                    var req = URLRequest(url: url)
-                    req.httpMethod = "PUT"
-                    req.setValue("application/json", forHTTPHeaderField: "Content-Type")
-                    req.httpBody = postData
-                    _ = try? await URLSession.shared.data(for: req)
-                }
-                if let url = await makeURL(path: "channels/\(channel.id)/posts/\(post.id)") {
-                    var req = URLRequest(url: url)
-                    req.httpMethod = "PUT"
-                    req.setValue("application/json", forHTTPHeaderField: "Content-Type")
-                    req.httpBody = postData
-                    _ = try? await URLSession.shared.data(for: req)
-                }
-                if let url = await makeURL(path: "public_channels/\(channel.id)/posts/\(post.id)") {
-                    var req = URLRequest(url: url)
-                    req.httpMethod = "PUT"
-                    req.setValue("application/json", forHTTPHeaderField: "Content-Type")
-                    req.httpBody = postData
-                    _ = try? await URLSession.shared.data(for: req)
-                }
-                if let url = await makeURL(path: "users/\(currentUser.id)/channel_posts/\(channel.id)/\(post.id)") {
-                    var req = URLRequest(url: url)
-                    req.httpMethod = "PUT"
-                    req.setValue("application/json", forHTTPHeaderField: "Content-Type")
-                    req.httpBody = postData
-                    _ = try? await URLSession.shared.data(for: req)
-                }
-                if let url = await makeURL(path: "users/\(currentUser.id)/channels/\(channel.id)/posts/\(post.id)") {
-                    var req = URLRequest(url: url)
-                    req.httpMethod = "PUT"
-                    req.setValue("application/json", forHTTPHeaderField: "Content-Type")
-                    req.httpBody = postData
-                    _ = try? await URLSession.shared.data(for: req)
-                }
-            }
+            // A cached page is never a source of writes.
         }
     }
 
@@ -2959,104 +2891,58 @@ public final class MessengerRepository: ObservableObject {
         )
     }
 
-    public func fetchChannelPosts(channelId: String) async -> [ChannelPost] {
-        guard !channelId.isEmpty else { return [] }
-        let cached = loadChannelPostsFromDisk(channelId: channelId)
-        var combinedMap: [String: ChannelPost] = [:]
-        for p in cached {
-            combinedMap[p.id] = p
-        }
-
-        // 1. Fetch from /channel_posts/{channelId}.json
-        if let url1 = await makeURL(path: "channel_posts/\(channelId)"),
-           let (data1, resp1) = try? await URLSession.shared.data(from: url1),
-           let http1 = resp1 as? HTTPURLResponse, (200...299).contains(http1.statusCode),
-           !data1.isEmpty && String(data: data1, encoding: .utf8) != "null" {
-            if let rawDict = (try? JSONSerialization.jsonObject(with: data1)) as? [String: Any] {
-                for (pId, val) in rawDict {
-                    if let postDict = val as? [String: Any],
-                       let post = parseChannelPostDict(postDict, fallbackId: pId) {
-                        combinedMap[post.id] = post
-                    }
-                }
-            } else if let rawArray = (try? JSONSerialization.jsonObject(with: data1)) as? [[String: Any]] {
-                for postDict in rawArray {
-                    if let post = parseChannelPostDict(postDict) {
-                        combinedMap[post.id] = post
-                    }
-                }
-            }
-        }
-
-        // 2. Fetch from /channels/{channelId}/posts.json
-        if let url2 = await makeURL(path: "channels/\(channelId)/posts"),
-           let (data2, resp2) = try? await URLSession.shared.data(from: url2),
-           let http2 = resp2 as? HTTPURLResponse, (200...299).contains(http2.statusCode),
-           !data2.isEmpty && String(data: data2, encoding: .utf8) != "null" {
-            if let rawDict = (try? JSONSerialization.jsonObject(with: data2)) as? [String: Any] {
-                for (pId, val) in rawDict {
-                    if let postDict = val as? [String: Any],
-                       let post = parseChannelPostDict(postDict, fallbackId: pId) {
-                        combinedMap[post.id] = post
-                    }
-                }
-            } else if let rawArray = (try? JSONSerialization.jsonObject(with: data2)) as? [[String: Any]] {
-                for postDict in rawArray {
-                    if let post = parseChannelPostDict(postDict) {
-                        combinedMap[post.id] = post
-                    }
-                }
-            }
-        }
-
-        // 3. Fetch from /public_channels/{channelId}/posts.json
-        if let url3 = await makeURL(path: "public_channels/\(channelId)/posts"),
-           let (data3, resp3) = try? await URLSession.shared.data(from: url3),
-           let http3 = resp3 as? HTTPURLResponse, (200...299).contains(http3.statusCode),
-           !data3.isEmpty && String(data: data3, encoding: .utf8) != "null" {
-            if let rawDict = (try? JSONSerialization.jsonObject(with: data3)) as? [String: Any] {
-                for (pId, val) in rawDict {
-                    if let postDict = val as? [String: Any],
-                       let post = parseChannelPostDict(postDict, fallbackId: pId) {
-                        combinedMap[post.id] = post
-                    }
-                }
-            }
-        }
-
-        // 4. Fetch from channel owner user node if available
-        let ownerId = self.publicChannels.first(where: { $0.id == channelId })?.ownerId ??
-            self.subscribedChannels.first(where: { $0.id == channelId })?.ownerId
-        if let owner = ownerId, !owner.isEmpty {
-            if let url4 = await makeURL(path: "users/\(owner)/channel_posts/\(channelId)"),
-               let (data4, resp4) = try? await URLSession.shared.data(from: url4),
-               let http4 = resp4 as? HTTPURLResponse, (200...299).contains(http4.statusCode),
-               !data4.isEmpty && String(data: data4, encoding: .utf8) != "null",
-               let rawDict = (try? JSONSerialization.jsonObject(with: data4)) as? [String: Any] {
-                for (pId, val) in rawDict {
-                    if let postDict = val as? [String: Any],
-                       let post = parseChannelPostDict(postDict, fallbackId: pId) {
-                        combinedMap[post.id] = post
-                    }
-                }
-            }
-        }
-
-        let current = loadChannelPostsFromDisk(channelId: channelId)
-        guard !Task.isCancelled else { return current }
-        var sorted: [ChannelPost] = MessengerTimelinePolicy.reconcile(
-            baseline: cached, current: current, remote: Array(combinedMap.values), pending: { _ in false }
-        )
-        sorted.sort { lhs, rhs in
-            if lhs.timestampMs == rhs.timestampMs { return lhs.id < rhs.id }
-            return lhs.timestampMs < rhs.timestampMs
-        }
-        saveChannelPostsToDisk(sorted, channelId: channelId)
-        return sorted
+    private func channelSnapshot(_ channel: String, _ id: String) async -> (url: URL, etag: String, row: ChannelPost?, raw: [String: Any])? {
+        guard MessageMutation.validKey(channel), MessageMutation.validKey(id),
+              let url = await makeURL(path: "channel_posts/\(channel)/\(id)") else { return nil }
+        var request = URLRequest(url: url, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 12)
+        request.setValue("true", forHTTPHeaderField: "X-Firebase-ETag")
+        guard let (data, response) = try? await URLSession.shared.data(for: request),
+              let http = response as? HTTPURLResponse, http.statusCode == 200,
+              let etag = http.value(forHTTPHeaderField: "ETag"),
+              let object = try? JSONSerialization.jsonObject(with: data, options: .fragmentsAllowed) else { return nil }
+        if object is NSNull { return (url, etag, nil, [:]) }
+        guard let raw = object as? [String: Any], let row = parseChannelPostDict(raw, fallbackId: id),
+              row.id == id, row.channelId == channel else { return nil }
+        return (url, etag, row, raw)
     }
 
-    public func publishChannelPost(_ post: ChannelPost) async -> ChannelPost? {
-        let channelId = post.channelId
+    public func fetchChannelPosts(channelId: String) async -> [ChannelPost] {
+        let uid = accountScope
+        let baseline = loadChannelPostsFromDisk(channelId: channelId)
+        guard MessageMutation.validKey(channelId), let url = await makeURL(path: "channel_posts/\(channelId)"),
+              let (data, response) = try? await URLSession.shared.data(for: URLRequest(url: url, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 12)),
+              (response as? HTTPURLResponse)?.statusCode == 200, !Task.isCancelled, uid == accountScope,
+              let object = try? JSONSerialization.jsonObject(with: data, options: .fragmentsAllowed),
+              object is NSNull || object is [String: Any] else { return loadChannelPostsFromDisk(channelId: channelId) }
+        let raw = object as? [String: Any] ?? [:]
+        let remote = raw.compactMap { id, value -> ChannelPost? in
+            guard let dict = value as? [String: Any], let row = parseChannelPostDict(dict, fallbackId: id),
+                  row.id == id, row.channelId == channelId else { return nil }
+            return row
+        }
+        let current = loadChannelPostsFromDisk(channelId: channelId)
+        guard remote.count == raw.count else { return current }
+        let merged = MessengerTimelinePolicy.reconcile(baseline: baseline, current: current, remote: remote, pending: { _ in false })
+        saveChannelPostsToDisk(merged, channelId: channelId)
+        return loadChannelPostsFromDisk(channelId: channelId)
+    }
+
+    public func publishChannelPost(_ proposal: ChannelPost) async -> ChannelPost? {
+        let channelId = proposal.channelId
+        guard proposal.authorId == accountScope, let snapshot = await channelSnapshot(channelId, proposal.id),
+              accountScope == proposal.authorId else { return nil }
+        let post: ChannelPost
+        if let prior = snapshot.row {
+            guard prior.authorId == proposal.authorId, prior.timestampMs == proposal.timestampMs,
+                  prior.text == proposal.text, prior.media == proposal.media else { return nil }
+            post = prior
+        } else {
+            guard let data = try? JSONEncoder().encode(proposal),
+                  let body = try? JSONSerialization.jsonObject(with: data),
+                  await confirmedWrite(snapshot.url, method: "PUT", body: body, etag: snapshot.etag),
+                  accountScope == proposal.authorId else { return nil }
+            post = proposal
+        }
         var currentPosts = loadChannelPostsFromDisk(channelId: channelId)
         if post.isPinned {
             for i in 0..<currentPosts.count {
@@ -3103,55 +2989,7 @@ public final class MessengerRepository: ObservableObject {
             savePublicChannelsToDisk(pubs)
         }
 
-        let postData = try? JSONEncoder().encode(post)
-        let postId = post.id
-        let currentUserId = post.authorId
-
-        Task {
-            let token = await AuthRepository.shared.ensureFreshToken()
-            let primaryPath = "channel_posts/\(channelId)/\(postId)"
-            let paths = [
-                primaryPath,
-                "channels/\(channelId)/posts/\(postId)",
-                "public_channels/\(channelId)/posts/\(postId)",
-                "users/\(currentUserId)/channel_posts/\(channelId)/\(postId)"
-            ]
-            var primarySaved = false
-            await withTaskGroup(of: (String, Bool).self) { group in
-                for path in paths {
-                    if let url = makeURL(path: path, token: token) {
-                        group.addTask {
-                            var req = URLRequest(url: url)
-                            req.httpMethod = "PUT"
-                            req.setValue("application/json", forHTTPHeaderField: "Content-Type")
-                            req.httpBody = postData
-                            if let (_, resp) = try? await URLSession.shared.data(for: req),
-                               let http = resp as? HTTPURLResponse,
-                               (200...299).contains(http.statusCode) {
-                                return (path, true)
-                            }
-                            return (path, false)
-                        }
-                    }
-                }
-                for await (path, ok) in group {
-                    if path == primaryPath && ok {
-                        primarySaved = true
-                    }
-                }
-            }
-            if primarySaved {
-                await MainActor.run {
-                    SlooshRealtimeClient.shared.sendChannelEvent(
-                        channelId: channelId,
-                        postId: postId,
-                        action: "post",
-                        post: post
-                    )
-                }
-            }
-        }
-
+        SlooshRealtimeClient.shared.sendChannelEvent(channelId: channelId, postId: post.id, action: "post", post: post)
         return post
     }
 
@@ -3189,45 +3027,34 @@ public final class MessengerRepository: ObservableObject {
         newText: String?,
         mediaPayload: MediaCardPayload?
     ) async -> Bool {
-        var currentPosts = loadChannelPostsFromDisk(channelId: channelId)
-        guard let idx = currentPosts.firstIndex(where: { $0.id == postId }) else { return false }
-
-        currentPosts[idx].text = newText
-        currentPosts[idx].media = mediaPayload
-        currentPosts[idx].isEdited = true
-        saveChannelPostsToDisk(currentPosts, channelId: channelId)
-
-        let updatedPost = currentPosts[idx]
-
-        Task {
-            var primarySaved = false
-            if let postUrl = await makeURL(path: "channel_posts/\(channelId)/\(postId)") {
-                var req = URLRequest(url: postUrl)
-                req.httpMethod = "PUT"
-                req.setValue("application/json", forHTTPHeaderField: "Content-Type")
-                req.httpBody = try? JSONEncoder().encode(updatedPost)
-                if let (_, resp) = try? await URLSession.shared.data(for: req),
-                   let http = resp as? HTTPURLResponse,
-                   (200...299).contains(http.statusCode) {
-                    primarySaved = true
-                }
-            }
-            if primarySaved {
-                await MainActor.run {
-                    SlooshRealtimeClient.shared.sendChannelEvent(
-                        channelId: channelId,
-                        postId: postId,
-                        action: "edit",
-                        post: updatedPost
-                    )
-                }
-            }
-        }
-
+        let uid = accountScope
+        guard let snapshot = await channelSnapshot(channelId, postId), var updated = snapshot.row,
+              uid == accountScope else { return false }
+        updated.text = newText
+        updated.media = mediaPayload
+        updated.isEdited = true
+        var raw = snapshot.raw
+        raw["text"] = newText
+        raw["isEdited"] = true
+        if let mediaPayload {
+            guard let data = try? JSONEncoder().encode(mediaPayload),
+                  let body = try? JSONSerialization.jsonObject(with: data) else { return false }
+            raw["media"] = body
+        } else { raw.removeValue(forKey: "media") }
+        guard await confirmedWrite(snapshot.url, method: "PUT", body: raw, etag: snapshot.etag),
+              uid == accountScope else { return false }
+        var posts = loadChannelPostsFromDisk(channelId: channelId)
+        if let index = posts.firstIndex(where: { $0.id == postId }) { posts[index] = updated }
+        saveChannelPostsToDisk(posts, channelId: channelId)
+        SlooshRealtimeClient.shared.sendChannelEvent(channelId: channelId, postId: postId, action: "edit", post: updated)
         return true
     }
 
     public func deleteChannelPost(channelId: String, postId: String) async -> Bool {
+        let uid = accountScope
+        guard MessageMutation.validKey(channelId), MessageMutation.validKey(postId),
+              let url = await makeURL(path: "channel_posts/\(channelId)/\(postId)"), accountScope == uid,
+              await confirmedWrite(url, method: "DELETE"), accountScope == uid else { return false }
         var currentPosts = loadChannelPostsFromDisk(channelId: channelId)
         let wasPinned: Bool
         if let idx = currentPosts.firstIndex(where: { $0.id == postId }) {
@@ -3265,64 +3092,23 @@ public final class MessengerRepository: ObservableObject {
             savePublicChannelsToDisk(pubs)
         }
 
-        Task {
-            var primaryDeleted = false
-            if let postUrl = await makeURL(path: "channel_posts/\(channelId)/\(postId)") {
-                var req = URLRequest(url: postUrl)
-                req.httpMethod = "DELETE"
-                if let (_, resp) = try? await URLSession.shared.data(for: req),
-                   let http = resp as? HTTPURLResponse,
-                   (200...299).contains(http.statusCode) {
-                    primaryDeleted = true
-                }
-            }
-
-            if wasPinned {
-                if let pinUrl = await makeURL(path: "channels/\(channelId)/pinnedPostId") {
-                    var req = URLRequest(url: pinUrl)
-                    req.httpMethod = "DELETE"
-                    _ = try? await URLSession.shared.data(for: req)
-                }
-            }
-
-            if let textUrl = await makeURL(path: "channels/\(channelId)/lastPostText") {
-                var req = URLRequest(url: textUrl)
-                if let pt = previewText {
-                    req.httpMethod = "PUT"
-                    req.setValue("application/json", forHTTPHeaderField: "Content-Type")
-                    req.httpBody = try? JSONEncoder().encode(pt)
-                } else {
-                    req.httpMethod = "DELETE"
-                }
-                _ = try? await URLSession.shared.data(for: req)
-            }
-
-            if let timeUrl = await makeURL(path: "channels/\(channelId)/lastPostTimestampMs") {
-                var req = URLRequest(url: timeUrl)
-                if let tm = previewTime {
-                    req.httpMethod = "PUT"
-                    req.setValue("application/json", forHTTPHeaderField: "Content-Type")
-                    req.httpBody = "\(tm)".data(using: .utf8)
-                } else {
-                    req.httpMethod = "DELETE"
-                }
-                _ = try? await URLSession.shared.data(for: req)
-            }
-            if primaryDeleted {
-                await MainActor.run {
-                    SlooshRealtimeClient.shared.sendChannelEvent(
-                        channelId: channelId,
-                        postId: postId,
-                        action: "delete"
-                    )
-                }
-            }
-        }
-
+        SlooshRealtimeClient.shared.sendChannelEvent(channelId: channelId, postId: postId, action: "delete")
         return true
     }
 
     public func togglePinChannelPost(channelId: String, postId: String, isPinned: Bool) async -> Bool {
+        let uid = accountScope
+        guard MessageMutation.validKey(channelId), MessageMutation.validKey(postId),
+              let root = await makeURL(path: ""), uid == accountScope else { return false }
+        let base = "channel_posts/\(channelId)"
+        var changes: [String: Any] = ["\(base)/\(postId)/isPinned": isPinned]
+        changes["channels/\(channelId)/pinnedPostId"] = isPinned ? (postId as Any) : NSNull()
+        if isPinned {
+            for old in loadChannelPostsFromDisk(channelId: channelId) where old.isPinned && old.id != postId && MessageMutation.validKey(old.id) {
+                changes["\(base)/\(old.id)/isPinned"] = false
+            }
+        }
+        guard await confirmedWrite(root, method: "PATCH", body: changes), uid == accountScope else { return false }
         var currentPosts = loadChannelPostsFromDisk(channelId: channelId)
         for i in 0..<currentPosts.count {
             if currentPosts[i].id == postId {
@@ -3349,42 +3135,7 @@ public final class MessengerRepository: ObservableObject {
             savePublicChannelsToDisk(pubs)
         }
 
-        Task {
-            var pinPrimarySaved = false
-            if let postPinUrl = await makeURL(path: "channel_posts/\(channelId)/\(postId)/isPinned") {
-                var req = URLRequest(url: postPinUrl)
-                req.httpMethod = "PUT"
-                req.setValue("application/json", forHTTPHeaderField: "Content-Type")
-                req.httpBody = (isPinned ? "true" : "false").data(using: .utf8)
-                if let (_, resp) = try? await URLSession.shared.data(for: req),
-                   let http = resp as? HTTPURLResponse,
-                   (200...299).contains(http.statusCode) {
-                    pinPrimarySaved = true
-                }
-            }
-
-            if let channelPinUrl = await makeURL(path: "channels/\(channelId)/pinnedPostId") {
-                var req = URLRequest(url: channelPinUrl)
-                if let pid = pinnedId {
-                    req.httpMethod = "PUT"
-                    req.setValue("application/json", forHTTPHeaderField: "Content-Type")
-                    req.httpBody = try? JSONEncoder().encode(pid)
-                } else {
-                    req.httpMethod = "DELETE"
-                }
-                _ = try? await URLSession.shared.data(for: req)
-            }
-            if pinPrimarySaved {
-                await MainActor.run {
-                    SlooshRealtimeClient.shared.sendChannelEvent(
-                        channelId: channelId,
-                        postId: postId,
-                        action: "pin"
-                    )
-                }
-            }
-        }
-
+        SlooshRealtimeClient.shared.sendChannelEvent(channelId: channelId, postId: postId, action: "pin")
         return true
     }
 
@@ -3398,28 +3149,13 @@ public final class MessengerRepository: ObservableObject {
         guard !viewedPostsInSession.contains(sessionKey) else { return }
         viewedPostsInSession.insert(sessionKey)
 
-        var currentPosts = loadChannelPostsFromDisk(channelId: channelId)
-        if let idx = currentPosts.firstIndex(where: { $0.id == postId }) {
-            let current = currentPosts[idx].viewsCount ?? 1
-            let newCount = current + 1
-            currentPosts[idx].viewsCount = newCount
-            saveChannelPostsToDisk(currentPosts, channelId: channelId)
-
-            Task {
-                let paths = [
-                    "channel_posts/\(channelId)/\(postId)/viewsCount",
-                    "channels/\(channelId)/posts/\(postId)/viewsCount",
-                    "public_channels/\(channelId)/posts/\(postId)/viewsCount"
-                ]
-                for p in paths {
-                    if let url = await makeURL(path: p) {
-                        var req = URLRequest(url: url)
-                        req.httpMethod = "PUT"
-                        req.setValue("application/json", forHTTPHeaderField: "Content-Type")
-                        req.httpBody = "\(newCount)".data(using: .utf8)
-                        _ = try? await URLSession.shared.data(for: req)
-                    }
-                }
+        let uid = accountScope
+        Task {
+            guard MessageMutation.validKey(channelId), MessageMutation.validKey(postId),
+                  let url = await makeURL(path: "channel_posts/\(channelId)/\(postId)/viewsCount"),
+                  accountScope == uid, await confirmedWrite(url, method: "PUT", body: [".sv": ["increment": 1]]) else {
+                viewedPostsInSession.remove(sessionKey)
+                return
             }
         }
     }
