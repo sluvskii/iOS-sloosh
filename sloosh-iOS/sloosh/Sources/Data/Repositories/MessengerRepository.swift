@@ -977,16 +977,7 @@ public final class MessengerRepository: ObservableObject {
             _ = try? await URLSession.shared.data(for: req)
         }
 
-        // 3. Save under public_users/{uid}.json
-        if let url3 = await makeURL(path: "public_users/\(user.id)") {
-            var req = URLRequest(url: url3)
-            req.httpMethod = "PUT"
-            req.setValue("application/json", forHTTPHeaderField: "Content-Type")
-            req.httpBody = body
-            _ = try? await URLSession.shared.data(for: req)
-        }
-
-        // 4. Also push all owned channels to Firebase to ensure they exist on the server
+        // 3. Also push all owned channels to Firebase to ensure they exist on the server
         await syncOwnedChannelsToFirebase()
     }
 
@@ -1104,31 +1095,7 @@ public final class MessengerRepository: ObservableObject {
 
         guard !Task.isCancelled else { return [] }
 
-        // 4. Load from /public_users.json
-        if let pubUsers = await fetchUsersFromNode("public_users") {
-            for u in pubUsers {
-                if allUsersMap[u.id] == nil {
-                    allUsersMap[u.id] = u
-                    saveLocalKnownUser(u)
-                }
-            }
-        }
-
-        guard !Task.isCancelled else { return [] }
-
-        // 5. Fallback /users.json
-        if let users = await fetchUsersFromNode("users") {
-            for u in users {
-                if allUsersMap[u.id] == nil {
-                    allUsersMap[u.id] = u
-                    saveLocalKnownUser(u)
-                }
-            }
-        }
-
-        guard !Task.isCancelled else { return [] }
-
-        // 6. Direct userTags query
+        // 4. Direct userTags query
         if let url = await makeURL(path: "userTags"),
            let (data, response) = try? await URLSession.shared.data(from: url),
            let httpResp = response as? HTTPURLResponse, (200...299).contains(httpResp.statusCode),
@@ -2302,13 +2269,10 @@ public final class MessengerRepository: ObservableObject {
             savePublicChannelsToDisk(currentPublic)
         }
 
-        // 2. Claim tag index
-        await claimChannelTag(cleanTag, channelId: channelId)
-
-        // 3. Firebase REST Calls
+        // 2. Firebase REST Calls
         let encodedData = try? JSONEncoder().encode(channel)
 
-        // 3a. PUT /channels/{channelId}.json
+        // 2a. PUT /channels/{channelId}.json (must precede channelTags so ownerId rule passes)
         if let channelUrl = await makeURL(path: "channels/\(channelId)") {
             var req = URLRequest(url: channelUrl)
             req.httpMethod = "PUT"
@@ -2316,6 +2280,9 @@ public final class MessengerRepository: ObservableObject {
             req.httpBody = encodedData
             _ = try? await URLSession.shared.data(for: req)
         }
+
+        // 2b. Claim tag index after /channels/{channelId} exists with ownerId == auth.uid
+        await claimChannelTag(cleanTag, channelId: channelId)
 
         // 3b. PUT /public_channels/{channelId}.json
         if let pubUrl = await makeURL(path: "public_channels/\(channelId)") {
@@ -2445,15 +2412,23 @@ public final class MessengerRepository: ObservableObject {
 
         saveChannelPostsToDisk([], channelId: channelId)
 
-        // 2. REST deletions
+        // 2. REST deletions — remove dependent nodes BEFORE /channels/{channelId}
+        // so RTDB rules verifying channels/{channelId}/ownerId == auth.uid succeed.
         Task {
             if let tag = existingTag, !tag.isEmpty {
                 await releaseChannelTag(tag)
             }
 
-            // DELETE /channels/{channelId}.json
-            if let channelUrl = await makeURL(path: "channels/\(channelId)") {
-                var req = URLRequest(url: channelUrl)
+            // DELETE /channel_posts/{channelId}.json
+            if let postsUrl = await makeURL(path: "channel_posts/\(channelId)") {
+                var req = URLRequest(url: postsUrl)
+                req.httpMethod = "DELETE"
+                _ = try? await URLSession.shared.data(for: req)
+            }
+
+            // DELETE /channel_subscribers/{channelId}.json
+            if let subsUrl = await makeURL(path: "channel_subscribers/\(channelId)") {
+                var req = URLRequest(url: subsUrl)
                 req.httpMethod = "DELETE"
                 _ = try? await URLSession.shared.data(for: req)
             }
@@ -2472,23 +2447,16 @@ public final class MessengerRepository: ObservableObject {
                 _ = try? await URLSession.shared.data(for: req)
             }
 
-            // DELETE /channel_posts/{channelId}.json
-            if let postsUrl = await makeURL(path: "channel_posts/\(channelId)") {
-                var req = URLRequest(url: postsUrl)
-                req.httpMethod = "DELETE"
-                _ = try? await URLSession.shared.data(for: req)
-            }
-
-            // DELETE /channel_subscribers/{channelId}.json
-            if let subsUrl = await makeURL(path: "channel_subscribers/\(channelId)") {
-                var req = URLRequest(url: subsUrl)
-                req.httpMethod = "DELETE"
-                _ = try? await URLSession.shared.data(for: req)
-            }
-
             // DELETE /user_channel_subscriptions/{userId}/{channelId}.json
             if let userSubUrl = await makeURL(path: "user_channel_subscriptions/\(currentUser.id)/\(channelId)") {
                 var req = URLRequest(url: userSubUrl)
+                req.httpMethod = "DELETE"
+                _ = try? await URLSession.shared.data(for: req)
+            }
+
+            // DELETE /channels/{channelId}.json LAST (anchor for ownerId security checks)
+            if let channelUrl = await makeURL(path: "channels/\(channelId)") {
+                var req = URLRequest(url: channelUrl)
                 req.httpMethod = "DELETE"
                 _ = try? await URLSession.shared.data(for: req)
             }
@@ -2743,26 +2711,7 @@ public final class MessengerRepository: ObservableObject {
             }
         }
 
-        // 3. Scan all users in /users.json to discover channels created by any user
-        if let url = await makeURL(path: "users"),
-           let (data, response) = try? await URLSession.shared.data(from: url),
-           let httpResp = response as? HTTPURLResponse, (200...299).contains(httpResp.statusCode),
-           !data.isEmpty && String(data: data, encoding: .utf8) != "null",
-           let usersDict = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any] {
-            for (_, userVal) in usersDict {
-                guard let userObj = userVal as? [String: Any] else { continue }
-                if let userChannels = userObj["channels"] as? [String: Any] {
-                    for (chId, chanVal) in userChannels {
-                        if let chanDict = chanVal as? [String: Any],
-                           let model = parseChannelDict(chanDict, fallbackId: chId) {
-                            combinedPool[model.id] = model
-                        }
-                    }
-                }
-            }
-        }
-
-        // 4. Fetch from /channelTags.json to resolve all indexed channels
+        // 3. Fetch from /channelTags.json to resolve all indexed channels
         if let url = await makeURL(path: "channelTags"),
            let (data, response) = try? await URLSession.shared.data(from: url),
            let httpResp = response as? HTTPURLResponse, (200...299).contains(httpResp.statusCode),
@@ -2812,8 +2761,9 @@ public final class MessengerRepository: ObservableObject {
         }
 
         let now = Int64(Date().timeIntervalSince1970 * 1000)
+        let wasSubscribed = isSubscribed(channelId: channel.id)
         var updatedChannel = channel
-        if !isSubscribed(channelId: channel.id) {
+        if !wasSubscribed {
             updatedChannel.subscriberCount += 1
         }
 
@@ -2857,13 +2807,9 @@ public final class MessengerRepository: ObservableObject {
             _ = try? await URLSession.shared.data(for: req)
         }
 
-        // 4. Update subscriberCount on /channels/{channelId}/subscriberCount.json
-        if let countUrl = await makeURL(path: "channels/\(channel.id)/subscriberCount") {
-            var req = URLRequest(url: countUrl)
-            req.httpMethod = "PUT"
-            req.setValue("application/json", forHTTPHeaderField: "Content-Type")
-            req.httpBody = "\(updatedChannel.subscriberCount)".data(using: .utf8)
-            _ = try? await URLSession.shared.data(for: req)
+        // 4. Atomically increment subscriberCount on /channels/{channelId}/subscriberCount.json
+        if !wasSubscribed, let countUrl = await makeURL(path: "channels/\(channel.id)/subscriberCount") {
+            _ = await confirmedWrite(countUrl, method: "PUT", body: [".sv": ["increment": 1]])
         }
 
         return true
@@ -2876,7 +2822,8 @@ public final class MessengerRepository: ObservableObject {
 
         // 1. Optimistic local update
         var subs = self.subscribedChannels
-        var updatedCount = 1
+        let wasSubscribed = subs.contains(where: { $0.id == channelId })
+        var updatedCount = 0
         if let idx = subs.firstIndex(where: { $0.id == channelId }) {
             updatedCount = max(0, subs[idx].subscriberCount - 1)
             subs.remove(at: idx)
@@ -2905,13 +2852,9 @@ public final class MessengerRepository: ObservableObject {
             _ = try? await URLSession.shared.data(for: req)
         }
 
-        // 4. Update subscriberCount on /channels/{channelId}/subscriberCount.json
-        if let countUrl = await makeURL(path: "channels/\(channelId)/subscriberCount") {
-            var req = URLRequest(url: countUrl)
-            req.httpMethod = "PUT"
-            req.setValue("application/json", forHTTPHeaderField: "Content-Type")
-            req.httpBody = "\(updatedCount)".data(using: .utf8)
-            _ = try? await URLSession.shared.data(for: req)
+        // 4. Atomically decrement subscriberCount on /channels/{channelId}/subscriberCount.json
+        if wasSubscribed, let countUrl = await makeURL(path: "channels/\(channelId)/subscriberCount") {
+            _ = await confirmedWrite(countUrl, method: "PUT", body: [".sv": ["increment": -1]])
         }
 
         return true

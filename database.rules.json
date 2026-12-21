@@ -4,10 +4,11 @@
     ".write": false,
 
     "users": {
+      ".read": "auth != null && root.child('admins').child(auth.uid).val() == true",
       "$uid": {
         ".read": "auth != null && (auth.uid == $uid || root.child('admins').child(auth.uid).val() == true)",
-        ".write": "auth != null && (auth.uid == $uid || root.child('admins').child(auth.uid).val() == true)",
-        ".validate": "!newData.hasChild('isBanned') || data.child('isBanned').val() == newData.child('isBanned').val() || root.child('admins').child(auth.uid).val() == true"
+        ".write": "auth != null && ((auth.uid == $uid && (newData.exists() || data.child('isBanned').val() != true)) || root.child('admins').child(auth.uid).val() == true)",
+        ".validate": "(!data.hasChild('isBanned') && !newData.hasChild('isBanned')) || (data.hasChild('isBanned') && newData.hasChild('isBanned') && newData.child('isBanned').val() == data.child('isBanned').val()) || root.child('admins').child(auth.uid).val() == true"
       }
     },
 
@@ -15,6 +16,9 @@
       ".read": "auth != null",
       "$uid": {
         ".write": "auth != null && ((auth.uid == $uid && root.child('users').child(auth.uid).child('isBanned').val() != true) || root.child('admins').child(auth.uid).val() == true)",
+        "id": {
+          ".validate": "newData.isString() && newData.val() == $uid"
+        },
         "displayName": {
           ".validate": "newData.isString() && newData.val().length <= 120"
         },
@@ -29,6 +33,14 @@
         },
         "lastSeenMs": {
           ".validate": "newData.isNumber()"
+        },
+        "presence": {
+          "isOnline": {
+            ".validate": "newData.isBoolean()"
+          },
+          "lastSeenMs": {
+            ".validate": "newData.isNumber()"
+          }
         }
       }
     },
@@ -36,8 +48,8 @@
     "userTags": {
       ".read": "auth != null",
       "$tag": {
-        ".write": "auth != null && ((root.child('users').child(auth.uid).child('isBanned').val() != true && ((!data.exists() && newData.val() == auth.uid) || (data.exists() && data.val() == auth.uid))) || root.child('admins').child(auth.uid).val() == true)",
-        ".validate": "newData.isString() && newData.val().length <= 128"
+        ".write": "auth != null && ((root.child('users').child(auth.uid).child('isBanned').val() != true && ((!data.exists() && newData.val() == auth.uid) || (data.exists() && data.val() == auth.uid && (!newData.exists() || newData.val() == auth.uid)))) || root.child('admins').child(auth.uid).val() == true)",
+        ".validate": "newData.isString() && newData.val().length <= 128 && (newData.val() == auth.uid || root.child('admins').child(auth.uid).val() == true)"
       }
     },
 
@@ -45,6 +57,28 @@
       ".read": "auth != null",
       "$channelId": {
         ".write": "auth != null && ((root.child('users').child(auth.uid).child('isBanned').val() != true && ((!data.exists() && newData.child('ownerId').val() == auth.uid) || (data.exists() && data.child('ownerId').val() == auth.uid))) || root.child('admins').child(auth.uid).val() == true)",
+        ".validate": "(!data.exists() && newData.hasChildren(['id', 'ownerId', 'name']) && newData.child('id').val() == $channelId) || (data.exists() && (newData.child('ownerId').val() == data.child('ownerId').val() || root.child('admins').child(auth.uid).val() == true))",
+        "id": {
+          ".validate": "newData.isString() && newData.val() == $channelId"
+        },
+        "ownerId": {
+          ".validate": "newData.isString() && newData.val().length <= 128"
+        },
+        "name": {
+          ".validate": "newData.isString() && newData.val().length <= 120"
+        },
+        "description": {
+          ".validate": "newData.isString() && newData.val().length <= 1000"
+        },
+        "tag": {
+          ".validate": "newData.isString() && newData.val().length <= 64"
+        },
+        "avatarUrl": {
+          ".validate": "newData.isString() && newData.val().length <= 2048"
+        },
+        "pinnedPostId": {
+          ".validate": "newData.isString() && newData.val().length <= 128"
+        },
         "subscriberCount": {
           ".write": "auth != null && data.parent().exists() && root.child('users').child(auth.uid).child('isBanned').val() != true",
           ".validate": "newData.isNumber() && newData.val() >= 0"
@@ -64,6 +98,19 @@
       ".read": "auth != null",
       "$channelId": {
         ".write": "auth != null && ((root.child('users').child(auth.uid).child('isBanned').val() != true && ((!data.exists() && (root.child('channels').child($channelId).child('ownerId').val() == auth.uid || newData.child('ownerId').val() == auth.uid)) || (data.exists() && (root.child('channels').child($channelId).child('ownerId').val() == auth.uid || data.child('ownerId').val() == auth.uid)))) || root.child('admins').child(auth.uid).val() == true)",
+        ".validate": "!data.exists() || newData.child('ownerId').val() == data.child('ownerId').val() || root.child('admins').child(auth.uid).val() == true",
+        "name": {
+          ".validate": "newData.isString() && newData.val().length <= 120"
+        },
+        "description": {
+          ".validate": "newData.isString() && newData.val().length <= 1000"
+        },
+        "tag": {
+          ".validate": "newData.isString() && newData.val().length <= 64"
+        },
+        "avatarUrl": {
+          ".validate": "newData.isString() && newData.val().length <= 2048"
+        },
         "subscriberCount": {
           ".write": "auth != null && data.parent().exists() && root.child('users').child(auth.uid).child('isBanned').val() != true",
           ".validate": "newData.isNumber() && newData.val() >= 0"
@@ -81,12 +128,12 @@
             ".write": "auth != null && ((root.child('channels').child($channelId).child('ownerId').val() == auth.uid && root.child('users').child(auth.uid).child('isBanned').val() != true) || root.child('admins').child(auth.uid).val() == true)",
             "viewsCount": {
               ".write": "auth != null && data.parent().exists() && root.child('users').child(auth.uid).child('isBanned').val() != true",
-              ".validate": "newData.isNumber() && newData.val() >= 0"
+              ".validate": "newData.isNumber() && newData.val() >= 0 && ((!data.exists() && newData.val() == 1) || (data.exists() && newData.val() == data.val() + 1) || root.child('channels').child($channelId).child('ownerId').val() == auth.uid || root.child('admins').child(auth.uid).val() == true)"
             },
             "reactions": {
               "$uid": {
-                ".write": "auth != null && (($uid == auth.uid && root.child('users').child(auth.uid).child('isBanned').val() != true) || root.child('admins').child(auth.uid).val() == true)",
-                ".validate": "newData.isString() && newData.val().length <= 32"
+                ".write": "auth != null && data.parent().parent().exists() && (($uid == auth.uid && root.child('users').child(auth.uid).child('isBanned').val() != true) || root.child('admins').child(auth.uid).val() == true)",
+                ".validate": "newData.isString() && newData.val().length > 0 && newData.val().length <= 32 && ($uid == auth.uid || (data.exists() && newData.val() == data.val()) || root.child('admins').child(auth.uid).val() == true)"
               }
             }
           }
@@ -97,24 +144,38 @@
     "channelTags": {
       ".read": "auth != null",
       "$tag": {
-        ".write": "auth != null && ((root.child('users').child(auth.uid).child('isBanned').val() != true && ((!data.exists() && root.child('channels').child(newData.val()).child('ownerId').val() == auth.uid) || (data.exists() && root.child('channels').child(data.val()).child('ownerId').val() == auth.uid))) || root.child('admins').child(auth.uid).val() == true)",
+        ".write": "auth != null && ((root.child('users').child(auth.uid).child('isBanned').val() != true && ((!data.exists() && newData.isString() && root.child('channels').child(newData.val()).child('ownerId').val() == auth.uid) || (data.exists() && root.child('channels').child(data.val()).child('ownerId').val() == auth.uid && (!newData.exists() || (newData.isString() && root.child('channels').child(newData.val()).child('ownerId').val() == auth.uid))))) || root.child('admins').child(auth.uid).val() == true)",
         ".validate": "newData.isString() && newData.val().length <= 128"
       }
     },
 
     "channel_posts": {
+      ".read": "auth != null && root.child('admins').child(auth.uid).val() == true",
       "$channelId": {
         ".read": "auth != null",
         ".write": "auth != null && ((root.child('channels').child($channelId).child('ownerId').val() == auth.uid && root.child('users').child(auth.uid).child('isBanned').val() != true) || root.child('admins').child(auth.uid).val() == true)",
         "$postId": {
+          ".validate": "(!data.exists() && newData.hasChildren(['id', 'channelId', 'authorId', 'timestampMs']) && newData.child('id').val() == $postId && newData.child('channelId').val() == $channelId && newData.child('authorId').isString() && newData.child('timestampMs').isNumber() && (newData.child('authorId').val() == auth.uid || root.child('admins').child(auth.uid).val() == true)) || (data.exists() && newData.child('id').val() == data.child('id').val() && newData.child('channelId').val() == data.child('channelId').val() && newData.child('authorId').val() == data.child('authorId').val())",
+          "text": {
+            ".validate": "newData.isString() && newData.val().length <= 4000"
+          },
+          "isPinned": {
+            ".validate": "newData.isBoolean()"
+          },
+          "isEdited": {
+            ".validate": "newData.isBoolean()"
+          },
+          "timestampMs": {
+            ".validate": "newData.isNumber()"
+          },
           "viewsCount": {
             ".write": "auth != null && data.parent().exists() && root.child('users').child(auth.uid).child('isBanned').val() != true",
-            ".validate": "newData.isNumber() && newData.val() >= 0"
+            ".validate": "newData.isNumber() && newData.val() >= 0 && ((!data.exists() && newData.val() == 1) || (data.exists() && newData.val() == data.val() + 1) || root.child('channels').child($channelId).child('ownerId').val() == auth.uid || root.child('admins').child(auth.uid).val() == true)"
           },
           "reactions": {
             "$uid": {
-              ".write": "auth != null && (($uid == auth.uid && root.child('users').child(auth.uid).child('isBanned').val() != true) || root.child('admins').child(auth.uid).val() == true)",
-              ".validate": "newData.isString() && newData.val().length <= 32"
+              ".write": "auth != null && data.parent().parent().exists() && (($uid == auth.uid && root.child('users').child(auth.uid).child('isBanned').val() != true) || root.child('admins').child(auth.uid).val() == true)",
+              ".validate": "newData.isString() && newData.val().length > 0 && newData.val().length <= 32 && ($uid == auth.uid || (data.exists() && newData.val() == data.val()) || root.child('admins').child(auth.uid).val() == true)"
             }
           }
         }
@@ -124,8 +185,12 @@
     "channel_subscribers": {
       "$channelId": {
         ".read": "auth != null",
+        ".write": "auth != null && !newData.exists() && ((root.child('channels').child($channelId).child('ownerId').val() == auth.uid && root.child('users').child(auth.uid).child('isBanned').val() != true) || root.child('admins').child(auth.uid).val() == true)",
         "$uid": {
-          ".write": "auth != null && ((auth.uid == $uid && root.child('users').child(auth.uid).child('isBanned').val() != true) || root.child('admins').child(auth.uid).val() == true)"
+          ".write": "auth != null && ((auth.uid == $uid && root.child('users').child(auth.uid).child('isBanned').val() != true && (!newData.exists() || root.child('channels').child($channelId).exists())) || root.child('admins').child(auth.uid).val() == true)",
+          "subscribedAtMs": {
+            ".validate": "newData.isNumber()"
+          }
         }
       }
     },
@@ -133,31 +198,61 @@
     "user_channel_subscriptions": {
       "$uid": {
         ".read": "auth != null && (auth.uid == $uid || root.child('admins').child(auth.uid).val() == true)",
-        ".write": "auth != null && (auth.uid == $uid || root.child('admins').child(auth.uid).val() == true)"
+        ".write": "auth != null && ((auth.uid == $uid && (!newData.exists() || root.child('users').child(auth.uid).child('isBanned').val() != true)) || root.child('admins').child(auth.uid).val() == true)"
       }
     },
 
     "chats": {
       "$chatId": {
-        ".read": "auth != null && ($chatId.contains(auth.uid) || root.child('admins').child(auth.uid).val() == true)",
-        ".write": "auth != null && (($chatId.contains(auth.uid) && root.child('users').child(auth.uid).child('isBanned').val() != true) || root.child('admins').child(auth.uid).val() == true)",
+        ".read": "auth != null && ((($chatId.beginsWith(auth.uid + '_') || $chatId.endsWith('_' + auth.uid)) && $chatId.length > auth.uid.length + 1) || root.child('admins').child(auth.uid).val() == true)",
+        ".write": "auth != null && ((!newData.exists() && ($chatId.beginsWith(auth.uid + '_') || $chatId.endsWith('_' + auth.uid)) && $chatId.length > auth.uid.length + 1 && root.child('users').child(auth.uid).child('isBanned').val() != true) || root.child('admins').child(auth.uid).val() == true)",
         "messages": {
           "$messageId": {
-            ".validate": "(!data.exists() && newData.child('senderId').val() == auth.uid) || (data.exists() && newData.child('senderId').val() == data.child('senderId').val())",
+            ".write": "auth != null && ($chatId.beginsWith(auth.uid + '_') || $chatId.endsWith('_' + auth.uid)) && $chatId.length > auth.uid.length + 1 && root.child('users').child(auth.uid).child('isBanned').val() != true && ((!data.exists() && newData.exists() && newData.child('senderId').val() == auth.uid) || (data.exists() && !newData.exists()))",
+            ".validate": "(!data.exists() && newData.hasChildren(['id', 'senderId', 'receiverId', 'type', 'timestampMs']) && newData.child('id').val() == $messageId && newData.child('senderId').isString() && newData.child('receiverId').isString() && newData.child('senderId').val() != newData.child('receiverId').val() && ($chatId == (newData.child('senderId').val() + '_' + newData.child('receiverId').val()) || $chatId == (newData.child('receiverId').val() + '_' + newData.child('senderId').val())) && newData.child('senderId').val() == auth.uid) || (data.exists() && newData.child('id').val() == data.child('id').val() && newData.child('senderId').val() == data.child('senderId').val() && newData.child('receiverId').val() == data.child('receiverId').val() && newData.child('timestampMs').val() == data.child('timestampMs').val())",
+            "type": {
+              ".validate": "newData.isString() && (newData.val() == 'text' || newData.val() == 'media' || newData.val() == 'watchParty')"
+            },
             "text": {
+              ".write": "auth != null && data.parent().exists() && data.parent().child('senderId').val() == auth.uid && ($chatId.beginsWith(auth.uid + '_') || $chatId.endsWith('_' + auth.uid)) && $chatId.length > auth.uid.length + 1 && root.child('users').child(auth.uid).child('isBanned').val() != true",
               ".validate": "newData.isString() && newData.val().length <= 4000"
+            },
+            "isEdited": {
+              ".write": "auth != null && data.parent().exists() && data.parent().child('senderId').val() == auth.uid && ($chatId.beginsWith(auth.uid + '_') || $chatId.endsWith('_' + auth.uid)) && $chatId.length > auth.uid.length + 1 && root.child('users').child(auth.uid).child('isBanned').val() != true",
+              ".validate": "newData.isBoolean()"
+            },
+            "isRead": {
+              ".write": "auth != null && data.parent().exists() && data.parent().child('receiverId').val() == auth.uid && ($chatId.beginsWith(auth.uid + '_') || $chatId.endsWith('_' + auth.uid)) && $chatId.length > auth.uid.length + 1 && root.child('users').child(auth.uid).child('isBanned').val() != true",
+              ".validate": "newData.isBoolean() && ((!data.parent().exists() && newData.val() == false) || (data.parent().exists() && (data.parent().child('receiverId').val() == auth.uid || newData.val() == data.val() || root.child('admins').child(auth.uid).val() == true)))"
+            },
+            "timestampMs": {
+              ".validate": "newData.isNumber()"
+            },
+            "replyToId": {
+              ".validate": "newData.isString() && newData.val().length <= 128"
+            },
+            "forwardedFromName": {
+              ".validate": "newData.isString() && newData.val().length <= 160"
+            },
+            "deliveryStatus": {
+              ".validate": "newData.isString() && (newData.val() == 'sending' || newData.val() == 'sent' || newData.val() == 'failed')"
             },
             "reactions": {
               "$uid": {
-                ".validate": "newData.isString() && newData.val().length <= 32"
+                ".write": "auth != null && data.parent().parent().exists() && (($uid == auth.uid && ($chatId.beginsWith(auth.uid + '_') || $chatId.endsWith('_' + auth.uid)) && $chatId.length > auth.uid.length + 1 && root.child('users').child(auth.uid).child('isBanned').val() != true) || root.child('admins').child(auth.uid).val() == true)",
+                ".validate": "newData.isString() && newData.val().length > 0 && newData.val().length <= 32 && ($uid == auth.uid || root.child('admins').child(auth.uid).val() == true)"
               }
             }
           }
         },
         "typing": {
           "$uid": {
+            ".write": "auth != null && (($uid == auth.uid && ($chatId.beginsWith(auth.uid + '_') || $chatId.endsWith('_' + auth.uid)) && $chatId.length > auth.uid.length + 1 && root.child('users').child(auth.uid).child('isBanned').val() != true) || root.child('admins').child(auth.uid).val() == true)",
             ".validate": "newData.isNumber()"
           }
+        },
+        "watch_party": {
+          ".write": "auth != null && ((($chatId.beginsWith(auth.uid + '_') || $chatId.endsWith('_' + auth.uid)) && $chatId.length > auth.uid.length + 1 && root.child('users').child(auth.uid).child('isBanned').val() != true) || root.child('admins').child(auth.uid).val() == true)"
         }
       }
     },
@@ -166,7 +261,33 @@
       "$uid": {
         ".read": "auth != null && (auth.uid == $uid || root.child('admins').child(auth.uid).val() == true)",
         "$chatId": {
-          ".write": "auth != null && ((root.child('users').child(auth.uid).child('isBanned').val() != true && ($uid == auth.uid || $chatId.contains(auth.uid))) || root.child('admins').child(auth.uid).val() == true)"
+          ".write": "auth != null && ((root.child('users').child(auth.uid).child('isBanned').val() != true && ($uid == auth.uid || $chatId == (auth.uid + '_' + $uid) || $chatId == ($uid + '_' + auth.uid))) || root.child('admins').child(auth.uid).val() == true)",
+          "chatId": {
+            ".validate": "newData.isString() && newData.val() == $chatId"
+          },
+          "lastMessageText": {
+            ".validate": "newData.isString() && newData.val().length <= 4000"
+          },
+          "unreadCount": {
+            ".validate": "newData.isNumber() && newData.val() >= 0 && ($uid == auth.uid || (!data.exists() && newData.val() == 1) || (data.exists() && (newData.val() == data.val() + 1 || newData.val() == data.val())) || root.child('admins').child(auth.uid).val() == true)"
+          },
+          "updatedAtMs": {
+            ".validate": "newData.isNumber() && newData.val() >= 0"
+          },
+          "peerUser": {
+            "id": {
+              ".validate": "newData.isString() && newData.val().length <= 128"
+            },
+            "displayName": {
+              ".validate": "newData.isString() && newData.val().length <= 120"
+            },
+            "tag": {
+              ".validate": "newData.isString() && newData.val().length <= 64"
+            },
+            "avatarUrl": {
+              ".validate": "newData.isString() && newData.val().length <= 2048"
+            }
+          }
         }
       }
     },
@@ -302,6 +423,7 @@
 
     "tier_lists": {
       ".read": true,
+      ".indexOn": ["createdAtMs"],
       "$listId": {
         ".write": "auth != null && ((root.child('users').child(auth.uid).child('isBanned').val() != true && ((!data.exists() && newData.child('authorId').val() == auth.uid) || (data.exists() && data.child('authorId').val() == auth.uid))) || root.child('admins').child(auth.uid).val() == true)",
         ".validate": "newData.hasChildren(['title', 'authorId', 'createdAtMs']) && newData.child('title').isString() && newData.child('title').val().length <= 120 && newData.child('authorId').isString()",
@@ -378,8 +500,9 @@
 
     "watch_parties": {
       "$partyId": {
-        ".read": "auth != null",
-        ".write": "auth != null && root.child('users').child(auth.uid).child('isBanned').val() != true && ((!data.exists() && newData.child('hostUid').val() == auth.uid) || (data.exists() && (data.child('hostUid').val() == auth.uid || data.child('guestUid').val() == auth.uid || (!data.child('guestUid').exists() && newData.child('guestUid').val() == auth.uid))))"
+        ".read": "auth != null && (!data.exists() || !data.child('chatId').isString() || data.child('hostUid').val() == auth.uid || data.child('guestUid').val() == auth.uid || data.child('chatId').val().beginsWith(auth.uid + '_') || data.child('chatId').val().endsWith('_' + auth.uid) || root.child('admins').child(auth.uid).val() == true)",
+        ".write": "auth != null && root.child('users').child(auth.uid).child('isBanned').val() != true && ((!data.exists() && newData.child('hostUid').val() == auth.uid) || (data.exists() && (data.child('hostUid').val() == auth.uid || data.child('guestUid').val() == auth.uid || (!data.child('guestUid').exists() && newData.child('guestUid').val() == auth.uid && (!data.child('chatId').isString() || data.child('chatId').val().beginsWith(auth.uid + '_') || data.child('chatId').val().endsWith('_' + auth.uid))))))",
+        ".validate": "!data.exists() || newData.child('hostUid').val() == data.child('hostUid').val() || root.child('admins').child(auth.uid).val() == true"
       }
     },
 
