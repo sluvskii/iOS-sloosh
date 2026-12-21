@@ -280,13 +280,13 @@ enum MessengerConnection: Equatable {
 /// The keyboard already reduces the available height. Only the glass bar
 /// itself occupies space inside that area. Its measured height includes padding.
 enum ChatComposerLayout {
-    static let horizontalMargin: CGFloat = 26
+    static func horizontalMargin(focused: Bool) -> CGFloat { focused ? 16 : 26 }
     static let controlSize: CGFloat = 44
     static let topSpacing: CGFloat = 6
     static let singleLineHeight = topSpacing + controlSize + bottomMargin(focused: false)
 
     static func bottomMargin(focused: Bool) -> CGFloat {
-        focused ? 12 : 28
+        focused ? 8 : 28
     }
 
     static func visibleBottom(height: CGFloat, barHeight: CGFloat) -> CGFloat {

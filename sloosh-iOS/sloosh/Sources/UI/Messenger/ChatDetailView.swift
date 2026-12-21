@@ -464,7 +464,8 @@ public struct ChatDetailView: View {
         .glassEffect(.regular.interactive(), in: Capsule())
         .contentShape(Rectangle())
         .accessibilityLabel(viewport.hasNewMessages ? "К новым сообщениям" : "К последнему сообщению")
-        .padding(.horizontal, ChatComposerLayout.horizontalMargin)
+        .padding(.horizontal, ChatComposerLayout.horizontalMargin(focused: isInputFocused))
+        .animation(reduceMotion ? nil : .smooth(duration: 0.2), value: isInputFocused)
         .padding(.bottom, 8)
         .transition(.opacity)
     }
@@ -613,8 +614,8 @@ public struct ChatDetailView: View {
                         Label("Выбрать фильм вдвоём", systemImage: "sparkles.tv")
                     }
                 } label: {
-                    Image(systemName: "film")
-                        .font(.system(size: 16, weight: .semibold))
+                    Image(systemName: "plus")
+                        .font(.system(size: 21, weight: .medium))
                         .foregroundStyle(.primary)
                         .glassForeground()
                         .frame(width: ChatComposerLayout.controlSize, height: ChatComposerLayout.controlSize)
@@ -623,7 +624,7 @@ public struct ChatDetailView: View {
                 }
                 .buttonStyle(.glassPress)
                 .transition(.scale(scale: 0.6).combined(with: .opacity))
-                .accessibilityLabel("Фильм или совместный выбор")
+                .accessibilityLabel("Прикрепить фильм или выбрать вдвоём")
             }
 
             // The text row and both buttons share a baseline when the preview grows.
@@ -765,7 +766,7 @@ public struct ChatDetailView: View {
             }
         }
         .padding(.top, ChatComposerLayout.topSpacing)
-        .padding(.horizontal, ChatComposerLayout.horizontalMargin)
+        .padding(.horizontal, ChatComposerLayout.horizontalMargin(focused: isInputFocused))
         .padding(.bottom, ChatComposerLayout.bottomMargin(focused: isInputFocused))
         .animation(reduceMotion ? nil : .smooth(duration: 0.2), value: isInputFocused)
         .animation(reduceMotion ? nil : .smooth(duration: 0.2), value: hasTextToSending)

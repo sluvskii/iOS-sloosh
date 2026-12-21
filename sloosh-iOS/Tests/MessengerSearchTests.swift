@@ -145,9 +145,9 @@ struct MessengerSearchTests {
         check(MessengerTimelinePolicy.nearBottom(distance: -5) && !MessengerTimelinePolicy.nearBottom(distance: 100), "Bounce and history scroll")
         let restingBar = ChatComposerLayout.singleLineHeight
         let typingBar = ChatComposerLayout.topSpacing + ChatComposerLayout.controlSize + ChatComposerLayout.bottomMargin(focused: true)
-        check(ChatComposerLayout.horizontalMargin == 26 && ChatComposerLayout.bottomMargin(focused: false) == 28 && restingBar == 78,
+        check(ChatComposerLayout.horizontalMargin(focused: false) == 26 && ChatComposerLayout.bottomMargin(focused: false) == 28 && restingBar == 78,
               "The resting chat bar clears the home indicator with generous margins")
-        check(typingBar == 62 && ChatComposerLayout.controlSize == 44, "Typing keeps a compact gap above the keyboard")
+        check(ChatComposerLayout.horizontalMargin(focused: true) == 16 && typingBar == 58 && ChatComposerLayout.controlSize == 44, "Typing keeps a compact gap above the keyboard")
         for (height, compactBar) in [(CGFloat(740), restingBar), (412, typingBar), (270, typingBar)] {
             for extra: CGFloat in [0, 48, 100, 148] { // preview, multiline, both
                 let bar = compactBar + extra
@@ -226,9 +226,9 @@ struct MessengerSearchTests {
               chatSource.contains(".scrollEdgeEffectStyle(.soft, for: .all)"),
               "The native bottom bar lets messages scroll behind the glass")
         check(chatSource.contains(".ignoresSafeArea(.container, edges: .bottom)") &&
-              chatSource.contains(".padding(.horizontal, ChatComposerLayout.horizontalMargin)") &&
+              chatSource.contains(".padding(.horizontal, ChatComposerLayout.horizontalMargin(focused: isInputFocused))") &&
               chatSource.contains(".padding(.bottom, ChatComposerLayout.bottomMargin(focused: isInputFocused))"),
-              "Keep side margins stable while reducing the bottom gap for typing")
+              "Compact both margins while typing")
         check(chatSource.contains(".padding(.bottom, composerHeight)") &&
               chatSource.contains("barHeight: composerHeight"),
               "The jump button and end detection follow the actual bar height")
