@@ -270,7 +270,6 @@ struct ChatInlineSearchFooter: View {
 
 struct ChatInlineSearchResultsOverlay: View {
     let state: InChatSearchState
-    let bottomInset: CGFloat
     let background: Color
     let senderInfo: (ChatSearchHit) -> (name: String, avatarSource: String?, fallback: String, isChannel: Bool)
     let onSelectHit: (String) -> Void
@@ -281,14 +280,12 @@ struct ChatInlineSearchResultsOverlay: View {
         state: InChatSearchState,
         peerUser: SlooshUser,
         currentUserId: String,
-        bottomInset: CGFloat,
         background: Color,
         onSelectHit: @escaping (String) -> Void,
         onLoadMore: @escaping () -> Void,
         onRetry: @escaping () -> Void
     ) {
         self.state = state
-        self.bottomInset = bottomInset
         self.background = background
         self.senderInfo = { hit in
             let isFromMe = hit.senderId == currentUserId
@@ -308,14 +305,12 @@ struct ChatInlineSearchResultsOverlay: View {
     init(
         state: InChatSearchState,
         channel: ChannelModel,
-        bottomInset: CGFloat,
         background: Color,
         onSelectHit: @escaping (String) -> Void,
         onLoadMore: @escaping () -> Void,
         onRetry: @escaping () -> Void
     ) {
         self.state = state
-        self.bottomInset = bottomInset
         self.background = background
         self.senderInfo = { _ in
             (
@@ -379,7 +374,7 @@ struct ChatInlineSearchResultsOverlay: View {
                     .padding(.vertical, 14)
                 }
             }
-            .padding(.bottom, bottomInset + 12)
+            .padding(.bottom, 12)
         }
         .background(background)
         .scrollDismissesKeyboard(.interactively)

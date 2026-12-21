@@ -43,7 +43,6 @@ public struct ChatDetailView: View {
     @State private var navigationTask: Task<Void, Never>?
     @State private var pageTask: Task<Void, Never>?
     @State private var scrollingHistory = false
-    @State private var bottomEdgeVisible = false
     @State private var manualScrollGeneration = 0
     @State private var pageFailed = false
     @State private var expandedTail: String?
@@ -509,9 +508,6 @@ public struct ChatDetailView: View {
                     messageRows
                         .scrollTargetLayout()
                         .padding(.vertical, 8)
-                        // Reserve the bar once, inside the scrollable content. An
-                        // inset added during the navigation push can leave the
-                        // initial offset beyond the final scroll limit.
                         .onGeometryChange(for: ChatEndPosition.self) { content in
                             let bottom = content.frame(in: .named(ChatSpace.viewport)).maxY
                             return ChatEndPosition(distance: bottom - visibleBottom)
@@ -523,7 +519,6 @@ public struct ChatDetailView: View {
                             }
                             if viewport.isNearEnd { markVisibleChatRead() }
                         }
-                        .padding(.bottom, composerHeight)
                 }
                 .scrollPosition($scrollPosition, anchor: .top)
                 .defaultScrollAnchor(.bottom, for: .initialOffset)
@@ -531,13 +526,7 @@ public struct ChatDetailView: View {
                 .defaultScrollAnchor(viewport.followsLatest ? .bottom : .top, for: .sizeChanges)
                 .scrollDismissesKeyboard(.interactively)
                 .scrollEdgeEffectStyle(.soft, for: .all)
-                .scrollEdgeEffectHidden(!bottomEdgeVisible, for: .bottom)
-                .historyPaging(
-                    scrolling: scrollingHistory,
-                    readingHistory: !viewport.followsLatest,
-                    bottomEdgeVisible: $bottomEdgeVisible,
-                    load: loadPage
-                )
+                .historyPaging(scrolling: scrollingHistory, load: loadPage)
                 .onScrollPhaseChange { _, phase in
                     scrollingHistory = phase == .interacting || phase == .decelerating
                     switch phase {
@@ -577,7 +566,6 @@ public struct ChatDetailView: View {
                         state: searchState,
                         peerUser: peerUser,
                         currentUserId: currentUserId,
-                        bottomInset: composerHeight,
                         background: chatCanvasBackground,
                         onSelectHit: { hitId in
                             selectSearchHit(hitId)
@@ -592,45 +580,48 @@ public struct ChatDetailView: View {
                     .transition(.opacity)
                 }
 
-                VStack(spacing: 0) {
-                    if !isSearchingInChat {
-                        latestButtonOverlay
-                            .frame(maxWidth: .infinity, alignment: .trailing)
-                    }
-                    Group {
-                        if isSearchingInChat {
-                            ChatInlineSearchFooter(
-                                state: searchState,
-                                isSearchFocused: isSearchFocused,
-                                onToggleResultsList: {
-                                    SlooshHaptics.selection()
-                                    withAnimation(reduceMotion ? nil : .smooth(duration: 0.22)) {
-                                        searchState.isShowingResultsList.toggle()
-                                    }
-                                    if searchState.isShowingResultsList {
-                                        isSearchFocused = false
-                                    }
-                                },
-                                onStepOlder: {
-                                    stepSearchOlder()
-                                },
-                                onStepNewer: {
-                                    stepSearchNewer()
-                                },
-                                onRetry: {
-                                    retryInChatSearch()
+                if !isSearchingInChat {
+                    latestButtonOverlay
+                        .frame(maxWidth: .infinity, alignment: .trailing)
+                        .padding(.bottom, composerHeight)
+                }
+            }
+            // Only the composer owns the inset. iOS fades the scroll edge as
+            // rows pass behind it. The floating arrow never grows that inset.
+            .safeAreaBar(edge: .bottom, spacing: 0) {
+                Group {
+                    if isSearchingInChat {
+                        ChatInlineSearchFooter(
+                            state: searchState,
+                            isSearchFocused: isSearchFocused,
+                            onToggleResultsList: {
+                                SlooshHaptics.selection()
+                                withAnimation(reduceMotion ? nil : .smooth(duration: 0.22)) {
+                                    searchState.isShowingResultsList.toggle()
                                 }
-                            )
+                                if searchState.isShowingResultsList {
+                                    isSearchFocused = false
+                                }
+                            },
+                            onStepOlder: {
+                                stepSearchOlder()
+                            },
+                            onStepNewer: {
+                                stepSearchNewer()
+                            },
+                            onRetry: {
+                                retryInChatSearch()
+                            }
+                        )
+                        .transition(reduceMotion ? .opacity : .move(edge: .bottom).combined(with: .opacity))
+                    } else {
+                        inputBar
                             .transition(reduceMotion ? .opacity : .move(edge: .bottom).combined(with: .opacity))
-                        } else {
-                            inputBar
-                                .transition(reduceMotion ? .opacity : .move(edge: .bottom).combined(with: .opacity))
-                        }
                     }
-                    .fixedSize(horizontal: false, vertical: true)
-                    .onGeometryChange(for: CGFloat.self) { $0.size.height } action: { height in
-                        composerHeight = height
-                    }
+                }
+                .fixedSize(horizontal: false, vertical: true)
+                .onGeometryChange(for: CGFloat.self) { $0.size.height } action: { height in
+                    composerHeight = height
                 }
             }
             .coordinateSpace(name: ChatSpace.viewport)

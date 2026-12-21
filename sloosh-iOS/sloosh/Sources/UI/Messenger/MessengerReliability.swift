@@ -169,19 +169,18 @@ struct HistoryProximity: Equatable {
     let offset: Int
     let nearStart: Bool
     let nearEnd: Bool
-    private let hasContentBelow: Bool
 
-    // The 44pt "near latest" threshold is for read receipts, not rendering.
-    // Ignore fractional layout drift, overscroll and lists that fit entirely.
-    func showsBottomEdge(scrolling: Bool, readingHistory: Bool, wasVisible: Bool) -> Bool {
-        hasContentBelow && (scrolling || readingHistory || wasVisible)
+    // ScrollGeometry already includes the composer in its bottom inset.
+    init(contentHeight: CGFloat, viewportHeight: CGFloat, offsetY: CGFloat,
+         topInset: CGFloat, bottomInset: CGFloat) {
+        self.init(top: offsetY + topInset,
+                  bottom: contentHeight + bottomInset - viewportHeight - offsetY)
     }
 
     init(top: CGFloat, bottom: CGFloat) {
         offset = Int(floor(top / 24))
         nearStart = top < 280
         nearEnd = bottom < 280
-        hasContentBelow = bottom > 1 && top + bottom > 1
     }
 
     func direction(from old: Self, scrolling: Bool) -> Bool? {

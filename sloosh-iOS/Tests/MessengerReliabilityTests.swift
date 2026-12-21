@@ -59,18 +59,15 @@ struct MessengerReliabilityTests {
         precondition(bottom.direction(from: middle, scrolling: true) == false)
         precondition(top.direction(from: middle, scrolling: false) == nil)
         precondition(middle.direction(from: top, scrolling: true) == nil)
-        let slightDrag = HistoryProximity(top: 798, bottom: 2)
-        precondition(!slightDrag.showsBottomEdge(scrolling: false, readingHistory: false, wasVisible: false))
-        precondition(slightDrag.showsBottomEdge(scrolling: true, readingHistory: false, wasVisible: false))
-        precondition(slightDrag.showsBottomEdge(scrolling: false, readingHistory: false, wasVisible: true))
-        precondition(middle.showsBottomEdge(scrolling: false, readingHistory: true, wasVisible: false))
-        for end in [0.5, 0, -20] {
-            precondition(!HistoryProximity(top: 800, bottom: CGFloat(end))
-                .showsBottomEdge(scrolling: true, readingHistory: true, wasVisible: true))
+        for (height, bar): (CGFloat, CGFloat) in [(830, 78), (510, 58), (510, 144)] {
+            let end = 2000 + bar - height
+            for distance: CGFloat in [-20, 0, 2, 279, 280, 300] {
+                let position = HistoryProximity(contentHeight: 2000, viewportHeight: height,
+                    offsetY: end - distance, topInset: 60, bottomInset: bar)
+                precondition(position == HistoryProximity(top: end - distance + 60, bottom: distance))
+            }
         }
-        precondition(!HistoryProximity(top: -30, bottom: 30)
-            .showsBottomEdge(scrolling: true, readingHistory: false, wasVisible: false))
-        print("PASS bottom edge at rest, first drag, pause, quote, return, bounce and short list")
+        print("PASS single native composer inset during bounce, scroll, keyboard and multiline input")
         var short = HistoryWindow()
         let few = short.select(Array(all.prefix(4)))
         short.confirmLatest(few.map(\.id))

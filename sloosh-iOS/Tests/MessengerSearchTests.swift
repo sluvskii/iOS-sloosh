@@ -251,9 +251,9 @@ struct MessengerSearchTests {
               "End visibility is measured above the composer without counting safe-area insets twice")
         check(chatSource.contains(".scrollTargetLayout()") && chatSource.contains("scrollPosition.scrollTo(id: id, anchor: .center)"),
               "Quotes still address their individual rows")
-        check(!chatSource.contains(".safeAreaBar(edge: .bottom") && !chatSource.contains(".safeAreaInset(edge: .bottom") &&
-              chatSource.components(separatedBy: ".padding(.bottom, composerHeight)").count == 2,
-              "The glass bar is reserved once inside the scrollable content, never as a second navigation inset")
+        check(!chatSource.contains(".safeAreaInset(edge: .bottom") &&
+              !chatSource.contains("bottomInset: composerHeight"),
+              "Composer reserves its own safe area for the timeline and inline search")
         check(chatSource.contains(".ignoresSafeArea(.container, edges: .bottom)") &&
               chatSource.contains(".padding(.horizontal, ChatComposerLayout.horizontalMargin(focused: isInputFocused))") &&
               chatSource.contains(".padding(.bottom, ChatComposerLayout.bottomMargin(focused: isInputFocused))"),
@@ -419,7 +419,9 @@ struct MessengerSearchTests {
               "Both chat and channel render the numeric unread counter badge over the circular arrow button")
         for screen in [chatSource, channelSource] {
             check(screen.contains(".scrollEdgeEffectStyle(.soft, for: .all)") &&
-                  screen.contains(".scrollEdgeEffectHidden(!bottomEdgeVisible, for: .bottom)") &&
+                  screen.components(separatedBy: ".safeAreaBar(edge: .bottom, spacing: 0)").count == 2 &&
+                  screen.contains("latestButtonOverlay\n                        .frame(maxWidth: .infinity, alignment: .trailing)\n                        .padding(.bottom, composerHeight)") &&
+                  !screen.contains(".scrollEdgeEffectHidden(") &&
                   !screen.contains(".blurredBottomClearTop") &&
                   screen.contains(".glassEffectID(\"textField\", in: composerGlass)"),
                   "Native soft scroll edge and glass composer without a second bottom blur")

@@ -56,7 +56,6 @@ public struct ChannelDetailView: View {
     @State private var history = HistoryWindow()
     @State private var pageTask: Task<Void, Never>?
     @State private var scrollingHistory = false
-    @State private var bottomEdgeVisible = false
     @State private var manualScrollGeneration = 0
     @State private var pageFailed = false
     @State private var expandedTail: String?
@@ -494,7 +493,6 @@ public struct ChannelDetailView: View {
                             markVisiblePostsRead()
                         }
                     }
-                    .padding(.bottom, composerHeight)
                 }
                 .scrollPosition($position, anchor: .top)
                 .defaultScrollAnchor(.bottom, for: .initialOffset)
@@ -502,13 +500,7 @@ public struct ChannelDetailView: View {
                 .defaultScrollAnchor(viewport.followsLatest ? .bottom : .top, for: .sizeChanges)
                 .scrollDismissesKeyboard(.interactively)
                 .scrollEdgeEffectStyle(.soft, for: .all)
-                .scrollEdgeEffectHidden(!bottomEdgeVisible, for: .bottom)
-                .historyPaging(
-                    scrolling: scrollingHistory,
-                    readingHistory: !viewport.followsLatest,
-                    bottomEdgeVisible: $bottomEdgeVisible,
-                    load: loadPage
-                )
+                .historyPaging(scrolling: scrollingHistory, load: loadPage)
                 .onScrollPhaseChange { _, phase in
                     scrollingHistory = phase == .interacting || phase == .decelerating
                     switch phase {
@@ -567,7 +559,6 @@ public struct ChannelDetailView: View {
                     ChatInlineSearchResultsOverlay(
                         state: searchState,
                         channel: activeChannel,
-                        bottomInset: composerHeight,
                         background: channelCanvasBackground,
                         onSelectHit: selectSearchHit,
                         onLoadMore: { loadMoreSearchResults(autoAdvanceFrom: nil) },
@@ -576,39 +567,42 @@ public struct ChannelDetailView: View {
                     .transition(.opacity)
                 }
 
-                VStack(spacing: 0) {
-                    if !isSearchingInChannel {
-                        latestButtonOverlay
-                            .frame(maxWidth: .infinity, alignment: .trailing)
-                    }
-                    Group {
-                        if isSearchingInChannel {
-                            ChatInlineSearchFooter(
-                                state: searchState,
-                                isSearchFocused: isSearchFocused,
-                                onToggleResultsList: {
-                                    SlooshHaptics.selection()
-                                    withAnimation(reduceMotion ? nil : .smooth(duration: 0.22)) {
-                                        searchState.isShowingResultsList.toggle()
-                                    }
-                                    if searchState.isShowingResultsList {
-                                        isSearchFocused = false
-                                    }
-                                },
-                                onStepOlder: stepSearchOlder,
-                                onStepNewer: stepSearchNewer,
-                                onRetry: retryInChatSearch
-                            )
+                if !isSearchingInChannel {
+                    latestButtonOverlay
+                        .frame(maxWidth: .infinity, alignment: .trailing)
+                        .padding(.bottom, composerHeight)
+                }
+            }
+            // Only the composer owns the inset. iOS fades the scroll edge as
+            // rows pass behind it. The floating arrow never grows that inset.
+            .safeAreaBar(edge: .bottom, spacing: 0) {
+                Group {
+                    if isSearchingInChannel {
+                        ChatInlineSearchFooter(
+                            state: searchState,
+                            isSearchFocused: isSearchFocused,
+                            onToggleResultsList: {
+                                SlooshHaptics.selection()
+                                withAnimation(reduceMotion ? nil : .smooth(duration: 0.22)) {
+                                    searchState.isShowingResultsList.toggle()
+                                }
+                                if searchState.isShowingResultsList {
+                                    isSearchFocused = false
+                                }
+                            },
+                            onStepOlder: stepSearchOlder,
+                            onStepNewer: stepSearchNewer,
+                            onRetry: retryInChatSearch
+                        )
+                        .transition(reduceMotion ? .opacity : .move(edge: .bottom).combined(with: .opacity))
+                    } else {
+                        bottomComposerArea
                             .transition(reduceMotion ? .opacity : .move(edge: .bottom).combined(with: .opacity))
-                        } else {
-                            bottomComposerArea
-                                .transition(reduceMotion ? .opacity : .move(edge: .bottom).combined(with: .opacity))
-                        }
                     }
-                    .fixedSize(horizontal: false, vertical: true)
-                    .onGeometryChange(for: CGFloat.self) { $0.size.height } action: { height in
-                        composerHeight = height
-                    }
+                }
+                .fixedSize(horizontal: false, vertical: true)
+                .onGeometryChange(for: CGFloat.self) { $0.size.height } action: { height in
+                    composerHeight = height
                 }
             }
             .coordinateSpace(name: ChannelSpace.viewport)

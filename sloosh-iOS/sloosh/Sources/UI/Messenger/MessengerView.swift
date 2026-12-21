@@ -1343,23 +1343,14 @@ private struct NewChatSheet: View {
 }
 
 extension View {
-    func historyPaging(
-        scrolling: Bool,
-        readingHistory: Bool,
-        bottomEdgeVisible: Binding<Bool>,
-        load: @escaping (Bool) -> Void
-    ) -> some View {
+    func historyPaging(scrolling: Bool, load: @escaping (Bool) -> Void) -> some View {
         onScrollGeometryChange(for: HistoryProximity.self) { geometry in
             HistoryProximity(
-                top: geometry.contentOffset.y + geometry.contentInsets.top,
-                bottom: geometry.contentSize.height + geometry.contentInsets.bottom
-                    - geometry.containerSize.height - geometry.contentOffset.y
+                contentHeight: geometry.contentSize.height, viewportHeight: geometry.containerSize.height,
+                offsetY: geometry.contentOffset.y, topInset: geometry.contentInsets.top,
+                bottomInset: geometry.contentInsets.bottom
             )
         } action: { previous, current in
-            let visible = current.showsBottomEdge(
-                scrolling: scrolling, readingHistory: readingHistory, wasVisible: bottomEdgeVisible.wrappedValue
-            )
-            if visible != bottomEdgeVisible.wrappedValue { bottomEdgeVisible.wrappedValue = visible }
             if let earlier = current.direction(from: previous, scrolling: scrolling) {
                 load(earlier)
             }
