@@ -509,7 +509,7 @@ public struct ChatDetailView: View {
                 ScrollView {
                     messageRows
                         .scrollTargetLayout()
-                        .padding(.vertical, 8)
+                        .padding(.top, 8)
                         .onGeometryChange(for: ChatEndPosition.self) { content in
                             guard canMeasureEnd else { return .pending }
                             let bottom = content.frame(in: .named(ChatSpace.viewport)).maxY
@@ -662,72 +662,23 @@ public struct ChatDetailView: View {
         let show = !messages.isEmpty && viewport.showsLatestButton(
             overflows: timelineOverflows, hasLaterPage: history.upper != nil
         )
-        let hudAnimation: Animation = show
-            ? .spring(duration: 0.38, bounce: 0.08)
-            : .easeOut(duration: 0.26)
-        return latestButton
-            .opacity(show ? 1 : 0)
-            .blur(radius: show || reduceMotion ? 0 : 14)
-            .animation(reduceMotion ? .easeOut(duration: 0.14) : hudAnimation, value: show)
-            .allowsHitTesting(show)
-            .accessibilityHidden(!show)
-    }
-
-    private var latestButton: some View {
-        let badgeText = MessengerTimelineViewport.badgeText(for: viewport.newMessagesCount)
-        return Button {
+        return MessengerLatestButton(
+            show: show, count: viewport.newMessagesCount, isInputFocused: isInputFocused,
+            accessibilityTitle: viewport.newMessagesCount > 0
+                ? "К новым сообщениям: \(viewport.newMessagesCount)"
+                : "К последнему сообщению"
+        ) {
             manualScrollGeneration &+= 1
             cancelNavigation()
-            let generation = manualScrollGeneration
             if history.upper != nil {
                 history = HistoryWindow()
                 syncMessages(remoteList: repo.loadMessagesFromDisk(chatId: currentChatId))
             }
-            // Keep the loaded rows stable during deceleration. Only geometry
-            // confirms arrival and clears the badge.
-            withAnimation(reduceMotion ? nil : .smooth(duration: 0.26), completionCriteria: .removed) {
-                scrollPosition.scrollTo(edge: .bottom)
-            } completion: {
-                guard generation == manualScrollGeneration, viewport.target == nil,
-                      !viewport.isNearEnd, history.upper == nil, let lastID = messages.last?.id else { return }
-                // A flick can interrupt the edge animation. Resolve against the
-                // measured row once, unless a newer gesture took over.
+            guard let lastID = messages.last?.id else { return }
+            withAnimation(reduceMotion ? nil : .easeInOut(duration: 0.42)) {
                 scrollPosition.scrollTo(id: lastID, anchor: .bottom)
             }
-        } label: {
-            Image(systemName: "arrow.down").font(.body.weight(.semibold))
-                .foregroundStyle(.primary)
-                .glassForeground()
-                .frame(width: ChatComposerLayout.controlSize, height: ChatComposerLayout.controlSize)
-                .glassEffect(.regular.interactive(), in: Circle())
-                .padding(ChatComposerLayout.arrowHitSlop)
-                .contentShape(Rectangle())
         }
-        .buttonStyle(.glassPress)
-        .overlay(alignment: .top) {
-            if let badgeText {
-                Text(badgeText)
-                    .font(.system(size: 11, weight: .bold))
-                    .monospacedDigit()
-                    .contentTransition(.numericText())
-                    .foregroundStyle(Color(UIColor.systemBackground))
-                    .padding(.horizontal, badgeText.count > 1 ? 6 : 5)
-                    .frame(minWidth: 20, minHeight: 20)
-                    .background(Capsule().fill(Color.primary))
-                    .offset(y: ChatComposerLayout.arrowHitSlop - 10)
-                    .allowsHitTesting(false)
-                    .transition(reduceMotion ? .opacity : .scale(scale: 0.6).combined(with: .opacity))
-            }
-        }
-        .accessibilityLabel(
-            viewport.newMessagesCount > 0
-                ? "К новым сообщениям: \(viewport.newMessagesCount)"
-                : "К последнему сообщению"
-        )
-        .padding(.top, 10 - ChatComposerLayout.arrowHitSlop)
-        .padding(.horizontal, ChatComposerLayout.horizontalMargin(focused: isInputFocused) - ChatComposerLayout.arrowHitSlop)
-        .animation(reduceMotion ? nil : .smooth(duration: 0.2), value: isInputFocused)
-        .animation(reduceMotion ? nil : .spring(duration: 0.28, bounce: 0.2), value: viewport.newMessagesCount)
     }
 
     private func handleLastMessageChange(_ previous: String?, _ latest: String?) {
@@ -1169,6 +1120,7 @@ public struct ChatDetailView: View {
                         beginReply(to: message)
                     }
                 }
+                .padding(.bottom, index == messages.count - 1 ? 8 : 0)
                 .id(message.id)
                 .transition(reduceMotion ? AnyTransition.opacity : .asymmetric(
                     insertion: .scale(scale: 0.96, anchor: isFromMe ? .bottomTrailing : .bottomLeading)

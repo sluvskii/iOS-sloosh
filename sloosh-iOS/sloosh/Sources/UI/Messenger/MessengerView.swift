@@ -1358,3 +1358,54 @@ extension View {
         }
     }
 }
+
+struct MessengerLatestButton: View {
+    let show: Bool
+    let count: Int
+    let isInputFocused: Bool
+    let accessibilityTitle: String
+    let action: () -> Void
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+
+    var body: some View {
+        let badgeText = MessengerTimelineViewport.badgeText(for: count)
+        let hudAnimation: Animation = show
+            ? .spring(duration: 0.38, bounce: 0.08)
+            : .easeOut(duration: 0.26)
+        Button(action: action) {
+            Image(systemName: "arrow.down").font(.body.weight(.semibold))
+                .foregroundStyle(.primary)
+                .glassForeground()
+                .frame(width: ChatComposerLayout.controlSize, height: ChatComposerLayout.controlSize)
+                .glassEffect(.regular.interactive(), in: Circle())
+                .padding(ChatComposerLayout.arrowHitSlop)
+                .contentShape(Rectangle())
+        }
+        .buttonStyle(.glassPress)
+        .overlay(alignment: .top) {
+            if let badgeText {
+                Text(badgeText)
+                    .font(.system(size: 11, weight: .bold))
+                    .monospacedDigit()
+                    .contentTransition(.numericText())
+                    .foregroundStyle(Color(UIColor.systemBackground))
+                    .padding(.horizontal, badgeText.count > 1 ? 6 : 5)
+                    .frame(minWidth: 20, minHeight: 20)
+                    .background(Capsule().fill(Color.primary))
+                    .offset(y: ChatComposerLayout.arrowHitSlop - 10)
+                    .allowsHitTesting(false)
+                    .transition(reduceMotion ? .opacity : .scale(scale: 0.6).combined(with: .opacity))
+            }
+        }
+        .accessibilityLabel(accessibilityTitle)
+        .padding(.top, 10 - ChatComposerLayout.arrowHitSlop)
+        .padding(.horizontal, ChatComposerLayout.horizontalMargin(focused: isInputFocused) - ChatComposerLayout.arrowHitSlop)
+        .animation(reduceMotion ? nil : .smooth(duration: 0.2), value: isInputFocused)
+        .animation(reduceMotion ? nil : .spring(duration: 0.28, bounce: 0.2), value: count)
+        .opacity(show ? 1 : 0)
+        .blur(radius: show || reduceMotion ? 0 : 14)
+        .animation(reduceMotion ? .easeOut(duration: 0.14) : hudAnimation, value: show)
+        .allowsHitTesting(show)
+        .accessibilityHidden(!show)
+    }
+}

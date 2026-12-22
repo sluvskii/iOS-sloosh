@@ -449,20 +449,17 @@ struct MessengerSearchTests {
               channelSource.contains("ChatComposerLayout.horizontalMargin(focused: isInputFocused)") &&
               channelSource.contains("ChatComposerLayout.bottomMargin(focused: isInputFocused)") &&
               channelSource.contains("GlassEffectContainer(spacing: 8) {\n                attachmentAndTextField") &&
-              channelSource.contains("Image(systemName: \"arrow.down\").font(.body.weight(.semibold))"),
-              "ChannelDetailView matches ChatDetailView layout, composer margins, and scroll-to-latest arrow button")
-        check(!chatSource.contains("Text(\"К новым\")") && !channelSource.contains("Text(\"К новым\")") &&
-              chatSource.contains(".glassEffect(.regular.interactive(), in: Circle())") &&
-              channelSource.contains(".glassEffect(.regular.interactive(), in: Circle())"),
-              "Scroll-to-latest arrow stays circular with numeric badge only, never expanding with text")
-        check(chatSource.contains("MessengerTimelineViewport.badgeText(for: viewport.newMessagesCount)") &&
-              channelSource.contains("MessengerTimelineViewport.badgeText(for: viewport.newMessagesCount)"),
-              "Both chat and channel render the numeric unread counter badge over the circular arrow button")
+              channelSource.contains("MessengerLatestButton("), "Channel uses shared latest button")
+        check(messengerSource.contains("MessengerTimelineViewport.badgeText(for: count)") &&
+              messengerSource.contains(".glassEffect(.regular.interactive(), in: Circle())") &&
+              messengerSource.contains(".blur(radius: show || reduceMotion ? 0 : 14)") &&
+              messengerSource.contains(".padding(ChatComposerLayout.arrowHitSlop)"), "Shared glass arrow, badge and HUD transition")
         for screen in [chatSource, channelSource] {
-            check(screen.contains(".blur(radius: show || reduceMotion ? 0 : 14)") &&
-                  screen.contains(".padding(ChatComposerLayout.arrowHitSlop)") &&
-                  screen.contains("generation == manualScrollGeneration, viewport.target == nil") &&
-                  !screen.contains("viewport.returnToLatest()"), "Arrow waits for actual arrival and respects newer gestures")
+            let arrow = screen.components(separatedBy: "return MessengerLatestButton(").last?.components(separatedBy: "private func ").first ?? ""
+            check(arrow.components(separatedBy: ".scrollTo(").count == 2 &&
+                  arrow.contains(".easeInOut(duration: 0.42)") && arrow.contains(".scrollTo(id: lastID, anchor: .bottom)") &&
+                  !arrow.contains("completion:") && !arrow.contains("viewport.returnToLatest()"),
+                  "One animated row target with no instant fallback or premature arrival")
             check(screen.contains(".scrollEdgeEffectStyle(.soft, for: .all)") &&
                   screen.components(separatedBy: ".safeAreaBar(edge: .bottom, spacing: 0)").count == 2 &&
                   !screen.contains(".alignmentGuide(.top) { $0[.bottom] }") &&
