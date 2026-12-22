@@ -662,13 +662,15 @@ public struct ChatDetailView: View {
         let show = !messages.isEmpty && viewport.showsLatestButton(
             overflows: timelineOverflows, hasLaterPage: history.upper != nil
         )
-        // A stable footprint keeps the arrow anchored while it fades in.
+        let hudAnimation: Animation = show
+            ? .spring(duration: 0.38, bounce: 0.08)
+            : .easeOut(duration: 0.26)
         return latestButton
             .opacity(show ? 1 : 0)
-            .scaleEffect(show || reduceMotion ? 1 : 0.84, anchor: .bottom)
+            .blur(radius: show || reduceMotion ? 0 : 14)
+            .animation(reduceMotion ? .easeOut(duration: 0.14) : hudAnimation, value: show)
             .allowsHitTesting(show)
             .accessibilityHidden(!show)
-            .animation(reduceMotion ? .easeOut(duration: 0.14) : .smooth(duration: 0.2), value: show)
     }
 
     private var latestButton: some View {
@@ -676,19 +678,32 @@ public struct ChatDetailView: View {
         return Button {
             manualScrollGeneration &+= 1
             cancelNavigation()
-            history = HistoryWindow()
-            viewport.returnToLatest()
-            syncMessages(remoteList: repo.loadMessagesFromDisk(chatId: currentChatId))
-            scrollToLatest(animated: true)
+            let generation = manualScrollGeneration
+            if history.upper != nil {
+                history = HistoryWindow()
+                syncMessages(remoteList: repo.loadMessagesFromDisk(chatId: currentChatId))
+            }
+            // Keep the loaded rows stable during deceleration. Only geometry
+            // confirms arrival and clears the badge.
+            withAnimation(reduceMotion ? nil : .smooth(duration: 0.26), completionCriteria: .removed) {
+                scrollPosition.scrollTo(edge: .bottom)
+            } completion: {
+                guard generation == manualScrollGeneration, viewport.target == nil,
+                      !viewport.isNearEnd, history.upper == nil, let lastID = messages.last?.id else { return }
+                // A flick can interrupt the edge animation. Resolve against the
+                // measured row once, unless a newer gesture took over.
+                scrollPosition.scrollTo(id: lastID, anchor: .bottom)
+            }
         } label: {
             Image(systemName: "arrow.down").font(.body.weight(.semibold))
                 .foregroundStyle(.primary)
                 .glassForeground()
                 .frame(width: ChatComposerLayout.controlSize, height: ChatComposerLayout.controlSize)
-                .contentShape(Circle())
+                .glassEffect(.regular.interactive(), in: Circle())
+                .padding(ChatComposerLayout.arrowHitSlop)
+                .contentShape(Rectangle())
         }
         .buttonStyle(.glassPress)
-        .glassEffect(.regular.interactive(), in: Circle())
         .overlay(alignment: .top) {
             if let badgeText {
                 Text(badgeText)
@@ -699,7 +714,7 @@ public struct ChatDetailView: View {
                     .padding(.horizontal, badgeText.count > 1 ? 6 : 5)
                     .frame(minWidth: 20, minHeight: 20)
                     .background(Capsule().fill(Color.primary))
-                    .offset(y: -10)
+                    .offset(y: ChatComposerLayout.arrowHitSlop - 10)
                     .allowsHitTesting(false)
                     .transition(reduceMotion ? .opacity : .scale(scale: 0.6).combined(with: .opacity))
             }
@@ -709,8 +724,8 @@ public struct ChatDetailView: View {
                 ? "К новым сообщениям: \(viewport.newMessagesCount)"
                 : "К последнему сообщению"
         )
-        .padding(.top, 10)
-        .padding(.horizontal, ChatComposerLayout.horizontalMargin(focused: isInputFocused))
+        .padding(.top, 10 - ChatComposerLayout.arrowHitSlop)
+        .padding(.horizontal, ChatComposerLayout.horizontalMargin(focused: isInputFocused) - ChatComposerLayout.arrowHitSlop)
         .animation(reduceMotion ? nil : .smooth(duration: 0.2), value: isInputFocused)
         .animation(reduceMotion ? nil : .spring(duration: 0.28, bounce: 0.2), value: viewport.newMessagesCount)
     }

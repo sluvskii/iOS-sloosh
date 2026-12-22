@@ -158,7 +158,7 @@ struct MessengerSearchTests {
                 let edge = ChatComposerLayout.visibleBottom(height: height, barHeight: bar)
                 check(edge + bar == height, "Only the measured bar is reserved above the device edge or keyboard")
                 let arrow = ChatComposerLayout.latestButtonBottom(visibleBottom: edge)
-                check(arrow == height - bar - 8, "Arrow clears the measured bar once, including reply and keyboard layouts")
+                check(arrow == height - bar - 8 + ChatComposerLayout.arrowHitSlop, "Arrow clears the measured bar once, including reply and keyboard layouts")
                 check((arrow ?? 0) - ChatComposerLayout.controlSize >= 10, "Full arrow and badge fit above the input")
                 check(MessengerTimelinePolicy.nearBottom(distance: (height - bar) - edge) &&
                       !MessengerTimelinePolicy.nearBottom(distance: height - edge),
@@ -168,8 +168,10 @@ struct MessengerSearchTests {
         check(ChatComposerLayout.visibleBottom(height: 180, barHeight: 210) == 0,
               "A compact window with a tall preview cannot have a negative viewport")
         check(ChatComposerLayout.latestButtonBottom(visibleBottom: 61) == nil &&
-              ChatComposerLayout.latestButtonBottom(visibleBottom: 62) == 54,
+              ChatComposerLayout.latestButtonBottom(visibleBottom: 62) == 60,
               "Hide the arrow rather than cover the input when there is too little space")
+        check(ChatComposerLayout.controlSize + 2 * ChatComposerLayout.arrowHitSlop == 56 &&
+              ChatComposerLayout.arrowHitSlop < 8, "Arrow hit area expands without reaching the composer")
         var shortFeed = MessengerTimelineViewport()
         shortFeed.beginNavigation()
         shortFeed.updateEndVisibility(false)
@@ -457,6 +459,10 @@ struct MessengerSearchTests {
               channelSource.contains("MessengerTimelineViewport.badgeText(for: viewport.newMessagesCount)"),
               "Both chat and channel render the numeric unread counter badge over the circular arrow button")
         for screen in [chatSource, channelSource] {
+            check(screen.contains(".blur(radius: show || reduceMotion ? 0 : 14)") &&
+                  screen.contains(".padding(ChatComposerLayout.arrowHitSlop)") &&
+                  screen.contains("generation == manualScrollGeneration, viewport.target == nil") &&
+                  !screen.contains("viewport.returnToLatest()"), "Arrow waits for actual arrival and respects newer gestures")
             check(screen.contains(".scrollEdgeEffectStyle(.soft, for: .all)") &&
                   screen.components(separatedBy: ".safeAreaBar(edge: .bottom, spacing: 0)").count == 2 &&
                   !screen.contains(".alignmentGuide(.top) { $0[.bottom] }") &&

@@ -286,6 +286,7 @@ enum MessengerConnection: Equatable {
 enum ChatComposerLayout {
     static func horizontalMargin(focused: Bool) -> CGFloat { focused ? 16 : 26 }
     static let controlSize: CGFloat = 44
+    static let arrowHitSlop: CGFloat = 6
     static let topSpacing: CGFloat = 6
     static let singleLineHeight = topSpacing + controlSize + bottomMargin(focused: false)
 
@@ -300,7 +301,7 @@ enum ChatComposerLayout {
     static func latestButtonBottom(visibleBottom: CGFloat) -> CGFloat? {
         let bottom = visibleBottom - 8
         // Leave room for the entire target and the unread badge.
-        return bottom >= controlSize + 10 ? bottom : nil
+        return bottom >= controlSize + 10 ? bottom + arrowHitSlop : nil
     }
 }
 
