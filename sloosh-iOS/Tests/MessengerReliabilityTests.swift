@@ -52,6 +52,14 @@ struct MessengerReliabilityTests {
         precondition(buffer("a", "b", "channel").value == .init())
         print("PASS failed publication and stable identity on retry")
         let all = (0..<10000).map { Row(id: String(format: "msg_%013d", $0), text: "строка \($0)") }
+        for offset: CGFloat in [-200, -60, 0, 100] {
+            for height: CGFloat in [200, 602, 650] {
+                let position = HistoryProximity(contentHeight: height, viewportHeight: 740,
+                                                offsetY: offset, topInset: 60, bottomInset: 78)
+                precondition(position.overflows == (height > 602))
+            }
+        }
+        print("PASS scroll range stays stable during bounce in short and tall timelines")
         let top = HistoryProximity(top: 30, bottom: 800)
         let middle = HistoryProximity(top: 500, bottom: 500)
         let bottom = HistoryProximity(top: 800, bottom: 30)

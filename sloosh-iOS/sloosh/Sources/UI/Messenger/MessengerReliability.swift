@@ -167,6 +167,7 @@ extension HistoryWindow {
 // Quantize scroll updates to avoid a SwiftUI callback on every pixel.
 struct HistoryProximity: Equatable {
     let offset: Int
+    let overflows: Bool
     let nearStart: Bool
     let nearEnd: Bool
 
@@ -178,6 +179,8 @@ struct HistoryProximity: Equatable {
     }
 
     init(top: CGFloat, bottom: CGFloat) {
+        // The sum cancels the scroll offset, even during rubber-banding.
+        overflows = top + bottom > 2
         offset = Int(floor(top / 24))
         nearStart = top < 280
         nearEnd = bottom < 280

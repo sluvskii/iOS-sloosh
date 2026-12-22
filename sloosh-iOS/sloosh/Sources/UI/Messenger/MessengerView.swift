@@ -1343,7 +1343,7 @@ private struct NewChatSheet: View {
 }
 
 extension View {
-    func historyPaging(scrolling: Bool, load: @escaping (Bool) -> Void) -> some View {
+    func historyPaging(scrolling: Bool, overflows: Binding<Bool>, load: @escaping (Bool) -> Void) -> some View {
         onScrollGeometryChange(for: HistoryProximity.self) { geometry in
             HistoryProximity(
                 contentHeight: geometry.contentSize.height, viewportHeight: geometry.containerSize.height,
@@ -1351,6 +1351,7 @@ extension View {
                 bottomInset: geometry.contentInsets.bottom
             )
         } action: { previous, current in
+            if overflows.wrappedValue != current.overflows { overflows.wrappedValue = current.overflows }
             if let earlier = current.direction(from: previous, scrolling: scrolling) {
                 load(earlier)
             }

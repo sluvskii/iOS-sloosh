@@ -157,6 +157,9 @@ struct MessengerSearchTests {
                 let bar = compactBar + extra
                 let edge = ChatComposerLayout.visibleBottom(height: height, barHeight: bar)
                 check(edge + bar == height, "Only the measured bar is reserved above the device edge or keyboard")
+                let arrow = ChatComposerLayout.latestButtonBottom(visibleBottom: edge)
+                check(arrow == height - bar - 8, "Arrow clears the measured bar once, including reply and keyboard layouts")
+                check((arrow ?? 0) - ChatComposerLayout.controlSize >= 10, "Full arrow and badge fit above the input")
                 check(MessengerTimelinePolicy.nearBottom(distance: (height - bar) - edge) &&
                       !MessengerTimelinePolicy.nearBottom(distance: height - edge),
                       "A row obscured by the composer is not treated as fully visible")
@@ -164,6 +167,18 @@ struct MessengerSearchTests {
         }
         check(ChatComposerLayout.visibleBottom(height: 180, barHeight: 210) == 0,
               "A compact window with a tall preview cannot have a negative viewport")
+        check(ChatComposerLayout.latestButtonBottom(visibleBottom: 61) == nil &&
+              ChatComposerLayout.latestButtonBottom(visibleBottom: 62) == 54,
+              "Hide the arrow rather than cover the input when there is too little space")
+        var shortFeed = MessengerTimelineViewport()
+        shortFeed.beginNavigation()
+        shortFeed.updateEndVisibility(false)
+        check(!shortFeed.showsLatestButton(overflows: false, hasLaterPage: false),
+              "A short channel does not flash an arrow during rubber-banding")
+        check(shortFeed.showsLatestButton(overflows: false, hasLaterPage: true), "Keep a route out of a short history page")
+        check(shortFeed.showsLatestButton(overflows: true, hasLaterPage: false), "A scrollable history keeps its arrow")
+        shortFeed.updateEndVisibility(true)
+        check(!shortFeed.showsLatestButton(overflows: true, hasLaterPage: false), "Hide the arrow at the end")
         var opening = MessengerTimelineViewport()
         let gap = ChatEndPosition(distance: -restingBar)
         check(gap == .gap && ChatEndPosition(distance: -0.5) == .visible, "Detect a bar-sized opening gap, ignore subpixel rounding")
@@ -444,7 +459,9 @@ struct MessengerSearchTests {
         for screen in [chatSource, channelSource] {
             check(screen.contains(".scrollEdgeEffectStyle(.soft, for: .all)") &&
                   screen.components(separatedBy: ".safeAreaBar(edge: .bottom, spacing: 0)").count == 2 &&
-                  screen.contains(".alignmentGuide(.top) { $0[.bottom] }") &&
+                  !screen.contains(".alignmentGuide(.top) { $0[.bottom] }") &&
+                  screen.contains("ChatComposerLayout.latestButtonBottom(visibleBottom: visibleBottom)") &&
+                  screen.contains(".frame(width: bounds.size.width, height: buttonBottom, alignment: .bottomTrailing)") &&
                   !screen.contains(".padding(.bottom, composerHeight)") &&
                   screen.contains(".scrollTo(id: lastID, anchor: .bottom)") &&
                   !screen.contains(".scrollEdgeEffectHidden(") &&

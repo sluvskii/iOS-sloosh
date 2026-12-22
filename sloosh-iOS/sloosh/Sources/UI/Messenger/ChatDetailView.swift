@@ -38,6 +38,7 @@ public struct ChatDetailView: View {
     @ObservedObject private var connection = MessengerConnectionMonitor.shared
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @State private var viewport = MessengerTimelineViewport()
+    @State private var timelineOverflows = false
     @State private var composerHeight = ChatComposerLayout.singleLineHeight
     @State private var history = HistoryWindow()
     @State private var navigationTask: Task<Void, Never>?
@@ -534,7 +535,7 @@ public struct ChatDetailView: View {
                 .defaultScrollAnchor(viewport.followsLatest ? .bottom : .top, for: .sizeChanges)
                 .scrollDismissesKeyboard(.interactively)
                 .scrollEdgeEffectStyle(.soft, for: .all)
-                .historyPaging(scrolling: scrollingHistory, load: loadPage)
+                .historyPaging(scrolling: scrollingHistory, overflows: $timelineOverflows, load: loadPage)
                 .onScrollPhaseChange { _, phase in
                     scrollingHistory = phase == .interacting || phase == .decelerating
                     switch phase {
@@ -625,12 +626,6 @@ public struct ChatDetailView: View {
                 .onGeometryChange(for: CGFloat.self) { $0.size.height } action: { height in
                     composerHeight = height
                 }
-                .overlay(alignment: .topTrailing) {
-                    if !isSearchingInChat {
-                        latestButtonOverlay
-                            .alignmentGuide(.top) { $0[.bottom] }
-                    }
-                }
             }
             .coordinateSpace(name: ChatSpace.viewport)
             .safeAreaBar(edge: .top, spacing: 0) {
@@ -652,12 +647,21 @@ public struct ChatDetailView: View {
                     .transition(reduceMotion ? .opacity : .move(edge: .top).combined(with: .opacity))
                 }
             }
+
+            // Use the reader's coordinates outside both safe-area bars. The
+            // button and its hit target end above the measured composer.
+            if !isSearchingInChat, let buttonBottom = ChatComposerLayout.latestButtonBottom(visibleBottom: visibleBottom) {
+                latestButtonOverlay
+                    .frame(width: bounds.size.width, height: buttonBottom, alignment: .bottomTrailing)
+            }
         }
         .animation(reduceMotion ? nil : .smooth(duration: 0.26), value: isSearchingInChat)
     }
 
     private var latestButtonOverlay: some View {
-        let show = !viewport.followsLatest && !messages.isEmpty
+        let show = !messages.isEmpty && viewport.showsLatestButton(
+            overflows: timelineOverflows, hasLaterPage: history.upper != nil
+        )
         // A stable footprint keeps the arrow anchored while it fades in.
         return latestButton
             .opacity(show ? 1 : 0)
@@ -680,7 +684,7 @@ public struct ChatDetailView: View {
             Image(systemName: "arrow.down").font(.body.weight(.semibold))
                 .foregroundStyle(.primary)
                 .glassForeground()
-                .frame(width: 44, height: 44)
+                .frame(width: ChatComposerLayout.controlSize, height: ChatComposerLayout.controlSize)
                 .contentShape(Circle())
         }
         .buttonStyle(.glassPress)
@@ -708,7 +712,6 @@ public struct ChatDetailView: View {
         .padding(.top, 10)
         .padding(.horizontal, ChatComposerLayout.horizontalMargin(focused: isInputFocused))
         .animation(reduceMotion ? nil : .smooth(duration: 0.2), value: isInputFocused)
-        .padding(.bottom, 8)
         .animation(reduceMotion ? nil : .spring(duration: 0.28, bounce: 0.2), value: viewport.newMessagesCount)
     }
 

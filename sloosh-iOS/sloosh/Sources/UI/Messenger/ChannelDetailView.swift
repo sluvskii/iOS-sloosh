@@ -62,6 +62,7 @@ public struct ChannelDetailView: View {
     @State private var loadFailed = false
     @State private var navigationTask: Task<Void, Never>?
     @State private var didRestore = false
+    @State private var timelineOverflows = false
     @State private var composerHeight = ChatComposerLayout.singleLineHeight
     @Namespace private var composerGlass
 
@@ -509,7 +510,7 @@ public struct ChannelDetailView: View {
                 .defaultScrollAnchor(viewport.followsLatest ? .bottom : .top, for: .sizeChanges)
                 .scrollDismissesKeyboard(.interactively)
                 .scrollEdgeEffectStyle(.soft, for: .all)
-                .historyPaging(scrolling: scrollingHistory, load: loadPage)
+                .historyPaging(scrolling: scrollingHistory, overflows: $timelineOverflows, load: loadPage)
                 .onScrollPhaseChange { _, phase in
                     scrollingHistory = phase == .interacting || phase == .decelerating
                     switch phase {
@@ -607,12 +608,6 @@ public struct ChannelDetailView: View {
                 .onGeometryChange(for: CGFloat.self) { $0.size.height } action: { height in
                     composerHeight = height
                 }
-                .overlay(alignment: .topTrailing) {
-                    if !isSearchingInChannel {
-                        latestButtonOverlay
-                            .alignmentGuide(.top) { $0[.bottom] }
-                    }
-                }
             }
             .coordinateSpace(name: ChannelSpace.viewport)
             .safeAreaBar(edge: .top, spacing: 0) {
@@ -655,11 +650,20 @@ public struct ChannelDetailView: View {
                     }
                 }
             }
+
+            // Use the reader's coordinates outside both safe-area bars. The
+            // button and its hit target end above the measured composer.
+            if !isSearchingInChannel, let buttonBottom = ChatComposerLayout.latestButtonBottom(visibleBottom: visibleBottom) {
+                latestButtonOverlay
+                    .frame(width: bounds.size.width, height: buttonBottom, alignment: .bottomTrailing)
+            }
         }
     }
 
     private var latestButtonOverlay: some View {
-        let show = !viewport.followsLatest && !posts.isEmpty
+        let show = !posts.isEmpty && viewport.showsLatestButton(
+            overflows: timelineOverflows, hasLaterPage: history.upper != nil
+        )
         // A stable footprint keeps the arrow anchored while it fades in.
         return latestButton
             .opacity(show ? 1 : 0)
@@ -683,7 +687,7 @@ public struct ChannelDetailView: View {
             Image(systemName: "arrow.down").font(.body.weight(.semibold))
                 .foregroundStyle(.primary)
                 .glassForeground()
-                .frame(width: 44, height: 44)
+                .frame(width: ChatComposerLayout.controlSize, height: ChatComposerLayout.controlSize)
                 .contentShape(Circle())
         }
         .buttonStyle(.glassPress)
@@ -711,7 +715,6 @@ public struct ChannelDetailView: View {
         .padding(.top, 10)
         .padding(.horizontal, ChatComposerLayout.horizontalMargin(focused: isInputFocused))
         .animation(reduceMotion ? nil : .smooth(duration: 0.2), value: isInputFocused)
-        .padding(.bottom, 8)
         .animation(reduceMotion ? nil : .spring(duration: 0.28, bounce: 0.2), value: viewport.newMessagesCount)
     }
 

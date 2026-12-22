@@ -296,6 +296,12 @@ enum ChatComposerLayout {
     static func visibleBottom(height: CGFloat, barHeight: CGFloat) -> CGFloat {
         max(0, height - barHeight)
     }
+
+    static func latestButtonBottom(visibleBottom: CGFloat) -> CGFloat? {
+        let bottom = visibleBottom - 8
+        // Leave room for the entire target and the unread badge.
+        return bottom >= controlSize + 10 ? bottom : nil
+    }
 }
 
 enum ChatEndPosition: Equatable {
@@ -320,6 +326,10 @@ struct MessengerTimelineViewport: Equatable {
     var hasNewMessages: Bool { newMessagesCount > 0 }
     private var navigating = false
     private(set) var target: String?
+
+    func showsLatestButton(overflows: Bool, hasLaterPage: Bool) -> Bool {
+        !followsLatest && (overflows || hasLaterPage || hasNewMessages)
+    }
 
     static func badgeText(for count: Int) -> String? {
         guard count > 0 else { return nil }
