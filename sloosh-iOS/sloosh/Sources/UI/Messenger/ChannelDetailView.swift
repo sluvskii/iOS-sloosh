@@ -440,6 +440,7 @@ public struct ChannelDetailView: View {
         let stubs = postStubs
         return GeometryReader { bounds in
             let visibleBottom = ChatComposerLayout.visibleBottom(height: bounds.size.height, barHeight: composerHeight)
+            let canMeasureEnd = didRestore && !posts.isEmpty
             ZStack(alignment: .bottomTrailing) {
                 ScrollView {
                     LazyVStack(spacing: 0) {
@@ -482,13 +483,20 @@ public struct ChannelDetailView: View {
                     .scrollTargetLayout()
                     .padding(.vertical, 8)
                     .onGeometryChange(for: ChatEndPosition.self) { content in
+                        guard canMeasureEnd else { return .pending }
                         let bottom = content.frame(in: .named(ChannelSpace.viewport)).maxY
                         return ChatEndPosition(distance: bottom - visibleBottom)
                     } action: { endPosition in
+                        guard endPosition != .pending else { return }
                         viewport.updateEndVisibility(endPosition != .history && history.upper == nil)
-                        if let lastID = posts.last?.id,
+                        if history.upper == nil, let lastID = posts.last?.id,
                            viewport.needsOpeningCorrection(endPosition, hasMessages: true) {
-                            position.scrollTo(id: lastID, anchor: .bottom)
+                            if endPosition == .gap {
+                                position.scrollTo(id: lastID, anchor: .bottom)
+                            } else {
+                                // Include the stack's trailing padding once the card has a measured height.
+                                scrollToLatest(animated: false)
+                            }
                         }
                         if viewport.isNearEnd && history.upper == nil {
                             markVisiblePostsRead()

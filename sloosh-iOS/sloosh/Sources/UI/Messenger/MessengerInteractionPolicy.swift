@@ -299,13 +299,13 @@ enum ChatComposerLayout {
 }
 
 enum ChatEndPosition: Equatable {
-    case gap, visible, history
+    case pending, gap, visible, partial, history
 
     init(distance: CGFloat) {
         if distance < -2 {
             self = .gap
         } else {
-            self = MessengerTimelinePolicy.nearBottom(distance: distance) ? .visible : .history
+            self = distance <= 2 ? .visible : (MessengerTimelinePolicy.nearBottom(distance: distance) ? .partial : .history)
         }
     }
 }
@@ -342,25 +342,36 @@ struct MessengerTimelineViewport: Equatable {
         guard count > 0 else { return }
         newMessagesCount += count
     }
+
     private var canCorrectOpeningGap = true
+    private var canRevealOpeningTail = true
 
     mutating func finishOpening() {
         canCorrectOpeningGap = false
+        canRevealOpeningTail = false
     }
 
-    // Navigation can settle after the initial bottom anchor. Correct
-    // this once, never during a user's rubber-band gesture or a quote jump.
+    // The safe-area inset and lazy row heights can settle in different passes.
+    // Allow one adjustment in each direction, never chase a user's scroll.
     mutating func needsOpeningCorrection(_ position: ChatEndPosition, hasMessages: Bool) -> Bool {
-        guard canCorrectOpeningGap, hasMessages, position == .gap else { return false }
-        finishOpening()
-        return true
+        guard hasMessages, followsLatest, target == nil else { return false }
+        switch position {
+        case .gap:
+            defer { canCorrectOpeningGap = false }
+            return canCorrectOpeningGap
+        case .partial, .history:
+            defer { canRevealOpeningTail = false }
+            return canRevealOpeningTail
+        case .pending, .visible:
+            return false
+        }
     }
 
     mutating func beginNavigation() {
         target = nil
         finishOpening()
         navigating = true
-        if !isNearEnd { followsLatest = false }
+        updateEndVisibility(isNearEnd)
     }
 
     mutating func endNavigation() {
@@ -389,6 +400,7 @@ struct MessengerTimelineViewport: Equatable {
         // The initial and size-change anchors already position the first batch.
         // A simultaneous scrollTo(edge:) can overshoot by the new bar inset.
         guard !initial else { return false }
+        finishOpening()
         guard followsLatest else {
             if !outgoing {
                 newMessagesCount += max(1, count)

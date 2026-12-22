@@ -503,20 +503,27 @@ public struct ChatDetailView: View {
     private var messageList: some View {
         GeometryReader { bounds in
             let visibleBottom = ChatComposerLayout.visibleBottom(height: bounds.size.height, barHeight: composerHeight)
+            let canMeasureEnd = didRestore && !messages.isEmpty
             ZStack(alignment: .bottomTrailing) {
                 ScrollView {
                     messageRows
                         .scrollTargetLayout()
                         .padding(.vertical, 8)
                         .onGeometryChange(for: ChatEndPosition.self) { content in
+                            guard canMeasureEnd else { return .pending }
                             let bottom = content.frame(in: .named(ChatSpace.viewport)).maxY
                             return ChatEndPosition(distance: bottom - visibleBottom)
                         } action: { position in
+                            guard position != .pending else { return }
                             viewport.updateEndVisibility(position != .history && history.upper == nil)
-                            if let lastID = messages.last?.id,
+                            if history.upper == nil, let lastID = messages.last?.id,
                                viewport.needsOpeningCorrection(position, hasMessages: true) {
-                                AppDiagnostics.shared.log("[Messenger] correcting initial scroll overshoot")
-                                scrollPosition.scrollTo(id: lastID, anchor: .bottom)
+                                if position == .gap {
+                                    scrollPosition.scrollTo(id: lastID, anchor: .bottom)
+                                } else {
+                                    // Include the stack's trailing padding once the card has a measured height.
+                                    scrollToLatest(animated: false)
+                                }
                             }
                             if viewport.isNearEnd { markVisibleChatRead() }
                         }
