@@ -62,6 +62,7 @@ public struct ChannelDetailView: View {
     @State private var loadFailed = false
     @State private var navigationTask: Task<Void, Never>?
     @State private var didRestore = false
+    @State private var timelineMotion = MessengerTimelineMotion()
     @State private var timelineOverflows = false
     @State private var composerHeight = ChatComposerLayout.singleLineHeight
     @Namespace private var composerGlass
@@ -483,6 +484,7 @@ public struct ChannelDetailView: View {
                         }
                     }
                     .scrollTargetLayout()
+                    .background(MessengerTimelineMarker(motion: timelineMotion).allowsHitTesting(false))
                     .padding(.top, 8)
                     .onGeometryChange(for: ChatEndPosition.self) { content in
                         guard canMeasureEnd else { return .pending }
@@ -666,6 +668,7 @@ public struct ChannelDetailView: View {
             overflows: timelineOverflows, hasLaterPage: history.upper != nil
         )
         return MessengerLatestButton(
+            motion: timelineMotion,
             show: show, count: viewport.newMessagesCount, isInputFocused: isInputFocused,
             accessibilityTitle: viewport.newMessagesCount > 0
                 ? "К новым постам: \(viewport.newMessagesCount)"

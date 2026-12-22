@@ -38,6 +38,7 @@ public struct ChatDetailView: View {
     @ObservedObject private var connection = MessengerConnectionMonitor.shared
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @State private var viewport = MessengerTimelineViewport()
+    @State private var timelineMotion = MessengerTimelineMotion()
     @State private var timelineOverflows = false
     @State private var composerHeight = ChatComposerLayout.singleLineHeight
     @State private var history = HistoryWindow()
@@ -509,6 +510,7 @@ public struct ChatDetailView: View {
                 ScrollView {
                     messageRows
                         .scrollTargetLayout()
+                        .background(MessengerTimelineMarker(motion: timelineMotion).allowsHitTesting(false))
                         .padding(.top, 8)
                         .onGeometryChange(for: ChatEndPosition.self) { content in
                             guard canMeasureEnd else { return .pending }
@@ -663,6 +665,7 @@ public struct ChatDetailView: View {
             overflows: timelineOverflows, hasLaterPage: history.upper != nil
         )
         return MessengerLatestButton(
+            motion: timelineMotion,
             show: show, count: viewport.newMessagesCount, isInputFocused: isInputFocused,
             accessibilityTitle: viewport.newMessagesCount > 0
                 ? "К новым сообщениям: \(viewport.newMessagesCount)"

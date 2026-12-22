@@ -454,7 +454,13 @@ struct MessengerSearchTests {
               messengerSource.contains(".glassEffect(.regular.interactive(), in: Circle())") &&
               messengerSource.contains(".blur(radius: show || reduceMotion ? 0 : 14)") &&
               messengerSource.contains(".padding(ChatComposerLayout.arrowHitSlop)"), "Shared glass arrow, badge and HUD transition")
+        check(messengerSource.contains("if scroll.isDecelerating { scroll.stopScrollingAndZooming() }") &&
+              messengerSource.contains("if pressed { motion.stopMomentum() }") &&
+              messengerSource.contains("motion.stopMomentum()\n            action()"),
+              "Interrupt inertia on press and on direct accessibility activation")
         for screen in [chatSource, channelSource] {
+            check(screen.contains(".background(MessengerTimelineMarker(motion: timelineMotion)") &&
+                  screen.contains("motion: timelineMotion,"), "The arrow targets its own timeline")
             let arrow = screen.components(separatedBy: "return MessengerLatestButton(").last?.components(separatedBy: "private func ").first ?? ""
             check(arrow.components(separatedBy: ".scrollTo(").count == 2 &&
                   arrow.contains(".easeInOut(duration: 0.42)") && arrow.contains(".scrollTo(id: lastID, anchor: .bottom)") &&

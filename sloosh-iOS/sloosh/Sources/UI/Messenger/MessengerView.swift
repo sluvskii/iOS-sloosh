@@ -1,4 +1,5 @@
 import SwiftUI
+import UIKit
 import Combine
 
 extension MessengerCategory: ToolbarMenuOption {
@@ -1359,7 +1360,52 @@ extension View {
     }
 }
 
+// Resolve the nearest scroll view at press time so reparenting cannot
+// leave a stale reference to a different timeline or the navigation stack.
+@MainActor
+final class MessengerTimelineMotion {
+    weak var marker: UIView?
+
+    func stopMomentum() {
+        var ancestor = marker?.superview
+        while let view = ancestor {
+            if let scroll = view as? UIScrollView {
+                if scroll.isDecelerating { scroll.stopScrollingAndZooming() }
+                return
+            }
+            ancestor = view.superview
+        }
+    }
+}
+
+struct MessengerTimelineMarker: UIViewRepresentable {
+    let motion: MessengerTimelineMotion
+
+    func makeUIView(context: Context) -> UIView {
+        let marker = UIView()
+        marker.isUserInteractionEnabled = false
+        motion.marker = marker
+        return marker
+    }
+
+    func updateUIView(_ uiView: UIView, context: Context) {
+        motion.marker = uiView
+    }
+}
+
+private struct MessengerLatestPress: ButtonStyle {
+    let motion: MessengerTimelineMotion
+
+    func makeBody(configuration: Configuration) -> some View {
+        configuration.label
+            .onChange(of: configuration.isPressed) { _, pressed in
+                if pressed { motion.stopMomentum() }
+            }
+    }
+}
+
 struct MessengerLatestButton: View {
+    let motion: MessengerTimelineMotion
     let show: Bool
     let count: Int
     let isInputFocused: Bool
@@ -1372,7 +1418,11 @@ struct MessengerLatestButton: View {
         let hudAnimation: Animation = show
             ? .spring(duration: 0.38, bounce: 0.08)
             : .easeOut(duration: 0.26)
-        Button(action: action) {
+        Button {
+            // Accessibility activation can skip the pressed state.
+            motion.stopMomentum()
+            action()
+        } label: {
             Image(systemName: "arrow.down").font(.body.weight(.semibold))
                 .foregroundStyle(.primary)
                 .glassForeground()
@@ -1381,7 +1431,7 @@ struct MessengerLatestButton: View {
                 .padding(ChatComposerLayout.arrowHitSlop)
                 .contentShape(Rectangle())
         }
-        .buttonStyle(.glassPress)
+        .buttonStyle(MessengerLatestPress(motion: motion))
         .overlay(alignment: .top) {
             if let badgeText {
                 Text(badgeText)
