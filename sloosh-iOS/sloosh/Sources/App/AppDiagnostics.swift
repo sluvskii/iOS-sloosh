@@ -7,14 +7,24 @@ enum PlayerCheckpoint: String {
     case present, load, streamResolved, activatingAudio, createItem, attachItem
     case itemAttached, observing, ready, failed, dismiss
 
-    static func consume(_ url: URL, interrupted: Bool) -> String? {
-        defer { try? FileManager.default.removeItem(at: url) }
-        guard interrupted, let data = try? Data(contentsOf: url), data.count <= 256,
-              let value = String(data: data, encoding: .utf8) else { return nil }
-        let fields = value.split(separator: " ")
-        guard fields.count == 3, let time = Int(fields[0]), let build = Int(fields[1]),
-              let stage = Self(rawValue: String(fields[2])), stage != .dismiss else { return nil }
-        return "[PlayerCheckpoint] unix=\(time) build=\(build) last=\(stage.rawValue)"
+    case launch, selected, presenting, background
+
+    // Accept the single line written by build 2808 as well. Never copy
+    // unvalidated data into the exported log.
+    static func read(_ url: URL) -> [String] {
+        guard let data = try? Data(contentsOf: url), data.count <= 4096 else { return [] }
+        return String(decoding: data, as: UTF8.self).split(separator: "\n").suffix(32).compactMap { line in
+            let fields = line.split(separator: " ")
+            guard fields.count == 3, let time = Int(fields[0]), let build = Int(fields[1]),
+                  let stage = Self(rawValue: String(fields[2])) else { return nil }
+            return "\(time) \(build) \(stage.rawValue)"
+        }
+    }
+
+    static func append(_ stage: Self, build: Int, to url: URL) throws {
+        var lines = Array(read(url).suffix(31))
+        lines.append("\(Int(Date().timeIntervalSince1970)) \(build) \(stage.rawValue)")
+        try Data(lines.joined(separator: "\n").utf8).write(to: url, options: .atomic)
     }
 }
 
@@ -24,13 +34,19 @@ class AppDiagnostics: ObservableObject {
     
     @Published var hasCrashLog = false
     
-    private let checkpointURL = URL.cachesDirectory.appendingPathComponent("player-stage.txt")
+    private let checkpointURL = URL.applicationSupportDirectory.appendingPathComponent("player-stage.txt")
+    private let checkpointLock = NSLock()
 
     func recordPlayerStage(_ stage: PlayerCheckpoint) {
-        let build = Bundle.main.object(forInfoDictionaryKey: "CFBundleVersion") as? String ?? "0"
-        let value = "\(Int(Date().timeIntervalSince1970)) \(Int(build) ?? 0) \(stage.rawValue)"
-        try? Data(value.utf8).write(to: checkpointURL, options: .atomic)
-        log("[PlayerStage] " + stage.rawValue)
+        let build = Int(Bundle.main.object(forInfoDictionaryKey: "CFBundleVersion") as? String ?? "") ?? 0
+        do {
+            try checkpointLock.withLock {
+                try PlayerCheckpoint.append(stage, build: build, to: checkpointURL)
+            }
+        } catch {
+            log("[PlayerCheckpoint] write failed code=\((error as NSError).code)")
+        }
+        log("[PlayerCheckpoint] build=\(build) stage=\(stage.rawValue)")
     }
 
     private let logsFileURL: URL
@@ -49,10 +65,14 @@ class AppDiagnostics: ObservableObject {
         // An abrupt termination does not always reach the Obj-C exception handler.
         // Keep only recent playback state transitions for one subsequent launch.
         let interrupted = UserDefaults.standard.bool(forKey: "sloosh_is_running")
-        var tail = interrupted ? Self.previousPlaybackEvents(in: logsFileURL) : []
-        if let stage = PlayerCheckpoint.consume(checkpointURL, interrupted: interrupted) {
-            tail.append(stage)
+        let tail = interrupted ? Self.previousPlaybackEvents(in: logsFileURL) : []
+        let fm = FileManager.default
+        try? fm.createDirectory(at: checkpointURL.deletingLastPathComponent(), withIntermediateDirectories: true)
+        let legacy = URL.cachesDirectory.appendingPathComponent("player-stage.txt")
+        if !fm.fileExists(atPath: checkpointURL.path), fm.fileExists(atPath: legacy.path) {
+            try? fm.moveItem(at: legacy, to: checkpointURL)
         }
+        let previous = PlayerCheckpoint.read(checkpointURL)
         try? FileManager.default.removeItem(at: logsFileURL)
         
         checkPreviousCrash()
@@ -61,7 +81,9 @@ class AppDiagnostics: ObservableObject {
             log("=== Previous foreground session ended without a background event ===")
             for event in tail { log("[Previous session] " + event) }
         }
+        for entry in previous { log("[PlayerCheckpoint] history (unix build stage): " + entry) }
         log("=== NEW SESSION STARTED ===")
+        recordPlayerStage(.launch)
     }
     
     private static func previousPlaybackEvents(in file: URL) -> [String] {
@@ -146,12 +168,13 @@ class AppDiagnostics: ObservableObject {
     }
     
     func markGracefulExit() {
+        recordPlayerStage(.background)
         UserDefaults.standard.set(false, forKey: "sloosh_is_running")
     }
     
     /// Получить URL файла с логами для отправки
     func getLogsURL() -> URL {
-        return logsFileURL
+        ioQueue.sync { logsFileURL }
     }
     
     /// Получить URL файла краша для отправки
@@ -193,7 +216,7 @@ class AppDiagnostics: ObservableObject {
 
     /// Очистить обычные логи (если разрослись)
     func clearNormalLogs() {
-        try? FileManager.default.removeItem(at: checkpointURL)
+        checkpointLock.withLock { try? FileManager.default.removeItem(at: checkpointURL) }
         ioQueue.async { [weak self] in
             guard let self = self else { return }
             try? FileManager.default.removeItem(at: self.logsFileURL)

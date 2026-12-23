@@ -1069,6 +1069,7 @@ struct DetailsView: View {
                 if pendingPlayerLaunch {
                     pendingPlayerLaunch = false
                     DispatchQueue.main.async {
+                        AppDiagnostics.shared.recordPlayerStage(.presenting)
                         showPlayer = true
                     }
                 }
@@ -1086,6 +1087,7 @@ struct DetailsView: View {
                 ) { translation, season, episode, quality, source, subs, headers in
                     let effectiveWrapper = viewModel.sourceResultWrapper
                     if sourceSheetMode == .play {
+                        AppDiagnostics.shared.recordPlayerStage(.selected)
                         let effectiveKp = ((effectiveWrapper?.kpId ?? 0) > 0 ? effectiveWrapper?.kpId : nil)
                             ?? viewModel.details?.ids?.kp
                             ?? viewModel.details?.externalIds?.kp
@@ -1295,6 +1297,7 @@ struct DetailsView: View {
                     playerEpisodeSubtitles = pending.episodeSubtitles
                     playerBackupAllohaResult = pending.backupAllohaResult
                     playerBackupCollapsResult = pending.backupCollapsResult
+                    AppDiagnostics.shared.recordPlayerStage(.presenting)
                     showPlayer = true
                 }
             }
