@@ -143,6 +143,7 @@ struct PlayerContainerView: View {
                             isInteracting: $isInteracting,
                             showControls: showControls,
                             isSeeking: isSeeking,
+                            onScrubBegan: { cancelDoubleTapState() },
                             onInteraction: {
                                 resetHideTimer()
                             }

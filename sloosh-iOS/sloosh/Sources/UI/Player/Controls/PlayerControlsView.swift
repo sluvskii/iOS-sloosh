@@ -11,6 +11,7 @@ struct PlayerControlsView: View {
     @Binding var isInteracting: Bool
     var showControls: Bool
     var isSeeking: Bool
+    let onScrubBegan: () -> Void
     var onInteraction: (() -> Void)? = nil
 
     @ObservedObject private var subtitleSettings = SubtitleSettings.shared
@@ -117,7 +118,10 @@ struct PlayerControlsView: View {
                             .blur(radius: isSeeking ? 8 : 0)
                             .animation(.easeInOut(duration: 0.22), value: isSeeking)
 
-                            SeekBarView(vm: vm, timeTracker: vm.timeTracker, isInteracting: $isInteracting, onInteraction: onInteraction)
+                            SeekBarView(
+                                vm: vm, timeTracker: vm.timeTracker, isInteracting: $isInteracting,
+                                onInteraction: onInteraction, onScrubBegan: onScrubBegan
+                            )
                                 .glassEffectID("seekBar", in: bottomGlassNS)
                                 .padding(.horizontal, 8)
                                 .padding(.bottom, 24) // Увеличенный отступ

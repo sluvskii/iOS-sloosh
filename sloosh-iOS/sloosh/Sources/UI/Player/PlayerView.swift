@@ -366,6 +366,7 @@ class PlayerViewModel: ObservableObject {
     @Published var error: String?
     
     var isUserSeeking = false
+    var isScrubbingTimeline = false
     var isPausedByUser = false
 
     var isMovie: Bool {
@@ -462,8 +463,8 @@ class PlayerViewModel: ObservableObject {
     }
 
     func generateScrubThumbnail(at seconds: Double) {
-        guard seconds >= 0 else { return }
-        let cacheKey = Int(seconds / 5.0) * 5
+        guard let whole = PlayerTimeSafety.wholeSeconds(seconds) else { return }
+        let cacheKey = whole / 5 * 5
         
         // 1. Пробуем взять кадр из оперативного кэша
         if let cached = thumbnailCache[cacheKey] {
@@ -564,6 +565,7 @@ class PlayerViewModel: ObservableObject {
 
     private var lastSeekTimestamp: Date = .distantPast
     private var activeSeekSequence: UInt64 = 0
+    private var initialSeekTimeout: Task<Void, Never>?
 
     private var resolver: AllohaRuntimeResolver?
     private var resolveTask: Task<Void, Never>?
@@ -967,6 +969,7 @@ class PlayerViewModel: ObservableObject {
             self.customHeaders = customHeaders
         }
 
+        invalidateSeekCallbacks()
         // Отменяем незаконченные задачи предыдущего эпизода
         resolveTask?.cancel()
         resolveTask = nil
@@ -1072,9 +1075,10 @@ class PlayerViewModel: ObservableObject {
         }
         self.currentDuration = 0
 
-        Task { @MainActor [weak self] in
+        initialSeekTimeout?.cancel()
+        initialSeekTimeout = Task { @MainActor [weak self] in
             try? await Task.sleep(for: .seconds(8))
-            guard let self, self.isInitialSeekPending else { return }
+            guard !Task.isCancelled, let self, self.isInitialSeekPending else { return }
             self.isInitialSeekPending = false
             self.pendingSeekPosition = nil
         }
@@ -1557,6 +1561,8 @@ class PlayerViewModel: ObservableObject {
     func prepareForDismiss() {
         guard !isPreparedForDismiss else { return }
         isPreparedForDismiss = true
+        initialSeekTimeout?.cancel()
+        invalidateSeekCallbacks()
         AppDiagnostics.shared.recordPlayerStage(.dismiss)
 
         PlaybackAnalyticsService.shared.stopWatching()
@@ -1828,8 +1834,13 @@ class PlayerViewModel: ObservableObject {
         seek(to: target)
     }
 
-    func seek(to seconds: Double, isRemote: Bool = false) {
-        guard let player else { return }
+    private func invalidateSeekCallbacks() {
+        activeSeekSequence &+= 1
+        isUserSeeking = false
+    }
+
+    func seek(to seconds: Double, isRemote: Bool = false, exact: Bool = false) {
+        guard let player, let item = player.currentItem, seconds.isFinite, !isPreparedForDismiss, !isCleaningUp else { return }
         let minTime: Double = 0.0
         let effectiveSeconds = max(minTime, seconds)
         let time = CMTime(seconds: effectiveSeconds, preferredTimescale: 600)
@@ -1838,10 +1849,13 @@ class PlayerViewModel: ObservableObject {
         let currentPos = (currentPosRaw.isFinite && !currentPosRaw.isNaN && currentPosRaw >= 0) ? currentPosRaw : currentTime
         let delta = abs(effectiveSeconds - currentPos)
         let requireExactCollapsSeek = isCollapsStream && effectiveSeconds <= 15.0
-        let tolerance: CMTime = (isParty || requireExactCollapsSeek || delta <= 25.0)
+        let tolerance: CMTime = (exact || isParty || requireExactCollapsSeek || delta <= 25.0)
             ? CMTime.zero
             : CMTime(seconds: 0.5, preferredTimescale: 600)
-        let wasPlaying = !isPausedByUser
+        // An explicit seek supersedes a pending resume, including its callback.
+        initialSeekTimeout?.cancel()
+        pendingSeekPosition = nil
+        isInitialSeekPending = false
         activeSeekSequence &+= 1
         let seekToken = activeSeekSequence
         isUserSeeking = true
@@ -1853,21 +1867,23 @@ class PlayerViewModel: ObservableObject {
             Task { @MainActor [weak self] in
                 guard let self, self.activeSeekSequence == seekToken else { return }
                 self.isUserSeeking = false
+                guard self.player?.currentItem === item else { return }
                 if finished {
+                    let shouldPlay = !self.isPausedByUser
                     if !WatchPartyRepository.shared.isConnected {
                         self.saveCurrentProgress()
                     }
                     if !isRemote {
-                        let scheduledStartMs: Int64? = wasPlaying ? (WatchPartyRepository.shared.calibratedNowMs + 250) : nil
+                        let scheduledStartMs: Int64? = shouldPlay ? (WatchPartyRepository.shared.calibratedNowMs + 250) : nil
                         WatchPartyRepository.shared.sendPlaybackAction(
-                            isPlaying: wasPlaying,
+                            isPlaying: shouldPlay,
                             positionSec: effectiveSeconds,
                             action: .seek,
                             targetTime: effectiveSeconds,
                             scheduledStartMs: scheduledStartMs
                         )
                     }
-                    if wasPlaying {
+                    if shouldPlay {
                         self.playAtCurrentRate()
                     }
                 }
@@ -2776,6 +2792,7 @@ class PlayerViewModel: ObservableObject {
             HlsProxyServer.shared.cancelActiveSegmentStreams()
         }
         AppDiagnostics.shared.recordPlayerStage(.attachItem)
+        invalidateSeekCallbacks()
         self.player?.replaceCurrentItem(with: playerItem)
         AppDiagnostics.shared.recordPlayerStage(.itemAttached)
         AppDiagnostics.shared.recordPlayerStage(.observing)
@@ -2785,13 +2802,16 @@ class PlayerViewModel: ObservableObject {
             self.isInitialSeekPending = true
             self.pendingSeekPosition = self.currentTime
             let tolerance = CMTime(seconds: 1.5, preferredTimescale: 600)
+            activeSeekSequence &+= 1
+            let resumeToken = activeSeekSequence
             self.player?.seek(
                 to: CMTime(seconds: self.currentTime, preferredTimescale: 600),
                 toleranceBefore: tolerance,
                 toleranceAfter: tolerance
             ) { [weak self] _ in
                 Task { @MainActor [weak self] in
-                    guard let self else { return }
+                    guard let self, self.activeSeekSequence == resumeToken,
+                          self.player?.currentItem === playerItem else { return }
                     self.isInitialSeekPending = false
                     self.pendingSeekPosition = nil
                     if !self.isPausedByUser {
@@ -3106,6 +3126,7 @@ class PlayerViewModel: ObservableObject {
             self.player = newPlayer
         }
         AppDiagnostics.shared.recordPlayerStage(.attachItem)
+        invalidateSeekCallbacks()
         self.player?.replaceCurrentItem(with: playerItem)
         AppDiagnostics.shared.recordPlayerStage(.itemAttached)
 
@@ -3151,13 +3172,16 @@ class PlayerViewModel: ObservableObject {
             self.pendingSeekPosition = targetSeek
             self.logDebug("setupPlayer: pre-queuing initial seek to \(targetSeek)s for \(self.currentMediaId ?? "")")
             let tolerance = WatchPartyRepository.shared.isConnected ? CMTime.zero : CMTime(seconds: 1.5, preferredTimescale: 600)
+            activeSeekSequence &+= 1
+            let resumeToken = activeSeekSequence
             self.player?.seek(
                 to: CMTime(seconds: targetSeek, preferredTimescale: 600),
                 toleranceBefore: tolerance,
                 toleranceAfter: tolerance
             ) { [weak self] finished in
                 Task { @MainActor [weak self] in
-                    guard let self else { return }
+                    guard let self, self.activeSeekSequence == resumeToken,
+                          self.player?.currentItem === playerItem else { return }
                     self.isInitialSeekPending = false
                     self.pendingSeekPosition = nil
                     if finished {
@@ -3556,7 +3580,7 @@ class PlayerViewModel: ObservableObject {
     
     private func applySeekIfNeeded(for item: AVPlayerItem) {
         guard let player = self.player else { return }
-        guard item === player.currentItem else { return }
+        guard item === player.currentItem, !isUserSeeking else { return }
 
         let minStartTime: Double = 0.0
         let targetSeek: Double = {
@@ -3623,13 +3647,16 @@ class PlayerViewModel: ObservableObject {
         self.pendingSeekPosition = targetSeek
         self.logDebug("applySeekIfNeeded: seeking to \(targetSeek)s for \(self.currentMediaId ?? "")")
         let tolerance = exactSeekRequired ? CMTime.zero : CMTime(seconds: 1.5, preferredTimescale: 600)
+        activeSeekSequence &+= 1
+        let resumeToken = activeSeekSequence
         player.seek(
             to: CMTime(seconds: targetSeek, preferredTimescale: 600),
             toleranceBefore: tolerance,
             toleranceAfter: tolerance
         ) { [weak self] finished in
             Task { @MainActor [weak self] in
-                guard let self else { return }
+                guard let self, self.activeSeekSequence == resumeToken,
+                      self.player?.currentItem === item else { return }
                 self.isInitialSeekPending = false
                 self.pendingSeekPosition = nil
                 let actualPos = self.player?.currentTime().seconds
@@ -3700,7 +3727,7 @@ class PlayerViewModel: ObservableObject {
                         duration: self.currentDuration,
                         localIsPlaying: self.isPlaying,
                         isBuffering: self.isBuffering || (self.player?.timeControlStatus == .waitingToPlayAtSpecifiedRate),
-                        isUserSeeking: self.isUserSeeking,
+                        isUserSeeking: self.isUserSeeking || self.isScrubbingTimeline,
                         localSeason: self.currentSeason,
                         localEpisode: self.currentEpisode
                     )
@@ -3749,7 +3776,7 @@ class PlayerViewModel: ObservableObject {
                 }
                 
                 // Сохраняем прогресс каждые 5 секунд (только если не висит начальный seek и позиция > 2 секунд)
-                let currentSec = Int(t)
+                guard let currentSec = PlayerTimeSafety.wholeSeconds(t) else { return }
                 if !self.isInitialSeekPending && currentSec % 5 == 0 && currentSec != self.lastProgressSaveSecond && t > 2 {
                     self.lastProgressSaveSecond = currentSec
                     let dur = self.currentDuration >= 120 ? self.currentDuration : nil

@@ -1670,10 +1670,10 @@ private struct MiniPlayerTimeLabel: View {
         let prefix: String
         switch mode {
         case .elapsed:
-            seconds = max(0, Int(timeTracker.currentTime.rounded()))
+            seconds = PlayerTimeSafety.wholeSeconds(timeTracker.currentTime.rounded()) ?? 0
             prefix = ""
         case .remaining:
-            seconds = max(0, Int((duration - timeTracker.currentTime).rounded()))
+            seconds = PlayerTimeSafety.wholeSeconds((duration - timeTracker.currentTime).rounded()) ?? 0
             prefix = "-"
         }
         let h = seconds / 3600
