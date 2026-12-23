@@ -1,36 +1,45 @@
 import Foundation
 
-/// Relative to the playhead at the start of the pan, even if playback
-/// continues or the finger grabbed the bar far from the playhead.
+/// Keep the duration and item stable while UIKit owns the slider value.
 struct PlayerScrubSession {
     private weak var item: AnyObject?
     private let duration: Double
-    private let startTime: Double
-    private let width: CGFloat
+    private let initialFraction: Float
+    private let originX: CGFloat?
     private var didDrag = false
 
-    init?(item: AnyObject?, duration: Double, startTime: Double, width: CGFloat) {
-        guard let item, duration.isFinite, duration > 0, startTime.isFinite,
-              width.isFinite, width > 0 else { return nil }
+    init?(item: AnyObject?, duration: Double, initialFraction: Float, touchX: CGFloat?) {
+        guard let item, duration.isFinite, duration > 0, initialFraction.isFinite else { return nil }
         self.item = item
         self.duration = duration
-        self.startTime = min(duration, max(0, startTime))
-        self.width = width
+        self.initialFraction = initialFraction
+        self.originX = touchX
     }
 
-    mutating func move(translation: CGFloat) -> Double? {
-        guard item != nil, translation.isFinite, didDrag || abs(translation) >= 3 else { return nil }
-        didDrag = true
-        return min(duration, max(0, startTime + Double(translation / width) * duration))
+    mutating func preview(fraction: Float, touchX: CGFloat?) -> Double? {
+        guard item != nil else { return nil }
+        if let originX, let touchX {
+            didDrag = didDrag || abs(touchX - originX) >= 3
+        } else {
+            // UIKit may send a native value without a corresponding UITouch.
+            didDrag = true
+        }
+        guard didDrag else { return nil }
+        return Self.time(fraction: fraction, duration: duration)
     }
 
-    // A quick swipe may end without a .changed event. Always sample the
-    // final translation. A cancelled gesture has no final translation.
-    mutating func finish(translation: CGFloat?, item: AnyObject?, duration: Double) -> Double? {
+    // A nil fraction means cancellation. Consume the session on every exit.
+    mutating func finish(fraction: Float?, touchX: CGFloat?, item: AnyObject?, duration: Double) -> Double? {
         defer { self.item = nil }
-        guard let translation, let item, item === self.item, duration.isFinite, duration > 0,
-              let target = move(translation: translation) else { return nil }
+        guard let item, item === self.item, duration.isFinite, duration > 0,
+              let fraction, fraction != initialFraction,
+              let target = preview(fraction: fraction, touchX: touchX) else { return nil }
         return min(target, duration)
+    }
+
+    static func time(fraction: Float, duration: Double) -> Double? {
+        guard fraction.isFinite, duration.isFinite, duration > 0 else { return nil }
+        return Double(min(1, max(0, fraction))) * duration
     }
 
     static func fraction(time: Double, duration: Double) -> Float {

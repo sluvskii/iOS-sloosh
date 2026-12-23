@@ -72,38 +72,54 @@ struct PlaybackVoiceoverAndAdTests {
         let movie = NSObject()
         let replacement = NSObject()
         func startScrub() -> PlayerScrubSession {
-            PlayerScrubSession(item: movie, duration: 7200, startTime: 1800, width: 400)!
+            PlayerScrubSession(item: movie, duration: 7200, initialFraction: 0.25, touchX: 120)!
         }
         var tap = startScrub()
-        check(tap.move(translation: 1) == nil && tap.finish(translation: 1, item: movie, duration: 7200) == nil,
-              "Tap and small jitter never seek")
+        check(tap.preview(fraction: 0.9, touchX: 121) == nil &&
+              tap.finish(fraction: 0.9, touchX: 121, item: movie, duration: 7200) == nil,
+              "Ignore a tap even if the native control changes value under the finger")
         var drag = startScrub()
-        check(drag.move(translation: 200) == 5400, "Drag adds a relative offset, independent of where the finger landed")
-        check(drag.move(translation: 100) == 3600, "Reversal uses the original playhead")
-        check(drag.finish(translation: 100, item: movie, duration: 7210) == 3600, "Duration refresh cannot rescale the selected time")
-        check(drag.finish(translation: 100, item: movie, duration: 7210) == nil, "A release commits once")
+        check(drag.preview(fraction: 0.75, touchX: 140) == 5400, "Trust native value, not distance")
+        check(drag.preview(fraction: 0.5, touchX: 120) == 3600, "Reversal still previews native value")
+        check(drag.finish(fraction: 0.5, touchX: nil, item: movie, duration: 7210) == 3600,
+              "Release without touch metadata uses original duration after drag")
+        check(drag.finish(fraction: 0.5, touchX: 155, item: movie, duration: 7210) == nil,
+              "Value change and touch up commit once")
         var quick = startScrub()
-        check(quick.finish(translation: -50, item: movie, duration: 7200) == 900, "Quick swipe without intermediate updates")
+        check(quick.finish(fraction: 0.125, touchX: 100, item: movie, duration: 7200) == 900,
+              "Quick swipe without intermediate updates")
         var lastSample = startScrub()
-        check(lastSample.move(translation: -150) == 0, "Clamp at start")
-        check(lastSample.finish(translation: 50, item: movie, duration: 7200) == 2700, "Use final translation on release")
+        check(lastSample.preview(fraction: -0.1, touchX: 70) == 0, "Clamp at start")
+        check(lastSample.finish(fraction: 0.375, touchX: 160, item: movie, duration: 7200) == 2700,
+              "Final UIKit value wins over earlier preview")
+        var unchanged = startScrub()
+        _ = unchanged.preview(fraction: 0.5, touchX: 150)
+        check(unchanged.finish(fraction: 0.25, touchX: 120, item: movie, duration: 7200) == nil,
+              "Returning to the initial value does not restart playback")
         var cancelled = startScrub()
-        _ = cancelled.move(translation: 40)
-        check(cancelled.finish(translation: nil, item: movie, duration: 7200) == nil, "Touch cancellation discards preview")
-        check(cancelled.finish(translation: 40, item: movie, duration: 7200) == nil, "Release after cancellation cannot seek")
+        _ = cancelled.preview(fraction: 0.8, touchX: 230)
+        check(cancelled.finish(fraction: nil, touchX: nil, item: movie, duration: 7200) == nil,
+              "Cancellation never commits a preview")
+        check(cancelled.finish(fraction: 0.8, touchX: 230, item: movie, duration: 7200) == nil,
+              "Delayed touch up after cancellation cannot seek")
+        var systemChange = startScrub()
+        check(systemChange.finish(fraction: 0.5, touchX: nil, item: movie, duration: 7200) == 3600,
+              "UIKit value without a final UITouch still seeks")
         var switched = startScrub()
-        check(switched.move(translation: 330) == 7200 && switched.finish(translation: 330, item: replacement, duration: 7200) == nil,
+        check(switched.preview(fraction: 1.1, touchX: 400) == 7200 &&
+              switched.finish(fraction: 1, touchX: 400, item: replacement, duration: 7200) == nil,
               "A source or episode switch invalidates an old drag")
         var shortened = startScrub()
-        check(shortened.finish(translation: 300, item: movie, duration: 7100) == 7100, "Clamp to changed duration")
-        check(PlayerScrubSession(item: movie, duration: 7200, startTime: 0, width: 0) == nil, "Ignore unlaid out bar")
+        check(shortened.finish(fraction: 1, touchX: 420, item: movie, duration: 7100) == 7100, "Clamp to changed duration")
+        check(PlayerScrubSession.time(fraction: .nan, duration: 7200) == nil, "Ignore nonfinite slider values")
+        check(PlayerScrubSession.time(fraction: 0.5, duration: 7200) == 3600, "Non-touch adjustment")
         for invalid: Double in [.infinity, -.infinity, .nan, -1, .greatestFiniteMagnitude] {
             check(PlayerTimeSafety.wholeSeconds(invalid) == nil, "Invalid progress cannot trap")
         }
         check(PlayerTimeSafety.wholeSeconds(125.9) == 125, "Progress saves use whole seconds")
         check(PlayerScrubSession.fraction(time: .nan, duration: 7200) == 0 &&
               PlayerScrubSession.fraction(time: 7201, duration: 7200) == 1, "Safe display range")
-        check(PlayerScrubSession(item: movie, duration: .infinity, startTime: 0, width: 400) == nil, "Live or unknown duration")
+        check(PlayerScrubSession(item: movie, duration: .infinity, initialFraction: 0, touchX: 0) == nil, "Live or unknown duration")
         for backup in [false, true] {
             let action = AllohaPlaybackResiliencePolicy.stallDecision(
                 stallElapsed: 5, secondsSinceLastProxyTransfer: .infinity, bufferGrew: false,
