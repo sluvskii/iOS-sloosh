@@ -14,6 +14,7 @@ struct PlayerPresenter: UIViewControllerRepresentable {
     var startsFromMiniPlayer: Bool = false
 
     func makeUIViewController(context: Context) -> PlayerHostingController<PlayerContainerView> {
+        AppDiagnostics.shared.recordPlayerStage(.present)
         vm.acquirePlaybackFocus()
         let container = PlayerContainerView(
             vm: vm,
@@ -762,6 +763,7 @@ class PlayerViewModel: ObservableObject {
     ) {
         guard !isPreparedForDismiss, !isCleaningUp else { return }
         if hasStartedLoading { return } // Защита от двойного вызова
+        AppDiagnostics.shared.recordPlayerStage(.load)
         acquirePlaybackFocus()
         hasStartedLoading = true
         hasAutoFullReResolved = false
@@ -1555,6 +1557,7 @@ class PlayerViewModel: ObservableObject {
     func prepareForDismiss() {
         guard !isPreparedForDismiss else { return }
         isPreparedForDismiss = true
+        AppDiagnostics.shared.recordPlayerStage(.dismiss)
 
         PlaybackAnalyticsService.shared.stopWatching()
 
@@ -2759,6 +2762,7 @@ class PlayerViewModel: ObservableObject {
             asset = AVURLAsset(url: proxyUrl)
         }
 
+        AppDiagnostics.shared.recordPlayerStage(.createItem)
         let playerItem = AVPlayerItem(asset: asset)
         playerItem.audioTimePitchAlgorithm = .timeDomain
         playerItem.preferredPeakBitRate = max(0, preferredPeakBitRate ?? 0)
@@ -2771,7 +2775,10 @@ class PlayerViewModel: ObservableObject {
         if !isLocalAsset {
             HlsProxyServer.shared.cancelActiveSegmentStreams()
         }
+        AppDiagnostics.shared.recordPlayerStage(.attachItem)
         self.player?.replaceCurrentItem(with: playerItem)
+        AppDiagnostics.shared.recordPlayerStage(.itemAttached)
+        AppDiagnostics.shared.recordPlayerStage(.observing)
         setupPlayerItemObservers(for: playerItem)
 
         if self.currentTime > 2 {
@@ -2994,9 +3001,10 @@ class PlayerViewModel: ObservableObject {
     ) {
         guard !isPreparedForDismiss, !isCleaningUp else { return }
         acquirePlaybackFocus()
-        logDebug("playVideo: starting playback, url=\(url.absoluteString)")
+        AppDiagnostics.shared.recordPlayerStage(.streamResolved)
         cancelStallRecovery()
         try? AVAudioSession.sharedInstance().setCategory(.playback, mode: .moviePlayback)
+        AppDiagnostics.shared.recordPlayerStage(.activatingAudio)
         try? AVAudioSession.sharedInstance().setActive(true)
         // Запрещаем автоблокировку экрана во время воспроизведения:
         // без этого экран гаснет через 5 минут, iOS замораживает процесс и прокси падает
@@ -3080,6 +3088,7 @@ class PlayerViewModel: ObservableObject {
             asset = AVURLAsset(url: proxyUrl)
         }
 
+        AppDiagnostics.shared.recordPlayerStage(.createItem)
         let playerItem = AVPlayerItem(asset: asset)
         playerItem.audioTimePitchAlgorithm = .timeDomain
         applyAdaptiveForwardBuffer(to: playerItem, isLocal: isLocalFile)
@@ -3096,7 +3105,9 @@ class PlayerViewModel: ObservableObject {
             let newPlayer = AVPlayer()
             self.player = newPlayer
         }
+        AppDiagnostics.shared.recordPlayerStage(.attachItem)
         self.player?.replaceCurrentItem(with: playerItem)
+        AppDiagnostics.shared.recordPlayerStage(.itemAttached)
 
         self.player?.automaticallyWaitsToMinimizeStalling = true
         self.player?.defaultRate = playbackRate
@@ -3171,6 +3182,7 @@ class PlayerViewModel: ObservableObject {
             }
         }
 
+        AppDiagnostics.shared.recordPlayerStage(.observing)
         setupPlayerItemObservers(for: playerItem)
 
         rateObserver?.invalidate()
@@ -3330,6 +3342,7 @@ class PlayerViewModel: ObservableObject {
                 // switch would trigger a cascade of unnecessary fallbacks.
                 guard item === self.player?.currentItem else { return }
                 if item.status == .failed {
+                    AppDiagnostics.shared.recordPlayerStage(.failed)
                     let nsError = item.error as NSError?
                     self.logDebug("setupPlayerItemObservers: item failed! Domain=\(nsError?.domain ?? ""), Code=\(nsError?.code ?? 0), Desc=\(nsError?.localizedDescription ?? "")")
                     print("PlayerItem failed: \(nsError?.localizedDescription ?? "Unknown error")")
@@ -3481,6 +3494,7 @@ class PlayerViewModel: ObservableObject {
                     self.isLoading = false
                     self.playbackRetryCount = 0
                     self.hasAutoFullReResolved = false
+                    AppDiagnostics.shared.recordPlayerStage(.ready)
                     self.logDebug("setupPlayerItemObservers: playerItem is readyToPlay")
                     self.applySeekIfNeeded(for: item)
                     Task {

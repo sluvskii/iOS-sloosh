@@ -1,12 +1,38 @@
 import Foundation
 import SwiftUI
 
+// A small, independent checkpoint survives an abrupt exit even if the
+// asynchronous log queue is still busy. Never store media or account data.
+enum PlayerCheckpoint: String {
+    case present, load, streamResolved, activatingAudio, createItem, attachItem
+    case itemAttached, observing, ready, failed, dismiss
+
+    static func consume(_ url: URL, interrupted: Bool) -> String? {
+        defer { try? FileManager.default.removeItem(at: url) }
+        guard interrupted, let data = try? Data(contentsOf: url), data.count <= 256,
+              let value = String(data: data, encoding: .utf8) else { return nil }
+        let fields = value.split(separator: " ")
+        guard fields.count == 3, let time = Int(fields[0]), let build = Int(fields[1]),
+              let stage = Self(rawValue: String(fields[2])), stage != .dismiss else { return nil }
+        return "[PlayerCheckpoint] unix=\(time) build=\(build) last=\(stage.rawValue)"
+    }
+}
+
 /// Глобальная система скрытого логирования и отлова крашей.
 class AppDiagnostics: ObservableObject {
     static let shared = AppDiagnostics()
     
     @Published var hasCrashLog = false
     
+    private let checkpointURL = URL.cachesDirectory.appendingPathComponent("player-stage.txt")
+
+    func recordPlayerStage(_ stage: PlayerCheckpoint) {
+        let build = Bundle.main.object(forInfoDictionaryKey: "CFBundleVersion") as? String ?? "0"
+        let value = "\(Int(Date().timeIntervalSince1970)) \(Int(build) ?? 0) \(stage.rawValue)"
+        try? Data(value.utf8).write(to: checkpointURL, options: .atomic)
+        log("[PlayerStage] " + stage.rawValue)
+    }
+
     private let logsFileURL: URL
     private let crashFileURL: URL
     private let ioQueue = DispatchQueue(label: "ru.sloosh.appdiagnostics.io", qos: .utility)
@@ -23,7 +49,10 @@ class AppDiagnostics: ObservableObject {
         // An abrupt termination does not always reach the Obj-C exception handler.
         // Keep only recent playback state transitions for one subsequent launch.
         let interrupted = UserDefaults.standard.bool(forKey: "sloosh_is_running")
-        let tail = interrupted ? Self.previousPlaybackEvents(in: logsFileURL) : []
+        var tail = interrupted ? Self.previousPlaybackEvents(in: logsFileURL) : []
+        if let stage = PlayerCheckpoint.consume(checkpointURL, interrupted: interrupted) {
+            tail.append(stage)
+        }
         try? FileManager.default.removeItem(at: logsFileURL)
         
         checkPreviousCrash()
@@ -164,6 +193,7 @@ class AppDiagnostics: ObservableObject {
 
     /// Очистить обычные логи (если разрослись)
     func clearNormalLogs() {
+        try? FileManager.default.removeItem(at: checkpointURL)
         ioQueue.async { [weak self] in
             guard let self = self else { return }
             try? FileManager.default.removeItem(at: self.logsFileURL)
