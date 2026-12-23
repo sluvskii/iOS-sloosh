@@ -4872,26 +4872,26 @@ class PlayerViewModel: ObservableObject {
                     break
                 case .nudgeEdgeAndPlay:
                     stage1Sent = true
-                    vm.logDebug("stallRecovery: stage 1 nudge (elapsed=\(Int(elapsed))s, proxyIdle=\(Int(secsSinceProxy))s)")
+                    vm.logDebug("stallRecovery: stage 1 nudge (\(AllohaPlaybackResiliencePolicy.stallTiming(elapsed: elapsed, proxyIdle: secsSinceProxy)))")
                     if !vm.isCollapsStream {
                         HlsProxyServer.shared.nudgeAllohaEdgeSession(forceReconnect: false)
                     }
                     vm.playAtCurrentRate()
                 case .forceReconnectEdgeAndPlay:
                     stage2Sent = true
-                    vm.logDebug("stallRecovery: stage 2 WS force-reconnect (elapsed=\(Int(elapsed))s, proxyIdle=\(Int(secsSinceProxy))s)")
+                    vm.logDebug("stallRecovery: stage 2 WS force-reconnect (\(AllohaPlaybackResiliencePolicy.stallTiming(elapsed: elapsed, proxyIdle: secsSinceProxy)))")
                     HlsProxyServer.shared.nudgeAllohaEdgeSession(forceReconnect: true)
                     vm.playAtCurrentRate()
                 case .switchMirror:
                     vm.stallRecoveryTask = nil
-                    vm.logDebug("stallRecovery: stage 3 switching CDN mirror (elapsed=\(Int(elapsed))s, proxyIdle=\(Int(secsSinceProxy))s)")
+                    vm.logDebug("stallRecovery: stage 3 switching CDN mirror (\(AllohaPlaybackResiliencePolicy.stallTiming(elapsed: elapsed, proxyIdle: secsSinceProxy)))")
                     if !vm.tryNextMirrorIfAvailable() {
                         vm.retryPlayback()
                     }
                     return
                 case .fullReload:
                     vm.stallRecoveryTask = nil
-                    vm.logDebug("stallRecovery: stage 3 full reload via retryPlayback() (elapsed=\(Int(elapsed))s, proxyIdle=\(Int(secsSinceProxy))s)")
+                    vm.logDebug("stallRecovery: stage 3 full reload via retryPlayback() (\(AllohaPlaybackResiliencePolicy.stallTiming(elapsed: elapsed, proxyIdle: secsSinceProxy)))")
                     vm.retryPlayback()
                     return
                 }

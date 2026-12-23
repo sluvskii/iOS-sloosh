@@ -1087,6 +1087,17 @@ struct AllohaEdgeSessionConfig: Equatable, Sendable {
 /// Pure-Foundation playback buffering, HTTP segment retry, WebSocket guard, and
 /// non-destructive stall recovery policy for Primary (Alloha) streaming.
 enum AllohaPlaybackResiliencePolicy {
+    // The proxy reports infinity until its first segment. Keep that sentinel
+    // for recovery decisions, but never convert it to an integer for logging.
+    static func stallTiming(elapsed: TimeInterval, proxyIdle: TimeInterval) -> String {
+        func seconds(_ value: TimeInterval) -> String {
+            guard let whole = Int(exactly: value.rounded(.towardZero)) else { return "unknown" }
+            return "\(whole)s"
+        }
+        let idle = proxyIdle == .infinity ? "no-transfer" : seconds(proxyIdle)
+        return "elapsed=\(seconds(elapsed)), proxyIdle=\(idle)"
+    }
+
     enum NetworkTier: Equatable, Sendable {
         case offline
         case constrained

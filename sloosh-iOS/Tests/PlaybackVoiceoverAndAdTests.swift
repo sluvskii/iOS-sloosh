@@ -12,6 +12,19 @@ struct PlaybackVoiceoverAndAdTests {
             count += 1
         }
 
+        for backup in [false, true] {
+            let action = AllohaPlaybackResiliencePolicy.stallDecision(
+                stallElapsed: 5, secondsSinceLastProxyTransfer: .infinity, bufferGrew: false,
+                isConnected: true, stage1Sent: false, stage2Sent: false, hasMirrorAvailable: false, isCollaps: backup)
+            check(action == .nudgeEdgeAndPlay, "The first stalled transfer still triggers recovery")
+        }
+        check(AllohaPlaybackResiliencePolicy.stallTiming(elapsed: 5.2, proxyIdle: .infinity)
+              == "elapsed=5s, proxyIdle=no-transfer", "Logging the first stall must not trap")
+        check(AllohaPlaybackResiliencePolicy.stallTiming(elapsed: 12.9, proxyIdle: 10.1)
+              == "elapsed=12s, proxyIdle=10s", "Preserve normal recovery timing")
+        check(AllohaPlaybackResiliencePolicy.stallTiming(elapsed: .nan, proxyIdle: .greatestFiniteMagnitude)
+              == "elapsed=unknown, proxyIdle=unknown", "Invalid timing must not trap")
+
         let window = 499.98..<509.98
         check(!HlsSegmentShield.coversAudio(window, video: 490..<500), "Previous video tail cannot authorize next audio")
         check(HlsSegmentShield.coversAudio(window, video: 500..<510), "Minor AAC boundary drift allowed")
