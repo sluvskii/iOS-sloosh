@@ -21,7 +21,6 @@ class HlsProxyServer {
         let proxy = HlsProxyServer(clipStartTime: startTime,
                                    segmentScope: inspectBackup ? nil : cacheScope.map { Self.digest($0) },
                                    playlistScope: inspectBackup || cacheScope == nil ? nil : lookupID.uuidString)
-        proxy.port = .any
         proxy.start(headers: headers, voices: voices, mediaId: "moment",
                     preferredVoiceName: preferredVoice, isCollaps: inspectBackup)
         if !inspectBackup, let edgeConfig {
@@ -31,7 +30,7 @@ class HlsProxyServer {
             // Do not hand AVFoundation a socket that is still starting.
             for _ in 0..<100 {
                 try Task.checkCancellation()
-                if proxy.stateLock.withLock({ proxy.isListenerAlive && proxy.port != .any }),
+                if proxy.isAlive,
                    let local = URL(string: proxy.proxyUrl(url.absoluteString, baseUrl: url)) {
                     proxy.updateMasterUrl(url.absoluteString)
                     return (proxy, local)
@@ -51,7 +50,7 @@ class HlsProxyServer {
         stop()
     }
     private var listener: NWListener?
-    private var isListenerAlive = false // надёжный флаг: false если .failed/.cancelled
+    private var binding = HlsListenerState()
     private let queue = DispatchQueue(label: "com.sloosh.ios.hlsproxy", attributes: .concurrent)
     private let stateLock = NSLock()
     private var headers: [String: String] = [:]
@@ -164,11 +163,15 @@ class HlsProxyServer {
     // Фоновая задача iOS: не даёт системе заморозить процесс пока прокси активен в фоне
     private var backgroundTaskId: UIBackgroundTaskIdentifier = .invalid
 
-    var port: NWEndpoint.Port = 8181
+    var port: NWEndpoint.Port { stateLock.withLock { NWEndpoint.Port(rawValue: binding.port) ?? .any } }
     var fixedMasterUrl: String { "http://127.0.0.1:\(port.rawValue)/master.m3u8" }
 
     /// Публичное свойство для проверки живости прокси из PlayerView
-    var isAlive: Bool { stateLock.withLock { isListenerAlive && listener != nil } }
+    var isAlive: Bool { stateLock.withLock { binding.readyPort != nil } }
+
+    func readyPlaybackURL(_ url: URL) -> URL? {
+        stateLock.withLock { binding.playbackURL(url) }
+    }
 
     private let sessionDelegate = ProxyTrustAllSessionDelegate()
     private var playlistCache: [String: (
@@ -255,7 +258,7 @@ class HlsProxyServer {
 
     @objc private func appDidEnterBackground() {
         // Запускаем фоновую задачу только если идёт активное воспроизведение
-        let hasActiveSession = stateLock.withLock { !self.mediaId.isEmpty && self.isListenerAlive }
+        let hasActiveSession = stateLock.withLock { !self.mediaId.isEmpty && self.binding.readyPort != nil }
         guard hasActiveSession else { return }
         beginBackgroundTaskIfNeeded()
     }
@@ -264,29 +267,9 @@ class HlsProxyServer {
         // Завершаем фоновую задачу при возврате в активный режим
         endBackgroundTaskIfNeeded()
 
-        let params: (headers: [String: String], voices: [String], subtitles: [PlaybackSubtitle], mediaId: String, preferredVoiceName: String?, isCollaps: Bool)? = stateLock.withLock {
-            if !self.mediaId.isEmpty {
-                return (self.headers, self.voices, self.subtitles, self.mediaId, self.preferredVoiceName, self.isCollapsStream)
-            }
-            return nil
-        }
-
-        if let p = params {
-            let needsRestart = stateLock.withLock { !self.isListenerAlive || self.listener == nil }
-            if needsRestart {
-                print("HlsProxyServer: restarting listener on foreground (was dead)")
-                let deadListener: NWListener? = stateLock.withLock {
-                    let existing = self.listener
-                    self.listener = nil
-                    self.isListenerAlive = false
-                    return existing
-                }
-                deadListener?.cancel()
-                start(headers: p.headers, voices: p.voices, subtitles: p.subtitles, mediaId: p.mediaId, preferredVoiceName: p.preferredVoiceName, isCollaps: p.isCollaps)
-            }
-            let edgeSession = stateLock.withLock { self.allohaEdgeSession }
-            edgeSession?.handleForegroundResume()
-        }
+        ensureListener()
+        let edgeSession = stateLock.withLock { self.allohaEdgeSession }
+        edgeSession?.handleForegroundResume()
     }
 
     private func beginBackgroundTaskIfNeeded() {
@@ -327,7 +310,7 @@ class HlsProxyServer {
         transferActivityLock.withLock {
             self.lastSegmentTransferAt = .distantPast
         }
-        let isAlreadyRunning = stateLock.withLock {
+        stateLock.withLock {
             self.sessionGeneration += 1
             self.headers = headers
             self.voices = voices
@@ -356,9 +339,6 @@ class HlsProxyServer {
             if let preferredVoiceName, !preferredVoiceName.isEmpty {
                 self.preferredVoiceName = preferredVoiceName
             }
-            // Блокируем повторный запуск ТОЛЬКО если listener уже создан И живой.
-            // Это исправляет баг: упавший listener (isListenerAlive=false, listener=nil) больше не блокирует запуск.
-            return self.isListenerAlive && self.listener != nil
         }
 
         let edgeSessionToStop: AllohaEdgeSessionManager? = stateLock.withLock {
@@ -372,78 +352,73 @@ class HlsProxyServer {
         edgeSessionToStop?.stop()
         sessionDelegate.cancelAllActiveStreams()
 
-        if isAlreadyRunning { return }
+        ensureListener()
+    }
+
+    // Reserve the attempt before creating the socket. Foreground notifications,
+    // prewarming and playback may all ask for the same listener before .ready.
+    func ensureListener() {
+        startListener(retryOf: nil)
+    }
+
+    private func startListener(retryOf previous: UInt64?) {
+        guard let attempt = stateLock.withLock({ () -> UInt64? in
+            guard !mediaId.isEmpty else { return nil }
+            return binding.begin(retryOf: previous)
+        }) else { return }
 
         do {
-            let parameters = NWParameters.tcp
-            parameters.allowLocalEndpointReuse = true
-            parameters.requiredLocalEndpoint = NWEndpoint.hostPort(host: .ipv4(.loopback), port: port)
-            let newListener = try NWListener(using: parameters)
-            newListener.newConnectionHandler = { [weak self] connection in
-                self?.handleConnection(connection)
+            let socket = try HlsListenerState.makeListener(port: port)
+            socket.newConnectionHandler = { [weak self, weak socket] connection in
+                guard let self, let socket, self.stateLock.withLock({ self.listener === socket }) else {
+                    connection.cancel()
+                    return
+                }
+                self.handleConnection(connection)
             }
-            newListener.stateUpdateHandler = { [weak self, weak newListener] state in
-                guard let self, let newListener else { return }
-                // Игнорируем события от уже заменённого листенера: иначе запоздавший
-                // .cancelled старого объекта обнулит только что поднятый новый.
-                let isCurrent = self.stateLock.withLock { self.listener === newListener }
-                guard isCurrent else { return }
+            socket.stateUpdateHandler = { [weak self, weak socket] state in
+                guard let self, let socket else { return }
                 switch state {
                 case .ready:
-                    self.stateLock.withLock {
-                        if self.port == .any, let bound = newListener.port { self.port = bound }
-                        self.isListenerAlive = true
+                    guard let bound = socket.port, bound != .any else {
+                        self.listenerFailed(attempt, reason: "missing port")
+                        return
                     }
-                    print("HlsProxyServer listener ready")
-                    AppDiagnostics.shared.log("HlsProxyServer: listener ready on port \(self.port.rawValue)")
-                case .waiting(let error):
-                    print("HlsProxyServer listener waiting: \(error)")
-                    AppDiagnostics.shared.log("HlsProxyServer: listener waiting (\(error))")
-                    self.stateLock.withLock { self.isListenerAlive = false }
-                case .failed(let error):
-                    print("HlsProxyServer listener failed: \(error)")
-                    AppDiagnostics.shared.log("HlsProxyServer: listener failed (\(error))")
-                    self.stateLock.withLock {
-                        self.listener = nil
-                        self.isListenerAlive = false
+                    if self.stateLock.withLock({ self.binding.ready(attempt, port: bound.rawValue) }) {
+                        AppDiagnostics.shared.log("HlsProxyServer: listener ready on port \(bound.rawValue)")
                     }
-                    // Самовосстановление: перезапускаем если есть активная сессия
-                    self.scheduleListenerRestart()
+                case .waiting(let error), .failed(let error):
+                    self.listenerFailed(attempt, reason: String(describing: error))
                 case .cancelled:
-                    print("HlsProxyServer listener cancelled")
-                    self.stateLock.withLock {
-                        self.listener = nil
-                        self.isListenerAlive = false
-                    }
+                    self.listenerFailed(attempt, reason: "cancelled")
                 default: break
                 }
             }
-            // Сохраняем listener ДО start(), чтобы stateUpdateHandler не увидел nil при немедленном сбое
             stateLock.withLock {
-                self.listener = newListener
-                self.isListenerAlive = false // станет true только когда state == .ready
+                guard binding.generation == attempt else { return }
+                listener = socket
+                socket.start(queue: queue)
             }
-            newListener.start(queue: queue)
-
-            print("HlsProxyServer started on port \(port)")
         } catch {
-            print("Failed to start HlsProxyServer: \(error)")
-            AppDiagnostics.shared.log("HlsProxyServer: failed to create listener (\(error))")
+            listenerFailed(attempt, reason: String(describing: error))
         }
     }
 
-    /// Планирует автоматический перезапуск слушателя через 300 мс при обнаружении сбоя
-    private func scheduleListenerRestart() {
-        let hasActiveSession = stateLock.withLock { !self.mediaId.isEmpty }
-        guard hasActiveSession else { return }
-        print("HlsProxyServer: scheduling self-healing restart in 300ms")
-        queue.asyncAfter(deadline: .now() + 0.3) { [weak self] in
-            guard let self else { return }
-            let (headers, voices, subtitles, mediaId, preferred, collaps) = self.stateLock.withLock {
-                (self.headers, self.voices, self.subtitles, self.mediaId, self.preferredVoiceName, self.isCollapsStream)
-            }
-            guard !mediaId.isEmpty else { return }
-            self.start(headers: headers, voices: voices, subtitles: subtitles, mediaId: mediaId, preferredVoiceName: preferred, isCollaps: collaps)
+    private func listenerFailed(_ attempt: UInt64, reason: String) {
+        let result: (NWListener?, TimeInterval?)? = stateLock.withLock {
+            guard binding.generation == attempt else { return nil }
+            let old = listener
+            let delay = binding.failed(attempt)
+            guard old != nil || delay != nil else { return nil }
+            listener = nil
+            return (old, delay)
+        }
+        guard let (old, delay) = result else { return }
+        old?.cancel()
+        AppDiagnostics.shared.log("HlsProxyServer: listener failed (\(reason))")
+        guard let delay else { return }
+        queue.asyncAfter(deadline: .now() + delay) { [weak self] in
+            self?.startListener(retryOf: attempt)
         }
     }
 
@@ -586,7 +561,7 @@ class HlsProxyServer {
             self.sessionGeneration += 1
             let existing = listener
             listener = nil
-            isListenerAlive = false
+            binding.stop()
             currentMasterUrl = nil
             self.failoverHosts = []
             self.streamDeclaredMaxFps = nil

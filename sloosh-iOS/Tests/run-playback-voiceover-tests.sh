@@ -10,6 +10,7 @@ swiftc -parse-as-library -target "$(uname -m)-apple-macosx15.0" \
   sloosh/Sources/Data/Repositories/AllohaRuntimeParser.swift \
   sloosh/Sources/Data/Repositories/CollapsParser.swift \
   sloosh/Sources/Data/Repositories/PlaybackHlsRewriter.swift \
+  sloosh/Sources/Data/Repositories/HlsListenerState.swift \
   sloosh/Sources/Data/Repositories/HlsSegmentShield.swift \
   sloosh/Sources/UI/Player/Controls/PlayerScrubSession.swift \
   Tests/PlaybackVoiceoverAndAdTests.swift \

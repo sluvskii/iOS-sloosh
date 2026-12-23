@@ -566,6 +566,7 @@ class PlayerViewModel: ObservableObject {
     private var lastSeekTimestamp: Date = .distantPast
     private var activeSeekSequence: UInt64 = 0
     private var playbackLoadGeneration: UInt64 = 0
+    private var proxyReadyTask: Task<Void, Never>?
     private var initialSeekTimeout: Task<Void, Never>?
 
     private var resolver: AllohaRuntimeResolver?
@@ -971,6 +972,8 @@ class PlayerViewModel: ObservableObject {
         }
 
         playbackLoadGeneration &+= 1
+        proxyReadyTask?.cancel()
+        proxyReadyTask = nil
         invalidateSeekCallbacks()
         // Отменяем незаконченные задачи предыдущего эпизода
         resolveTask?.cancel()
@@ -1563,6 +1566,8 @@ class PlayerViewModel: ObservableObject {
     func prepareForDismiss() {
         guard !isPreparedForDismiss else { return }
         isPreparedForDismiss = true
+        proxyReadyTask?.cancel()
+        proxyReadyTask = nil
         initialSeekTimeout?.cancel()
         invalidateSeekCallbacks()
         AppDiagnostics.shared.recordPlayerStage(.dismiss)
@@ -2759,35 +2764,29 @@ class PlayerViewModel: ObservableObject {
             }
         }
 
-        let asset: AVURLAsset
-        let urlStringLower = sourceURL.absoluteString.lowercased()
-        let isHls = urlStringLower.contains(".m3u8")
-
-        if sourceURL.absoluteString.contains("127.0.0.1") || sourceURL.absoluteString.contains("localhost") {
-            currentPlaybackSourceURL = sourceURL.absoluteURL
-            asset = AVURLAsset(url: sourceURL)
-        } else if sourceURL.isFileURL {
-            currentPlaybackSourceURL = sourceURL.absoluteURL
-            asset = AVURLAsset(url: sourceURL)
-        } else if !isHls {
-            logDebug("reloadPlayback: Direct stream URL played with headers")
-            currentPlaybackSourceURL = sourceURL.absoluteURL
-            let options = ["AVURLAssetHTTPHeaderFieldsKey": currentHeaders]
-            asset = AVURLAsset(url: sourceURL, options: options)
-        } else {
-            let effectiveQuality = qualityKey ?? (self.currentQualityKey != "Авто" ? self.currentQualityKey : nil)
+        let playbackURL: URL
+        if !isLocalProxyUrl(sourceURL), !sourceURL.isFileURL,
+           sourceURL.absoluteString.lowercased().contains(".m3u8") {
+            let effectiveQuality = qualityKey ?? (currentQualityKey != "Авто" ? currentQualityKey : nil)
             guard let proxyUrl = proxiedPlaybackURL(for: sourceURL, quality: effectiveQuality) else { return }
-            logDebug("reloadPlayback: using HLS proxy")
-            currentPlaybackSourceURL = proxyUrl
-            asset = AVURLAsset(url: proxyUrl)
+            playbackURL = proxyUrl
+        } else {
+            playbackURL = sourceURL
         }
 
+        preparePlaybackAsset(playbackURL, headers: currentHeaders) { vm, asset in
+            vm.attachReloadedAsset(asset, preferredPeakBitRate: preferredPeakBitRate,
+                                   preferredMaximumResolution: preferredMaximumResolution)
+        }
+    }
+
+    private func attachReloadedAsset(_ asset: AVURLAsset, preferredPeakBitRate: Double?, preferredMaximumResolution: CGSize) {
         AppDiagnostics.shared.recordPlayerStage(.createItem)
         let playerItem = AVPlayerItem(asset: asset)
         playerItem.audioTimePitchAlgorithm = .timeDomain
         playerItem.preferredPeakBitRate = max(0, preferredPeakBitRate ?? 0)
         playerItem.preferredMaximumResolution = preferredMaximumResolution
-        let isLocalAsset = sourceURL.isFileURL || sourceURL.absoluteString.contains("/local/")
+        let isLocalAsset = asset.url.isFileURL || asset.url.absoluteString.contains("/local/")
         applyAdaptiveForwardBuffer(to: playerItem, isLocal: isLocalAsset)
 
         self.isLoading = true
@@ -2823,6 +2822,54 @@ class PlayerViewModel: ObservableObject {
                     }
                 }
             }
+        }
+    }
+
+    /// Playback and quality switches share the same readiness gate. An old
+    /// local URL is only a route until the current listener has bound a port.
+    private func preparePlaybackAsset(
+        _ url: URL, headers: [String: String],
+        attach: @escaping @MainActor (PlayerViewModel, AVURLAsset) -> Void
+    ) {
+        proxyReadyTask?.cancel()
+        proxyReadyTask = nil
+        guard !isPreparedForDismiss, !isCleaningUp else { return }
+        guard !url.isFileURL, isLocalProxyUrl(url) else {
+            currentPlaybackSourceURL = url.absoluteURL
+            let options = url.isFileURL ? nil : ["AVURLAssetHTTPHeaderFieldsKey": headers]
+            attach(self, AVURLAsset(url: url, options: options))
+            return
+        }
+
+        let proxy = HlsProxyServer.shared
+        if let local = proxy.readyPlaybackURL(url) {
+            currentPlaybackSourceURL = local
+            attach(self, AVURLAsset(url: local))
+            return
+        }
+
+        proxy.ensureListener()
+        let generation = playbackLoadGeneration
+        isLoading = true
+        proxyReadyTask = Task { @MainActor [weak self] in
+            for _ in 0..<100 {
+                guard !Task.isCancelled else { return }
+                if let local = proxy.readyPlaybackURL(url) {
+                    guard let self, self.playbackLoadGeneration == generation,
+                          !self.isPreparedForDismiss, !self.isCleaningUp else { return }
+                    self.proxyReadyTask = nil
+                    self.currentPlaybackSourceURL = local
+                    attach(self, AVURLAsset(url: local))
+                    return
+                }
+                do { try await Task.sleep(nanoseconds: 20_000_000) } catch { return }
+            }
+            guard let self, !Task.isCancelled, self.playbackLoadGeneration == generation,
+                  !self.isPreparedForDismiss, !self.isCleaningUp else { return }
+            self.proxyReadyTask = nil
+            self.isLoading = false
+            self.error = "Не удалось запустить воспроизведение. Попробуйте ещё раз."
+            self.logDebug("Local playback listener did not become ready")
         }
     }
 
@@ -3021,7 +3068,8 @@ class PlayerViewModel: ObservableObject {
         subtitles: [PlaybackSubtitle] = [],
         allohaEdgeConfig: AllohaEdgeSessionConfig? = nil,
         shouldResetAllohaEdgeSession: Bool = false,
-        edgeInitialTime: Double = 0
+        edgeInitialTime: Double = 0,
+        initialBitrate: Double? = nil
     ) {
         guard !isPreparedForDismiss, !isCleaningUp else { return }
         acquirePlaybackFocus()
@@ -3038,29 +3086,16 @@ class PlayerViewModel: ObservableObject {
         masterStreamURL = url.absoluteURL
         currentHeaders = headers
 
-        let asset: AVURLAsset
+        let playbackURL: URL
         let urlStringLower = url.absoluteString.lowercased()
         let isMp4 = url.pathExtension.lowercased() == "mp4" || (!urlStringLower.contains(".m3u8") && urlStringLower.contains(".mp4"))
-        // Определяем, является ли контент локальным (скачанным)
         let isLocalFile = url.absoluteString.contains("/local/") || url.isFileURL
 
-        if url.absoluteString.contains("127.0.0.1") || url.absoluteString.contains("localhost") {
-            // Уже локальный URL — не проксируем
-            logDebug("playVideo: local proxy URL directly played")
-            currentPlaybackSourceURL = url.absoluteURL
+        if isLocalProxyUrl(url) {
             HlsProxyServer.shared.start(headers: [:], voices: [], subtitles: [], mediaId: "local")
-            asset = AVURLAsset(url: url)
-        } else if url.isFileURL {
-            logDebug("playVideo: file URL directly played")
-            currentPlaybackSourceURL = url.absoluteURL
-            asset = AVURLAsset(url: url)
-        } else if isMp4 {
-            // Прямые ссылки на .mp4 файлы (обычно 1440p и 2160p от Alloha) не проксируем,
-            // так как прокси HLS попытается загрузить весь файл в оперативную память, вызывая OOM/таймаут.
-            logDebug("playVideo: MP4 URL directly played with headers")
-            currentPlaybackSourceURL = url.absoluteURL
-            let options = ["AVURLAssetHTTPHeaderFieldsKey": headers]
-            asset = AVURLAsset(url: url, options: options)
+            playbackURL = url
+        } else if url.isFileURL || isMp4 {
+            playbackURL = url
         } else {
             let initialQuality: String? = {
                 if let current = self.currentQualityKey, !current.isEmpty, current != "Авто" {
@@ -3107,13 +3142,20 @@ class PlayerViewModel: ObservableObject {
             } else if shouldResetAllohaEdgeSession {
                 HlsProxyServer.shared.stopAllohaEdgeSession()
             }
-            // currentPlaybackSourceURL — прокси URL (127.0.0.1); для перезапуска используем originalStreamURL
-            currentPlaybackSourceURL = proxyUrl
-            asset = AVURLAsset(url: proxyUrl)
+            playbackURL = proxyUrl
         }
 
+        preparePlaybackAsset(playbackURL, headers: headers) { vm, asset in
+            vm.attachInitialAsset(asset, isLocalFile: isLocalFile, isMp4: isMp4, initialBitrate: initialBitrate)
+        }
+    }
+
+    private func attachInitialAsset(_ asset: AVURLAsset, isLocalFile: Bool, isMp4: Bool, initialBitrate: Double?) {
         AppDiagnostics.shared.recordPlayerStage(.createItem)
         let playerItem = AVPlayerItem(asset: asset)
+        if let initialBitrate, initialBitrate > 0 {
+            playerItem.preferredPeakBitRate = initialBitrate
+        }
         playerItem.audioTimePitchAlgorithm = .timeDomain
         applyAdaptiveForwardBuffer(to: playerItem, isLocal: isLocalFile)
         if let currentKey = currentQualityKey, currentKey != "Авто" {
@@ -3455,8 +3497,6 @@ class PlayerViewModel: ObservableObject {
                             Task { @MainActor [weak self] in
                                 guard let self, self.canRetry(item, generation: generation) else { return }
                                 HlsProxyServer.shared.start(headers: [:], voices: [], subtitles: [], mediaId: "local")
-                                try? await Task.sleep(nanoseconds: 250_000_000)
-                                guard self.canRetry(item, generation: generation) else { return }
                                 self.reloadPlayback(to: origUrl, preferredPeakBitRate: nil, qualityKey: self.currentQualityKey)
                             }
                             return
@@ -4318,11 +4358,9 @@ class PlayerViewModel: ObservableObject {
             subtitles: resolvedSubtitles,
             allohaEdgeConfig: initialEdgeConfig,
             shouldResetAllohaEdgeSession: true,
-            edgeInitialTime: startSec
+            edgeInitialTime: startSec,
+            initialBitrate: initialBitrate
         )
-        if let initialBitrate, initialBitrate > 0 {
-            player?.currentItem?.preferredPeakBitRate = initialBitrate
-        }
         NotificationCenter.default.post(name: NSNotification.Name("QualitiesUpdated"), object: nil)
 
         // If the parser returned no quality variants (e.g. only a master URL with no explicit

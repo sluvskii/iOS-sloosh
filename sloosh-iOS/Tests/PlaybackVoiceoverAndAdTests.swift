@@ -1,7 +1,25 @@
 import Foundation
+#if canImport(Network)
+import Network
+#endif
 
 @main
 struct PlaybackVoiceoverAndAdTests {
+    #if canImport(Network)
+    // Keep both listeners open to verify real ephemeral binds on Apple hosts.
+    private static func openLoopback() throws -> NWListener {
+        let socket = try HlsListenerState.makeListener(port: .any)
+        let ready = DispatchSemaphore(value: 0)
+        socket.newConnectionHandler = { $0.cancel() }
+        socket.stateUpdateHandler = { state in
+            if case .ready = state { ready.signal() }
+        }
+        socket.start(queue: DispatchQueue(label: "test.hls.loopback"))
+        precondition(ready.wait(timeout: .now() + 5) == .success, "Loopback did not become ready")
+        return socket
+    }
+    #endif
+
     static func main() {
         var count = 0
         func check(_ condition: Bool, _ message: String) {
@@ -11,6 +29,45 @@ struct PlaybackVoiceoverAndAdTests {
             precondition(condition, message)
             count += 1
         }
+
+        #if canImport(Network)
+        do {
+            let first = try openLoopback()
+            defer { first.cancel() }
+            let second = try openLoopback()
+            defer { second.cancel() }
+            check(first.port != nil && second.port != nil && first.port != second.port, "Concurrent listeners use distinct ports")
+        } catch { fatalError("Loopback bind failed: \(error)") }
+        #endif
+
+        var binding = HlsListenerState()
+        let oldRoute = URL(string: "http://127.0.0.1:8181/proxy/stream.m3u8?url=Zg&q=720p")!
+        let localRoute = URL(string: "http://127.0.0.1:0/local/a%20b/local.m3u8")!
+        let warm = binding.begin()!
+        check(binding.begin() == nil && binding.port == 0, "Coalesce warmup and first play, let the OS choose the port")
+        check(!binding.ready(warm, port: 0) && binding.playbackURL(oldRoute) == nil, "No asset before a real bind")
+        check(binding.ready(warm, port: 51001) && binding.begin() == nil, "Reuse ready listener")
+        check(binding.playbackURL(oldRoute)?.absoluteString == "http://127.0.0.1:51001/proxy/stream.m3u8?url=Zg&q=720p",
+              "Rebind quality route without changing query")
+        check(binding.playbackURL(localRoute)?.absoluteString == "http://127.0.0.1:51001/local/a%20b/local.m3u8",
+              "Downloaded playlist retains escaped path")
+        check(binding.playbackURL(URL(string: "https://example.com/movie.mp4")!) == nil, "Do not rewrite remote URLs")
+        check(binding.failed(warm) != nil && binding.begin() == nil && binding.readyPort == nil, "One retry when foreground socket dies")
+        let resume = binding.begin(retryOf: warm)!
+        check(binding.port == 51001 && binding.failed(resume) != nil && binding.port == 0, "Busy previous port falls back to system allocation")
+        let recovery = binding.begin(retryOf: resume)!
+        check(binding.ready(recovery, port: 51002) && binding.failed(warm) == nil && binding.playbackURL(oldRoute)?.port == 51002,
+              "Ignore stale failure after recovery")
+        _ = binding.failed(recovery)
+        binding.stop()
+        check(binding.begin(retryOf: recovery) == nil && !binding.ready(recovery, port: 51002), "Stop invalidates stale retries and callbacks")
+        var attempt = binding.begin()!
+        for _ in 0..<3 {
+            check(binding.failed(attempt) != nil && binding.failed(attempt) == nil, "One retry per failure")
+            attempt = binding.begin(retryOf: attempt)!
+        }
+        check(binding.failed(attempt) == nil && binding.begin(retryOf: attempt) == nil && binding.begin() != nil,
+              "Exhaustion stops automatic restarts but allows an explicit retry")
 
         let movie = NSObject()
         let replacement = NSObject()
