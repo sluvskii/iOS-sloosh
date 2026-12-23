@@ -38,7 +38,7 @@ struct SeekBarView: View {
 
             NativePlayerSlider(
                 vm: vm,
-                fraction: PlayerScrubSession.fraction(time: displayTime, duration: timeTracker.currentDuration),
+                displayTime: displayTime,
                 onBegin: {
                     onScrubBegan()
                     vm.isScrubbingTimeline = true
@@ -104,83 +104,110 @@ struct SeekBarView: View {
 
 private struct NativePlayerSlider: UIViewRepresentable {
     let vm: PlayerViewModel
-    let fraction: Float
+    let displayTime: Double
     let onBegin: () -> Void
     let onPreview: (Double) -> Void
     let onFinish: (Double?) -> Void
 
     func makeUIView(context: Context) -> Track {
-        let slider = Track()
-        slider.sliderStyle = .thumbless
-        slider.minimumTrackTintColor = .white
-        slider.maximumTrackTintColor = .white.withAlphaComponent(0.25)
-        slider.accessibilityLabel = "Прогресс воспроизведения"
-        return slider
+        Track(frame: .zero)
     }
 
-    func updateUIView(_ slider: Track, context: Context) {
-        slider.owner = self
-        let duration = vm.currentDuration
-        slider.isEnabled = duration.isFinite && duration > 0 && vm.player?.currentItem != nil
-        if slider.session == nil && !slider.isTracking {
-            slider.setValue(fraction, animated: false)
-        }
+    func updateUIView(_ track: Track, context: Context) {
+        track.owner = self
+        if track.session == nil { track.display(displayTime) }
     }
 
-    static func dismantleUIView(_ slider: Track, coordinator: ()) {
-        slider.owner = nil
-        slider.session = nil
+    static func dismantleUIView(_ track: Track, coordinator: ()) {
+        track.owner = nil
+        track.session = nil
     }
 
-    final class Track: UISlider {
+    // One pan owns the whole interaction. The thumbless slider renders the
+    // value but cannot start a second tracking sequence or seek on a tap.
+    final class Track: UIView {
         var owner: NativePlayerSlider?
         var session: PlayerScrubSession?
+        private let slider = UISlider()
 
-        override func beginTracking(_ touch: UITouch, with event: UIEvent?) -> Bool {
-            guard let owner,
-                  let drag = PlayerScrubSession(item: owner.vm.player?.currentItem,
-                                                duration: owner.vm.currentDuration,
-                                                originX: touch.location(in: self).x),
-                  super.beginTracking(touch, with: event) else { return false }
-            session = drag
-            owner.onBegin()
-            return true
+        override init(frame: CGRect) {
+            super.init(frame: frame)
+            slider.sliderStyle = .thumbless
+            slider.minimumTrackTintColor = .white
+            slider.maximumTrackTintColor = .white.withAlphaComponent(0.25)
+            slider.isUserInteractionEnabled = false
+            slider.isAccessibilityElement = false
+            slider.semanticContentAttribute = .playback
+            addSubview(slider)
+
+            isAccessibilityElement = true
+            accessibilityTraits = .adjustable
+            accessibilityLabel = "Прогресс воспроизведения"
+            let pan = UIPanGestureRecognizer(target: self, action: #selector(scrub(_:)))
+            pan.maximumNumberOfTouches = 1
+            addGestureRecognizer(pan)
         }
 
-        override func continueTracking(_ touch: UITouch, with event: UIEvent?) -> Bool {
-            guard super.continueTracking(touch, with: event) else {
-                finish(commit: false)
-                return false
+        required init?(coder: NSCoder) { nil }
+
+        override func layoutSubviews() {
+            super.layoutSubviews()
+            slider.frame = bounds
+        }
+
+        func display(_ time: Double) {
+            guard let vm = owner?.vm else { return }
+            slider.isEnabled = vm.currentDuration.isFinite && vm.currentDuration > 0 && vm.player?.currentItem != nil
+            accessibilityTraits = slider.isEnabled ? .adjustable : [.adjustable, .notEnabled]
+            slider.setValue(PlayerScrubSession.fraction(time: time, duration: vm.currentDuration), animated: false)
+        }
+
+        override func gestureRecognizerShouldBegin(_ gestureRecognizer: UIGestureRecognizer) -> Bool {
+            guard let pan = gestureRecognizer as? UIPanGestureRecognizer else {
+                return super.gestureRecognizerShouldBegin(gestureRecognizer)
             }
-            session?.move(x: touch.location(in: self).x, fraction: Double(value))
-            if let preview = session?.preview { owner?.onPreview(preview) }
-            return true
+            let delta = pan.translation(in: self)
+            let direction = delta == .zero ? pan.velocity(in: self) : delta
+            return slider.isEnabled && abs(direction.x) > abs(direction.y)
         }
 
-        override func endTracking(_ touch: UITouch?, with event: UIEvent?) {
-            super.endTracking(touch, with: event)
-            finish(commit: touch != nil)
-        }
-
-        override func cancelTracking(with event: UIEvent?) {
-            super.cancelTracking(with: event)
-            finish(commit: false)
-        }
-
-        private func finish(commit: Bool) {
-            guard let owner, var drag = session else { return }
-            session = nil
-            let target = drag.finish(commit: commit, item: owner.vm.player?.currentItem, duration: owner.vm.currentDuration)
-            owner.onFinish(target)
-            setValue(PlayerScrubSession.fraction(time: target ?? owner.vm.currentTime,
-                                                 duration: owner.vm.currentDuration), animated: false)
+        @objc private func scrub(_ pan: UIPanGestureRecognizer) {
+            guard let owner else { return }
+            let vm = owner.vm
+            let dx = pan.translation(in: self).x
+            switch pan.state {
+            case .began:
+                guard let drag = PlayerScrubSession(item: vm.player?.currentItem,
+                                                   duration: vm.currentDuration,
+                                                   startTime: owner.displayTime,
+                                                   width: bounds.width) else { return }
+                session = drag
+                slider.isHighlighted = true
+                owner.onBegin()
+                fallthrough
+            case .changed:
+                guard let preview = session?.move(translation: dx) else { return }
+                display(preview)
+                owner.onPreview(preview)
+            case .ended, .cancelled, .failed:
+                guard var drag = session else { return }
+                session = nil
+                slider.isHighlighted = false
+                let target = drag.finish(translation: pan.state == .ended ? dx : nil,
+                                         item: vm.player?.currentItem, duration: vm.currentDuration)
+                if target == nil { AppDiagnostics.shared.log("[PlayerScrub] gesture cancelled or invalidated") }
+                owner.onFinish(target)
+                display(target ?? vm.currentTime)
+            default:
+                break
+            }
         }
 
         override func accessibilityIncrement() { adjust(by: 10) }
         override func accessibilityDecrement() { adjust(by: -10) }
 
         private func adjust(by seconds: Double) {
-            guard let owner, isEnabled else { return }
+            guard let owner, slider.isEnabled, session == nil else { return }
             owner.onBegin()
             owner.onFinish(min(owner.vm.currentDuration, max(0, owner.vm.currentTime + seconds)))
         }

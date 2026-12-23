@@ -15,35 +15,38 @@ struct PlaybackVoiceoverAndAdTests {
         let movie = NSObject()
         let replacement = NSObject()
         func startScrub() -> PlayerScrubSession {
-            PlayerScrubSession(item: movie, duration: 7200, originX: 120)!
+            PlayerScrubSession(item: movie, duration: 7200, startTime: 1800, width: 400)!
         }
         var tap = startScrub()
-        tap.move(x: 121, fraction: 0.9)
-        check(tap.finish(commit: true, item: movie, duration: 7200) == nil, "Tap and small jitter never seek")
+        check(tap.move(translation: 1) == nil && tap.finish(translation: 1, item: movie, duration: 7200) == nil,
+              "Tap and small jitter never seek")
         var drag = startScrub()
-        drag.move(x: 180, fraction: 0.75)
-        drag.move(x: 140, fraction: 0.5)
-        check(drag.preview == 3600, "Drag reversal previews the latest native value")
-        check(drag.finish(commit: true, item: movie, duration: 7210) == 3600, "Duration refresh cannot rescale the selected time")
-        check(drag.finish(commit: true, item: movie, duration: 7210) == nil, "A release commits once")
+        check(drag.move(translation: 200) == 5400, "Drag adds a relative offset, independent of where the finger landed")
+        check(drag.move(translation: 100) == 3600, "Reversal uses the original playhead")
+        check(drag.finish(translation: 100, item: movie, duration: 7210) == 3600, "Duration refresh cannot rescale the selected time")
+        check(drag.finish(translation: 100, item: movie, duration: 7210) == nil, "A release commits once")
+        var quick = startScrub()
+        check(quick.finish(translation: -50, item: movie, duration: 7200) == 900, "Quick swipe without intermediate updates")
+        var lastSample = startScrub()
+        check(lastSample.move(translation: -150) == 0, "Clamp at start")
+        check(lastSample.finish(translation: 50, item: movie, duration: 7200) == 2700, "Use final translation on release")
         var cancelled = startScrub()
-        cancelled.move(x: 0, fraction: 0.1)
-        check(cancelled.finish(commit: false, item: movie, duration: 7200) == nil, "Touch cancellation discards preview")
-        check(cancelled.finish(commit: true, item: movie, duration: 7200) == nil, "Release after cancellation cannot seek")
+        _ = cancelled.move(translation: 40)
+        check(cancelled.finish(translation: nil, item: movie, duration: 7200) == nil, "Touch cancellation discards preview")
+        check(cancelled.finish(translation: 40, item: movie, duration: 7200) == nil, "Release after cancellation cannot seek")
         var switched = startScrub()
-        switched.move(x: 330, fraction: 1.1)
-        check(switched.preview == 7200 && switched.finish(commit: true, item: replacement, duration: 7200) == nil,
+        check(switched.move(translation: 330) == 7200 && switched.finish(translation: 330, item: replacement, duration: 7200) == nil,
               "A source or episode switch invalidates an old drag")
         var shortened = startScrub()
-        shortened.move(x: 300, fraction: 1)
-        check(shortened.finish(commit: true, item: movie, duration: 7100) == 7100, "Clamp to changed duration")
+        check(shortened.finish(translation: 300, item: movie, duration: 7100) == 7100, "Clamp to changed duration")
+        check(PlayerScrubSession(item: movie, duration: 7200, startTime: 0, width: 0) == nil, "Ignore unlaid out bar")
         for invalid: Double in [.infinity, -.infinity, .nan, -1, .greatestFiniteMagnitude] {
             check(PlayerTimeSafety.wholeSeconds(invalid) == nil, "Invalid progress cannot trap")
         }
         check(PlayerTimeSafety.wholeSeconds(125.9) == 125, "Progress saves use whole seconds")
         check(PlayerScrubSession.fraction(time: .nan, duration: 7200) == 0 &&
               PlayerScrubSession.fraction(time: 7201, duration: 7200) == 1, "Safe display range")
-        check(PlayerScrubSession(item: movie, duration: .infinity, originX: 0) == nil, "Live or unknown duration")
+        check(PlayerScrubSession(item: movie, duration: .infinity, startTime: 0, width: 400) == nil, "Live or unknown duration")
         for backup in [false, true] {
             let action = AllohaPlaybackResiliencePolicy.stallDecision(
                 stallElapsed: 5, secondsSinceLastProxyTransfer: .infinity, bufferGrew: false,

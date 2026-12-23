@@ -1860,6 +1860,7 @@ class PlayerViewModel: ObservableObject {
         isInitialSeekPending = false
         activeSeekSequence &+= 1
         let seekToken = activeSeekSequence
+        if exact { AppDiagnostics.shared.log("[PlayerScrub] seek #\(seekToken) requested") }
         isUserSeeking = true
         lastSeekTimestamp = Date()
         cancelStallRecovery()
@@ -1867,6 +1868,7 @@ class PlayerViewModel: ObservableObject {
         updateSubtitleCue(at: effectiveSeconds)
         player.seek(to: time, toleranceBefore: tolerance, toleranceAfter: tolerance) { [weak self] finished in
             Task { @MainActor [weak self] in
+                if exact { AppDiagnostics.shared.log("[PlayerScrub] seek #\(seekToken) finished=\(finished)") }
                 guard let self, self.activeSeekSequence == seekToken else { return }
                 self.isUserSeeking = false
                 guard self.player?.currentItem === item else { return }

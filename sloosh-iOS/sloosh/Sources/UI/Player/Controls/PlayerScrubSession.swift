@@ -1,30 +1,36 @@
 import Foundation
 
-/// A drag previews locally. Only a completed horizontal drag on the same
-/// item may seek. UIKit owns the mapping from finger movement to slider value.
+/// Relative to the playhead at the start of the pan, even if playback
+/// continues or the finger grabbed the bar far from the playhead.
 struct PlayerScrubSession {
     private weak var item: AnyObject?
     private let duration: Double
-    private let originX: CGFloat
-    private(set) var preview: Double?
+    private let startTime: Double
+    private let width: CGFloat
+    private var didDrag = false
 
-    init?(item: AnyObject?, duration: Double, originX: CGFloat) {
-        guard let item, duration.isFinite, duration > 0, originX.isFinite else { return nil }
+    init?(item: AnyObject?, duration: Double, startTime: Double, width: CGFloat) {
+        guard let item, duration.isFinite, duration > 0, startTime.isFinite,
+              width.isFinite, width > 0 else { return nil }
         self.item = item
         self.duration = duration
-        self.originX = originX
+        self.startTime = min(duration, max(0, startTime))
+        self.width = width
     }
 
-    mutating func move(x: CGFloat, fraction: Double) {
-        guard x.isFinite, fraction.isFinite, preview != nil || abs(x - originX) >= 3 else { return }
-        preview = min(1, max(0, fraction)) * duration
+    mutating func move(translation: CGFloat) -> Double? {
+        guard item != nil, translation.isFinite, didDrag || abs(translation) >= 3 else { return nil }
+        didDrag = true
+        return min(duration, max(0, startTime + Double(translation / width) * duration))
     }
 
-    mutating func finish(commit: Bool, item: AnyObject?, duration: Double) -> Double? {
+    // A quick swipe may end without a .changed event. Always sample the
+    // final translation. A cancelled gesture has no final translation.
+    mutating func finish(translation: CGFloat?, item: AnyObject?, duration: Double) -> Double? {
         defer { self.item = nil }
-        guard commit, let item, item === self.item, let preview,
-              duration.isFinite, duration > 0 else { return nil }
-        return min(preview, duration)
+        guard let translation, let item, item === self.item, duration.isFinite, duration > 0,
+              let target = move(translation: translation) else { return nil }
+        return min(target, duration)
     }
 
     static func fraction(time: Double, duration: Double) -> Float {
