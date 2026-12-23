@@ -565,6 +565,7 @@ class PlayerViewModel: ObservableObject {
 
     private var lastSeekTimestamp: Date = .distantPast
     private var activeSeekSequence: UInt64 = 0
+    private var playbackLoadGeneration: UInt64 = 0
     private var initialSeekTimeout: Task<Void, Never>?
 
     private var resolver: AllohaRuntimeResolver?
@@ -772,7 +773,7 @@ class PlayerViewModel: ObservableObject {
         if let posterUrl, !posterUrl.isEmpty { self.posterUrl = posterUrl }
         if let backdropUrl, !backdropUrl.isEmpty { self.backdropUrl = backdropUrl }
         if let logoUrl, !logoUrl.isEmpty { self.logoUrl = logoUrl }
-        logDebug("load called with iframeUrl=\(iframeUrl ?? "nil"), selectedVoiceover=\(selectedVoiceover ?? "nil"), directStreamUrl=\(directStreamUrl ?? "nil"), mediaKey=\(mediaKey ?? "nil")")
+        logDebug("load: hasIframe=\(iframeUrl != nil), hasDirectStream=\(directStreamUrl != nil)")
         beginLoad(
             iframeUrl: iframeUrl,
             kpId: kpId,
@@ -969,6 +970,7 @@ class PlayerViewModel: ObservableObject {
             self.customHeaders = customHeaders
         }
 
+        playbackLoadGeneration &+= 1
         invalidateSeekCallbacks()
         // Отменяем незаконченные задачи предыдущего эпизода
         resolveTask?.cancel()
@@ -2162,7 +2164,7 @@ class PlayerViewModel: ObservableObject {
 
     private func loadExternalSubtitles(from urlString: String) {
         guard let url = URL(string: urlString) else { return }
-        logDebug("loadExternalSubtitles: fetching from \(url.absoluteString)")
+        logDebug("loadExternalSubtitles: fetching subtitles")
 
         let headers = customHeaders ?? currentHeaders
         subtitleFetchTask = Task { [weak self] in
@@ -2191,7 +2193,7 @@ class PlayerViewModel: ObservableObject {
                     ?? String(decoding: data, as: UTF8.self)
 
                 let cues = WebVTTParser.parse(text: text)
-                self.logDebug("loadExternalSubtitles: parsed \(cues.count) cues from \(url.lastPathComponent)")
+                self.logDebug("loadExternalSubtitles: parsed \(cues.count) cues")
 
                 await MainActor.run { [weak self] in
                     guard let self else { return }
@@ -2242,7 +2244,7 @@ class PlayerViewModel: ObservableObject {
         }
 
         let options = group.options
-        logDebug("applySubtitleToPlayer: target='\(subtitle.label)', url='\(subtitle.url)', available options=\(options.map { $0.displayName })")
+        logDebug("applySubtitleToPlayer: target='\(subtitle.label)', available options=\(options.map { $0.displayName })")
 
         // 0. Native track index if url is "native_X"
         if subtitle.url.hasPrefix("native_"),
@@ -2393,7 +2395,7 @@ class PlayerViewModel: ObservableObject {
            let variantUrlString = (fastVariant["url"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines),
            let variantUrl = URL(string: variantUrlString) {
             let matchedTitle = targetTranslation != nil ? effectiveVoiceoverName : canonicalName
-            logDebug("switchVoiceover: 0ms fast switch to '\(matchedTitle)' -> \(variantUrlString)")
+            logDebug("switchVoiceover: 0ms fast switch to '\(matchedTitle)'")
             if let newIframe = targetTranslation?.iframeUrl, !newIframe.isEmpty {
                 self.currentIframeUrl = newIframe
             }
@@ -2431,7 +2433,7 @@ class PlayerViewModel: ObservableObject {
         // 3. Если найдена отдельная translation в seriesResult:
         if let translation = targetTranslation {
             let matchedCanonical = effectiveVoiceoverName
-            logDebug("switchVoiceover: matched targetTranslation='\(matchedCanonical)', iframeUrl='\(translation.iframeUrl)'")
+            logDebug("switchVoiceover: matched targetTranslation='\(matchedCanonical)'")
             _currentTranslationName = matchedCanonical
             targetVoiceover = matchedCanonical
             persistVoiceoverSelection(matchedCanonical, recordAffinity: true)
@@ -2440,7 +2442,7 @@ class PlayerViewModel: ObservableObject {
 
             // 3a. Если уже есть прямой pre-resolved стрим
             if let streamUrlString = translation.streamUrl, let streamUrl = URL(string: streamUrlString) {
-                logDebug("switchVoiceover: using pre-resolved streamUrl=\(streamUrlString)")
+                logDebug("switchVoiceover: using pre-resolved stream")
                 self.currentTime = savedTime
 
                 if streamUrl == self.originalStreamURL {
@@ -2490,7 +2492,7 @@ class PlayerViewModel: ObservableObject {
                            let variantUrl = (matchedVariant["url"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines),
                            !variantUrl.isEmpty {
                             resolvedUrlString = variantUrl
-                            logDebug("switchVoiceover: matched audioVariant '\(matchedVariant["title"] ?? "")' -> \(variantUrl)")
+                            logDebug("switchVoiceover: matched audioVariant '\(matchedVariant["title"] ?? "")'")
                         } else {
                             logDebug("switchVoiceover: no audioVariant matched for '\(translation.name)', available variants: \(audioVariants.compactMap { $0["title"] as? String })")
                         }
@@ -2593,7 +2595,7 @@ class PlayerViewModel: ObservableObject {
             if let variant = findMatchingAudioVariant(in: resolvedAudioVariants, for: name, isDedicatedIframe: false),
                let variantUrlString = (variant["url"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines),
                let variantUrl = URL(string: variantUrlString) {
-                logDebug("switchVoiceover: fast switching to audioVariant '\(canonicalName)' -> \(variantUrlString)")
+                logDebug("switchVoiceover: fast switching to audioVariant '\(canonicalName)'")
                 self.failedMirrorUrls.removeAll()
                 self.playbackRetryCount = 0
                 self.hasAutoFullReResolved = false
@@ -2722,7 +2724,7 @@ class PlayerViewModel: ObservableObject {
     }
 
     private func reloadPlayback(to sourceURL: URL, preferredPeakBitRate: Double?, preferredMaximumResolution: CGSize = .zero, qualityKey: String? = nil) {
-        logDebug("reloadPlayback: called with sourceURL=\(sourceURL.absoluteString), preferredPeakBitRate=\(preferredPeakBitRate ?? -1), qualityKey=\(qualityKey ?? "none")")
+        logDebug("reloadPlayback: preferredPeakBitRate=\(preferredPeakBitRate ?? -1), qualityKey=\(qualityKey ?? "none")")
         cancelStallRecovery()
         let savedTime: Double = {
             if self.isInitialSeekPending, let pending = self.pendingSeekPosition, pending > 2 {
@@ -2773,7 +2775,7 @@ class PlayerViewModel: ObservableObject {
         } else {
             let effectiveQuality = qualityKey ?? (self.currentQualityKey != "Авто" ? self.currentQualityKey : nil)
             guard let proxyUrl = proxiedPlaybackURL(for: sourceURL, quality: effectiveQuality) else { return }
-            logDebug("reloadPlayback: Proxied HLS stream URL: \(proxyUrl.absoluteString)")
+            logDebug("reloadPlayback: using HLS proxy")
             currentPlaybackSourceURL = proxyUrl
             asset = AVURLAsset(url: proxyUrl)
         }
@@ -3254,7 +3256,14 @@ class PlayerViewModel: ObservableObject {
         }
     }
     
+    // An episode may already be resolving while the old item is still attached.
+    private func canRetry(_ item: AVPlayerItem, generation: UInt64) -> Bool {
+        !Task.isCancelled && !isPreparedForDismiss && !isCleaningUp && !isSwitchingSource
+            && playbackLoadGeneration == generation && player?.currentItem === item
+    }
+
     private func setupPlayerItemObservers(for playerItem: AVPlayerItem) {
+        let generation = playbackLoadGeneration
         statusObserver?.invalidate()
         bufferObserver?.invalidate()
 
@@ -3303,7 +3312,7 @@ class PlayerViewModel: ObservableObject {
         ) { [weak self] notif in
             Task { @MainActor [weak self] in
                 guard let self else { return }
-                guard playerItem === self.player?.currentItem else { return }
+                guard playerItem === self.player?.currentItem, generation == self.playbackLoadGeneration else { return }
                 let err = notif.userInfo?[AVPlayerItemFailedToPlayToEndTimeErrorKey] as? NSError
                 self.logDebug("setupPlayerItemObservers: item failedToPlayToEndTime: \(err?.localizedDescription ?? "unknown")")
                 if UIApplication.shared.applicationState != .active {
@@ -3326,7 +3335,7 @@ class PlayerViewModel: ObservableObject {
                         guard let self, !self.isPreparedForDismiss, !self.isCleaningUp, !self.isSwitchingSource else { return }
                         let delay = Double(attempt) * 0.4
                         try? await Task.sleep(nanoseconds: UInt64(delay * 1_000_000_000))
-                        guard !self.isPreparedForDismiss, !self.isCleaningUp, !self.isSwitchingSource else { return }
+                        guard self.canRetry(playerItem, generation: generation) else { return }
                         self.retryPlayback()
                     }
                     return
@@ -3364,7 +3373,7 @@ class PlayerViewModel: ObservableObject {
                 // item may asynchronously report .failed after the KVO observer is invalidated
                 // but before the already-enqueued Task runs. Without this guard, each quality
                 // switch would trigger a cascade of unnecessary fallbacks.
-                guard item === self.player?.currentItem else { return }
+                guard item === self.player?.currentItem, generation == self.playbackLoadGeneration else { return }
                 if item.status == .failed {
                     AppDiagnostics.shared.recordPlayerStage(.failed)
                     let nsError = item.error as NSError?
@@ -3400,6 +3409,7 @@ class PlayerViewModel: ObservableObject {
                         Task { [weak self] in
                             guard let self else { return }
                             try? await Task.sleep(nanoseconds: 2_500_000_000)
+                            guard self.canRetry(item, generation: generation) else { return }
                             guard let url = self.originalStreamURL ?? self.currentPlaybackSourceURL else { return }
                             // After wait, if we now have quality options below the Auto level, use them
                             let nonAutoQualities = self.availableQualities.filter { !$0.isAuto }
@@ -3441,10 +3451,10 @@ class PlayerViewModel: ObservableObject {
                             self.playbackRetryCount += 1
                             self.logDebug("setupPlayerItemObservers: local HLS proxy retry once")
                             Task { @MainActor [weak self] in
-                                guard let self, !self.isPreparedForDismiss, !self.isCleaningUp else { return }
+                                guard let self, self.canRetry(item, generation: generation) else { return }
                                 HlsProxyServer.shared.start(headers: [:], voices: [], subtitles: [], mediaId: "local")
                                 try? await Task.sleep(nanoseconds: 250_000_000)
-                                guard !self.isPreparedForDismiss, !self.isCleaningUp else { return }
+                                guard self.canRetry(item, generation: generation) else { return }
                                 self.reloadPlayback(to: origUrl, preferredPeakBitRate: nil, qualityKey: self.currentQualityKey)
                             }
                             return
@@ -3487,7 +3497,7 @@ class PlayerViewModel: ObservableObject {
                             guard let self, !self.isPreparedForDismiss, !self.isCleaningUp, !self.isSwitchingSource else { return }
                             let delay = Double(attempt) * 0.4
                             try? await Task.sleep(nanoseconds: UInt64(delay * 1_000_000_000))
-                            guard !self.isPreparedForDismiss, !self.isCleaningUp, !self.isSwitchingSource else { return }
+                            guard self.canRetry(item, generation: generation) else { return }
                             // Перезапускаем прокси перед retry, так как именно он мог упасть
                             if let origUrl = self.originalStreamURL {
                                 HlsProxyServer.shared.start(
@@ -4203,12 +4213,12 @@ class PlayerViewModel: ObservableObject {
         var resolvedUrlString = (resolved["url"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
         let audioVariants = (resolved["audioVariants"] as? [[String: Any]]) ?? []
         applyResolvedFileGroupsAndMirrors(from: resolved)
-        logDebug("applyResolvedAllohaStream: resolvedUrlString=\(resolvedUrlString), audioVariants count=\(audioVariants.count)")
+        logDebug("applyResolvedAllohaStream: audioVariants count=\(audioVariants.count)")
 
         let treatAsDedicated = (currentIframeUrl != nil) && (audioVariants.count > 1)
         if let directUrl = targetDirectStreamUrl, !directUrl.isEmpty {
             // Pre-resolved URL stored at fetch time: use directly, no name matching needed.
-            logDebug("applyResolvedAllohaStream: using targetDirectStreamUrl=\(directUrl)")
+            logDebug("applyResolvedAllohaStream: using direct stream")
             resolvedUrlString = directUrl
         } else {
             // Check if audioVariants contains a track specifically matching our targetVoiceover or selectedVoiceover
@@ -4227,7 +4237,7 @@ class PlayerViewModel: ObservableObject {
                     if targetVoiceover == nil || targetVoiceover?.isEmpty == true {
                         targetVoiceover = cleanTitle
                     }
-                    logDebug("applyResolvedAllohaStream: matched audioVariant '\(matchingVariant["title"] ?? "")' -> \(variantUrl)")
+                    logDebug("applyResolvedAllohaStream: matched audioVariant '\(matchingVariant["title"] ?? "")'")
                 }
             } else if !audioVariants.isEmpty {
                 // Если озвучка явно не выбрана, приоритетно отдаём русский вариант, а не английский дефолт 0
@@ -4240,7 +4250,7 @@ class PlayerViewModel: ObservableObject {
                         ?? cleanTranslationName(rawTitle)
                     _currentTranslationName = cleanTitle
                     targetVoiceover = cleanTitle
-                    logDebug("applyResolvedAllohaStream: defaulted to Russian audioVariant '\(rawTitle)' -> \(variantUrl)")
+                    logDebug("applyResolvedAllohaStream: defaulted to Russian audioVariant '\(rawTitle)'")
                 }
             }
         }
@@ -4386,12 +4396,12 @@ class PlayerViewModel: ObservableObject {
               (200...299).contains(httpResponse.statusCode),
               let content = String(data: data, encoding: .utf8),
               content.contains("#EXT-X-STREAM-INF") else {
-            logDebug("fetchAndUpdateQualitiesFromMaster: no HLS master content at \(url.absoluteString)")
+            logDebug("fetchAndUpdateQualitiesFromMaster: no HLS master content")
             return
         }
 
         let finalUrl = response.url ?? url
-        logDebug("fetchAndUpdateQualitiesFromMaster: found master playlist, parsing qualities from \(finalUrl.absoluteString)")
+        logDebug("fetchAndUpdateQualitiesFromMaster: found master playlist, parsing qualities")
         parseMasterPlaylist(content: content, baseUrl: finalUrl)
     }
 
