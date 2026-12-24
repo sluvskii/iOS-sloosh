@@ -96,9 +96,21 @@ struct PlayerControlsView: View {
                                             .transition(.move(edge: .trailing).combined(with: .opacity).combined(with: .scale(scale: 0.92)))
                                     }
                                     
-                                    rightMenus(measurementOnly: true)
-                                        .equatable()
-                                        .anchorPreference(key: RightMenusBounds.self, value: .bounds) { $0 }
+                                    BottomRowView(
+                                        vm: vm,
+                                        playbackRate: vm.playbackRate,
+                                        availableQualities: vm.availableQualities,
+                                        currentQualityKey: vm.currentQualityKey,
+                                        availableSubtitles: vm.availableSubtitles,
+                                        currentSubtitleUrl: vm.currentSubtitle?.url,
+                                        subtitleFontSize: subtitleSettings.fontSize,
+                                        streamSource: vm.streamSource,
+                                        canSwitchSource: vm.canSwitchStreamSource,
+                                        isSwitchingSource: vm.isSwitchingSource,
+                                        onInteraction: onInteraction
+                                    )
+                                    .equatable()
+                                    .glassEffectID("bottomActions", in: bottomGlassNS)
                                 }
                                 .padding(.trailing, 8)
                             }
@@ -155,48 +167,6 @@ struct PlayerControlsView: View {
         .animation(.spring(duration: 0.36, bounce: 0.14), value: vm.showSkipIntro)
         .animation(.spring(duration: 0.36, bounce: 0.14), value: vm.showSkipOutro)
         .animation(.spring(duration: 0.32, bounce: 0.12), value: showControls)
-        // Measure the slot inside the HUD, render the actual native glass outside
-        // its compound glass container, blur and scale compositing passes.
-        .overlayPreferenceValue(RightMenusBounds.self) { anchor in
-            GeometryReader { proxy in
-                if let anchor {
-                    let rect = proxy[anchor]
-                    rightMenus()
-                        .equatable()
-                        .frame(width: rect.width, height: 44)
-                        .position(x: rect.midX, y: rect.midY)
-                        .opacity(showControls && !isSeeking ? 1 : 0)
-                        .animation(hudAnimation, value: showControls)
-                        .animation(.easeInOut(duration: 0.22), value: isSeeking)
-                        .allowsHitTesting(showControls && !isSeeking)
-                        .accessibilityHidden(!showControls || isSeeking)
-                }
-            }
-        }
-    }
-
-    private struct RightMenusBounds: PreferenceKey {
-        static var defaultValue: Anchor<CGRect>? { nil }
-        static func reduce(value: inout Anchor<CGRect>?, nextValue: () -> Anchor<CGRect>?) {
-            if let next = nextValue() { value = next }
-        }
-    }
-
-    private func rightMenus(measurementOnly: Bool = false) -> BottomRowView {
-        BottomRowView(
-            vm: vm,
-            playbackRate: vm.playbackRate,
-            availableQualities: vm.availableQualities,
-            currentQualityKey: vm.currentQualityKey,
-            availableSubtitles: vm.availableSubtitles,
-            currentSubtitleUrl: vm.currentSubtitle?.url,
-            subtitleFontSize: subtitleSettings.fontSize,
-            streamSource: vm.streamSource,
-            canSwitchSource: vm.canSwitchStreamSource,
-            isSwitchingSource: vm.isSwitchingSource,
-            onInteraction: onInteraction,
-            measurementOnly: measurementOnly
-        )
     }
 
     private var skipIntroButton: some View {

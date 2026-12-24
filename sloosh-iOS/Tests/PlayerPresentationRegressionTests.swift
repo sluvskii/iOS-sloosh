@@ -51,11 +51,18 @@ struct PlayerPresentationRegressionTests {
         precondition(cover.contains("PlayerView(") && !cover.contains("ProgressView("))
         precondition(player.contains(".task(id: viewModel.initialResolutionAttempt)") &&
                      player.contains("guard !Task.isCancelled, viewModel.canFinishInitialResolution"))
-        precondition(bottom.contains("GlassEffectContainer(spacing: 0)") && !hud.contains("bottomActions"))
-        precondition(bottom.contains("if measurementOnly") && !bottom.contains(".strokeBorder("))
-        precondition(bottom.contains(".glassEffect(.regular, in: .capsule)") &&
-                     !bottom.contains(".glassEffect(.regular.interactive(), in: .capsule)"))
-        precondition(hud.contains(".overlayPreferenceValue(RightMenusBounds.self)") && hud.contains(".anchorPreference(key: RightMenusBounds.self"))
+        // Restore the original native capsule, not a detached replacement.
+        precondition(bottom.contains(".glassEffect(.regular.interactive(), in: .capsule)") &&
+                     hud.contains(".glassEffectID(\"bottomActions\", in: bottomGlassNS)"))
+        precondition(!bottom.contains("measurementOnly") &&
+                     !bottom.contains(".strokeBorder(") && !bottom.contains(".background("))
+        // One real menu row in the same HUD layout/animation as its siblings.
+        // Never feed animated proxy bounds back into a second adaptive menu.
+        precondition(hud.components(separatedBy: "BottomRowView(").count == 2 &&
+                     !hud.contains("RightMenusBounds") &&
+                     !hud.contains(".overlayPreferenceValue(") &&
+                     !hud.contains("measurementOnly"))
+        precondition(bottom.components(separatedBy: "ViewThatFits(in: .horizontal)").count == 2)
         precondition(!hud.contains("CenterControlsView(") && container.contains("CenterControlsView("))
         precondition(!container.contains("PlaybackBufferingIndicator()") && center.contains("ZStack(alignment: .center)") &&
                      center.contains("PlaybackBufferingIndicator()"))

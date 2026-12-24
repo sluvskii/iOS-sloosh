@@ -22,15 +22,10 @@ struct BottomRowView: View, Equatable {
     let canSwitchSource: Bool
     let isSwitchingSource: Bool
     var onInteraction: (() -> Void)? = nil
-    var measurementOnly = false
-
-    @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
-    @Environment(\.colorSchemeContrast) private var colorSchemeContrast
 
     private let speeds: [Float] = [0.5, 0.75, 1.0, 1.25, 1.5, 2.0]
 
     static func == (lhs: BottomRowView, rhs: BottomRowView) -> Bool {
-        lhs.measurementOnly == rhs.measurementOnly &&
         lhs.playbackRate == rhs.playbackRate &&
         lhs.currentQualityKey == rhs.currentQualityKey &&
         lhs.currentSubtitleUrl == rhs.currentSubtitleUrl &&
@@ -43,30 +38,6 @@ struct BottomRowView: View, Equatable {
     }
 
     var body: some View {
-        if measurementOnly {
-            fittedMenus.hidden().allowsHitTesting(false).accessibilityHidden(true)
-        } else {
-            GlassEffectContainer(spacing: 0) {
-                if reduceTransparency || colorSchemeContrast == .increased {
-                    fittedMenus.background(.black.opacity(0.85), in: .capsule)
-                } else {
-                    fittedMenus
-                        .background {
-                            // One passive material. Menus are ordinary foreground
-                            // controls, not sources of a shared interactive glass.
-                            Capsule()
-                                .fill(Color.white.opacity(0.001))
-                                .glassEffect(.regular, in: .capsule)
-                                .allowsHitTesting(false)
-                                .accessibilityHidden(true)
-                        }
-                }
-            }
-            .tint(.white)
-        }
-    }
-
-    private var fittedMenus: some View {
         ViewThatFits(in: .horizontal) {
             controlsRow(density: .full, horizontalPadding: 9.5)
             controlsRow(density: .compact, horizontalPadding: 8)
@@ -74,6 +45,8 @@ struct BottomRowView: View, Equatable {
         }
         .padding(.horizontal, 4)
         .frame(height: 44)
+        .glassEffect(.regular.interactive(), in: .capsule)
+        .tint(.white)
     }
 
     @ViewBuilder
