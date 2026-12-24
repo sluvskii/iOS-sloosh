@@ -1,65 +1,22 @@
-# CI Pipeline for sloosh iOS
 name: iOS Build
 
 on:
   push:
-    paths-ignore:
-      - 'README.md'
-      - 'AGENTS.md'
-      - '.gitignore'
-      - 'database.rules.json'
-      - 'altstore-public.json'
-  pull_request:
-    paths-ignore:
-      - 'README.md'
-      - 'AGENTS.md'
-      - '.gitignore'
-      - 'database.rules.json'
-      - 'altstore-public.json'
-  workflow_dispatch:
-    inputs:
-      publish_public:
-        description: 'Publish release to Public AltStore (apps.json)'
-        required: false
-        type: boolean
-        default: false
+    branches:
+      - 'dot/ci-macos26-fallback'
 
 jobs:
-  # Lint запускается параллельно только для PR, не блокирует сборку
-  lint:
-    if: github.event_name == 'pull_request'
-    runs-on: macos-15
-    steps:
-      - uses: actions/checkout@v4
-
-      - name: Cache Homebrew
-        uses: actions/cache@v4
-        with:
-          path: ~/Library/Caches/Homebrew
-          key: brew-swiftlint-${{ runner.os }}
-
-      - name: Install SwiftLint
-        run: brew install swiftlint
-
-      - name: Run SwiftLint
-        run: |
-          cd sloosh-iOS
-          swiftlint lint --reporter github-actions-logging
-        continue-on-error: true
-
   build:
-    runs-on: xcode-27
+    runs-on: macos-26
     permissions:
-      contents: write
-      pages: write
-      id-token: write
+      contents: read
 
     steps:
       - uses: actions/checkout@v4
 
       - name: Select Xcode
         run: |
-          sudo xcode-select -s /Applications/Xcode_27.3.app/Contents/Developer
+          sudo xcode-select -s /Applications/Xcode_26.6.app/Contents/Developer
           xcodebuild -version
 
       - name: Test brand icons against canonical wordmark
@@ -173,9 +130,9 @@ jobs:
         uses: actions/cache@v4
         with:
           path: sloosh-iOS/build
-          key: deriveddata-v3-xcode27-arm64-${{ runner.os }}-${{ github.run_number }}
+          key: deriveddata-v3-xcode26-6-arm64-${{ runner.os }}-${{ github.run_number }}
           restore-keys: |
-            deriveddata-v3-xcode27-arm64-${{ runner.os }}-
+            deriveddata-v3-xcode26-6-arm64-${{ runner.os }}-
 
       - name: Build iOS App
         run: |
@@ -230,134 +187,9 @@ jobs:
           cp -R build/Build/Products/Release-iphoneos/sloosh.app Payload/
           zip -q -1 -r sloosh.ipa Payload
 
-      - name: Create Release
-        uses: softprops/action-gh-release@v2
-        if: github.event_name == 'push' || github.event_name == 'workflow_dispatch'
+      - name: Upload unsigned IPA
+        uses: actions/upload-artifact@v4
         with:
-          tag_name: build-${{ github.run_number }}
-          target_commitish: ${{ github.sha }}
-          name: Development Build #${{ github.run_number }}
-          body: |
-            Auto-generated IPA build from the latest commit.
-            **Note:** This is an unsigned IPA file. You need to use tools like TrollStore, AltStore, or SideStore to install it.
-          files: sloosh-iOS/sloosh.ipa
-          draft: false
-          prerelease: true
-        env:
-          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-
-      - name: Generate AltStore JSON
-        if: github.event_name == 'push' || github.event_name == 'workflow_dispatch'
-        env:
-          IS_PUBLIC_INPUT: ${{ github.event.inputs.publish_public }}
-          ALTSTORE_PRIVATE_PATH: ${{ secrets.ALTSTORE_PRIVATE_PATH }}
-        run: |
-          mkdir -p altstore
-          SIZE=$(stat -f%z sloosh-iOS/sloosh.ipa || echo 0)
-          DATE=$(date -u +"%Y-%m-%dT%H:%M:%SZ")
-
-          # Определяем приватный путь для личного AltStore
-          # Если в GitHub Secrets задан ALTSTORE_PRIVATE_PATH, используется он (никто не увидит в коде)
-          DEV_SLUG="${ALTSTORE_PRIVATE_PATH}"
-          if [ -z "$DEV_SLUG" ]; then
-            DEV_SLUG="insider-preview"
-          fi
-
-          # 1. ВСЕГДА обновляем личный закрытый источник AltStore (для разработчика)
-          mkdir -p "altstore/${DEV_SLUG}"
-          cat <<EOF > "altstore/${DEV_SLUG}/apps.json"
-          {
-            "name": "sloosh (Internal Dev)",
-            "identifier": "com.sloosh.ios.repo.dev",
-            "sourceURL": "https://sluvskii.github.io/iOS-sloosh/${DEV_SLUG}/apps.json",
-            "apps": [
-              {
-                "name": "sloosh",
-                "bundleIdentifier": "com.sloosh.ios",
-                "developerName": "sluvskii",
-                "version": "$FULL_VER",
-                "versionDate": "$DATE",
-                "versionDescription": "Internal Build #${{ github.run_number }}",
-                "downloadURL": "https://github.com/${{ github.repository }}/releases/download/build-${{ github.run_number }}/sloosh.ipa",
-                "localizedDescription": "sloosh — стриминг фильмов и сериалов (внутренняя тестовая сборка)",
-                "iconURL": "https://raw.githubusercontent.com/${{ github.repository }}/main/sloosh-iOS/sloosh/Resources/Assets.xcassets/AppIcon.appiconset/light.png",
-                "tintColor": "000000",
-                "size": $SIZE
-              }
-            ]
-          }
-          EOF
-
-          # 2. Определяем, является ли этот запуск официальным публичным релизом
-          if [ "$IS_PUBLIC_INPUT" = "true" ]; then
-            echo "[AltStore] Publishing build #${{ github.run_number }} to PUBLIC apps.json!"
-            cat <<EOF > altstore/apps.json
-          {
-            "name": "sloosh repo",
-            "identifier": "com.sloosh.ios.repo",
-            "sourceURL": "https://sluvskii.github.io/iOS-sloosh/apps.json",
-            "apps": [
-              {
-                "name": "sloosh",
-                "bundleIdentifier": "com.sloosh.ios",
-                "developerName": "sluvskii",
-                "version": "$FULL_VER",
-                "versionDate": "$DATE",
-                "versionDescription": "Release #${{ github.run_number }}",
-                "downloadURL": "https://github.com/${{ github.repository }}/releases/download/build-${{ github.run_number }}/sloosh.ipa",
-                "localizedDescription": "sloosh — стриминг фильмов и сериалов",
-                "iconURL": "https://raw.githubusercontent.com/${{ github.repository }}/main/sloosh-iOS/sloosh/Resources/Assets.xcassets/AppIcon.appiconset/light.png",
-                "tintColor": "000000",
-                "size": $SIZE
-              }
-            ]
-          }
-          EOF
-          else
-            echo "[AltStore] Development build: preserving existing PUBLIC apps.json"
-            # Сохраняем текущий публичный apps.json: сначала пробуем скачать с живого Pages, fallback — локальный шаблон
-            if ! curl -sSfL "https://sluvskii.github.io/iOS-sloosh/apps.json" -o altstore/apps.json; then
-              if [ -f altstore-public.json ]; then
-                cp altstore-public.json altstore/apps.json
-              fi
-            fi
-          fi
-
-          cp endpoint.json altstore/endpoint.json 2>/dev/null || true
-
-          echo "### 📱 AltStore Deployment Summary" >> $GITHUB_STEP_SUMMARY
-          echo "- **Private Dev Source**: \`https://sluvskii.github.io/iOS-sloosh/${DEV_SLUG}/apps.json\`" >> $GITHUB_STEP_SUMMARY
-          if [ "$IS_PUBLIC_INPUT" = "true" ]; then
-            echo "- **Public Source**: Updated to build #${{ github.run_number }}" >> $GITHUB_STEP_SUMMARY
-          else
-            echo "- **Public Source**: Frozen (unchanged)" >> $GITHUB_STEP_SUMMARY
-          fi
-
-      - name: Publish TV pairing page
-        if: github.event_name == 'push' || github.event_name == 'workflow_dispatch'
-        run: |
-          # Страница привязки телевизора: https://sluvskii.github.io/iOS-sloosh/pair/
-          rm -rf altstore/pair
-          cp -R pair altstore/pair
-          test -f altstore/pair/index.html
-
-      - name: Upload Pages Artifact
-        if: github.event_name == 'push' || github.event_name == 'workflow_dispatch'
-        uses: actions/upload-pages-artifact@v3
-        with:
-          path: ./altstore
-
-  deploy-altstore:
-    needs: build
-    if: github.event_name == 'push' || github.event_name == 'workflow_dispatch'
-    runs-on: ubuntu-latest
-    permissions:
-      pages: write
-      id-token: write
-    environment:
-      name: github-pages
-      url: ${{ steps.deployment.outputs.page_url }}
-    steps:
-      - name: Deploy to GitHub Pages
-        id: deployment
-        uses: actions/deploy-pages@v4
+          name: sloosh-macos26-unsigned-ipa
+          path: sloosh-iOS/sloosh.ipa
+          if-no-files-found: error
