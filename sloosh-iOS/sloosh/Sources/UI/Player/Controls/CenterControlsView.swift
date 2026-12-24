@@ -1,42 +1,21 @@
 import SwiftUI
 
-// MARK: - Центральные кнопки: -10с / Play-Pause / +10с
-// GlassEffectContainer объединяет все три кнопки в одну жидкую стеклянную поверхность
-
 struct CenterControlsView: View {
     @ObservedObject var vm: PlayerViewModel
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
+    @Environment(\.colorSchemeContrast) private var contrast
     @Namespace private var glassNS
-    @State private var seekBackwardFlash = false
-    @State private var seekForwardFlash = false
 
     var body: some View {
-        GlassEffectContainer(spacing: 24) {
+        GlassEffectContainer(spacing: 0) {
             HStack(spacing: 24) {
-                
                 if !vm.isMovie {
-                    // Previous Episode
-                    Button {
+                    episodeButton(.previous, enabled: vm.hasPreviousEpisode) {
                         vm.playPreviousEpisode()
-                        flash($seekBackwardFlash)
-                    } label: {
-                        Image(systemName: "backward.end.fill")
-                            .font(.system(size: 28, weight: .medium))
-                            .foregroundStyle(.white)
-                            .glassForeground(isEnabled: vm.hasPreviousEpisode)
-                            .frame(width: 56, height: 56)
-                            .contentShape(Circle())
-                            .scaleEffect(seekBackwardFlash ? 0.82 : 1.0)
-                            .animation(.spring(response: 0.2, dampingFraction: 0.6), value: seekBackwardFlash)
-                            .opacity(vm.hasPreviousEpisode ? 1.0 : 0.4)
                     }
-                    .disabled(!vm.hasPreviousEpisode)
-                    .accessibilityLabel("Предыдущая серия")
-                    .buttonStyle(.glassPress)
-                    .glassEffect(.regular.interactive(), in: .circle)
-                    .glassEffectID("backward", in: glassNS)
                 }
 
-                // Play / Pause
                 Button {
                     vm.togglePlayPause()
                 } label: {
@@ -45,14 +24,11 @@ struct CenterControlsView: View {
                             ProgressView()
                                 .progressViewStyle(.circular)
                                 .tint(.white)
-                                .glassForeground()
                                 .scaleEffect(1.6)
                         } else {
-                            Image(systemName: vm.isPlaying ? "pause.fill" : "play.fill")
-                                .font(.system(size: 40, weight: .bold))
-                                .foregroundStyle(.white)
-                                .glassForeground()
-                                .contentTransition(.symbolEffect(.replace))
+                            icon(vm.isPlaying ? .pause : .play)
+                                .id(vm.isPlaying)
+                                .transition(.opacity)
                         }
                     }
                     .frame(width: 80, height: 80)
@@ -60,39 +36,83 @@ struct CenterControlsView: View {
                 }
                 .accessibilityLabel(vm.isPlaying ? "Пауза" : "Воспроизвести")
                 .buttonStyle(.glassPress)
-                .glassEffect(.regular.interactive(), in: .circle)
-                .glassEffectID("playPause", in: glassNS)
-                .animation(.spring(response: 0.3, dampingFraction: 0.7), value: vm.isPlaying)
+                .animation(reduceMotion ? .easeOut(duration: 0.12) : .snappy(duration: 0.22), value: vm.isPlaying)
 
                 if !vm.isMovie {
-                    // Next Episode
-                    Button {
+                    episodeButton(.next, enabled: vm.hasNextEpisode) {
                         vm.playNextEpisode()
-                        flash($seekForwardFlash)
-                    } label: {
-                        Image(systemName: "forward.end.fill")
-                            .font(.system(size: 28, weight: .medium))
-                            .foregroundStyle(.white)
-                            .glassForeground(isEnabled: vm.hasNextEpisode)
-                            .frame(width: 56, height: 56)
-                            .contentShape(Circle())
-                            .scaleEffect(seekForwardFlash ? 0.82 : 1.0)
-                            .animation(.spring(response: 0.2, dampingFraction: 0.6), value: seekForwardFlash)
-                            .opacity(vm.hasNextEpisode ? 1.0 : 0.4)
                     }
-                    .disabled(!vm.hasNextEpisode)
-                    .accessibilityLabel("Следующая серия")
-                    .buttonStyle(.glassPress)
-                    .glassEffect(.regular.interactive(), in: .circle)
-                    .glassEffectID("forward", in: glassNS)
                 }
-                
             }
         }
     }
 
-    private func flash(_ flag: Binding<Bool>) {
-        flag.wrappedValue = true
-        DispatchQueue.main.asyncAfter(deadline: .now() + 0.15) { flag.wrappedValue = false }
+    private func episodeButton(_ symbol: TransportSymbol, enabled: Bool, action: @escaping () -> Void) -> some View {
+        Button(action: action) {
+            icon(symbol)
+                .frame(width: 56, height: 56)
+                .contentShape(Circle())
+        }
+        .buttonStyle(.glassPress)
+        .disabled(!enabled)
+        .opacity(enabled ? 1 : 0.4)
+        .accessibilityLabel(symbol == .previous ? "Предыдущая серия" : "Следующая серия")
+    }
+
+    @ViewBuilder
+    private func icon(_ symbol: TransportSymbol) -> some View {
+        if reduceTransparency || contrast == .increased {
+            Image(systemName: symbol.rawValue)
+                .font(.system(size: symbol.isEpisode ? 30 : 44, weight: .semibold))
+                .foregroundStyle(.white)
+                .shadow(color: .black, radius: 2)
+        } else {
+            // As in Moments, only the silhouette is glass. Padding belongs to the button.
+            symbol
+                .fill(Color.white.opacity(0.001))
+                .frame(width: symbol.isEpisode ? 36 : 48, height: symbol.isEpisode ? 30 : 48)
+                .glassEffect(.regular.interactive(), in: symbol)
+                .glassEffectID(symbol, in: glassNS)
+        }
+    }
+}
+
+private enum TransportSymbol: String, Shape {
+    case previous = "backward.end.fill"
+    case play = "play.fill"
+    case pause = "pause.fill"
+    case next = "forward.end.fill"
+
+    var isEpisode: Bool { self == .previous || self == .next }
+
+    func path(in rect: CGRect) -> Path {
+        let w = rect.width
+        let h = rect.height
+        var path = Path()
+        if self == .pause {
+            for x in [0.12, 0.59] as [CGFloat] {
+                path.addRoundedRect(in: CGRect(x: w * x, y: h * 0.04, width: w * 0.29, height: h * 0.92),
+                                    cornerSize: CGSize(width: w * 0.075, height: w * 0.075), style: .continuous)
+            }
+        } else {
+            // Shift the play triangle slightly right to balance its visual weight.
+            let left = isEpisode ? 0 : w * 0.14
+            let tip = CGPoint(x: w * (isEpisode ? 0.83 : 1.02), y: h / 2)
+            let top = CGPoint(x: left, y: -h * 0.04)
+            let bottom = CGPoint(x: left, y: h * 1.04)
+            let radius = h * 0.085
+            path.move(to: CGPoint(x: left, y: h / 2))
+            path.addArc(tangent1End: top, tangent2End: tip, radius: radius)
+            path.addArc(tangent1End: tip, tangent2End: bottom, radius: radius)
+            path.addArc(tangent1End: bottom, tangent2End: top, radius: radius)
+            path.closeSubpath()
+            if isEpisode {
+                path.addRoundedRect(in: CGRect(x: w * 0.82, y: 0, width: w * 0.18, height: h),
+                                    cornerSize: CGSize(width: w * 0.06, height: w * 0.06), style: .continuous)
+            }
+        }
+        let mirror = self == .previous
+        return path.applying(CGAffineTransform(a: mirror ? -1 : 1, b: 0, c: 0, d: 1,
+                                             tx: mirror ? rect.maxX : rect.minX, ty: rect.minY))
     }
 }
