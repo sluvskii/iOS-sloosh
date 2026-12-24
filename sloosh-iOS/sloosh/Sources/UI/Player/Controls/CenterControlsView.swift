@@ -3,6 +3,8 @@ import SwiftUI
 struct CenterControlsView: View {
     @ObservedObject var vm: PlayerViewModel
     let showBufferingIndicator: Bool
+    let showControls: Bool
+    let isSeeking: Bool
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
     @Environment(\.colorSchemeContrast) private var contrast
@@ -10,6 +12,19 @@ struct CenterControlsView: View {
     private var usesGlass: Bool { !reduceTransparency && contrast != .increased }
 
     var body: some View {
+        // Both views have the same layout center; only the transport row has
+        // HUD transforms. Symmetric episode buttons keep the play glyph centered.
+        ZStack(alignment: .center) {
+            transportButtons
+            if showBufferingIndicator {
+                PlaybackBufferingIndicator()
+                    .allowsHitTesting(false)
+                    .transition(.opacity)
+            }
+        }
+    }
+
+    private var transportButtons: some View {
         HStack(spacing: 24) {
             if !vm.isMovie {
                 episodeButton(.previous, enabled: vm.hasPreviousEpisode) {
@@ -35,6 +50,17 @@ struct CenterControlsView: View {
                 }
             }
         }
+        .scaleEffect(showControls ? 1.0 : 0.84)
+        .opacity(isSeeking ? 0 : 1)
+        .blur(radius: isSeeking ? 10 : 0)
+        .scaleEffect(isSeeking ? 0.92 : 1.0)
+        .animation(reduceMotion ? nil : .easeInOut(duration: 0.22), value: isSeeking)
+        .opacity(showControls ? 1 : 0)
+        .blur(radius: showControls ? 0 : 14)
+        .animation(reduceMotion ? nil : (showControls
+            ? .spring(duration: 0.38, bounce: 0.08) : .easeOut(duration: 0.26)), value: showControls)
+        .allowsHitTesting(showControls && !isSeeking)
+        .accessibilityHidden(!showControls || isSeeking)
     }
 
     @ViewBuilder

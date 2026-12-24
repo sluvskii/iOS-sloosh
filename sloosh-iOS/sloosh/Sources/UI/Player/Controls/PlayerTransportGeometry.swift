@@ -55,12 +55,15 @@ struct PlayPauseGlassShape: Shape {
     func path(in rect: CGRect) -> Path {
         let p = min(1, max(0, progress))
         let size = min(48, rect.width, rect.height)
+        // Slightly soften the triangle's outer corners; the two pause bars
+        // keep their original radius and dimensions at the end of the morph.
+        let outerRounding = 0.075 + 0.015 * (1 - p)
         let left = piece(
             from: [CGPoint(x: 0.14, y: -0.04), CGPoint(x: 0.50, y: 0.18),
                    CGPoint(x: 0.50, y: 0.82), CGPoint(x: 0.14, y: 1.04)],
             to: [CGPoint(x: 0.12, y: 0.04), CGPoint(x: 0.41, y: 0.04),
                  CGPoint(x: 0.41, y: 0.96), CGPoint(x: 0.12, y: 0.96)],
-            radii: [0.075, 0.075 * p, 0.075 * p, 0.075],
+            radii: [outerRounding, 0.075 * p, 0.075 * p, outerRounding],
             progress: p, size: size, in: rect
         )
         let right = piece(
@@ -68,7 +71,7 @@ struct PlayPauseGlassShape: Shape {
                    CGPoint(x: 1.01, y: 0.515), CGPoint(x: 0.498, y: 0.822)],
             to: [CGPoint(x: 0.59, y: 0.04), CGPoint(x: 0.88, y: 0.04),
                  CGPoint(x: 0.88, y: 0.96), CGPoint(x: 0.59, y: 0.96)],
-            radii: [0.075 * p, 0.075, 0.075, 0.075 * p],
+            radii: [0.075 * p, outerRounding, outerRounding, 0.075 * p],
             progress: p, size: size, in: rect
         )
         return left.union(right)
@@ -90,14 +93,20 @@ struct PlayPauseGlassShape: Shape {
             let next = vertices[(i + 1) % vertices.count]
             let incoming = hypot(previous.x - corner.x, previous.y - corner.y)
             let outgoing = hypot(next.x - corner.x, next.y - corner.y)
-            let distance = min(size * radii[i], min(incoming, outgoing) * 0.24)
+            let radius = size * radii[i]
+            let distance = min(radius, min(incoming, outgoing) * 0.24)
+            // The very short vertical edge at the triangle tip must not force
+            // an equally tiny rounding on the adjacent long diagonal. Blend
+            // back to the existing symmetric corner geometry for Pause.
+            let entryDistance = distance + (min(radius, incoming * 0.24) - distance) * (1 - progress)
+            let exitDistance = distance + (min(radius, outgoing * 0.24) - distance) * (1 - progress)
             let entry = incoming > 0 ? CGPoint(
-                x: corner.x + (previous.x - corner.x) * distance / incoming,
-                y: corner.y + (previous.y - corner.y) * distance / incoming
+                x: corner.x + (previous.x - corner.x) * entryDistance / incoming,
+                y: corner.y + (previous.y - corner.y) * entryDistance / incoming
             ) : corner
             let exit = outgoing > 0 ? CGPoint(
-                x: corner.x + (next.x - corner.x) * distance / outgoing,
-                y: corner.y + (next.y - corner.y) * distance / outgoing
+                x: corner.x + (next.x - corner.x) * exitDistance / outgoing,
+                y: corner.y + (next.y - corner.y) * exitDistance / outgoing
             ) : corner
             if i == 0 { path.move(to: entry) }
             else { path.addLine(to: entry) }

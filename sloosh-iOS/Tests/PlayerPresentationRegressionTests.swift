@@ -31,6 +31,12 @@ struct PlayerPresentationRegressionTests {
         precondition(play.contains(CGPoint(x: 40, y: 40)), "Play remains joined at the split")
         precondition(!pause.contains(CGPoint(x: 40, y: 40)), "Pause has a clear gap between bars")
         precondition(pause.contains(CGPoint(x: 30, y: 40)) && pause.contains(CGPoint(x: 52, y: 40)))
+        // Softer Play corners do not change the overall width or the Pause gap.
+        precondition(abs(play.boundingRect.width - 41.76) < 0.5)
+        for y in [CGFloat(30), 40, 50] {
+            precondition(!pause.contains(CGPoint(x: 40, y: y)))
+            precondition(pause.contains(CGPoint(x: 29, y: y)) && pause.contains(CGPoint(x: 52, y: y)))
+        }
 
         // Entry/lifecycle wiring, not a simulator UI assertion.
         let root = URL(fileURLWithPath: FileManager.default.currentDirectoryPath)
@@ -38,12 +44,22 @@ struct PlayerPresentationRegressionTests {
         let player = try String(contentsOf: root.appendingPathComponent("sloosh/Sources/UI/Player/PlayerView.swift"), encoding: .utf8)
         let bottom = try String(contentsOf: root.appendingPathComponent("sloosh/Sources/UI/Player/Controls/BottomRowView.swift"), encoding: .utf8)
         let hud = try String(contentsOf: root.appendingPathComponent("sloosh/Sources/UI/Player/Controls/PlayerControlsView.swift"), encoding: .utf8)
+        let center = try String(contentsOf: root.appendingPathComponent("sloosh/Sources/UI/Player/Controls/CenterControlsView.swift"), encoding: .utf8)
+        let container = try String(contentsOf: root.appendingPathComponent("sloosh/Sources/UI/Player/PlayerContainerView.swift"), encoding: .utf8)
         let cover = resume.components(separatedBy: ".fullScreenCover(item: $viewModel.activePresentation")[1]
             .components(separatedBy: "private func validateSavedCategoryIfNeeded")[0]
         precondition(cover.contains("PlayerView(") && !cover.contains("ProgressView("))
         precondition(player.contains(".task(id: viewModel.initialResolutionAttempt)") &&
                      player.contains("guard !Task.isCancelled, viewModel.canFinishInitialResolution"))
         precondition(bottom.contains("GlassEffectContainer(spacing: 0)") && !hud.contains("bottomActions"))
+        precondition(bottom.contains("if measurementOnly") && !bottom.contains(".strokeBorder("))
+        precondition(bottom.contains(".glassEffect(.regular, in: .capsule)") &&
+                     !bottom.contains(".glassEffect(.regular.interactive(), in: .capsule)"))
+        precondition(hud.contains(".overlayPreferenceValue(RightMenusBounds.self)") && hud.contains(".anchorPreference(key: RightMenusBounds.self"))
+        precondition(!hud.contains("CenterControlsView(") && container.contains("CenterControlsView("))
+        precondition(!container.contains("PlaybackBufferingIndicator()") && center.contains("ZStack(alignment: .center)") &&
+                     center.contains("PlaybackBufferingIndicator()"))
+        precondition(container.contains("direction == nil ? .regular : .regular.tint("))
         print("PASS: fixed spinner envelope, Play/Pause morph, Continue cover and control wiring")
     }
 }

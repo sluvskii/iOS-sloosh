@@ -22,6 +22,7 @@ struct BottomRowView: View, Equatable {
     let canSwitchSource: Bool
     let isSwitchingSource: Bool
     var onInteraction: (() -> Void)? = nil
+    var measurementOnly = false
 
     @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
     @Environment(\.colorSchemeContrast) private var colorSchemeContrast
@@ -29,6 +30,7 @@ struct BottomRowView: View, Equatable {
     private let speeds: [Float] = [0.5, 0.75, 1.0, 1.25, 1.5, 2.0]
 
     static func == (lhs: BottomRowView, rhs: BottomRowView) -> Bool {
+        lhs.measurementOnly == rhs.measurementOnly &&
         lhs.playbackRate == rhs.playbackRate &&
         lhs.currentQualityKey == rhs.currentQualityKey &&
         lhs.currentSubtitleUrl == rhs.currentSubtitleUrl &&
@@ -41,23 +43,27 @@ struct BottomRowView: View, Equatable {
     }
 
     var body: some View {
-        // This capsule is independent of the skip/party/seek effects in the HUD.
-        // Adaptive menu contents may change without resetting its effect identity.
-        GlassEffectContainer(spacing: 0) {
-            if reduceTransparency || colorSchemeContrast == .increased {
-                fittedMenus
-            } else {
-                fittedMenus
-                    .glassEffect(.regular.interactive(), in: .capsule)
+        if measurementOnly {
+            fittedMenus.hidden().allowsHitTesting(false).accessibilityHidden(true)
+        } else {
+            GlassEffectContainer(spacing: 0) {
+                if reduceTransparency || colorSchemeContrast == .increased {
+                    fittedMenus.background(.black.opacity(0.85), in: .capsule)
+                } else {
+                    fittedMenus
+                        .background {
+                            // One passive material. Menus are ordinary foreground
+                            // controls, not sources of a shared interactive glass.
+                            Capsule()
+                                .fill(Color.white.opacity(0.001))
+                                .glassEffect(.regular, in: .capsule)
+                                .allowsHitTesting(false)
+                                .accessibilityHidden(true)
+                        }
+                }
             }
+            .tint(.white)
         }
-        .background(.black.opacity(reduceTransparency || colorSchemeContrast == .increased ? 0.8 : 0.18), in: .capsule)
-        .overlay {
-            Capsule()
-                .strokeBorder(.white.opacity(colorSchemeContrast == .increased ? 0.45 : 0.14), lineWidth: 0.5)
-                .allowsHitTesting(false)
-        }
-        .tint(.white)
     }
 
     private var fittedMenus: some View {

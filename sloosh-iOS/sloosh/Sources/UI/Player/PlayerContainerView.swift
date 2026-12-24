@@ -85,14 +85,18 @@ struct PlayerContainerView: View {
                 .onAppear { vm.pipController = pipController }
                 .onChange(of: pipController) { _, newVal in vm.pipController = newVal }
 
-            // 3. Один индикатор на весь сеанс буферизации, вне анимаций панели.
-            if showBufferingIndicator {
-                PlaybackBufferingIndicator()
-                    .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .center)
-                    .allowsHitTesting(false)
-                    .ignoresSafeArea()
-                    .zIndex(9)
-                    .transition(.opacity)
+            // One fullscreen layout for transport and buffering. This remains mounted
+            // when the HUD hides or is locked; the spinner has no HUD transform.
+            if vm.error == nil && !vm.isClipMode {
+                CenterControlsView(
+                    vm: vm,
+                    showBufferingIndicator: showBufferingIndicator,
+                    showControls: showControls && !vm.isInterfaceLocked,
+                    isSeeking: isInteracting || multiSeekSeconds != nil
+                )
+                .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .center)
+                .ignoresSafeArea()
+                .zIndex(9)
             }
 
             // 4. Ошибка (показываем поверх видео, скрываем всё остальное)
@@ -145,7 +149,6 @@ struct PlayerContainerView: View {
                             isInteracting: $isInteracting,
                             showControls: showControls,
                             isSeeking: isSeeking,
-                            showBufferingIndicator: showBufferingIndicator,
                             onScrubBegan: { cancelDoubleTapState() },
                             onInteraction: {
                                 resetHideTimer()
@@ -797,7 +800,7 @@ extension AnyTransition {
     }
 }
 
-private struct PlaybackBufferingIndicator: View {
+struct PlaybackBufferingIndicator: View {
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @State private var startedAt = Date()
 
@@ -828,7 +831,7 @@ private struct PlaybackArcIcon: View {
                 arc.fill(.white).shadow(color: .black, radius: 2)
             } else {
                 arc.fill(Color.white.opacity(0.001))
-                    .glassEffect(.regular.tint(Color.white.opacity(0.22)), in: arc)
+                    .glassEffect(direction == nil ? .regular : .regular.tint(Color.white.opacity(0.22)), in: arc)
             }
         }
         .frame(width: PlaybackArc.diameter, height: PlaybackArc.diameter)
