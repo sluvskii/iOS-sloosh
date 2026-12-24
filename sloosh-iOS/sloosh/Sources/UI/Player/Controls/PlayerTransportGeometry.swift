@@ -71,9 +71,7 @@ struct PlayPauseGlassShape: Shape {
             radii: [0.075 * p, 0.075, 0.075, 0.075 * p],
             progress: p, size: size, in: rect
         )
-        var path = left
-        path.addPath(right)
-        return path
+        return left.union(right)
     }
 
     private func piece(
@@ -85,23 +83,25 @@ struct PlayPauseGlassShape: Shape {
             return CGPoint(x: rect.midX + (a.x + (b.x - a.x) * progress - 0.5) * size,
                            y: rect.midY + (a.y + (b.y - a.y) * progress - 0.5) * size)
         }
-        let start = vertices[0]
-        let end = vertices[vertices.count - 1]
         var path = Path()
-        path.move(to: CGPoint(x: (start.x + end.x) / 2, y: (start.y + end.y) / 2))
         for i in vertices.indices {
             let corner = vertices[i]
             let previous = vertices[(i + vertices.count - 1) % vertices.count]
             let next = vertices[(i + 1) % vertices.count]
-            let shortest = min(hypot(corner.x - previous.x, corner.y - previous.y),
-                               hypot(next.x - corner.x, next.y - corner.y))
-            // Short (nearly joined) edges must not let a rounding arc overshoot.
-            let radius = min(size * radii[i], shortest * 0.24)
-            if radius > 0 {
-                path.addArc(tangent1End: corner, tangent2End: next, radius: radius)
-            } else {
-                path.addLine(to: corner)
-            }
+            let incoming = hypot(previous.x - corner.x, previous.y - corner.y)
+            let outgoing = hypot(next.x - corner.x, next.y - corner.y)
+            let distance = min(size * radii[i], min(incoming, outgoing) * 0.24)
+            let entry = incoming > 0 ? CGPoint(
+                x: corner.x + (previous.x - corner.x) * distance / incoming,
+                y: corner.y + (previous.y - corner.y) * distance / incoming
+            ) : corner
+            let exit = outgoing > 0 ? CGPoint(
+                x: corner.x + (next.x - corner.x) * distance / outgoing,
+                y: corner.y + (next.y - corner.y) * distance / outgoing
+            ) : corner
+            if i == 0 { path.move(to: entry) }
+            else { path.addLine(to: entry) }
+            path.addQuadCurve(to: exit, control: corner)
         }
         path.closeSubpath()
         return path
