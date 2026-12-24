@@ -111,7 +111,6 @@ struct PlayerControlsView: View {
                                         onInteraction: onInteraction
                                     )
                                     .equatable()
-                                    .glassEffectID("bottomActions", in: bottomGlassNS)
                                 }
                                 .padding(.trailing, 8)
                             }

@@ -1,0 +1,49 @@
+import Foundation
+import SwiftUI
+
+@main
+struct PlayerPresentationRegressionTests {
+    static func main() throws {
+        let arcRect = CGRect(origin: .zero, size: CGSize(width: PlaybackArc.diameter, height: PlaybackArc.diameter))
+        let outerRadius = PlaybackArc.diameter * (0.39 + 0.115 / 2)
+        let arcEnvelope = CGRect(x: arcRect.midX - outerRadius, y: arcRect.midY - outerRadius,
+                                 width: outerRadius * 2, height: outerRadius * 2)
+        for i in 0...120 {
+            let angle = PlaybackArc.rotation(elapsed: Double(i) / 60, reduceMotion: false)
+            precondition(angle.isFinite && angle >= 0 && angle < 360)
+            let bounds = PlaybackArc(hasArrow: false, rotationDegrees: angle).path(in: arcRect).boundingRect
+            // The sweep naturally changes each frame's tight bounding box;
+            // it must never move outside the fixed radial envelope.
+            precondition(arcEnvelope.insetBy(dx: -0.5, dy: -0.5).contains(bounds))
+            precondition(bounds.width > 35 && bounds.height > 35)
+        }
+        precondition(PlaybackArc.rotation(elapsed: 0.9, reduceMotion: false) == 0)
+        precondition(PlaybackArc.rotation(elapsed: 12, reduceMotion: true) == 0)
+
+        let glyphFrame = CGRect(x: 0, y: 0, width: 80, height: 80)
+        for i in 0...60 {
+            let glyph = PlayPauseGlassShape(progress: CGFloat(i) / 60).path(in: glyphFrame)
+            precondition(glyphFrame.contains(glyph.boundingRect))
+            precondition(glyph.boundingRect.width > 33 && glyph.boundingRect.height > 40)
+        }
+        let play = PlayPauseGlassShape(progress: 0).path(in: glyphFrame)
+        let pause = PlayPauseGlassShape(progress: 1).path(in: glyphFrame)
+        precondition(play.contains(CGPoint(x: 40, y: 40)), "Play remains joined at the split")
+        precondition(!pause.contains(CGPoint(x: 40, y: 40)), "Pause has a clear gap between bars")
+        precondition(pause.contains(CGPoint(x: 30, y: 40)) && pause.contains(CGPoint(x: 52, y: 40)))
+
+        // Entry/lifecycle wiring, not a simulator UI assertion.
+        let root = URL(fileURLWithPath: FileManager.default.currentDirectoryPath)
+        let resume = try String(contentsOf: root.appendingPathComponent("sloosh/Sources/UI/Continue/ContinueView.swift"), encoding: .utf8)
+        let player = try String(contentsOf: root.appendingPathComponent("sloosh/Sources/UI/Player/PlayerView.swift"), encoding: .utf8)
+        let bottom = try String(contentsOf: root.appendingPathComponent("sloosh/Sources/UI/Player/Controls/BottomRowView.swift"), encoding: .utf8)
+        let hud = try String(contentsOf: root.appendingPathComponent("sloosh/Sources/UI/Player/Controls/PlayerControlsView.swift"), encoding: .utf8)
+        let cover = resume.components(separatedBy: ".fullScreenCover(item: $viewModel.activePresentation")[1]
+            .components(separatedBy: "private func validateSavedCategoryIfNeeded")[0]
+        precondition(cover.contains("PlayerView(") && !cover.contains("ProgressView("))
+        precondition(player.contains(".task(id: viewModel.initialResolutionAttempt)") &&
+                     player.contains("guard !Task.isCancelled, viewModel.canFinishInitialResolution"))
+        precondition(bottom.contains("GlassEffectContainer(spacing: 0)") && !hud.contains("bottomActions"))
+        print("PASS: fixed spinner envelope, Play/Pause morph, Continue cover and control wiring")
+    }
+}

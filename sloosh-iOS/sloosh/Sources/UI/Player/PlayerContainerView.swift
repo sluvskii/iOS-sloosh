@@ -62,9 +62,9 @@ struct PlayerContainerView: View {
     private let hideAnimation: Animation = .easeOut(duration: 0.26)
 
     private var animatedMinimizeCallback: (() -> Void)? {
-        guard let onMinimize else { return nil }
+        guard let onMinimize, vm.player != nil, !vm.isResolvingInitialConfiguration else { return nil }
         return {
-            guard !isTransitioningMinimize else { return }
+            guard !vm.isResolvingInitialConfiguration, !isTransitioningMinimize else { return }
             isTransitioningMinimize = true
             hideTask?.cancel()
             withAnimation(.easeOut(duration: 0.08)) {
@@ -88,6 +88,7 @@ struct PlayerContainerView: View {
             // 3. Один индикатор на весь сеанс буферизации, вне анимаций панели.
             if showBufferingIndicator {
                 PlaybackBufferingIndicator()
+                    .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .center)
                     .allowsHitTesting(false)
                     .ignoresSafeArea()
                     .zIndex(9)
@@ -798,33 +799,30 @@ extension AnyTransition {
 
 private struct PlaybackBufferingIndicator: View {
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
-    @State private var rotating = false
+    @State private var startedAt = Date()
 
     var body: some View {
-        PlaybackArcIcon(direction: nil)
-            .rotationEffect(.degrees(rotating ? 360 : 0))
-            .onChange(of: reduceMotion, initial: true) { _, reduced in
-                if reduced {
-                    withAnimation(nil) { rotating = false }
-                } else {
-                    withAnimation(.linear(duration: 0.9).repeatForever(autoreverses: false)) {
-                        rotating = true
-                    }
-                }
-            }
-            .accessibilityElement(children: .ignore)
-            .accessibilityLabel("Загрузка видео")
+        TimelineView(.animation(minimumInterval: 1.0 / 60.0, paused: reduceMotion)) { tick in
+            let angle = PlaybackArc.rotation(elapsed: tick.date.timeIntervalSince(startedAt), reduceMotion: reduceMotion)
+            // Move the path inside a fixed glass surface, not the glass-bearing view.
+            PlaybackArcIcon(direction: nil, rotationDegrees: angle)
+                .transaction { $0.animation = nil }
+        }
+        .frame(width: PlaybackArc.diameter, height: PlaybackArc.diameter)
+        .accessibilityElement(children: .ignore)
+        .accessibilityLabel("Загрузка видео")
     }
 }
 
 // One glass surface along the stroke, with no disc behind it.
 private struct PlaybackArcIcon: View {
     let direction: PlayerContainerView.TapSide?
+    var rotationDegrees: Double = 0
     @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
     @Environment(\.colorSchemeContrast) private var contrast
 
     var body: some View {
-        let arc = PlaybackArc(hasArrow: direction != nil)
+        let arc = PlaybackArc(hasArrow: direction != nil, rotationDegrees: rotationDegrees)
         Group {
             if reduceTransparency || contrast == .increased {
                 arc.fill(.white).shadow(color: .black, radius: 2)
@@ -833,39 +831,8 @@ private struct PlaybackArcIcon: View {
                     .glassEffect(.regular.tint(Color.white.opacity(0.22)), in: arc)
             }
         }
-        .frame(width: 48, height: 48)
+        .frame(width: PlaybackArc.diameter, height: PlaybackArc.diameter)
         .scaleEffect(x: direction == .left ? -1 : 1, y: 1)
-    }
-}
-
-private struct PlaybackArc: Shape {
-    let hasArrow: Bool
-
-    func path(in rect: CGRect) -> Path {
-        let size = min(rect.width, rect.height)
-        let center = CGPoint(x: rect.midX, y: rect.midY)
-        let radius = size * (hasArrow ? 0.32 : 0.39)
-        var line = Path()
-        line.addArc(center: center, radius: radius, startAngle: .degrees(hasArrow ? -22 : -12),
-                    endAngle: .degrees(270), clockwise: false)
-        let stroke = line.strokedPath(StrokeStyle(lineWidth: size * 0.115, lineCap: .round))
-        guard hasArrow else { return stroke }
-
-        let x = center.x
-        let y = center.y - radius
-        var head = Path()
-        head.move(to: CGPoint(x: x - size * 0.04, y: y - size * 0.11))
-        head.addLine(to: CGPoint(x: x - size * 0.04, y: y + size * 0.11))
-        head.addQuadCurve(to: CGPoint(x: x + size * 0.02, y: y + size * 0.14),
-                          control: CGPoint(x: x - size * 0.04, y: y + size * 0.18))
-        head.addLine(to: CGPoint(x: x + size * 0.18, y: y + size * 0.035))
-        head.addQuadCurve(to: CGPoint(x: x + size * 0.18, y: y - size * 0.035),
-                          control: CGPoint(x: x + size * 0.23, y: y))
-        head.addLine(to: CGPoint(x: x + size * 0.02, y: y - size * 0.14))
-        head.addQuadCurve(to: CGPoint(x: x - size * 0.04, y: y - size * 0.11),
-                          control: CGPoint(x: x - size * 0.04, y: y - size * 0.18))
-        head.closeSubpath()
-        return stroke.union(head)
     }
 }
 

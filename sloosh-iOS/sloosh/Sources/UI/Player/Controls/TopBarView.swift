@@ -47,6 +47,7 @@ struct TopBarView: View {
                     GlassEffectContainer(spacing: 8) {
                         HStack(alignment: .center, spacing: 8) {
                             TopBarRightDualActionsGroup(vm: vm, glassNamespace: rightGlassNS)
+                                .disabled(vm.isResolvingInitialConfiguration)
                             lockButton
                         }
                     }

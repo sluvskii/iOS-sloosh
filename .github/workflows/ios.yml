@@ -69,6 +69,14 @@ jobs:
       - name: Test auth word reveal and cinematic background
         run: bash sloosh-iOS/Tests/run-auth-presentation-tests.sh
 
+      - name: Test player presentation and transport geometry
+        run: |
+          cd sloosh-iOS
+          test_dir=$(mktemp -d)
+          trap 'rm -rf "$test_dir"' EXIT
+          swiftc -parse-as-library sloosh/Sources/UI/Player/Controls/PlayerTransportGeometry.swift Tests/PlayerPresentationRegressionTests.swift -o "$test_dir/player-presentation-tests"
+          "$test_dir/player-presentation-tests"
+
       - name: Test clip playback policy
         run: bash sloosh-iOS/Tests/run-clip-playback-tests.sh
 

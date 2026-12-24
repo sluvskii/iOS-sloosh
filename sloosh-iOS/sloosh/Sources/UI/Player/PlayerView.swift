@@ -151,31 +151,8 @@ struct PlayerPresenter: UIViewControllerRepresentable {
 // MARK: - PlayerView — публичная SwiftUI точка входа
 
 struct PlayerView: View {
-    let iframeUrl: String?
-    let fallbackTitle: String
-    let kpId: Int?
-    let season: Int?
-    let episode: Int?
-    let selectedVoiceover: String?
-    /// Pre-resolved direct stream URL. When set, skips iframe resolution and name-matching.
-    let directStreamUrl: String?
-    let voices: [String]
-    let subtitles: [PlaybackSubtitle]
-    let initialQuality: VideoQualityPreference?
-    let seriesResult: AllohaApiResult?
-    let customHeaders: [String: String]?
-    let mediaKey: String?
-    let tmdbId: Int?
-    let posterUrl: String?
-    let backdropUrl: String?
-    let logoUrl: String?
-    let streamSource: MediaStreamSource
-    let episodeSubtitles: [EpisodeKey: [PlaybackSubtitle]]
-    let initialPlaybackTime: Double?
-    let isInitiallyPaused: Bool
-    let backupAllohaResult: AllohaApiResult?
-    let backupCollapsResult: CollapsParser.ParseResult?
-
+    private let configuration: PlayerConfig
+    private let resolveInitialConfiguration: (@MainActor () async -> PlayerConfig?)?
     @StateObject private var viewModel = PlayerViewModel()
     @Environment(\.dismiss) private var dismissEnv
 
@@ -204,68 +181,51 @@ struct PlayerView: View {
         backupAllohaResult: AllohaApiResult? = nil,
         backupCollapsResult: CollapsParser.ParseResult? = nil
     ) {
-        self.iframeUrl = iframeUrl
-        self.fallbackTitle = fallbackTitle
-        self.kpId = kpId
-        self.season = season
-        self.episode = episode
-        self.selectedVoiceover = selectedVoiceover
-        self.directStreamUrl = directStreamUrl
-        self.voices = voices
-        self.subtitles = subtitles
-        self.initialQuality = initialQuality
-        self.seriesResult = seriesResult
-        self.customHeaders = customHeaders
-        self.mediaKey = mediaKey
-        self.tmdbId = tmdbId
-        self.posterUrl = posterUrl
-        self.backdropUrl = backdropUrl
-        self.logoUrl = logoUrl
-        self.streamSource = streamSource
-        self.episodeSubtitles = episodeSubtitles
-        self.initialPlaybackTime = initialPlaybackTime
-        self.isInitiallyPaused = isInitiallyPaused
-        self.backupAllohaResult = backupAllohaResult
-        self.backupCollapsResult = backupCollapsResult
+        self.init(config: PlayerConfig(
+            iframeUrl: iframeUrl,
+            title: fallbackTitle,
+            kpId: kpId,
+            season: season,
+            episode: episode,
+            voiceover: selectedVoiceover,
+            streamUrl: directStreamUrl,
+            voices: voices,
+            subtitles: subtitles,
+            quality: initialQuality,
+            seriesResult: seriesResult,
+            customHeaders: customHeaders,
+            mediaKey: mediaKey,
+            tmdbId: tmdbId,
+            posterUrl: posterUrl,
+            backdropUrl: backdropUrl,
+            logoUrl: logoUrl,
+            source: streamSource,
+            episodeSubtitles: episodeSubtitles,
+            initialPlaybackTime: initialPlaybackTime,
+            isInitiallyPaused: isInitiallyPaused,
+            backupAllohaResult: backupAllohaResult,
+            backupCollapsResult: backupCollapsResult
+        ))
     }
 
     init(config: PlayerConfig) {
-        self.init(
-            iframeUrl: config.iframeUrl,
-            fallbackTitle: config.title,
-            kpId: config.kpId,
-            season: config.season,
-            episode: config.episode,
-            selectedVoiceover: config.voiceover,
-            directStreamUrl: config.streamUrl,
-            voices: config.voices,
-            subtitles: config.subtitles,
-            initialQuality: config.quality,
-            seriesResult: config.seriesResult,
-            customHeaders: config.customHeaders,
-            mediaKey: config.mediaKey,
-            tmdbId: config.tmdbId,
-            posterUrl: config.posterUrl,
-            backdropUrl: config.backdropUrl,
-            logoUrl: config.logoUrl,
-            streamSource: config.source,
-            episodeSubtitles: config.episodeSubtitles,
-            initialPlaybackTime: config.initialPlaybackTime,
-            isInitiallyPaused: config.isInitiallyPaused,
-            backupAllohaResult: config.backupAllohaResult,
-            backupCollapsResult: config.backupCollapsResult
-        )
+        configuration = config
+        resolveInitialConfiguration = nil
+    }
+
+    init(
+        loading seed: PlayerConfig,
+        resolveInitialConfiguration: @escaping @MainActor () async -> PlayerConfig?
+    ) {
+        configuration = seed
+        self.resolveInitialConfiguration = resolveInitialConfiguration
     }
 
     var body: some View {
         PlayerPresenter(
             vm: viewModel,
-            onDismiss: {
-                dismissEnv()
-            },
-            onMinimize: {
-                dismissEnv()
-            }
+            onDismiss: { dismissEnv() },
+            onMinimize: { dismissEnv() }
         )
         .ignoresSafeArea()
         .preferredColorScheme(.dark)
@@ -277,57 +237,85 @@ struct PlayerView: View {
         }
         .onAppear {
             guard viewModel.player == nil else { return }
-            PlayerMiniSessionManager.shared.closeForReplacement(except: viewModel)
-            viewModel.player = AVPlayer()
-            viewModel.fallbackTitle = fallbackTitle
-            viewModel.targetQualityPreference = initialQuality
-            viewModel.seriesResult = seriesResult
-            viewModel.mediaKey = mediaKey
-            viewModel.tmdbId = tmdbId
-            viewModel.posterUrl = posterUrl
-            viewModel.backdropUrl = backdropUrl
-            viewModel.logoUrl = logoUrl
-            viewModel.streamSource = streamSource
-            viewModel.episodeSubtitles = episodeSubtitles
-            viewModel.backupAllohaResult = backupAllohaResult
-            viewModel.backupCollapsResult = backupCollapsResult
-
-            if isInitiallyPaused {
-                viewModel.isPausedByUser = true
-                viewModel.isPlaying = false
-            }
-
-            if let initTime = initialPlaybackTime, initTime > 0 {
-                viewModel.pendingSeekPosition = initTime
-                viewModel.isInitialSeekPending = true
-                viewModel.currentTime = initTime
-            }
-
-            if iframeUrl != nil || directStreamUrl != nil || (kpId != nil && kpId! > 0) || (tmdbId != nil && tmdbId! > 0) {
-                viewModel.load(
-                    iframeUrl: iframeUrl,
-                    kpId: kpId,
-                    season: season,
-                    episode: episode,
-                    selectedVoiceover: selectedVoiceover,
-                    directStreamUrl: directStreamUrl,
-                    voices: voices,
-                    subtitles: subtitles,
-                    customHeaders: customHeaders,
-                    mediaKey: mediaKey,
-                    tmdbId: tmdbId,
-                    posterUrl: posterUrl,
-                    backdropUrl: backdropUrl,
-                    logoUrl: logoUrl
-                )
+            if resolveInitialConfiguration == nil {
+                startPlayback(configuration)
             } else {
-                viewModel.error = "Нет URL для воспроизведения"
-                viewModel.isLoading = false
+                viewModel.fallbackTitle = configuration.title
+                viewModel.posterUrl = configuration.posterUrl
+                viewModel.backdropUrl = configuration.backdropUrl
+                viewModel.logoUrl = configuration.logoUrl
             }
         }
+        .task(id: viewModel.initialResolutionAttempt) {
+            guard !Task.isCancelled, let resolveInitialConfiguration,
+                  viewModel.canFinishInitialResolution else { return }
+            viewModel.isResolvingInitialConfiguration = true
+            guard let resolved = await resolveInitialConfiguration() else {
+                guard !Task.isCancelled, viewModel.canFinishInitialResolution else { return }
+                viewModel.error = "Не удалось подобрать источник для продолжения просмотра."
+                viewModel.isLoading = false
+                return
+            }
+            guard !Task.isCancelled, viewModel.canFinishInitialResolution else { return }
+            startPlayback(resolved)
+            viewModel.isResolvingInitialConfiguration = false
+        }
+    }
+
+    @MainActor
+    private func startPlayback(_ config: PlayerConfig) {
+        guard viewModel.canFinishInitialResolution else { return }
+        PlayerMiniSessionManager.shared.closeForReplacement(except: viewModel)
+        viewModel.player = AVPlayer()
+        viewModel.fallbackTitle = config.title
+        viewModel.targetQualityPreference = config.quality
+        viewModel.seriesResult = config.seriesResult
+        viewModel.mediaKey = config.mediaKey
+        viewModel.tmdbId = config.tmdbId
+        viewModel.posterUrl = config.posterUrl
+        viewModel.backdropUrl = config.backdropUrl
+        viewModel.logoUrl = config.logoUrl
+        viewModel.streamSource = config.source
+        viewModel.episodeSubtitles = config.episodeSubtitles
+        viewModel.backupAllohaResult = config.backupAllohaResult
+        viewModel.backupCollapsResult = config.backupCollapsResult
+
+        if config.isInitiallyPaused {
+            viewModel.isPausedByUser = true
+            viewModel.isPlaying = false
+        }
+
+        if let initTime = config.initialPlaybackTime, initTime > 0 {
+            viewModel.pendingSeekPosition = initTime
+            viewModel.isInitialSeekPending = true
+            viewModel.currentTime = initTime
+        }
+
+        guard config.iframeUrl != nil || config.streamUrl != nil ||
+                (config.kpId ?? 0) > 0 || (config.tmdbId ?? 0) > 0 else {
+            viewModel.error = "Нет URL для воспроизведения"
+            viewModel.isLoading = false
+            return
+        }
+
+        viewModel.load(
+            iframeUrl: config.iframeUrl,
+            kpId: config.kpId,
+            season: config.season,
+            episode: config.episode,
+            selectedVoiceover: config.voiceover,
+            directStreamUrl: config.streamUrl,
+            voices: config.voices,
+            subtitles: config.subtitles,
+            customHeaders: config.customHeaders,
+            mediaKey: config.mediaKey,
+            tmdbId: config.tmdbId,
+            posterUrl: config.posterUrl,
+            backdropUrl: config.backdropUrl,
+            logoUrl: config.logoUrl
+        )
     }
 }
-
 
 public struct PlayerSeasonSummary: Equatable, Hashable, Sendable {
     public let season: Int
@@ -364,7 +352,13 @@ class PlayerViewModel: ObservableObject {
     @Published var isBuffering = false
     @Published var isPlaying = false
     @Published var error: String?
-    
+    @Published var isResolvingInitialConfiguration = false
+    @Published private(set) var initialResolutionAttempt = 0
+
+    var canFinishInitialResolution: Bool {
+        player == nil && !isPreparedForDismiss && !isCleaningUp
+    }
+
     var isUserSeeking = false
     var isScrubbingTimeline = false
     var isPausedByUser = false
@@ -632,7 +626,7 @@ class PlayerViewModel: ObservableObject {
     private var wasPlayingBeforeReload: Bool = false
 
     var canSwitchStreamSource: Bool {
-        guard !isLocalPlayback else { return false }
+        guard !isLocalPlayback, !isResolvingInitialConfiguration else { return false }
         if backupAllohaResult != nil || backupCollapsResult != nil {
             return true
         }
@@ -792,8 +786,13 @@ class PlayerViewModel: ObservableObject {
 
     /// Честный повтор: инвалидирует кеши и перезапрашивает свежий поток у текущего источника с сохранением позиции.
     func retryPlayback(resetFullReResolveBudget: Bool = true) {
+        guard !isPreparedForDismiss, !isCleaningUp else { return }
         error = nil
         isLoading = true
+        if isResolvingInitialConfiguration {
+            initialResolutionAttempt &+= 1
+            return
+        }
         playbackRetryCount = 0
         failedMirrorUrls.removeAll()
         cancelStallRecovery()
@@ -5031,7 +5030,8 @@ class PlayerViewModel: ObservableObject {
     }
 
     func switchStreamSource(to targetSource: MediaStreamSource, automatic: Bool = false) {
-        guard !isLocalPlayback, !isSwitchingSource, !isPreparedForDismiss, !isCleaningUp else { return }
+        guard !isLocalPlayback, !isResolvingInitialConfiguration, !isSwitchingSource,
+              !isPreparedForDismiss, !isCleaningUp else { return }
         if targetSource == streamSource && !automatic { return }
 
         let savedTime: Double = {

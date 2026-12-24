@@ -112,47 +112,12 @@ struct ContinueView: View {
                     await viewModel.reload()
                 }
             }) { presentation in
-                if presentation.isReady, let playback = presentation.route {
-                    PlayerView(
-                        iframeUrl: playback.iframeUrl,
-                        fallbackTitle: playback.title,
-                        kpId: playback.kpId,
-                        season: playback.season,
-                        episode: playback.episode,
-                        selectedVoiceover: playback.voiceover,
-                        directStreamUrl: playback.streamUrl,
-                        voices: playback.voices,
-                        subtitles: playback.subtitles,
-                        initialQuality: playback.initialQuality,
-                        seriesResult: playback.seriesResult,
-                        customHeaders: playback.customHeaders,
-                        mediaKey: playback.mediaKey,
-                        tmdbId: playback.tmdbId,
-                        posterUrl: playback.posterUrl,
-                        backdropUrl: playback.backdropUrl,
-                        logoUrl: playback.logoUrl,
-                        streamSource: playback.streamSource,
-                        episodeSubtitles: playback.episodeSubtitles
-                    )
-                    .preferredColorScheme(.dark)
-                    .environment(\.colorScheme, .dark)
-                } else {
-                    ZStack {
-                        Color.black.edgesIgnoringSafeArea(.all)
-                        ProgressView()
-                            .progressViewStyle(CircularProgressViewStyle(tint: .white))
-                            .scaleEffect(1.5)
+                PlayerView(
+                    loading: viewModel.resumeSeed(for: presentation.item),
+                    resolveInitialConfiguration: {
+                        await viewModel.resolveResumeConfiguration(for: presentation.item)
                     }
-                    .preferredColorScheme(.dark)
-                    .environment(\.colorScheme, .dark)
-                }
-            }
-            .alert("Не удалось начать воспроизведение", isPresented: launchErrorBinding) {
-                Button("Понятно", role: .cancel) {
-                    viewModel.launchErrorMessage = nil
-                }
-            } message: {
-                Text(viewModel.launchErrorMessage ?? "")
+                )
             }
         }
     }
@@ -172,16 +137,6 @@ struct ContinueView: View {
         }
     }
 
-    private var launchErrorBinding: Binding<Bool> {
-        Binding(
-            get: { viewModel.launchErrorMessage != nil },
-            set: { isPresented in
-                if !isPresented {
-                    viewModel.launchErrorMessage = nil
-                }
-            }
-        )
-    }
 }
 
 private struct ContinueCategoryContentView: View {
@@ -272,9 +227,7 @@ private struct ContinueGalleryStageView: View {
                         isLaunching: viewModel.isLaunching,
                         emptyStateHeight: emptyStateHeight,
                         onResume: { item in
-                            Task {
-                                await viewModel.resume(item)
-                            }
+                            viewModel.resume(item)
                         },
                         onMarkCurrentEpisodeWatched: { item in
                             viewModel.markCurrentEpisodeWatched(item)
@@ -681,10 +634,8 @@ private struct ContinueWatchingItem: Identifiable {
 private final class ContinueViewModel: ObservableObject {
     @Published var items: [ContinueWatchingItem] = []
     @Published var isLoading = false
-    @Published var isLaunching = false
-    @Published var launchingTitle: String?
     @Published var activePresentation: ContinuePresentation?
-    @Published var launchErrorMessage: String?
+    var isLaunching: Bool { activePresentation != nil }
 
     private let store = PlaybackProgressStore.shared
     private var metadataBackfillAttempted = Set<String>()
@@ -994,22 +945,28 @@ private final class ContinueViewModel: ObservableObject {
         }
     }
 
-    func resume(_ item: ContinueWatchingItem) async {
-        if isLaunching { return }
+    func resume(_ item: ContinueWatchingItem) {
+        guard activePresentation == nil else { return }
+        activePresentation = ContinuePresentation(item: item)
+    }
 
-        isLaunching = true
-        launchingTitle = item.title
-        launchErrorMessage = nil
-        
-        let presId = abs(item.rootMediaKey.hashValue)
-        // Показываем загрузочный экран плеера моментально
-        activePresentation = ContinuePresentation(id: presId, isReady: false, title: item.title, route: nil)
-        
-        defer {
-            isLaunching = false
-            launchingTitle = nil
-        }
+    func resumeSeed(for item: ContinueWatchingItem) -> PlayerConfig {
+        PlayerConfig(
+            iframeUrl: nil,
+            title: item.title,
+            kpId: item.kpId,
+            season: item.record.season,
+            episode: item.record.episode,
+            mediaKey: item.rootMediaKey,
+            tmdbId: item.tmdbId,
+            posterUrl: item.posterUrl,
+            backdropUrl: item.backdropUrl,
+            logoUrl: item.logoUrl
+        )
+    }
 
+    func resolveResumeConfiguration(for item: ContinueWatchingItem) async -> PlayerConfig? {
+        guard !Task.isCancelled else { return nil }
         // Determine which source to try first:
         // 1. Last used source for this specific item (from store)
         // 2. User's preferred stream source setting from Settings
@@ -1027,33 +984,26 @@ private final class ContinueViewModel: ObservableObject {
             _ = await PlaybackAnalyticsService.shared.fetchMediaStats(mediaKey: statsKey)
         }
 
-        var route: ContinuePlaybackRoute? = nil
-
-        if initialSource == .source2 {
-            // Try Backup (Collaps) first, fall back to Primary (Alloha)
-            route = await resolveCollaps(for: item, statsPreloadTask: statsPreloadTask)
-            if route == nil {
-                route = await resolveAlloha(for: item, statsPreloadTask: statsPreloadTask)
+        defer { statsPreloadTask?.cancel() }
+        return await withTaskCancellationHandler { () async -> PlayerConfig? in
+            let first: PlayerConfig?
+            if initialSource == .source2 {
+                first = await resolveCollaps(for: item, statsPreloadTask: statsPreloadTask)
+            } else {
+                first = await resolveAlloha(for: item, statsPreloadTask: statsPreloadTask)
             }
-        } else {
-            // Try Primary (Alloha) first, fall back to Backup (Collaps)
-            route = await resolveAlloha(for: item, statsPreloadTask: statsPreloadTask)
-            if route == nil {
-                route = await resolveCollaps(for: item, statsPreloadTask: statsPreloadTask)
+            guard !Task.isCancelled else { return nil }
+            if let first { return first }
+            if initialSource == .source2 {
+                return await resolveAlloha(for: item, statsPreloadTask: statsPreloadTask)
             }
+            return await resolveCollaps(for: item, statsPreloadTask: statsPreloadTask)
+        } onCancel: {
+            statsPreloadTask?.cancel()
         }
-
-        guard let finalRoute = route else {
-            activePresentation = nil
-            launchErrorMessage = "Не удалось подобрать источник для продолжения просмотра."
-            return
-        }
-
-        // Обновляем презентацию In-Place (ID тот же, поэтому SwiftUI просто обновит содержимое модального окна)
-        activePresentation = ContinuePresentation(id: presId, isReady: true, title: item.title, route: finalRoute)
     }
 
-    private func resolveAlloha(for item: ContinueWatchingItem, statsPreloadTask: Task<Void, Never>? = nil) async -> ContinuePlaybackRoute? {
+    private func resolveAlloha(for item: ContinueWatchingItem, statsPreloadTask: Task<Void, Never>? = nil) async -> PlayerConfig? {
         do {
             let isTv = (item.record.season != nil && item.record.season! > 0) || (item.record.episode != nil && item.record.episode! > 0) || (item.metadata?.type?.lowercased() == "tv") || (item.metadata?.type?.lowercased() == "serial") || (item.metadata?.type?.lowercased() == "series")
             let result = try await AllohaRepository.shared.fetchMedia(
@@ -1063,6 +1013,7 @@ private final class ContinueViewModel: ObservableObject {
                 isTv: isTv
             )
             await statsPreloadTask?.value
+            guard !Task.isCancelled else { return nil }
             return makePlaybackRoute(
                 for: item,
                 result: result,
@@ -1076,7 +1027,7 @@ private final class ContinueViewModel: ObservableObject {
         }
     }
 
-    private func resolveCollaps(for item: ContinueWatchingItem, statsPreloadTask: Task<Void, Never>? = nil) async -> ContinuePlaybackRoute? {
+    private func resolveCollaps(for item: ContinueWatchingItem, statsPreloadTask: Task<Void, Never>? = nil) async -> PlayerConfig? {
         do {
             let isTv = (item.record.season != nil && item.record.season! > 0) || (item.record.episode != nil && item.record.episode! > 0) || (item.metadata?.type?.lowercased() == "tv") || (item.metadata?.type?.lowercased() == "serial") || (item.metadata?.type?.lowercased() == "series")
             guard let parseResult = try await CollapsRepository.shared.fetchMedia(
@@ -1088,6 +1039,7 @@ private final class ContinueViewModel: ObservableObject {
                 return nil
             }
             await statsPreloadTask?.value
+            guard !Task.isCancelled else { return nil }
             return makePlaybackRoute(
                 for: item,
                 result: parseResult.apiResult,
@@ -1108,7 +1060,7 @@ private final class ContinueViewModel: ObservableObject {
         customHeaders: [String: String]?,
         movieSubtitles: [PlaybackSubtitle],
         episodeSubtitles: [EpisodeKey: [PlaybackSubtitle]]
-    ) -> ContinuePlaybackRoute? {
+    ) -> PlayerConfig? {
         let preferredQuality = preferredQualityForResume()
         let sourceKey = source == .source2 ? "collaps" : "alloha"
         let savedVoiceover = store.loadLastVoiceover(mediaKey: item.rootMediaKey, source: sourceKey)
@@ -1189,7 +1141,7 @@ private final class ContinueViewModel: ObservableObject {
 
             let subs = episodeSubtitles[EpisodeKey(season: finalSeason.season, episode: finalEpisode.episode)] ?? []
 
-            return ContinuePlaybackRoute(
+            return PlayerConfig(
                 iframeUrl: translation.iframeUrl.isEmpty ? nil : translation.iframeUrl,
                 title: item.title,
                 kpId: item.kpId,
@@ -1198,16 +1150,16 @@ private final class ContinueViewModel: ObservableObject {
                 voiceover: translation.name,
                 streamUrl: (source == .source2 && translation.streamUrl?.isEmpty == false) ? translation.streamUrl : nil,
                 voices: result.allTranslationNames,
-                initialQuality: preferredQuality,
+                subtitles: subs,
+                quality: preferredQuality,
                 seriesResult: result,
+                customHeaders: customHeaders,
                 mediaKey: item.rootMediaKey,
                 tmdbId: item.tmdbId,
                 posterUrl: item.posterUrl,
                 backdropUrl: item.backdropUrl,
                 logoUrl: item.logoUrl,
-                streamSource: source,
-                customHeaders: customHeaders,
-                subtitles: subs,
+                source: source,
                 episodeSubtitles: episodeSubtitles
             )
         }
@@ -1232,26 +1184,23 @@ private final class ContinueViewModel: ObservableObject {
             store.saveLastStreamSource(mediaKey: "kp_\(item.kpId)", source: source)
         }
 
-        return ContinuePlaybackRoute(
+        return PlayerConfig(
             iframeUrl: translation.iframeUrl.isEmpty ? nil : translation.iframeUrl,
             title: item.title,
             kpId: item.kpId,
-            season: nil,
-            episode: nil,
             voiceover: translation.name,
             streamUrl: (source == .source2 && translation.streamUrl?.isEmpty == false) ? translation.streamUrl : nil,
             voices: result.allTranslationNames,
-            initialQuality: preferredQuality,
+            subtitles: movieSubtitles,
+            quality: preferredQuality,
             seriesResult: result,
+            customHeaders: customHeaders,
             mediaKey: item.rootMediaKey,
             tmdbId: item.tmdbId,
             posterUrl: item.posterUrl,
             backdropUrl: item.backdropUrl,
             logoUrl: item.logoUrl,
-            streamSource: source,
-            customHeaders: customHeaders,
-            subtitles: movieSubtitles,
-            episodeSubtitles: [:]
+            source: source
         )
     }
 
@@ -1291,34 +1240,9 @@ private final class ContinueViewModel: ObservableObject {
     }
 }
 
-private struct ContinuePlaybackRoute: Identifiable {
-    let id = UUID()
-    let iframeUrl: String?
-    let title: String
-    let kpId: Int
-    let season: Int?
-    let episode: Int?
-    let voiceover: String?
-    let streamUrl: String?
-    let voices: [String]
-    let initialQuality: VideoQualityPreference?
-    let seriesResult: AllohaApiResult?
-    let mediaKey: String
-    let tmdbId: Int?
-    let posterUrl: String?
-    let backdropUrl: String?
-    let logoUrl: String?
-    let streamSource: MediaStreamSource
-    let customHeaders: [String: String]?
-    let subtitles: [PlaybackSubtitle]
-    let episodeSubtitles: [EpisodeKey: [PlaybackSubtitle]]
-}
-
 private struct ContinuePresentation: Identifiable {
-    let id: Int // kpId
-    var isReady: Bool = false
-    var title: String
-    var route: ContinuePlaybackRoute?
+    let id = UUID()
+    let item: ContinueWatchingItem
 }
 
 private struct ContinueWatchingCard: View, Equatable {

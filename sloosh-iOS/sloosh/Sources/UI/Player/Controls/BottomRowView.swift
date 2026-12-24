@@ -23,6 +23,9 @@ struct BottomRowView: View, Equatable {
     let isSwitchingSource: Bool
     var onInteraction: (() -> Void)? = nil
 
+    @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
+    @Environment(\.colorSchemeContrast) private var colorSchemeContrast
+
     private let speeds: [Float] = [0.5, 0.75, 1.0, 1.25, 1.5, 2.0]
 
     static func == (lhs: BottomRowView, rhs: BottomRowView) -> Bool {
@@ -38,6 +41,26 @@ struct BottomRowView: View, Equatable {
     }
 
     var body: some View {
+        // This capsule is independent of the skip/party/seek effects in the HUD.
+        // Adaptive menu contents may change without resetting its effect identity.
+        GlassEffectContainer(spacing: 0) {
+            if reduceTransparency || colorSchemeContrast == .increased {
+                fittedMenus
+            } else {
+                fittedMenus
+                    .glassEffect(.regular.interactive(), in: .capsule)
+            }
+        }
+        .background(.black.opacity(reduceTransparency || colorSchemeContrast == .increased ? 0.8 : 0.18), in: .capsule)
+        .overlay {
+            Capsule()
+                .strokeBorder(.white.opacity(colorSchemeContrast == .increased ? 0.45 : 0.14), lineWidth: 0.5)
+                .allowsHitTesting(false)
+        }
+        .tint(.white)
+    }
+
+    private var fittedMenus: some View {
         ViewThatFits(in: .horizontal) {
             controlsRow(density: .full, horizontalPadding: 9.5)
             controlsRow(density: .compact, horizontalPadding: 8)
@@ -45,8 +68,6 @@ struct BottomRowView: View, Equatable {
         }
         .padding(.horizontal, 4)
         .frame(height: 44)
-        .glassEffect(.regular.interactive(), in: .capsule)
-        .tint(.white)
     }
 
     @ViewBuilder
