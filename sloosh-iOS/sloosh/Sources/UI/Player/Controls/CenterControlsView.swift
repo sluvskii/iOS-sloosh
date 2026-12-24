@@ -5,43 +5,51 @@ struct CenterControlsView: View {
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
     @Environment(\.colorSchemeContrast) private var contrast
-    @Namespace private var glassNS
+
+    private var symbolTransition: AnyTransition {
+        reduceMotion ? .opacity : .scale(scale: 0.55).combined(with: .opacity)
+    }
+
+    private var usesGlass: Bool { !reduceTransparency && contrast != .increased }
 
     var body: some View {
-        GlassEffectContainer(spacing: 0) {
-            HStack(spacing: 24) {
-                if !vm.isMovie {
-                    episodeButton(.previous, enabled: vm.hasPreviousEpisode) {
-                        vm.playPreviousEpisode()
+        HStack(spacing: 24) {
+            if !vm.isMovie {
+                episodeButton(.previous, enabled: vm.hasPreviousEpisode) {
+                    vm.playPreviousEpisode()
+                }
+            }
+
+            Button {
+                vm.togglePlayPause()
+            } label: {
+                // Keep the button mounted while the outgoing and incoming glass
+                // surfaces animate independently, without a shared glass identity.
+                ZStack {
+                    if vm.isLoading || vm.isBuffering {
+                        ProgressView()
+                            .progressViewStyle(.circular)
+                            .tint(.white)
+                            .scaleEffect(1.6)
+                            .transition(.opacity)
+                    } else if vm.isPlaying {
+                        icon(.pause).transition(symbolTransition)
+                    } else {
+                        icon(.play).transition(symbolTransition)
                     }
                 }
+                .frame(width: 80, height: 80)
+                .contentShape(Circle())
+                .animation(reduceMotion ? .easeOut(duration: 0.14) : .spring(duration: 0.3, bounce: 0.16),
+                           value: vm.isPlaying)
+                .animation(.easeOut(duration: 0.16), value: vm.isLoading || vm.isBuffering)
+            }
+            .accessibilityLabel(vm.isPlaying ? "Пауза" : "Воспроизвести")
+            .buttonStyle(TransportStyle(fadeOnPress: reduceMotion || !usesGlass))
 
-                Button {
-                    vm.togglePlayPause()
-                } label: {
-                    Group {
-                        if vm.isLoading || vm.isBuffering {
-                            ProgressView()
-                                .progressViewStyle(.circular)
-                                .tint(.white)
-                                .scaleEffect(1.6)
-                        } else {
-                            icon(vm.isPlaying ? .pause : .play)
-                                .id(vm.isPlaying)
-                                .transition(.opacity)
-                        }
-                    }
-                    .frame(width: 80, height: 80)
-                    .contentShape(Circle())
-                }
-                .accessibilityLabel(vm.isPlaying ? "Пауза" : "Воспроизвести")
-                .buttonStyle(TransportStyle())
-                .animation(reduceMotion ? .easeOut(duration: 0.12) : .snappy(duration: 0.22), value: vm.isPlaying)
-
-                if !vm.isMovie {
-                    episodeButton(.next, enabled: vm.hasNextEpisode) {
-                        vm.playNextEpisode()
-                    }
+            if !vm.isMovie {
+                episodeButton(.next, enabled: vm.hasNextEpisode) {
+                    vm.playNextEpisode()
                 }
             }
         }
@@ -53,7 +61,7 @@ struct CenterControlsView: View {
                 .frame(width: 56, height: 56)
                 .contentShape(Circle())
         }
-        .buttonStyle(TransportStyle())
+        .buttonStyle(TransportStyle(fadeOnPress: reduceMotion || !usesGlass))
         .disabled(!enabled)
         .opacity(enabled ? 1 : 0.4)
         .accessibilityLabel(symbol == .previous ? "Предыдущая серия" : "Следующая серия")
@@ -61,43 +69,28 @@ struct CenterControlsView: View {
 
     @ViewBuilder
     private func icon(_ symbol: TransportSymbol) -> some View {
-        if reduceTransparency || contrast == .increased {
+        if !usesGlass {
             Image(systemName: symbol.rawValue)
                 .font(.system(size: symbol.isEpisode ? 30 : 44, weight: .semibold))
                 .foregroundStyle(.white)
                 .shadow(color: .black, radius: 2)
         } else {
-            TransportGlassIcon(symbol: symbol, namespace: glassNS)
+            // Give the native interaction the full button bounds. Only the
+            // centered symbol path contributes visible glass.
+            symbol
+                .fill(Color.white.opacity(0.001))
+                .frame(width: symbol.isEpisode ? 56 : 80, height: symbol.isEpisode ? 56 : 80)
+                .glassEffect(.regular.interactive(!reduceMotion), in: symbol)
         }
     }
 }
 
-private extension EnvironmentValues {
-    @Entry var transportPressed: Bool = false
-}
-
 private struct TransportStyle: ButtonStyle {
+    let fadeOnPress: Bool
+
     func makeBody(configuration: Configuration) -> some View {
-        configuration.label.environment(\.transportPressed, configuration.isPressed)
-    }
-}
-
-private struct TransportGlassIcon: View {
-    let symbol: TransportSymbol
-    let namespace: Namespace.ID
-    @Environment(\.transportPressed) private var pressed
-    @Environment(\.accessibilityReduceMotion) private var reduceMotion
-
-    var body: some View {
-        // Interactive glass adds a circular hotspot across disconnected strokes.
-        // Tint the whole silhouette and keep the larger button target stationary.
-        symbol
-            .fill(Color.white.opacity(0.001))
-            .frame(width: symbol.isEpisode ? 36 : 48, height: symbol.isEpisode ? 30 : 48)
-            .glassEffect(.regular.tint(pressed ? Color.white.opacity(0.35) : nil), in: symbol)
-            .glassEffectID(symbol, in: namespace)
-            .scaleEffect(pressed && !reduceMotion ? 1.10 : 1)
-            .animation(reduceMotion ? .easeOut(duration: 0.1) : .snappy(duration: 0.2), value: pressed)
+        configuration.label
+            .opacity(fadeOnPress && configuration.isPressed ? 0.65 : 1)
     }
 }
 
@@ -110,8 +103,8 @@ private enum TransportSymbol: String, Shape {
     var isEpisode: Bool { self == .previous || self == .next }
 
     func path(in rect: CGRect) -> Path {
-        let w = rect.width
-        let h = rect.height
+        let w: CGFloat = isEpisode ? 36 : 48
+        let h: CGFloat = isEpisode ? 30 : 48
         var path = Path()
         if self == .pause {
             for x in [0.12, 0.59] as [CGFloat] {
@@ -137,6 +130,6 @@ private enum TransportSymbol: String, Shape {
         }
         let mirror = self == .previous
         return path.applying(CGAffineTransform(a: mirror ? -1 : 1, b: 0, c: 0, d: 1,
-                                             tx: mirror ? rect.maxX : rect.minX, ty: rect.minY))
+                                             tx: rect.midX + (mirror ? w / 2 : -w / 2), ty: rect.midY - h / 2))
     }
 }
