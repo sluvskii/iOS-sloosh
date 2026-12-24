@@ -35,7 +35,7 @@ struct CenterControlsView: View {
                     .contentShape(Circle())
                 }
                 .accessibilityLabel(vm.isPlaying ? "Пауза" : "Воспроизвести")
-                .buttonStyle(.glassPress)
+                .buttonStyle(TransportStyle())
                 .animation(reduceMotion ? .easeOut(duration: 0.12) : .snappy(duration: 0.22), value: vm.isPlaying)
 
                 if !vm.isMovie {
@@ -53,7 +53,7 @@ struct CenterControlsView: View {
                 .frame(width: 56, height: 56)
                 .contentShape(Circle())
         }
-        .buttonStyle(.glassPress)
+        .buttonStyle(TransportStyle())
         .disabled(!enabled)
         .opacity(enabled ? 1 : 0.4)
         .accessibilityLabel(symbol == .previous ? "Предыдущая серия" : "Следующая серия")
@@ -67,13 +67,37 @@ struct CenterControlsView: View {
                 .foregroundStyle(.white)
                 .shadow(color: .black, radius: 2)
         } else {
-            // As in Moments, only the silhouette is glass. Padding belongs to the button.
-            symbol
-                .fill(Color.white.opacity(0.001))
-                .frame(width: symbol.isEpisode ? 36 : 48, height: symbol.isEpisode ? 30 : 48)
-                .glassEffect(.regular.interactive(), in: symbol)
-                .glassEffectID(symbol, in: glassNS)
+            TransportGlassIcon(symbol: symbol, namespace: glassNS)
         }
+    }
+}
+
+private extension EnvironmentValues {
+    @Entry var transportPressed: Bool = false
+}
+
+private struct TransportStyle: ButtonStyle {
+    func makeBody(configuration: Configuration) -> some View {
+        configuration.label.environment(\.transportPressed, configuration.isPressed)
+    }
+}
+
+private struct TransportGlassIcon: View {
+    let symbol: TransportSymbol
+    let namespace: Namespace.ID
+    @Environment(\.transportPressed) private var pressed
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+
+    var body: some View {
+        // Interactive glass adds a circular hotspot across disconnected strokes.
+        // Tint the whole silhouette and keep the larger button target stationary.
+        symbol
+            .fill(Color.white.opacity(0.001))
+            .frame(width: symbol.isEpisode ? 36 : 48, height: symbol.isEpisode ? 30 : 48)
+            .glassEffect(.regular.tint(pressed ? Color.white.opacity(0.35) : nil), in: symbol)
+            .glassEffectID(symbol, in: namespace)
+            .scaleEffect(pressed && !reduceMotion ? 1.10 : 1)
+            .animation(reduceMotion ? .easeOut(duration: 0.1) : .snappy(duration: 0.2), value: pressed)
     }
 }
 
