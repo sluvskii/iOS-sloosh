@@ -48,7 +48,7 @@ jobs:
         continue-on-error: true
 
   build:
-    runs-on: xcode-27
+    runs-on: macos-15
     permissions:
       contents: write
       pages: write
@@ -58,9 +58,7 @@ jobs:
       - uses: actions/checkout@v4
 
       - name: Select Xcode
-        run: |
-          sudo xcode-select -s /Applications/Xcode_27.3.app/Contents/Developer
-          xcodebuild -version
+        run: sudo xcode-select -s /Applications/Xcode_26.0.1.app/Contents/Developer
 
       - name: Test brand icons against canonical wordmark
         run: |
@@ -173,9 +171,9 @@ jobs:
         uses: actions/cache@v4
         with:
           path: sloosh-iOS/build
-          key: deriveddata-v3-xcode27-arm64-${{ runner.os }}-${{ github.run_number }}
+          key: deriveddata-v2-${{ runner.os }}-${{ github.run_number }}
           restore-keys: |
-            deriveddata-v3-xcode27-arm64-${{ runner.os }}-
+            deriveddata-v2-${{ runner.os }}-
 
       - name: Build iOS App
         run: |
