@@ -39,8 +39,7 @@ struct PlayerContainerView: View {
     @State private var activeTapSide: TapSide? = nil
     @State private var multiSeekSeconds: Int? = nil
     @State private var initialSeekTime: Double = 0
-    @State private var showStandaloneBuffering = false
-    @State private var bufferingDebounceTask: Task<Void, Never>?
+    @State private var showBufferingIndicator = false
     @State private var isHoldSpeedActive = false
     @State private var holdSpeedEndedAt: Date = .distantPast
     @State private var zoomFeedbackText: String? = nil
@@ -50,13 +49,13 @@ struct PlayerContainerView: View {
 
     enum TapSide { case left, right }
 
-    private var shouldShowStandaloneBuffering: Bool {
-        guard vm.error == nil, !vm.isClipMode else { return false }
-        guard vm.isLoading || vm.isBuffering else { return false }
-        guard !isInteracting, multiSeekSeconds == nil else { return false }
-        // Когда центр контролов виден — спиннер уже крутится внутри кнопки Play/Pause
-        let centerControlsVisible = showControls && !vm.isInterfaceLocked
-        return !centerControlsVisible
+    private enum BufferingPhase: Equatable { case hidden, loading, waiting }
+
+    // HUD visibility and interface lock must never restart an active spinner.
+    private var bufferingPhase: BufferingPhase {
+        guard vm.error == nil, !vm.isClipMode, !isInteracting, multiSeekSeconds == nil else { return .hidden }
+        if vm.isLoading { return .loading }
+        return vm.isBuffering ? .waiting : .hidden
     }
 
     private let showAnimation: Animation = .spring(duration: 0.38, bounce: 0.08)
@@ -86,11 +85,13 @@ struct PlayerContainerView: View {
                 .onAppear { vm.pipController = pipController }
                 .onChange(of: pipController) { _, newVal in vm.pipController = newVal }
 
-            // 3. Индикатор буферизации при скрытом интерфейсе или блокировке экрана (точно совпадает по размеру и стилю с кнопкой Play)
-            if showStandaloneBuffering {
-                standaloneBufferingView
+            // 3. Один индикатор на весь сеанс буферизации, вне анимаций панели.
+            if showBufferingIndicator {
+                PlaybackBufferingIndicator()
+                    .allowsHitTesting(false)
+                    .ignoresSafeArea()
                     .zIndex(9)
-                    .transition(.blurFade)
+                    .transition(.opacity)
             }
 
             // 4. Ошибка (показываем поверх видео, скрываем всё остальное)
@@ -143,6 +144,7 @@ struct PlayerContainerView: View {
                             isInteracting: $isInteracting,
                             showControls: showControls,
                             isSeeking: isSeeking,
+                            showBufferingIndicator: showBufferingIndicator,
                             onScrubBegan: { cancelDoubleTapState() },
                             onInteraction: {
                                 resetHideTimer()
@@ -224,12 +226,10 @@ struct PlayerContainerView: View {
         .onAppear {
             scheduleAutoHide()
             setupWatchPartySync()
-            syncStandaloneBuffering(immediate: true)
         }
         .onDisappear {
             hideTask?.cancel()
             lockHideTask?.cancel()
-            bufferingDebounceTask?.cancel()
             zoomFeedbackTask?.cancel()
             cancelDoubleTapState()
             endHoldSpeedIfNeeded()
@@ -238,14 +238,15 @@ struct PlayerContainerView: View {
                 watchPartyRepo.leaveSession()
             }
         }
-        .onChange(of: shouldShowStandaloneBuffering) { _, shouldShow in
-            // Если контролы только что скрылись во время уже идущей буферизации или это начальная загрузка — показываем сразу без мигания
-            syncStandaloneBuffering(immediate: !shouldShow || vm.isLoading || !showControls && showStandaloneBuffering)
-        }
-        .onChange(of: showControls) { oldShown, newShown in
-            // Бесшовная передача эстафеты спиннера: если скрываем контролы прямо во время буферизации — не ждём 260мс
-            if oldShown && !newShown && shouldShowStandaloneBuffering {
-                syncStandaloneBuffering(immediate: true)
+        .task(id: bufferingPhase) { [phase = bufferingPhase] in
+            // Filter short HLS stalls, but never interrupt a visible loading arc.
+            if phase == .waiting && !showBufferingIndicator {
+                do { try await Task.sleep(for: .milliseconds(260)) }
+                catch { return }
+            }
+            guard !Task.isCancelled, phase == bufferingPhase else { return }
+            withAnimation(.easeOut(duration: 0.16)) {
+                showBufferingIndicator = phase != .hidden
             }
         }
         .onChange(of: vm.isPlaying) { _, playing in
@@ -349,51 +350,7 @@ struct PlayerContainerView: View {
         }
     }
 
-    // MARK: - Standalone buffering, hold-to-2x & zoom feedback helpers
-
-    private var standaloneBufferingView: some View {
-        ProgressView()
-            .progressViewStyle(.circular)
-            .tint(.white.opacity(0.65))
-            .blendMode(.plusLighter)
-            .scaleEffect(1.6)
-            .frame(width: 80, height: 80)
-            .glassEffect(.regular, in: .circle)
-            .allowsHitTesting(false)
-            .ignoresSafeArea()
-    }
-
-    private func syncStandaloneBuffering(immediate: Bool) {
-        bufferingDebounceTask?.cancel()
-        bufferingDebounceTask = nil
-
-        guard shouldShowStandaloneBuffering else {
-            if showStandaloneBuffering {
-                withAnimation(.easeOut(duration: 0.18)) {
-                    showStandaloneBuffering = false
-                }
-            }
-            return
-        }
-
-        if immediate {
-            if !showStandaloneBuffering {
-                withAnimation(.easeInOut(duration: 0.2)) {
-                    showStandaloneBuffering = true
-                }
-            }
-            return
-        }
-
-        // Небольшая задержка отсекает короткие (<260мс) микро-стыки сегментов HLS
-        bufferingDebounceTask = Task { @MainActor in
-            try? await Task.sleep(for: .milliseconds(260))
-            guard !Task.isCancelled, self.shouldShowStandaloneBuffering else { return }
-            withAnimation(.easeInOut(duration: 0.22)) {
-                self.showStandaloneBuffering = true
-            }
-        }
-    }
+    // MARK: - Hold-to-2x & zoom feedback helpers
 
     private func beginHoldSpeedIfPossible() {
         guard !isHoldSpeedActive,
@@ -839,6 +796,79 @@ extension AnyTransition {
     }
 }
 
+private struct PlaybackBufferingIndicator: View {
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @State private var rotating = false
+
+    var body: some View {
+        PlaybackArcIcon(direction: nil)
+            .rotationEffect(.degrees(rotating ? 360 : 0))
+            .onChange(of: reduceMotion, initial: true) { _, reduced in
+                if reduced {
+                    withAnimation(nil) { rotating = false }
+                } else {
+                    withAnimation(.linear(duration: 0.9).repeatForever(autoreverses: false)) {
+                        rotating = true
+                    }
+                }
+            }
+            .accessibilityElement(children: .ignore)
+            .accessibilityLabel("Загрузка видео")
+    }
+}
+
+// One glass surface along the stroke, with no disc behind it.
+private struct PlaybackArcIcon: View {
+    let direction: PlayerContainerView.TapSide?
+    @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
+    @Environment(\.colorSchemeContrast) private var contrast
+
+    var body: some View {
+        let arc = PlaybackArc(hasArrow: direction != nil)
+        Group {
+            if reduceTransparency || contrast == .increased {
+                arc.fill(.white).shadow(color: .black, radius: 2)
+            } else {
+                arc.fill(Color.white.opacity(0.001))
+                    .glassEffect(.regular.tint(Color.white.opacity(0.22)), in: arc)
+            }
+        }
+        .frame(width: 48, height: 48)
+        .scaleEffect(x: direction == .left ? -1 : 1, y: 1)
+    }
+}
+
+private struct PlaybackArc: Shape {
+    let hasArrow: Bool
+
+    func path(in rect: CGRect) -> Path {
+        let size = min(rect.width, rect.height)
+        let center = CGPoint(x: rect.midX, y: rect.midY)
+        let radius = size * (hasArrow ? 0.32 : 0.39)
+        var line = Path()
+        line.addArc(center: center, radius: radius, startAngle: .degrees(hasArrow ? -22 : -12),
+                    endAngle: .degrees(270), clockwise: false)
+        let stroke = line.strokedPath(StrokeStyle(lineWidth: size * 0.115, lineCap: .round))
+        guard hasArrow else { return stroke }
+
+        let x = center.x
+        let y = center.y - radius
+        var head = Path()
+        head.move(to: CGPoint(x: x - size * 0.04, y: y - size * 0.11))
+        head.addLine(to: CGPoint(x: x - size * 0.04, y: y + size * 0.11))
+        head.addQuadCurve(to: CGPoint(x: x + size * 0.02, y: y + size * 0.14),
+                          control: CGPoint(x: x - size * 0.04, y: y + size * 0.18))
+        head.addLine(to: CGPoint(x: x + size * 0.18, y: y + size * 0.035))
+        head.addQuadCurve(to: CGPoint(x: x + size * 0.18, y: y - size * 0.035),
+                          control: CGPoint(x: x + size * 0.23, y: y))
+        head.addLine(to: CGPoint(x: x + size * 0.02, y: y - size * 0.14))
+        head.addQuadCurve(to: CGPoint(x: x - size * 0.04, y: y - size * 0.11),
+                          control: CGPoint(x: x - size * 0.04, y: y - size * 0.18))
+        head.closeSubpath()
+        return stroke.union(head)
+    }
+}
+
 private struct MultiSeekFeedbackView: View {
     let side: PlayerContainerView.TapSide?
     let seconds: Int?
@@ -863,15 +893,15 @@ private struct MultiSeekFeedbackView: View {
                             .transition(.opacity)
                             
                             VStack(spacing: 12) {
-                                Image(systemName: s == .left ? "gobackward" : "goforward")
-                                    .font(.system(size: 32, weight: .medium))
-                                
+                                PlaybackArcIcon(direction: s)
+                                    .accessibilityHidden(true)
+
                                 Text("\(sec) сек")
-                                    .font(.system(size: 16, weight: .bold))
+                                    .font(.system(size: 16, weight: .bold).monospacedDigit())
+                                    .backdropForeground(opacity: 0.9)
                                     .contentTransition(.numericText(value: Double(sec)))
                                     .animation(.spring(response: 0.3, dampingFraction: 0.7), value: sec)
                             }
-                            .backdropForeground(opacity: 0.65)
                             .offset(x: s == .left ? -15 : 15)
                             .transition(.blurFade)
                         }

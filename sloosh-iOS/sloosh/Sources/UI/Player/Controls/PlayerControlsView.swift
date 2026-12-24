@@ -11,6 +11,7 @@ struct PlayerControlsView: View {
     @Binding var isInteracting: Bool
     var showControls: Bool
     var isSeeking: Bool
+    let showBufferingIndicator: Bool
     let onScrubBegan: () -> Void
     var onInteraction: (() -> Void)? = nil
 
@@ -133,7 +134,7 @@ struct PlayerControlsView: View {
                 .ignoresSafeArea(edges: .vertical) // Игнорируем safe area для идеальной симметрии
 
                 // ── Центральные кнопки (ровно по центру экрана) ───
-                CenterControlsView(vm: vm)
+                CenterControlsView(vm: vm, showBufferingIndicator: showBufferingIndicator)
                     .scaleEffect(showControls ? 1.0 : 0.84)
                     .opacity(isSeeking ? 0 : 1)
                     .blur(radius: isSeeking ? 10 : 0)

@@ -2,6 +2,7 @@ import SwiftUI
 
 struct CenterControlsView: View {
     @ObservedObject var vm: PlayerViewModel
+    let showBufferingIndicator: Bool
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
     @Environment(\.colorSchemeContrast) private var contrast
@@ -26,12 +27,9 @@ struct CenterControlsView: View {
                 // Keep the button mounted while the outgoing and incoming glass
                 // surfaces animate independently, without a shared glass identity.
                 ZStack {
-                    if vm.isLoading || vm.isBuffering {
-                        ProgressView()
-                            .progressViewStyle(.circular)
-                            .tint(.white)
-                            .scaleEffect(1.6)
-                            .transition(.opacity)
+                    if showBufferingIndicator {
+                        // The persistent indicator sits above the HUD. Retain the tap target.
+                        Color.clear
                     } else if vm.isPlaying {
                         icon(.pause).transition(symbolTransition)
                     } else {
@@ -42,7 +40,7 @@ struct CenterControlsView: View {
                 .contentShape(Circle())
                 .animation(reduceMotion ? .easeOut(duration: 0.14) : .spring(duration: 0.3, bounce: 0.16),
                            value: vm.isPlaying)
-                .animation(.easeOut(duration: 0.16), value: vm.isLoading || vm.isBuffering)
+                .animation(.easeOut(duration: 0.16), value: showBufferingIndicator)
             }
             .accessibilityLabel(vm.isPlaying ? "Пауза" : "Воспроизвести")
             .buttonStyle(TransportStyle(fadeOnPress: reduceMotion || !usesGlass))
