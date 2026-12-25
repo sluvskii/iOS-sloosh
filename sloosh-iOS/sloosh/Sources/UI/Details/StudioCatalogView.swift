@@ -1,4 +1,5 @@
 import SwiftUI
+import UIKit
 
 @MainActor
 final class StudioCatalogViewModel: ObservableObject {
@@ -34,9 +35,7 @@ final class StudioCatalogViewModel: ObservableObject {
         
         do {
             let result = try await MoviesRepository.shared.getCollection(id: studioId, page: 1, force: force)
-            if !result.items.isEmpty || self.items.isEmpty {
-                self.items = result.items
-            }
+            self.items = result.items
             self.currentPage = 1
             self.totalPages = result.totalPages
             self.hasError = false
@@ -71,22 +70,73 @@ final class StudioCatalogViewModel: ObservableObject {
 struct StudioCatalogView: View {
     let studioId: String
     let studioName: String
+    let brand: StudioBrand
     @StateObject private var viewModel: StudioCatalogViewModel
     @ObservedObject private var networkMonitor = NetworkMonitor.shared
     @State private var pendingPlayerConfig: PlayerConfig? = nil
     @Namespace private var navigationTransition
     @AppStorage("cardDensity") private var cardDensity: CardDensity = .regular
     @Environment(\.dismiss) private var dismiss
+    @Environment(\.colorScheme) private var colorScheme
     @State private var scrollOffset: CGFloat = 0
 
-    init(studioId: String, studioName: String) {
-        self.studioId = studioId
-        self.studioName = studioName
-        _viewModel = StateObject(wrappedValue: StudioCatalogViewModel(studioId: studioId, studioName: studioName))
+    init(brand: StudioBrand) {
+        self.brand = brand
+        self.studioId = brand.id
+        self.studioName = brand.name
+        _viewModel = StateObject(wrappedValue: StudioCatalogViewModel(studioId: brand.id, studioName: brand.name))
     }
 
-    private var brand: StudioBrand? {
-        StudioBrand.find(by: studioId) ?? StudioBrand.find(by: studioName)
+    private var titleFallback: some View {
+        Text(studioName)
+            .font(.largeTitle.bold())
+            .multilineTextAlignment(.center)
+            .lineLimit(2)
+            .minimumScaleFactor(0.65)
+            .padding(.horizontal, 12)
+    }
+
+    private var studioHeader: some View {
+        // Reserve stable space while loading or switching from the text fallback.
+        AsyncCachedImage(url: brand.logoURL, fallbackUrl: brand.fallbackLogoURL,
+                         maxPixelSize: 720, revealsSmoothly: false) {
+            titleFallback
+        } content: { image in
+            let ink = logoInk(image)
+            let needsContrast = (ink == .dark && colorScheme == .dark) || (ink == .light && colorScheme == .light)
+            Image(uiImage: image)
+                .renderingMode(needsContrast ? .template : .original)
+                .resizable()
+                .scaledToFit()
+                .foregroundStyle(.primary)
+                .frame(maxWidth: 280, maxHeight: 88)
+        } fallback: {
+            titleFallback
+        }
+        .frame(maxWidth: .infinity)
+        .frame(height: 112)
+        .accessibilityElement(children: .ignore)
+        .accessibilityLabel(studioName)
+        .accessibilityAddTraits(.isHeader)
+        .padding(.horizontal, 24)
+        .padding(.top, 8)
+    }
+
+    private func logoInk(_ image: UIImage) -> StudioLogoContrast.Ink {
+        guard let cgImage = image.cgImage else { return .mixed }
+        let size = 64
+        var rgba = [UInt8](repeating: 0, count: size * size * 4)
+        let sampled = rgba.withUnsafeMutableBytes { bytes -> Bool in
+            guard let context = CGContext(data: bytes.baseAddress, width: size, height: size, bitsPerComponent: 8,
+                                          bytesPerRow: size * 4, space: CGColorSpaceCreateDeviceRGB(),
+                                          bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue | CGBitmapInfo.byteOrder32Big.rawValue)
+            else { return false }
+            context.interpolationQuality = .low
+            context.draw(cgImage, in: CGRect(x: 0, y: 0, width: size, height: size))
+            return true
+        }
+        guard sampled else { return .mixed }
+        return StudioLogoContrast.classify(premultipliedRGBA: rgba)
     }
 
     private var columns: [GridItem] {
@@ -98,6 +148,7 @@ struct StudioCatalogView: View {
     var body: some View {
         ScrollView {
             LazyVStack(spacing: 0) {
+                studioHeader
                 if viewModel.isLoading && viewModel.items.isEmpty {
                     let spacing: CGFloat = cardDensity == .compact ? 8 : 16
                     let padding: CGFloat = cardDensity == .compact ? 12 : 16

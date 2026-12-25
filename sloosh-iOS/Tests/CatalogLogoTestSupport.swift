@@ -6,6 +6,8 @@ import Foundation
 final class MoviesApi {
     static let shared = MoviesApi()
     nonisolated static let activeImagesBaseURL = "https://api.sloosh.workers.dev"
+    nonisolated static let activeBaseURL = activeImagesBaseURL
+    nonisolated static func allKnownGatewayHosts() -> Set<String> { ["api.sloosh.workers.dev"] }
     var responses: [String: MediaImagesResponseDto] = [:]
     var requests: [String] = []
     func getMediaImages(id: String, type: String?) async throws -> ApiEnvelope<MediaImagesResponseDto> {

@@ -27,6 +27,7 @@ struct SearchView: View {
     @State private var showFilters = false
     @State private var isSearchPresented = false
     @State private var scrollOffset: CGFloat = 0
+    @State private var studioBrands = StudioBrand.all
     @Namespace private var navigationTransition
     @AppStorage("cardDensity") private var cardDensity: CardDensity = .regular
 
@@ -98,6 +99,7 @@ struct SearchView: View {
                 case .discovery:
                     SearchDiscoveryView(
                         viewModel: viewModel,
+                        studioBrands: studioBrands,
                         navigationTransition: navigationTransition,
                         scrollOffset: $scrollOffset
                     )
@@ -136,6 +138,8 @@ struct SearchView: View {
             }
             .safeAreaBar(edge: .top, spacing: 0) { searchContext }
             .task {
+                let brands = StudioBrand.fromCategories(await MoviesRepository.shared.getCategories())
+                if !brands.isEmpty { studioBrands = brands }
                 await loadDiscoveryIfNeeded()
             }
             .autoRetryOnReconnect(when: viewModel.error != nil || viewModel.discoveryMovies.isEmpty) {
@@ -393,6 +397,7 @@ struct SearchView: View {
 
 struct SearchDiscoveryView: View {
     @ObservedObject var viewModel: SearchViewModel
+    let studioBrands: [StudioBrand]
     let navigationTransition: Namespace.ID
     @Binding var scrollOffset: CGFloat
 
@@ -584,8 +589,8 @@ struct SearchDiscoveryView: View {
 
                     ScrollView(.horizontal, showsIndicators: false) {
                         HStack(spacing: 10) {
-                            ForEach(StudioBrand.all) { brand in
-                                NavigationLink(destination: StudioCatalogView(studioId: brand.id, studioName: brand.name)) {
+                            ForEach(studioBrands) { brand in
+                                NavigationLink(destination: StudioCatalogView(brand: brand)) {
                                     HStack(spacing: 9) {
                                         Image(systemName: brand.isNetwork ? "play.tv.fill" : "film.stack.fill")
                                             .font(.system(size: 14, weight: .semibold))

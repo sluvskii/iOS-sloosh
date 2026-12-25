@@ -616,13 +616,13 @@ class MoviesRepository: ObservableObject {
                         if !sections.isEmpty {
                             self?.categoriesCache = sections
                             self?.categoriesFetchedAt = Date()
-                            self?.auxDiskCache.save(sections, key: "categories_v1")
+                            self?.auxDiskCache.save(sections, key: "categories_v2")
                         }
                     }
                 }
                 return cached
             }
-            if let snapshot = await auxDiskCache.load([CategorySectionDto].self, key: "categories_v1", freshTTL: categoriesFreshTTL),
+            if let snapshot = await auxDiskCache.load([CategorySectionDto].self, key: "categories_v2", freshTTL: categoriesFreshTTL),
                !snapshot.value.isEmpty {
                 categoriesCache = snapshot.value
                 if snapshot.isFresh { categoriesFetchedAt = snapshot.savedAt }
@@ -642,7 +642,7 @@ class MoviesRepository: ObservableObject {
         if !sections.isEmpty {
             categoriesCache = sections
             categoriesFetchedAt = Date()
-            auxDiskCache.save(sections, key: "categories_v1")
+            auxDiskCache.save(sections, key: "categories_v2")
             return sections
         }
         if let cached = categoriesCache, !cached.isEmpty { return cached }
@@ -666,20 +666,20 @@ class MoviesRepository: ObservableObject {
             CategorySectionDto(
                 section: "Studios",
                 items: StudioBrand.all.filter { !$0.isNetwork }.map {
-                    CategoryItemDto(id: $0.id, name: $0.name, slug: $0.slug, type: "movie", backdrop: nil)
+                    CategoryItemDto(id: $0.id, name: $0.name, slug: $0.slug, type: "movie", backdrop: nil, tmdbId: $0.tmdbId)
                 }
             ),
             CategorySectionDto(
                 section: "Networks",
                 items: StudioBrand.all.filter { $0.isNetwork }.map {
-                    CategoryItemDto(id: $0.id, name: $0.name, slug: $0.slug, type: "tv", backdrop: nil)
+                    CategoryItemDto(id: $0.id, name: $0.name, slug: $0.slug, type: "tv", backdrop: nil, tmdbId: $0.tmdbId)
                 }
             )
         ]
     }
 
     func getCachedCollection(id: String, page: Int = 1) -> (items: [MediaDto], totalPages: Int)? {
-        let key = "collection_\(id)_\(page)"
+        let key = "collection_v2_\(id)_\(page)"
         if let cached = collectionCache[key] {
             return (cached.items, cached.totalPages)
         }
@@ -693,7 +693,7 @@ class MoviesRepository: ObservableObject {
     }
 
     func getCollection(id: String, page: Int = 1, force: Bool = false) async throws -> (items: [MediaDto], totalPages: Int) {
-        let key = "collection_\(id)_\(page)"
+        let key = "collection_v2_\(id)_\(page)"
         if !force {
             if let cached = collectionCache[key], !cached.items.isEmpty {
                 let isFresh = collectionFetchedAt[key].map { Date().timeIntervalSince($0) < collectionFreshTTL } ?? false
@@ -770,26 +770,12 @@ class MoviesRepository: ObservableObject {
     }
 
     private func fetchCollectionFromNetwork(id: String, page: Int, ignoreCache: Bool = false) async throws -> CollectionCachePayload {
-        do {
-            let response = try await MoviesApi.shared.getCollection(id: id, page: page, ignoreCache: ignoreCache)
-            let items = response.data?.allItems ?? []
-            let totalPages = response.data?.effectiveTotalPages ?? 1
-            if !items.isEmpty {
-                let cleaned = items.filter { Self.isQualityStudioItem($0) }
-                return CollectionCachePayload(items: cleaned.isEmpty ? items : cleaned, totalPages: totalPages)
-            }
-        } catch {
-            // Fallback for search
-        }
-
-        if let brand = StudioBrand.find(by: id) {
-            let searchRes = try await searchMoviesResponse(query: brand.name, page: page)
-            let rawItems = searchRes.allItems
-            let cleaned = rawItems.filter { Self.isQualityStudioItem($0) }
-            return CollectionCachePayload(items: cleaned, totalPages: searchRes.effectiveTotalPages)
-        }
-
-        return CollectionCachePayload(items: [], totalPages: 1)
+        let response = try await MoviesApi.shared.getCollection(id: id, page: page, ignoreCache: ignoreCache)
+        guard response.success != false, response.status != "error", let data = response.data,
+              data.results != nil || data.items != nil else { throw CatalogSearchError.invalidResponse }
+        let items = data.allItems
+        let cleaned = items.filter { Self.isQualityStudioItem($0) }
+        return CollectionCachePayload(items: cleaned.isEmpty ? items : cleaned, totalPages: data.effectiveTotalPages)
     }
 
     nonisolated private static func isQualityStudioItem(_ item: MediaDto) -> Bool {
@@ -875,7 +861,7 @@ class MoviesRepository: ObservableObject {
     }
 
     func getRelatedByStudio(type: String, id: String, page: Int = 1) async -> RelatedStudioResponse? {
-        let key = "related_\(type)_\(id)_\(page)"
+        let key = "related_v2_\(type)_\(id)_\(page)"
         if let cached = relatedByStudioCache[key] { return cached }
         if let snapshot = await auxDiskCache.load(RelatedStudioResponse.self, key: key, freshTTL: relatedFreshTTL) {
             relatedByStudioCache[key] = snapshot.value

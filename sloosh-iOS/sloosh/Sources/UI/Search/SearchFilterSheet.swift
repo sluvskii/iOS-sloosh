@@ -12,6 +12,7 @@ struct SearchFilterSheet: View {
     @Environment(\.dismiss) private var dismiss
     @State private var draft: SearchFilters
     @State private var scrollOffset: CGFloat = 0
+    @State private var studioBrands = StudioBrand.all
 
     init(filters: Binding<SearchFilters>, context: FilterContext = .search) {
         self._filters = filters
@@ -82,6 +83,11 @@ struct SearchFilterSheet: View {
                     ratingRow
                     yearRow
                 }
+            }
+            .task {
+                guard context == .home else { return }
+                let brands = StudioBrand.fromCategories(await MoviesRepository.shared.getCategories())
+                if !brands.isEmpty { studioBrands = brands }
             }
             .listStyle(.insetGrouped)
             .scrollContentBackground(.hidden)
@@ -222,13 +228,13 @@ struct SearchFilterSheet: View {
                 }
 
                 Section("Студии") {
-                    ForEach(StudioBrand.all.filter { !$0.isNetwork }) { brand in
+                    ForEach(studioBrands.filter { !$0.isNetwork }) { brand in
                         studioOption(brand)
                     }
                 }
 
                 Section("Стриминги") {
-                    ForEach(StudioBrand.all.filter { $0.isNetwork }) { brand in
+                    ForEach(studioBrands.filter { $0.isNetwork }) { brand in
                         studioOption(brand)
                     }
                 }
@@ -239,7 +245,7 @@ struct SearchFilterSheet: View {
     }
 
     private func studioOption(_ brand: StudioBrand) -> some View {
-        let isSelected = draft.studio == brand.id
+        let isSelected = draft.studio == brand.id || draft.studio.flatMap { StudioBrand.find(by: $0)?.id } == brand.id
         return Button {
             draft.studio = isSelected ? nil : brand.id
         } label: {
@@ -500,10 +506,10 @@ struct SearchFilterSheet: View {
     // MARK: - Formatters & Titles
 
     private var currentStudioTitle: String {
-        guard let studioId = draft.studio, let brand = StudioBrand.find(by: studioId) else {
+        guard let studioId = draft.studio else {
             return "Любая"
         }
-        return brand.name
+        return studioBrands.first { $0.id == studioId }?.name ?? StudioBrand.find(by: studioId)?.name ?? studioId
     }
 
     private var currentGenreTitle: String {

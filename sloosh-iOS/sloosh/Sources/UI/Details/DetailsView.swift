@@ -2261,8 +2261,8 @@ private struct DetailsInfoSection: View {
                     FlowLayout(spacing: 8) {
                         if !companies.isEmpty {
                             ForEach(companies) { company in
-                                let brand = StudioBrand.find(by: company.name)
-                                NavigationLink(destination: StudioCatalogView(studioId: brand?.id ?? String(company.id), studioName: company.name)) {
+                                let brand = StudioBrand.fromTMDB(id: company.id, name: company.name, isNetwork: false, logo: company.logo)
+                                NavigationLink(destination: StudioCatalogView(brand: brand)) {
                                     Text(company.name)
                                         .font(.system(size: 14, weight: .semibold))
                                         .foregroundColor(.primary)
@@ -2275,8 +2275,8 @@ private struct DetailsInfoSection: View {
                         }
                         if !networks.isEmpty {
                             ForEach(networks) { net in
-                                let brand = StudioBrand.find(by: net.name)
-                                NavigationLink(destination: StudioCatalogView(studioId: brand?.id ?? String(net.id), studioName: net.name)) {
+                                let brand = StudioBrand.fromTMDB(id: net.id, name: net.name, isNetwork: true, logo: net.logo)
+                                NavigationLink(destination: StudioCatalogView(brand: brand)) {
                                     Text(net.name)
                                         .font(.system(size: 14, weight: .semibold))
                                         .foregroundColor(.primary)
@@ -2296,7 +2296,7 @@ private struct DetailsInfoSection: View {
                         .backdropForeground()
 
                     FlowLayout(spacing: 8) {
-                        NavigationLink(destination: StudioCatalogView(studioId: brand.id, studioName: brand.name)) {
+                        NavigationLink(destination: StudioCatalogView(brand: brand)) {
                             Text(brand.name)
                                 .font(.system(size: 14, weight: .semibold))
                                 .foregroundColor(.primary)
@@ -3787,6 +3787,9 @@ class DetailsViewModel: ObservableObject {
                     self.relatedStudio = RelatedStudioResponse(
                         items: randomized,
                         label: apiResult.label,
+                        tmdbId: apiResult.tmdbId,
+                        type: apiResult.type,
+                        logo: apiResult.logo,
                         page: apiResult.page,
                         totalPages: apiResult.totalPages,
                         totalResults: randomized.count
@@ -3808,6 +3811,9 @@ class DetailsViewModel: ObservableObject {
                     self.relatedStudio = RelatedStudioResponse(
                         items: randomized,
                         label: brand.name,
+                        tmdbId: brand.tmdbId,
+                        type: brand.isNetwork ? "tv" : "movie",
+                        logo: brand.logo,
                         page: 1,
                         totalPages: collection.totalPages,
                         totalResults: randomized.count
@@ -4417,14 +4423,14 @@ private struct RelatedStudioSection: View {
     var body: some View {
         let items = response.allItems
         if !items.isEmpty {
-            let brand = response.label.flatMap { StudioBrand.find(by: $0) }
+            let brand = response.brand
             VStack(alignment: .leading, spacing: 12) {
                 HStack(spacing: 8) {
                     Text("Другие релизы")
                         .detailHeading()
                         .backdropForeground()
-                    if let label = response.label, !label.isEmpty {
-                        NavigationLink(destination: StudioCatalogView(studioId: brand?.id ?? label, studioName: label)) {
+                    if let label = response.label, !label.isEmpty, let brand {
+                        NavigationLink(destination: StudioCatalogView(brand: brand)) {
                             Text(label)
                                 .font(.system(size: 13, weight: .semibold))
                                 .foregroundStyle(.primary)

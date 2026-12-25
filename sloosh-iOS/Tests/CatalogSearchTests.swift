@@ -16,6 +16,28 @@ struct CatalogSearchTests {
             }
             preconditionFailure("Search test did not reach the expected state")
         }
+        check(StudioBrand.all.count == 31 && Set(StudioBrand.all.map(\.id)).count == 31, "All 31 canonical brands are distinct")
+        check(StudioBrand.find(by: "sony")?.id == "sony-pictures" && StudioBrand.find(by: "amazon")?.id == "prime-video" && StudioBrand.find(by: "apple-tv")?.id == "apple-tv-plus", "Legacy route aliases resolve exactly")
+        check(StudioBrand.find(by: "HBO Max")?.id == "hbo-max" && StudioBrand.find(by: "Disney+")?.id == "disney-plus" && StudioBrand.find(by: "Paramount+")?.id == "paramount-plus", "Streaming brands are not collapsed into studios")
+        check(StudioBrand.find(by: "DC Studios") == nil && StudioBrand.find(by: "Disney Television Animation") == nil, "No substring alias matching")
+        let unknownCompany = StudioBrand.fromTMDB(id: 56, name: "Other", isNetwork: false, logo: nil)
+        let knownNetwork = StudioBrand.fromTMDB(id: 56, name: "Cartoon Network", isNetwork: true, logo: nil)
+        check(unknownCompany.id == "company:56" && knownNetwork.id == "cartoon-network", "Company and network IDs have separate namespaces")
+        check(StudioBrand.fromTMDB(id: 123456, name: "Unknown", isNetwork: true, logo: nil).id == "network:123456", "Unregistered network uses typed collection")
+        check(knownNetwork.logoURL?.path == "/api/v1/brand-logos/network/56", "Lazy logo endpoint uses exact TMDB identity")
+        check(StudioBrand.trustedLogoURL("https://untrusted.invalid/api/v1/brand-logos/network/56") == nil &&
+              StudioBrand.trustedLogoURL("http://api.sloosh.workers.dev/api/v1/brand-logos/network/56") == nil, "Reject foreign and insecure logo URLs")
+        let categories = try JSONDecoder().decode([CategorySectionDto].self, from: Data("""
+        [{"section":"Networks","items":[{"id":"amazon","name":"Prime Video","type":"tv"},{"id":"new-tv","name":"New","type":"tv","tmdbId":123456,"logo":"https://api.sloosh.workers.dev/api/v1/brand-logos/network/123456"}]}]
+        """.utf8))
+        let serverBrands = StudioBrand.fromCategories(categories)
+        check(serverBrands.map(\.id) == ["prime-video", "network:123456"], "Server list remains authoritative and preserves legacy compatibility")
+        check(serverBrands.last?.logoURL?.path == "/api/v1/brand-logos/network/123456", "Server supplied logo URL resolves")
+        check(StudioLogoContrast.classify(premultipliedRGBA: [0,0,0,0, 0,0,0,255, 20,20,20,100]) == .dark, "Dark monochrome mark is classified with alpha")
+        check(StudioLogoContrast.classify(premultipliedRGBA: [0,0,0,0, 255,255,255,255]) == .light, "Transparent padding ignored")
+        check(StudioLogoContrast.classify(premultipliedRGBA: [0,0,0,255, 255,255,255,255]) == .mixed, "Mixed polarity logo never templated")
+        check(StudioLogoContrast.classify(premultipliedRGBA: [0,0,0,255, 248,0,0,255]) == .mixed, "Colored logo never templated")
+        check(StudioLogoContrast.classify(premultipliedRGBA: [255,255,255,255, 255,255,255,255]) == .mixed, "Opaque flat logo cannot become a template rectangle")
         let suite = "sloosh.search.tests.\(UUID().uuidString)"
         let defaults = UserDefaults(suiteName: suite)!
         defer { defaults.removePersistentDomain(forName: suite) }

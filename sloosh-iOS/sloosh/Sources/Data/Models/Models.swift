@@ -1021,22 +1021,19 @@ struct MediaDetailsDto: Codable {
     }
 
     var identifiedStudio: StudioBrand? {
-        if let companies = productionCompanies, !companies.isEmpty {
-            for c in companies {
-                if let brand = StudioBrand.find(by: c.name) {
-                    return brand
-                }
+        for company in productionCompanies ?? [] {
+            if let brand = StudioBrand.find(tmdbId: company.id, isNetwork: false) {
+                return brand
             }
         }
-        if let nets = networks, !nets.isEmpty {
-            for n in nets {
-                if let brand = StudioBrand.find(by: n.name) {
-                    return brand
-                }
+        for network in networks ?? [] {
+            if let brand = StudioBrand.find(tmdbId: network.id, isNetwork: true) {
+                return brand
             }
         }
         return nil
     }
+
 }
 
 public struct GenreDto: Codable {
@@ -1476,6 +1473,9 @@ struct RelatedStudioResponse: Codable {
     let items: [MediaDto]?
     let results: [MediaDto]?
     let label: String?
+    let tmdbId: Int?
+    let type: String?
+    let logo: String?
     let page: Int?
     let totalPages: Int?
     let totalResults: Int?
@@ -1486,6 +1486,9 @@ struct RelatedStudioResponse: Codable {
         items: [MediaDto]? = nil,
         results: [MediaDto]? = nil,
         label: String? = nil,
+        tmdbId: Int? = nil,
+        type: String? = nil,
+        logo: String? = nil,
         page: Int? = nil,
         totalPages: Int? = nil,
         totalResults: Int? = nil,
@@ -1495,6 +1498,9 @@ struct RelatedStudioResponse: Codable {
         self.items = items
         self.results = results
         self.label = label
+        self.tmdbId = tmdbId
+        self.type = type
+        self.logo = logo
         self.page = page
         self.totalPages = totalPages ?? total_pages
         self.totalResults = totalResults ?? total_results
@@ -1502,6 +1508,14 @@ struct RelatedStudioResponse: Codable {
         self.total_results = total_results ?? totalResults
     }
     
+    var brand: StudioBrand? {
+        guard let label, !label.isEmpty else { return nil }
+        if let tmdbId, tmdbId > 0, let type, type == "movie" || type == "tv" {
+            return StudioBrand.fromTMDB(id: tmdbId, name: label, isNetwork: type == "tv", logo: logo)
+        }
+        return StudioBrand.find(by: label)
+    }
+
     var allItems: [MediaDto] {
         return items ?? results ?? []
     }
@@ -1519,13 +1533,17 @@ struct CategoryItemDto: Codable, Identifiable, Hashable {
     let slug: String?
     let type: String?
     let backdrop: String?
-    
-    init(id: String, name: String, slug: String? = nil, type: String? = nil, backdrop: String? = nil) {
+    let tmdbId: Int?
+    let logo: String?
+
+    init(id: String, name: String, slug: String? = nil, type: String? = nil, backdrop: String? = nil, tmdbId: Int? = nil, logo: String? = nil) {
         self.id = id
         self.name = name
         self.slug = slug
         self.type = type
         self.backdrop = backdrop
+        self.tmdbId = tmdbId
+        self.logo = logo
     }
 }
 
@@ -1534,61 +1552,149 @@ struct StudioBrand: Identifiable, Hashable {
     let name: String
     let slug: String
     let isNetwork: Bool
+    let tmdbId: Int?
+    let logo: String?
     let aliases: [String]
 
-    init(
-        id: String,
-        name: String,
-        slug: String,
-        isNetwork: Bool,
-        aliases: [String] = []
-    ) {
+    init(id: String, name: String, slug: String, isNetwork: Bool, tmdbId: Int? = nil, logo: String? = nil, aliases: [String] = []) {
         self.id = id
         self.name = name
         self.slug = slug
         self.isNetwork = isNetwork
+        self.tmdbId = tmdbId
+        self.logo = logo
         self.aliases = aliases
     }
-    
+
+    var kind: String { isNetwork ? "network" : "company" }
+
+    // Trust the configured HTTPS gateway, not arbitrary image URLs in metadata.
+    static func trustedLogoURL(_ raw: String?) -> URL? {
+        guard let raw, let url = URL(string: raw),
+              url.scheme?.lowercased() == "https",
+              url.user == nil, url.password == nil, url.port == nil || url.port == 443,
+              let host = url.host?.lowercased(), MoviesApi.allKnownGatewayHosts().contains(host),
+              url.path.hasPrefix("/api/v1/brand-logos/") || url.path.hasPrefix("/api/v1/images/tmdb/") else { return nil }
+        return url
+    }
+
+    var logoURL: URL? {
+        if let url = Self.trustedLogoURL(logo),
+           let tmdbId, url.path == "/api/v1/brand-logos/\(kind)/\(tmdbId)" { return url }
+        guard let tmdbId, tmdbId > 0 else { return Self.trustedLogoURL(logo) }
+        let base = MoviesApi.activeBaseURL.trimmingCharacters(in: CharacterSet(charactersIn: "/"))
+        return Self.trustedLogoURL("\(base)/api/v1/brand-logos/\(kind)/\(tmdbId)")
+    }
+
+    var fallbackLogoURL: URL? {
+        guard let url = Self.trustedLogoURL(logo), url.path.hasPrefix("/api/v1/images/tmdb/") else { return nil }
+        return url == logoURL ? nil : url
+    }
+
     static let all: [StudioBrand] = [
-        StudioBrand(id: "marvel", name: "Marvel", slug: "marvel", isNetwork: false, aliases: ["marvel", "марвел"]),
-        StudioBrand(id: "dc", name: "DC", slug: "dc", isNetwork: false, aliases: ["dc", "диси"]),
-        StudioBrand(id: "a24", name: "A24", slug: "a24", isNetwork: false, aliases: ["a24"]),
-        StudioBrand(id: "pixar", name: "Pixar", slug: "pixar", isNetwork: false, aliases: ["pixar", "пиксар"]),
-        StudioBrand(id: "disney", name: "Disney", slug: "disney", isNetwork: false, aliases: ["disney", "дисне"]),
-        StudioBrand(id: "warner-bros", name: "Warner Bros.", slug: "warner-bros", isNetwork: false, aliases: ["warner", "уорнер"]),
-        StudioBrand(id: "universal", name: "Universal", slug: "universal", isNetwork: false, aliases: ["universal", "юниверсал"]),
-        StudioBrand(id: "paramount", name: "Paramount", slug: "paramount", isNetwork: false, aliases: ["paramount", "парамаунт"]),
-        StudioBrand(id: "20th-century-studios", name: "20th Century", slug: "20th-century-studios", isNetwork: false, aliases: ["20th century", "двадцатый век"]),
-        StudioBrand(id: "sony-pictures", name: "Sony Pictures", slug: "sony-pictures", isNetwork: false, aliases: ["sony", "сони"]),
-        StudioBrand(id: "dreamworks", name: "DreamWorks", slug: "dreamworks", isNetwork: false, aliases: ["dreamworks", "дримворкс"]),
-        
-        // Networks / Streamings
-        StudioBrand(id: "netflix", name: "Netflix", slug: "netflix", isNetwork: true, aliases: ["netflix", "нетфликс"]),
-        StudioBrand(id: "hbo", name: "HBO", slug: "hbo", isNetwork: true, aliases: ["hbo", "эйчби"]),
-        StudioBrand(id: "apple-tv-plus", name: "Apple TV+", slug: "apple-tv-plus", isNetwork: true, aliases: ["apple tv", "эппл тв"]),
-        StudioBrand(id: "prime-video", name: "Prime Video", slug: "prime-video", isNetwork: true, aliases: ["prime video", "прайм видео", "amazon"]),
-        StudioBrand(id: "cartoon-network", name: "Cartoon Network", slug: "cartoon-network", isNetwork: true, aliases: ["cartoon network", "картун нетворк"]),
-        StudioBrand(id: "adult-swim", name: "Adult Swim", slug: "adult-swim", isNetwork: true, aliases: ["adult swim", "эдалт свим"]),
+        StudioBrand(id: "marvel", name: "Marvel", slug: "marvel", isNetwork: false, tmdbId: 420, aliases: ["Marvel Studios", "марвел"]),
+        StudioBrand(id: "dc", name: "DC", slug: "dc", isNetwork: false, tmdbId: 128064, aliases: ["DC Films", "диси"]),
+        StudioBrand(id: "a24", name: "A24", slug: "a24", isNetwork: false, tmdbId: 41077, aliases: []),
+        StudioBrand(id: "pixar", name: "Pixar", slug: "pixar", isNetwork: false, tmdbId: 3, aliases: ["Pixar Animation Studios", "пиксар"]),
+        StudioBrand(id: "disney", name: "Disney", slug: "disney", isNetwork: false, tmdbId: 2, aliases: ["Walt Disney Pictures", "дисней"]),
+        StudioBrand(id: "warner-bros", name: "Warner Bros.", slug: "warner-bros", isNetwork: false, tmdbId: 174, aliases: ["Warner Bros. Pictures", "Warner", "уорнер"]),
+        StudioBrand(id: "universal", name: "Universal", slug: "universal", isNetwork: false, tmdbId: 33, aliases: ["Universal Pictures", "юниверсал"]),
+        StudioBrand(id: "paramount", name: "Paramount", slug: "paramount", isNetwork: false, tmdbId: 4, aliases: ["Paramount Pictures", "парамаунт"]),
+        StudioBrand(id: "20th-century-studios", name: "20th Century", slug: "20th-century-studios", isNetwork: false, tmdbId: 127928, aliases: ["20th Century Studios", "двадцатый век"]),
+        StudioBrand(id: "sony-pictures", name: "Sony Pictures", slug: "sony-pictures", isNetwork: false, tmdbId: 34, aliases: ["sony", "сони"]),
+        StudioBrand(id: "dreamworks", name: "DreamWorks", slug: "dreamworks", isNetwork: false, tmdbId: 521, aliases: ["DreamWorks Animation", "дримворкс"]),
+        StudioBrand(id: "legendary", name: "Legendary Pictures", slug: "legendary", isNetwork: false, tmdbId: 923, aliases: ["Legendary"]),
+        StudioBrand(id: "lionsgate", name: "Lionsgate", slug: "lionsgate", isNetwork: false, tmdbId: 1632, aliases: []),
+        StudioBrand(id: "lucasfilm", name: "Lucasfilm", slug: "lucasfilm", isNetwork: false, tmdbId: 1, aliases: ["Lucasfilm Ltd."]),
+        StudioBrand(id: "new-line-cinema", name: "New Line Cinema", slug: "new-line-cinema", isNetwork: false, tmdbId: 12, aliases: []),
+        StudioBrand(id: "illumination", name: "Illumination", slug: "illumination", isNetwork: false, tmdbId: 6704, aliases: []),
+        StudioBrand(id: "studio-ghibli", name: "Studio Ghibli", slug: "studio-ghibli", isNetwork: false, tmdbId: 10342, aliases: []),
+        StudioBrand(id: "searchlight-pictures", name: "Searchlight Pictures", slug: "searchlight-pictures", isNetwork: false, tmdbId: 127929, aliases: []),
+        StudioBrand(id: "blumhouse", name: "Blumhouse", slug: "blumhouse", isNetwork: false, tmdbId: 3172, aliases: ["Blumhouse Productions"]),
+        StudioBrand(id: "netflix", name: "Netflix", slug: "netflix", isNetwork: true, tmdbId: 213, aliases: ["нетфликс"]),
+        StudioBrand(id: "hbo", name: "HBO", slug: "hbo", isNetwork: true, tmdbId: 49, aliases: ["эйчби"]),
+        StudioBrand(id: "apple-tv-plus", name: "Apple TV+", slug: "apple-tv-plus", isNetwork: true, tmdbId: 2552, aliases: ["Apple TV", "apple-tv", "эппл тв"]),
+        StudioBrand(id: "prime-video", name: "Prime Video", slug: "prime-video", isNetwork: true, tmdbId: 1024, aliases: ["amazon", "прайм видео"]),
+        StudioBrand(id: "cartoon-network", name: "Cartoon Network", slug: "cartoon-network", isNetwork: true, tmdbId: 56, aliases: ["картун нетворк"]),
+        StudioBrand(id: "adult-swim", name: "Adult Swim", slug: "adult-swim", isNetwork: true, tmdbId: 80, aliases: ["эдалт свим"]),
+        StudioBrand(id: "disney-plus", name: "Disney+", slug: "disney-plus", isNetwork: true, tmdbId: 2739, aliases: []),
+        StudioBrand(id: "hbo-max", name: "HBO Max", slug: "hbo-max", isNetwork: true, tmdbId: 3186, aliases: []),
+        StudioBrand(id: "hulu", name: "Hulu", slug: "hulu", isNetwork: true, tmdbId: 453, aliases: []),
+        StudioBrand(id: "paramount-plus", name: "Paramount+", slug: "paramount-plus", isNetwork: true, tmdbId: 4330, aliases: []),
+        StudioBrand(id: "peacock", name: "Peacock", slug: "peacock", isNetwork: true, tmdbId: 3353, aliases: []),
+        StudioBrand(id: "crunchyroll", name: "Crunchyroll", slug: "crunchyroll", isNetwork: true, tmdbId: 1112, aliases: []),
     ]
-    
+
+    private static func normalized(_ value: String) -> String {
+        value.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+    }
+
     static func find(by nameOrId: String) -> StudioBrand? {
-        let clean = nameOrId.lowercased().trimmingCharacters(in: .whitespacesAndNewlines)
-        if clean.isEmpty { return nil }
-        
-        // Exact match with ID, slug, or name
-        if let exact = all.first(where: {
-            $0.id.lowercased() == clean ||
-            $0.slug.lowercased() == clean ||
-            $0.name.lowercased() == clean
-        }) {
-            return exact
-        }
-        
-        // Match with aliases
+        let clean = normalized(nameOrId)
+        guard !clean.isEmpty else { return nil }
         return all.first { brand in
-            brand.aliases.contains(where: { clean.contains($0.lowercased()) })
+            ([brand.id, brand.slug, brand.name] + brand.aliases).contains { normalized($0) == clean }
         }
+    }
+
+    static func find(tmdbId: Int, isNetwork: Bool) -> StudioBrand? {
+        all.first { $0.tmdbId == tmdbId && $0.isNetwork == isNetwork }
+    }
+
+    static func fromTMDB(id: Int, name: String, isNetwork: Bool, logo: String?) -> StudioBrand {
+        let known = find(tmdbId: id, isNetwork: isNetwork)
+        let route = known?.id ?? "\(isNetwork ? "network" : "company"):\(id)"
+        return StudioBrand(id: route, name: known?.name ?? name, slug: route, isNetwork: isNetwork,
+                           tmdbId: id, logo: logo, aliases: known?.aliases ?? [])
+    }
+
+    static func fromCategories(_ sections: [CategorySectionDto]) -> [StudioBrand] {
+        var seen = Set<String>()
+        return sections.flatMap { section -> [StudioBrand] in
+            let key = normalized(section.section)
+            return section.items.compactMap { item in
+                let network: Bool
+                switch item.type?.lowercased() {
+                case "tv": network = true
+                case "movie": network = false
+                default:
+                    if key == "networks" { network = true }
+                    else if key == "studios" { network = false }
+                    else { return nil }
+                }
+                let known = item.tmdbId.flatMap { find(tmdbId: $0, isNetwork: network) }
+                    ?? (item.tmdbId == nil ? find(by: item.id).flatMap { $0.isNetwork == network ? $0 : nil } : nil)
+                let route = known?.id ?? item.tmdbId.flatMap { $0 > 0 ? "\(network ? "network" : "company"):\($0)" : nil } ?? item.id
+                guard !route.isEmpty, seen.insert(route).inserted else { return nil }
+                return StudioBrand(id: route, name: known?.name ?? item.name, slug: item.slug ?? route, isNetwork: network,
+                                   tmdbId: item.tmdbId ?? known?.tmdbId, logo: item.logo, aliases: known?.aliases ?? [])
+            }
+        }
+    }
+}
+
+// Alpha-aware sample classification; never template colored or mixed-polarity marks.
+enum StudioLogoContrast {
+    enum Ink: Equatable { case dark, light, mixed }
+    static func classify(premultipliedRGBA bytes: [UInt8]) -> Ink {
+        guard bytes.count.isMultiple(of: 4) else { return .mixed }
+        var found: Ink?
+        var transparentPixels = 0
+        for offset in stride(from: 0, to: bytes.count, by: 4) {
+            let alpha = Int(bytes[offset + 3])
+            if alpha < 16 { transparentPixels += 1 }
+            guard alpha >= 48 else { continue }
+            let rgb = (0..<3).map { Int(bytes[offset + $0]) * 255 / alpha }
+            guard let minimum = rgb.min(), let maximum = rgb.max(), maximum - minimum <= 12 else { return .mixed }
+            let ink: Ink
+            if maximum <= 65 { ink = .dark }
+            else if minimum >= 190 { ink = .light }
+            else { return .mixed }
+            if let found, found != ink { return .mixed }
+            found = ink
+        }
+        guard transparentPixels >= max(1, bytes.count / 4 / 64) else { return .mixed }
+        return found ?? .mixed
     }
 }
 
