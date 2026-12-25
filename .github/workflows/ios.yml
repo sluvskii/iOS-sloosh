@@ -74,7 +74,7 @@ jobs:
           cd sloosh-iOS
           test_dir=$(mktemp -d)
           trap 'rm -rf "$test_dir"' EXIT
-          swiftc -parse-as-library sloosh/Sources/UI/Player/Controls/PlayerTransportGeometry.swift Tests/PlayerPresentationRegressionTests.swift -o "$test_dir/player-presentation-tests"
+          swiftc -parse-as-library sloosh/Sources/UI/Player/Controls/PlayerTransportGeometry.swift sloosh/Sources/UI/Player/Controls/BottomMenuDensityLayout.swift Tests/PlayerPresentationRegressionTests.swift -o "$test_dir/player-presentation-tests"
           "$test_dir/player-presentation-tests"
 
       - name: Test clip playback policy

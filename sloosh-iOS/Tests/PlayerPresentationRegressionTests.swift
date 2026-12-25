@@ -62,7 +62,53 @@ struct PlayerPresentationRegressionTests {
                      !hud.contains("RightMenusBounds") &&
                      !hud.contains(".overlayPreferenceValue(") &&
                      !hud.contains("measurementOnly"))
+        // Density selection keeps the original full / compact / minimal rules.
+        precondition(BottomMenuDensity.bestFit(full: 230, compact: 198, availableWidth: nil) == .full)
+        precondition(BottomMenuDensity.bestFit(full: 230, compact: 198, availableWidth: 230) == .full)
+        precondition(BottomMenuDensity.bestFit(full: 230, compact: 198, availableWidth: 229.9) == .compact)
+        precondition(BottomMenuDensity.bestFit(full: 230, compact: 198, availableWidth: 198) == .compact)
+        precondition(BottomMenuDensity.bestFit(full: 230, compact: 198, availableWidth: 197.9) == .minimal)
+        precondition(BottomMenuDensity.bestFit(full: 230, compact: 198, availableWidth: 0) == .minimal)
+        let defaultSource = BottomMenuBadges(full: "Осн", compact: nil, minimal: nil)
+        let backupSource = BottomMenuBadges(full: "Рез", compact: "Рез", minimal: nil)
+        let normalSpeed = BottomMenuBadges(full: "1.0x", compact: nil, minimal: nil)
+        let customSpeed = BottomMenuBadges(full: "1.5x", compact: "1.5x", minimal: "1.5x")
+        let quality = BottomMenuBadges(full: "1080p", compact: "1080p", minimal: "1080p")
+        let subtitlesOff = BottomMenuBadges(full: "Выкл", compact: nil, minimal: nil)
+        let subtitlesOn = BottomMenuBadges(full: "EN", compact: "EN", minimal: "EN")
+        for badges in [defaultSource, normalSpeed, subtitlesOff] {
+            precondition(badges.compactWidth(fullWidth: 65, minimalWidth: 38) == 38)
+        }
+        precondition(backupSource.compactWidth(fullWidth: 65, minimalWidth: 38) == 62)
+        for badges in [customSpeed, quality, subtitlesOn] {
+            precondition(badges.compactWidth(fullWidth: 65, minimalWidth: 60) == 62)
+            precondition(badges[.minimal] == badges[.full])
+        }
+        // Only labels adapt. One native presenter and the original style per action.
+        let bottomBody = bottom.components(separatedBy: "var body: some View {")[1]
+            .components(separatedBy: "// MARK: - Единый шаблон кнопки")[0]
+        precondition(bottomBody.contains("BottomMenuDensityLayout {") &&
+                     !bottomBody.contains("ViewThatFits") &&
+                     !bottom.contains("controlsRow(density:"))
+        for action in ["sourceMenu()", "speedMenu()", "qualityMenu()", "subtitlesMenu()"] {
+            precondition(bottomBody.components(separatedBy: action).count == 2)
+        }
         precondition(bottom.components(separatedBy: "ViewThatFits(in: .horizontal)").count == 2)
+        let adaptiveLabel = bottom.components(separatedBy: "private func adaptiveControlLabel(")[1]
+            .components(separatedBy: "// MARK: - Источник")[0]
+        precondition(adaptiveLabel.contains("ViewThatFits(in: .horizontal)") &&
+                     adaptiveLabel.contains("label(.full)") &&
+                     adaptiveLabel.contains("label(.compact)") &&
+                     adaptiveLabel.contains("label(.minimal)") &&
+                     !adaptiveLabel.contains("return Menu"))
+        precondition(bottom.components(separatedBy: ".layoutValue(key: BottomMenuBadgesKey.self, value: badges)").count == 5 &&
+                     bottom.components(separatedBy: ".buttonStyle(.glassPress)").count == 5 &&
+                     bottom.components(separatedBy: ".menuOrder(.priority)").count == 5)
+        precondition(bottom.contains("vm.switchStreamSource(") &&
+                     bottom.contains("vm.setPlaybackRate(") &&
+                     bottom.contains("vm.changeQuality(") &&
+                     bottom.contains("vm.setSubtitle(") &&
+                     bottom.contains("Picker(\"Размер\""))
         precondition(!hud.contains("CenterControlsView(") && container.contains("CenterControlsView("))
         precondition(!container.contains("PlaybackBufferingIndicator()") && center.contains("ZStack(alignment: .center)") &&
                      center.contains("PlaybackBufferingIndicator()"))

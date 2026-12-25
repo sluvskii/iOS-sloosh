@@ -5,12 +5,6 @@ import SwiftUI
 // Оптимизировано: View изолировано через Equatable от ежесекундного тика currentTime в PlayerViewModel
 
 struct BottomRowView: View, Equatable {
-    private enum BadgeDensity {
-        case full
-        case compact
-        case minimal
-    }
-
     let vm: PlayerViewModel
     let playbackRate: Float
     let availableQualities: [PlayerViewModel.PlaybackQualityOption]
@@ -38,38 +32,24 @@ struct BottomRowView: View, Equatable {
     }
 
     var body: some View {
-        ViewThatFits(in: .horizontal) {
-            controlsRow(density: .full, horizontalPadding: 9.5)
-            controlsRow(density: .compact, horizontalPadding: 8)
-            controlsRow(density: .minimal, horizontalPadding: 7)
+        // Only one Menu per available action. Density changes inside its label,
+        // never the native presenter or the shared interactive glass.
+        BottomMenuDensityLayout {
+            if canSwitchSource {
+                sourceMenu()
+            }
+            speedMenu()
+            if availableQualities.count > 1 {
+                qualityMenu()
+            }
+            if !availableSubtitles.isEmpty {
+                subtitlesMenu()
+            }
         }
         .padding(.horizontal, 4)
         .frame(height: 44)
         .glassEffect(.regular.interactive(), in: .capsule)
         .tint(.white)
-    }
-
-    @ViewBuilder
-    private func controlsRow(density: BadgeDensity, horizontalPadding: CGFloat) -> some View {
-        HStack(spacing: 0) {
-            // Переключатель источника (Осн / Рез)
-            if canSwitchSource {
-                sourceMenu(density: density, horizontalPadding: horizontalPadding)
-            }
-
-            // Скорость воспроизведения (иконка спидометра + 1.0x)
-            speedMenu(density: density, horizontalPadding: horizontalPadding)
-
-            // Качество видео (иконка шестеренки + 1080p, 720p, Авто)
-            if availableQualities.count > 1 {
-                qualityMenu(horizontalPadding: horizontalPadding)
-            }
-
-            // Субтитры (иконка + RU / EN / Выкл)
-            if !availableSubtitles.isEmpty {
-                subtitlesMenu(density: density, horizontalPadding: horizontalPadding)
-            }
-        }
     }
 
     // MARK: - Единый шаблон кнопки
@@ -108,17 +88,40 @@ struct BottomRowView: View, Equatable {
         .contentShape(Rectangle())
     }
 
+    private func adaptiveControlLabel(
+        icon: String,
+        badges: BottomMenuBadges,
+        isActive: Bool = true,
+        isLoading: Bool = false
+    ) -> some View {
+        // ViewThatFits only owns labels, never a Menu. The layout proposes
+        // the intrinsic width of the same density to every visible control.
+        func label(_ density: BottomMenuDensity) -> some View {
+            capsuleControlLabel(
+                icon: icon,
+                badge: badges[density],
+                isActive: isActive,
+                isLoading: isLoading,
+                horizontalPadding: density.horizontalPadding
+            )
+            .fixedSize(horizontal: true, vertical: false)
+        }
+
+        return ViewThatFits(in: .horizontal) {
+            label(.full)
+            label(.compact)
+            label(.minimal)
+        }
+    }
+
     // MARK: - Источник (Основной / Резервный)
 
-    private func sourceMenu(density: BadgeDensity, horizontalPadding: CGFloat) -> some View {
-        let badge: String? = switch density {
-        case .full:
-            streamSource.shortTitle
-        case .compact:
-            (streamSource == .source2 || isSwitchingSource) ? streamSource.shortTitle : nil
-        case .minimal:
-            nil
-        }
+    private func sourceMenu() -> some View {
+        let badges = BottomMenuBadges(
+            full: streamSource.shortTitle,
+            compact: (streamSource == .source2 || isSwitchingSource) ? streamSource.shortTitle : nil,
+            minimal: nil
+        )
 
         return Menu {
             Section("Источник") {
@@ -138,30 +141,29 @@ struct BottomRowView: View, Equatable {
                 }
             }
         } label: {
-            capsuleControlLabel(
+            adaptiveControlLabel(
                 icon: "server.rack",
-                badge: badge,
+                badges: badges,
                 isActive: true,
-                isLoading: isSwitchingSource,
-                horizontalPadding: horizontalPadding
+                isLoading: isSwitchingSource
             )
         }
         .disabled(isSwitchingSource)
         .buttonStyle(.glassPress)
         .menuOrder(.priority)
         .accessibilityLabel("Источник: \(streamSource.title)")
+        .layoutValue(key: BottomMenuBadgesKey.self, value: badges)
     }
 
     // MARK: - Скорость (спидометр + 1.0x)
 
-    private func speedMenu(density: BadgeDensity, horizontalPadding: CGFloat) -> some View {
+    private func speedMenu() -> some View {
         let isCustomSpeed = abs(playbackRate - 1.0) > 0.01
-        let badge: String? = switch density {
-        case .full:
-            speedLabel
-        case .compact, .minimal:
-            isCustomSpeed ? speedLabel : nil
-        }
+        let badges = BottomMenuBadges(
+            full: speedLabel,
+            compact: isCustomSpeed ? speedLabel : nil,
+            minimal: isCustomSpeed ? speedLabel : nil
+        )
 
         return Menu {
             ForEach(speeds, id: \.self) { rate in
@@ -179,22 +181,22 @@ struct BottomRowView: View, Equatable {
                 }
             }
         } label: {
-            capsuleControlLabel(
+            adaptiveControlLabel(
                 icon: "gauge.with.needle",
-                badge: badge,
-                isActive: true,
-                horizontalPadding: horizontalPadding
+                badges: badges
             )
         }
         .buttonStyle(.glassPress)
         .menuOrder(.priority)
         .accessibilityLabel("Скорость воспроизведения: \(speedLabel)")
+        .layoutValue(key: BottomMenuBadgesKey.self, value: badges)
     }
 
     // MARK: - Качество (шестеренка + 1080p, 720p, Авто)
 
-    private func qualityMenu(horizontalPadding: CGFloat) -> some View {
-        Menu {
+    private func qualityMenu() -> some View {
+        let badges = BottomMenuBadges(full: qualityLabel, compact: qualityLabel, minimal: qualityLabel)
+        return Menu {
             Picker("Качество", selection: Binding(
                 get: { currentQualityKey ?? "" },
                 set: { qKey in
@@ -207,31 +209,28 @@ struct BottomRowView: View, Equatable {
                 }
             }
         } label: {
-            capsuleControlLabel(
+            adaptiveControlLabel(
                 icon: "gearshape",
-                badge: qualityLabel,
-                isActive: true,
-                horizontalPadding: horizontalPadding
+                badges: badges
             )
         }
         .buttonStyle(.glassPress)
         .menuOrder(.priority)
         .accessibilityLabel("Качество видео: \(qualityLabel)")
+        .layoutValue(key: BottomMenuBadgesKey.self, value: badges)
     }
 
     // MARK: - Субтитры (RU / EN / Выкл)
 
-    private func subtitlesMenu(density: BadgeDensity, horizontalPadding: CGFloat) -> some View {
+    private func subtitlesMenu() -> some View {
         let isSubtitlesOn = currentSubtitleUrl != nil
         let activeSub = activeSubtitle
-        let badge: String? = switch density {
-        case .full:
-            isSubtitlesOn ? (activeSub?.shortBadge ?? "Вкл") : "Выкл"
-        case .compact:
-            isSubtitlesOn ? (activeSub?.shortBadge ?? "Вкл") : nil
-        case .minimal:
-            isSubtitlesOn ? (activeSub?.shortBadge ?? "Вкл") : nil
-        }
+        let activeBadge = isSubtitlesOn ? (activeSub?.shortBadge ?? "Вкл") : nil
+        let badges = BottomMenuBadges(
+            full: activeBadge ?? "Выкл",
+            compact: activeBadge,
+            minimal: activeBadge
+        )
 
         return Menu {
             Section {
@@ -273,16 +272,16 @@ struct BottomRowView: View, Equatable {
                 }
             }
         } label: {
-            capsuleControlLabel(
+            adaptiveControlLabel(
                 icon: isSubtitlesOn ? "captions.bubble.fill" : "captions.bubble",
-                badge: badge,
-                isActive: isSubtitlesOn,
-                horizontalPadding: horizontalPadding
+                badges: badges,
+                isActive: isSubtitlesOn
             )
         }
         .buttonStyle(.glassPress)
         .menuOrder(.priority)
         .accessibilityLabel(isSubtitlesOn ? "Субтитры: \(activeSub?.label ?? "включены")" : "Субтитры: выключены")
+        .layoutValue(key: BottomMenuBadgesKey.self, value: badges)
     }
 
     private var activeSubtitle: PlaybackSubtitle? {
