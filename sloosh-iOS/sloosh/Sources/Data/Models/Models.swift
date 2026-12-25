@@ -1586,6 +1586,24 @@ struct StudioBrand: Identifiable, Hashable {
         return Self.trustedLogoURL("\(base)/api/v1/brand-logos/\(kind)/\(tmdbId)")
     }
 
+    enum LogoAppearance: String { case dark, light }
+
+    /// Request the theme-aware variant only from the typed brand-logo endpoint.
+    /// The version and appearance are part of the image-cache URL identity.
+    func logoURL(for appearance: LogoAppearance) -> URL? {
+        guard let url = logoURL, let tmdbId, tmdbId > 0,
+              url.path == "/api/v1/brand-logos/\(kind)/\(tmdbId)",
+              var components = URLComponents(url: url, resolvingAgainstBaseURL: false) else {
+            return logoURL
+        }
+        let otherItems = (components.queryItems ?? []).filter { $0.name != "appearance" && $0.name != "v" }
+        components.queryItems = otherItems + [
+            URLQueryItem(name: "appearance", value: appearance.rawValue),
+            URLQueryItem(name: "v", value: "2")
+        ]
+        return components.url
+    }
+
     var fallbackLogoURL: URL? {
         guard let url = Self.trustedLogoURL(logo), url.path.hasPrefix("/api/v1/images/tmdb/") else { return nil }
         return url == logoURL ? nil : url

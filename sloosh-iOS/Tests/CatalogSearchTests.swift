@@ -33,6 +33,18 @@ struct CatalogSearchTests {
         let serverBrands = StudioBrand.fromCategories(categories)
         check(serverBrands.map(\.id) == ["prime-video", "network:123456"], "Server list remains authoritative and preserves legacy compatibility")
         check(serverBrands.last?.logoURL?.path == "/api/v1/brand-logos/network/123456", "Server supplied logo URL resolves")
+        let darkLogo = knownNetwork.logoURL(for: .dark)
+        let lightLogo = knownNetwork.logoURL(for: .light)
+        check(darkLogo?.path == "/api/v1/brand-logos/network/56" && darkLogo?.query == "appearance=dark&v=2", "Dark toolbar logo is versioned by appearance")
+        check(lightLogo?.query == "appearance=light&v=2" && darkLogo != lightLogo, "Light and dark image cache identities differ")
+        let themedCategory = StudioBrand(id: "test", name: "Test", slug: "test", isNetwork: false, tmdbId: 7,
+                                         logo: "https://api.sloosh.workers.dev/api/v1/brand-logos/company/7?appearance=light&v=1")
+        check(themedCategory.logoURL(for: .dark)?.query == "appearance=dark&v=2", "Replace stale appearance and version query items")
+        let legacyArtwork = "https://api.sloosh.workers.dev/api/v1/images/tmdb/w500/logo.png"
+        let legacyBrand = StudioBrand(id: "legacy", name: "Legacy", slug: "legacy", isNetwork: false, logo: legacyArtwork)
+        check(legacyBrand.logoURL(for: .dark)?.absoluteString == legacyArtwork, "Direct artwork does not receive brand endpoint parameters")
+        let foreignBrand = StudioBrand(id: "bad", name: "Bad", slug: "bad", isNetwork: false, logo: "https://bad.invalid/api/v1/brand-logos/company/7")
+        check(foreignBrand.logoURL(for: .dark) == nil, "Theme helper does not bypass gateway trust")
         check(StudioLogoContrast.classify(premultipliedRGBA: [0,0,0,0, 0,0,0,255, 20,20,20,100]) == .dark, "Dark monochrome mark is classified with alpha")
         check(StudioLogoContrast.classify(premultipliedRGBA: [0,0,0,0, 255,255,255,255]) == .light, "Transparent padding ignored")
         check(StudioLogoContrast.classify(premultipliedRGBA: [0,0,0,255, 255,255,255,255]) == .mixed, "Mixed polarity logo never templated")

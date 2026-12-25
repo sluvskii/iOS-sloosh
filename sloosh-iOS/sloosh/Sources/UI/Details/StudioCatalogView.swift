@@ -87,20 +87,14 @@ struct StudioCatalogView: View {
         _viewModel = StateObject(wrappedValue: StudioCatalogViewModel(studioId: brand.id, studioName: brand.name))
     }
 
-    private var titleFallback: some View {
-        Text(studioName)
-            .font(.largeTitle.bold())
-            .multilineTextAlignment(.center)
-            .lineLimit(2)
-            .minimumScaleFactor(0.65)
-            .padding(.horizontal, 12)
-    }
-
-    private var studioHeader: some View {
-        // Reserve stable space while loading or switching from the text fallback.
-        AsyncCachedImage(url: brand.logoURL, fallbackUrl: brand.fallbackLogoURL,
-                         maxPixelSize: 720, revealsSmoothly: false) {
-            titleFallback
+    private var studioToolbarTitle: some View {
+        AsyncCachedImage(
+            url: brand.logoURL(for: colorScheme == .dark ? .dark : .light),
+            fallbackUrl: brand.fallbackLogoURL,
+            maxPixelSize: 540,
+            revealsSmoothly: false
+        ) {
+            ToolbarScreenTitle(studioName)
         } content: { image in
             let ink = logoInk(image)
             let needsContrast = (ink == .dark && colorScheme == .dark) || (ink == .light && colorScheme == .light)
@@ -109,17 +103,15 @@ struct StudioCatalogView: View {
                 .resizable()
                 .scaledToFit()
                 .foregroundStyle(.primary)
-                .frame(maxWidth: 280, maxHeight: 88)
+                .frame(maxWidth: 172, maxHeight: 30)
         } fallback: {
-            titleFallback
+            ToolbarScreenTitle(studioName)
         }
-        .frame(maxWidth: .infinity)
-        .frame(height: 112)
+        .frame(maxWidth: 172)
+        .frame(height: 32)
         .accessibilityElement(children: .ignore)
         .accessibilityLabel(studioName)
         .accessibilityAddTraits(.isHeader)
-        .padding(.horizontal, 24)
-        .padding(.top, 8)
     }
 
     private func logoInk(_ image: UIImage) -> StudioLogoContrast.Ink {
@@ -148,7 +140,6 @@ struct StudioCatalogView: View {
     var body: some View {
         ScrollView {
             LazyVStack(spacing: 0) {
-                studioHeader
                 if viewModel.isLoading && viewModel.items.isEmpty {
                     let spacing: CGFloat = cardDensity == .compact ? 8 : 16
                     let padding: CGFloat = cardDensity == .compact ? 12 : 16
@@ -222,7 +213,7 @@ struct StudioCatalogView: View {
         .navigationBarTitleDisplayMode(.inline)
         .toolbar {
             ToolbarItem(placement: .principal) {
-                ToolbarScreenTitle(studioName)
+                studioToolbarTitle
             }
         }
         .fullWidthSwipeBack()
