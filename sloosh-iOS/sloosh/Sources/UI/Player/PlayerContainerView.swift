@@ -831,7 +831,7 @@ private struct PlaybackArcIcon: View {
                 arc.fill(.white).shadow(color: .black, radius: 2)
             } else {
                 arc.fill(Color.white.opacity(0.001))
-                    .glassEffect(direction == nil ? .regular : .regular.tint(Color.white.opacity(0.22)), in: arc)
+                    .glassEffect(.regular.tint(Color.white.opacity(direction == nil ? 0.12 : 0.22)), in: arc)
             }
         }
         .frame(width: PlaybackArc.diameter, height: PlaybackArc.diameter)

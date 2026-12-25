@@ -66,7 +66,8 @@ struct PlayerPresentationRegressionTests {
         precondition(!hud.contains("CenterControlsView(") && container.contains("CenterControlsView("))
         precondition(!container.contains("PlaybackBufferingIndicator()") && center.contains("ZStack(alignment: .center)") &&
                      center.contains("PlaybackBufferingIndicator()"))
-        precondition(container.contains("direction == nil ? .regular : .regular.tint("))
+        precondition(container.contains(".regular.tint(Color.white.opacity(direction == nil ? 0.12 : 0.22))"))
+        precondition(center.components(separatedBy: ".regular.tint(Color.white.opacity(0.12)).interactive(!reduceMotion)").count == 3)
         print("PASS: fixed spinner envelope, Play/Pause morph, Continue cover and control wiring")
     }
 }

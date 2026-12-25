@@ -70,7 +70,7 @@ struct CenterControlsView: View {
             shape
                 .fill(Color.white.opacity(0.001))
                 .frame(width: 80, height: 80)
-                .glassEffect(.regular.interactive(!reduceMotion), in: shape)
+                .glassEffect(.regular.tint(Color.white.opacity(0.12)).interactive(!reduceMotion), in: shape)
                 .animation(reduceMotion ? nil : .easeInOut(duration: 0.24), value: vm.isPlaying)
         } else {
             Image(systemName: vm.isPlaying ? "pause.fill" : "play.fill")
@@ -107,7 +107,7 @@ struct CenterControlsView: View {
             symbol
                 .fill(Color.white.opacity(0.001))
                 .frame(width: 56, height: 56)
-                .glassEffect(.regular.interactive(!reduceMotion), in: symbol)
+                .glassEffect(.regular.tint(Color.white.opacity(0.12)).interactive(!reduceMotion), in: symbol)
         }
     }
 }
