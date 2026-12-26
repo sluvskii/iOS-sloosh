@@ -1599,7 +1599,7 @@ struct StudioBrand: Identifiable, Hashable {
         let otherItems = (components.queryItems ?? []).filter { $0.name != "appearance" && $0.name != "v" }
         components.queryItems = otherItems + [
             URLQueryItem(name: "appearance", value: appearance.rawValue),
-            URLQueryItem(name: "v", value: "2")
+            URLQueryItem(name: "v", value: "3")
         ]
         return components.url
     }

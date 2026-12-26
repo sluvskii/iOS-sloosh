@@ -35,11 +35,23 @@ struct CatalogSearchTests {
         check(serverBrands.last?.logoURL?.path == "/api/v1/brand-logos/network/123456", "Server supplied logo URL resolves")
         let darkLogo = knownNetwork.logoURL(for: .dark)
         let lightLogo = knownNetwork.logoURL(for: .light)
-        check(darkLogo?.path == "/api/v1/brand-logos/network/56" && darkLogo?.query == "appearance=dark&v=2", "Dark toolbar logo is versioned by appearance")
-        check(lightLogo?.query == "appearance=light&v=2" && darkLogo != lightLogo, "Light and dark image cache identities differ")
+        check(darkLogo?.path == "/api/v1/brand-logos/network/56" && darkLogo?.query == "appearance=dark&v=3", "Dark toolbar logo is versioned by appearance")
+        check(lightLogo?.query == "appearance=light&v=3" && darkLogo != lightLogo, "Light and dark image cache identities differ")
         let themedCategory = StudioBrand(id: "test", name: "Test", slug: "test", isNetwork: false, tmdbId: 7,
                                          logo: "https://api.sloosh.workers.dev/api/v1/brand-logos/company/7?appearance=light&v=1")
-        check(themedCategory.logoURL(for: .dark)?.query == "appearance=dark&v=2", "Replace stale appearance and version query items")
+        check(themedCategory.logoURL(for: .dark)?.query == "appearance=dark&v=3", "Replace stale appearance and version query items")
+        for companyID in [4, 127928, 521] {
+            let path = "/api/v1/brand-logos/company/\(companyID)"
+            let cachedBrand = StudioBrand.fromTMDB(id: companyID, name: "Studio", isNetwork: false,
+                                                   logo: "https://api.sloosh.workers.dev\(path)?appearance=dark&v=2")
+            let fallbackBrand = StudioBrand.fromTMDB(id: companyID, name: "Studio", isNetwork: false, logo: nil)
+            for brand in [cachedBrand, fallbackBrand] {
+                check(brand.logoURL(for: .dark)?.path == path && brand.logoURL(for: .dark)?.query == "appearance=dark&v=3",
+                      "Updated studio uses a new dark image cache identity")
+                check(brand.logoURL(for: .light)?.path == path && brand.logoURL(for: .light)?.query == "appearance=light&v=3",
+                      "Updated studio uses a new light image cache identity")
+            }
+        }
         let legacyArtwork = "https://api.sloosh.workers.dev/api/v1/images/tmdb/w500/logo.png"
         let legacyBrand = StudioBrand(id: "legacy", name: "Legacy", slug: "legacy", isNetwork: false, logo: legacyArtwork)
         check(legacyBrand.logoURL(for: .dark)?.absoluteString == legacyArtwork, "Direct artwork does not receive brand endpoint parameters")
@@ -50,6 +62,8 @@ struct CatalogSearchTests {
         check(StudioLogoContrast.classify(premultipliedRGBA: [0,0,0,255, 255,255,255,255]) == .mixed, "Mixed polarity logo never templated")
         check(StudioLogoContrast.classify(premultipliedRGBA: [0,0,0,255, 248,0,0,255]) == .mixed, "Colored logo never templated")
         check(StudioLogoContrast.classify(premultipliedRGBA: [255,255,255,255, 255,255,255,255]) == .mixed, "Opaque flat logo cannot become a template rectangle")
+        check(StudioLogoContrast.classify(premultipliedRGBA: [0,0,0,0, 0,85,165,255]) == .mixed,
+              "Blue studio wordmark must preserve original brand colors")
         let suite = "sloosh.search.tests.\(UUID().uuidString)"
         let defaults = UserDefaults(suiteName: suite)!
         defer { defaults.removePersistentDomain(forName: suite) }
