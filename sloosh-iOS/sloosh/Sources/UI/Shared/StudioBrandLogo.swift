@@ -29,7 +29,8 @@ struct StudioBrandArtwork: View {
             presentation(.loading)
                 .detailLogoLoading(true)
         } content: { image in
-            if let rendered = StudioLogoDisplayCache.prepared(image, darkBackground: colorScheme == .dark) {
+            if let rendered = StudioLogoDisplayCache.prepared(image, darkBackground: colorScheme == .dark,
+                                                               protection: .forBrand(brand)) {
                 presentation(.loaded, image: rendered)
             } else {
                 // A successfully decoded transparent/unreadable image is not artwork.
@@ -63,15 +64,21 @@ private enum StudioLogoDisplayCache {
         case unavailable
     }
 
+    private struct VariantKey: Hashable {
+        let darkBackground: Bool
+        let protection: StudioLogoRaster.Protection
+    }
+
     private final class Entry: NSObject {
-        var variants: [Bool: Value] = [:]
+        var variants: [VariantKey: Value] = [:]
     }
 
     private static let entries = NSMapTable<UIImage, Entry>(
         keyOptions: [.weakMemory, .objectPointerPersonality], valueOptions: .strongMemory
     )
 
-    static func prepared(_ image: UIImage, darkBackground: Bool) -> UIImage? {
+    static func prepared(_ image: UIImage, darkBackground: Bool, protection: StudioLogoRaster.Protection) -> UIImage? {
+        let variant = VariantKey(darkBackground: darkBackground, protection: protection)
         let entry: Entry
         if let existing = entries.object(forKey: image) {
             entry = existing
@@ -81,19 +88,19 @@ private enum StudioLogoDisplayCache {
         }
 
         let value: Value
-        if let existing = entry.variants[darkBackground] {
+        if let existing = entry.variants[variant] {
             value = existing
         } else if let cgImage = image.cgImage,
-                  let result = StudioLogoRaster.prepare(cgImage, darkBackground: darkBackground) {
+                  let result = StudioLogoRaster.prepare(cgImage, darkBackground: darkBackground, protection: protection) {
             if result.treatment == .original {
                 value = .original
             } else {
                 value = .transformed(UIImage(cgImage: result.image, scale: image.scale, orientation: image.imageOrientation))
             }
-            entry.variants[darkBackground] = value
+            entry.variants[variant] = value
         } else {
             value = .unavailable
-            entry.variants[darkBackground] = value
+            entry.variants[variant] = value
         }
         switch value {
         case .original: return image

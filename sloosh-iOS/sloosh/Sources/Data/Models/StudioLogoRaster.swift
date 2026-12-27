@@ -6,6 +6,15 @@ import CoreGraphics
 /// The same renderer is used by search, details, picker and catalog toolbar.
 enum StudioLogoRaster {
     enum Treatment: Equatable { case original, neutralTint, neutralAccentTint }
+    enum Protection: Hashable {
+        case none, sonyEmblem
+
+        static func forBrand(_ brand: StudioBrand) -> Self {
+            // The striped Sony Pictures emblem has intrinsic black/gray ink.
+            // A company ID cannot also identify a streaming network.
+            !brand.isNetwork && brand.tmdbId == 34 ? .sonyEmblem : .none
+        }
+    }
     struct Prepared {
         let image: CGImage
         let treatment: Treatment
@@ -17,10 +26,13 @@ enum StudioLogoRaster {
         CGColorSpace(name: CGColorSpace.sRGB) ?? CGColorSpaceCreateDeviceRGB()
     }
 
-    static func prepare(_ image: CGImage, darkBackground: Bool) -> Prepared? {
+    static func prepare(_ image: CGImage, darkBackground: Bool, protection: Protection = .none) -> Prepared? {
         guard let sample = pixels(image, width: 64, height: 64),
               let ink = StudioLogoContrast.detailInk(premultipliedRGBA: sample) else {
             return nil // Decodable is not the same as visible.
+        }
+        if protection == .sonyEmblem {
+            return prepareSonyWordmark(image, sample: sample, darkBackground: darkBackground)
         }
         let needsTint = (ink == .dark && darkBackground) || (ink == .light && !darkBackground)
         if needsTint {
@@ -50,6 +62,86 @@ enum StudioLogoRaster {
             }
         }
         return Prepared(image: image, treatment: .original)
+    }
+
+    /// Current Sony TMDB art is 500x77: colored striped emblem at x=0...67,
+    /// wholly transparent separator at x=68...71, neutral wordmark after x=71.
+    /// Detect that split on the actual decoded pixels instead of hard-coding
+    /// a raster crop. An unfamiliar layout is returned entirely unchanged.
+    private static func prepareSonyWordmark(_ image: CGImage, sample: [UInt8], darkBackground: Bool) -> Prepared? {
+        // If future art cannot be safely segmented, keep it only if discernible.
+        // Near-invisible artwork must show the normal movie-style name fallback.
+        let original: Prepared? = lowContrastFraction(sample, darkBackground: darkBackground, threshold: 1.55) >= 0.85
+            ? nil : Prepared(image: image, treatment: .original)
+        let width = image.width
+        let height = image.height
+        guard var rgba = pixels(image, width: width, height: height),
+              let start = sonyWordmarkStart(rgba, width: width, height: height) else {
+            return original
+        }
+
+        // Confirm that the entire trailing wordmark is a neutral mark of one
+        // polarity. Nothing inside the protected emblem is examined for tint.
+        var textPixels: [UInt8] = []
+        textPixels.reserveCapacity((width - start) * height * 4)
+        for y in 0..<height {
+            textPixels.append(contentsOf: rgba[((y * width + start) * 4)..<((y + 1) * width * 4)])
+        }
+        guard let ink = StudioLogoContrast.detailInk(premultipliedRGBA: textPixels),
+              (ink == .dark && darkBackground) || (ink == .light && !darkBackground) else {
+            return original
+        }
+        for y in 0..<height {
+            for x in start..<width {
+                let i = (y * width + x) * 4
+                guard let range = rgb(rgba, at: i), range.high - range.low <= 12 else { continue }
+                let value: UInt8 = darkBackground ? rgba[i + 3] : 0
+                rgba[i] = value
+                rgba[i + 1] = value
+                rgba[i + 2] = value
+            }
+        }
+        guard let adapted = makeImage(rgba, width: width, height: height) else { return original }
+        return Prepared(image: adapted, treatment: .neutralAccentTint)
+    }
+
+    private static func sonyWordmarkStart(_ rgba: [UInt8], width: Int, height: Int) -> Int? {
+        // Only recognize the currently supplied horizontal emblem + wordmark
+        // family. Protect the emblem rather than guessing on unusual artwork.
+        guard width >= 32, height > 0, width * 10 >= height * 55,
+              width * 10 <= height * 75, rgba.count == width * height * 4 else { return nil }
+        var occupied = [Bool](repeating: false, count: width)
+        var lastColor = -1
+        var coloredPixels = 0
+        for y in 0..<height {
+            for x in 0..<width {
+                let i = (y * width + x) * 4
+                if rgba[i + 3] > 0 { occupied[x] = true }
+                if rgba[i + 3] >= 64, let range = rgb(rgba, at: i), range.high - range.low > 12 {
+                    coloredPixels += 1
+                    lastColor = max(lastColor, x)
+                }
+            }
+        }
+        guard coloredPixels >= max(1, width * height / 500),
+              lastColor >= width * 8 / 100, lastColor < width * 17 / 100 else { return nil }
+
+        // A real zero-alpha vertical gap must separate the emblem from the
+        // text, within a narrow proportion of the measured source geometry.
+        let limit = width * 20 / 100
+        var x = max(lastColor + 1, width * 12 / 100)
+        while x < limit {
+            if occupied[x] {
+                x += 1
+                continue
+            }
+            let gap = x
+            while x < limit && !occupied[x] { x += 1 }
+            if x < limit && x - gap >= max(1, width / 250) && occupied[x] {
+                return x
+            }
+        }
+        return nil
     }
 
     private static func tinted(_ image: CGImage, darkBackground: Bool, neutralLayerOnly: Bool) -> CGImage? {

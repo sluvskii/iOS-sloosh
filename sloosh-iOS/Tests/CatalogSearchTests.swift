@@ -185,6 +185,79 @@ struct CatalogSearchTests {
         check(stride(from: 3, to: contrastedPixels.count, by: 4).allSatisfy {
             contrastedPixels[$0] == originalDarkPixels[$0]
         }, "Mixed-logo adaptation does not add a contour, backdrop or change alpha")
+
+        // The real Sony source is a colored striped emblem (including neutral
+        // black/gray stripes) separated by a transparent gap from the letters.
+        // Simulate that measured geometry; compare every decoded emblem byte.
+        func sonyFixture(whiteText: Bool, bridged: Bool = false) -> CGImage {
+            let width = 120
+            let height = 18
+            var data = [UInt8](repeating: 0, count: width * height * 4)
+            let stripeColors: [(UInt8, UInt8, UInt8)] = [(0,0,0), (210,20,30), (45,45,45), (20,100,200), (240,240,240)]
+            for y in 1..<17 {
+                for x in 0..<16 {
+                    let i = (y * width + x) * 4
+                    let rgb = stripeColors[x % stripeColors.count]
+                    data[i] = rgb.0; data[i+1] = rgb.1; data[i+2] = rgb.2; data[i+3] = 255
+                }
+            }
+            for y in 4..<14 {
+                for x in 18..<119 where x % 9 != 0 || x == 18 {
+                    let i = (y * width + x) * 4
+                    let value: UInt8 = whiteText ? 255 : 0
+                    data[i] = value; data[i+1] = value; data[i+2] = value; data[i+3] = 255
+                }
+            }
+            // Partial-alpha gray edge belongs to the emblem too.
+            data[15 * 4] = 20; data[15 * 4 + 1] = 20
+            data[15 * 4 + 2] = 20; data[15 * 4 + 3] = 80
+            if bridged {
+                for x in 16..<24 { data[(8 * width + x) * 4 + 3] = 255 }
+            }
+            return StudioLogoRaster.makeImage(data, width: width, height: height)!
+        }
+        let sonyBrand = StudioBrand.find(by: "sony-pictures")!
+        let sonyProtection = StudioLogoRaster.Protection.forBrand(sonyBrand)
+        check(sonyProtection == .sonyEmblem &&
+              StudioLogoRaster.Protection.forBrand(.fromTMDB(id: 34, name: "Other network", isNetwork: true, logo: nil)) == .none &&
+              StudioLogoRaster.Protection.forBrand(StudioBrand.find(by: "netflix")!) == .none,
+              "Only the typed Sony Pictures company receives emblem protection, never other studios or same-ID networks")
+        func sonyEmblemEqual(_ original: [UInt8], _ adapted: [UInt8]) -> Bool {
+            for y in 0..<18 {
+                let i = y * 120 * 4
+                if original[i..<(i + 18 * 4)] != adapted[i..<(i + 18 * 4)] { return false }
+            }
+            return true
+        }
+        let sonyBlack = sonyFixture(whiteText: false)
+        let sonyOriginal = rasterPixels(sonyBlack)
+        let sonyDark = StudioLogoRaster.prepare(sonyBlack, darkBackground: true, protection: sonyProtection)!
+        let sonyDarkPixels = rasterPixels(sonyDark.image)
+        check(sonyDark.treatment == .neutralAccentTint &&
+              sonyEmblemEqual(sonyOriginal, sonyDarkPixels) &&
+              sonyDarkPixels[(8 * 120 + 20) * 4] == 255,
+              "Only Sony's black text turns white; every emblem RGB/alpha byte is identical")
+        check(stride(from: 3, to: sonyOriginal.count, by: 4).allSatisfy {
+            sonyOriginal[$0] == sonyDarkPixels[$0]
+        }, "Sony keeps the entire source alpha mask")
+        let sonyLight = StudioLogoRaster.prepare(sonyBlack, darkBackground: false, protection: sonyProtection)!
+        check(sonyLight.treatment == .original && rasterPixels(sonyLight.image) == sonyOriginal,
+              "On light glass the original black Sony text and emblem are untouched")
+        let sonyWhite = sonyFixture(whiteText: true)
+        let sonyWhiteOriginal = rasterPixels(sonyWhite)
+        let sonyWhiteLight = StudioLogoRaster.prepare(sonyWhite, darkBackground: false, protection: sonyProtection)!
+        let sonyWhiteLightPixels = rasterPixels(sonyWhiteLight.image)
+        check(sonyWhiteLight.treatment == .neutralAccentTint &&
+              sonyEmblemEqual(sonyWhiteOriginal, sonyWhiteLightPixels) &&
+              sonyWhiteLightPixels[(8 * 120 + 20) * 4] == 0,
+              "If white Sony text is supplied, light contrast still preserves the exact emblem")
+        let sonyUnknown = sonyFixture(whiteText: true, bridged: true)
+        let sonyUnknownResult = StudioLogoRaster.prepare(sonyUnknown, darkBackground: true, protection: sonyProtection)!
+        check(sonyUnknownResult.treatment == .original && rasterPixels(sonyUnknownResult.image) == rasterPixels(sonyUnknown),
+              "An unrecognized but discernible Sony layout is not automatically recolored")
+        check(StudioLogoRaster.prepare(blackLogo, darkBackground: true, protection: sonyProtection) == nil,
+              "If unknown Sony artwork cannot be safely recolored and is invisible, use the normal title fallback")
+
         check(StudioLogoRaster.prepare(mixedDark, darkBackground: false)?.treatment == .original,
               "The same dark colored wordmark is already legible on a light appearance")
         let mixedLight = rasterFixture([(255,255,255),(255,255,255),(255,255,255),(220,0,40)])
@@ -678,7 +751,9 @@ struct CatalogSearchTests {
               && !brandViewSource.contains(".template")
               && !brandViewSource.contains(".glassForeground(")
               && !brandViewSource.contains(".backdropForeground(")
-              && brandViewSource.contains("StudioLogoRaster.prepare(cgImage, darkBackground: darkBackground)")
+              && brandViewSource.contains("StudioLogoRaster.prepare(cgImage, darkBackground: darkBackground, protection: protection)")
+              && brandViewSource.contains("protection: .forBrand(brand)")
+              && brandViewSource.contains("VariantKey(darkBackground: darkBackground, protection: protection)")
               && brandViewSource.contains("presentation(.loaded, image: rendered)")
               && brandViewSource.contains("presentation(.unavailable)")
               && brandViewSource.contains(".detailLogoLoading(true)")
