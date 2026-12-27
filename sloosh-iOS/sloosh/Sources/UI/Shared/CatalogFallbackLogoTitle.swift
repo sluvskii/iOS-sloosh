@@ -7,6 +7,7 @@ struct CatalogFallbackLogoTitle: View {
     let title: String
     let isOverlay: Bool
     var scale: CGFloat = 1
+    var centersInk: Bool = false
     @Environment(\.colorScheme) private var colorScheme
 
     var body: some View {
@@ -20,7 +21,8 @@ struct CatalogFallbackLogoTitle: View {
                                         alpha: isOverlay ? 0.95 : 1))
                 var top = max(0, (size.height - layout.inkSize.height) / 2)
                 for line in layout.lines {
-                    cg.textPosition = CGPoint(x: -line.ink.minX, y: size.height - top - line.ink.maxY)
+                    let left = centersInk ? max(0, (size.width - line.ink.width) / 2) : 0
+                    cg.textPosition = CGPoint(x: left - line.ink.minX, y: size.height - top - line.ink.maxY)
                     CTLineDraw(line.shaped, cg)
                     top += line.ink.height + layout.lineGap
                 }

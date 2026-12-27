@@ -87,9 +87,7 @@ struct StudioCatalogView: View {
     }
 
     private var studioToolbarTitle: some View {
-        StudioBrandArtwork(brand: brand, maxWidth: 172, maxHeight: 30) {
-            ToolbarScreenTitle(studioName)
-        }
+        StudioBrandArtwork(brand: brand, title: studioName, maxWidth: 172, maxHeight: 30)
         .frame(maxWidth: 172)
         .frame(height: 32)
         .accessibilityElement(children: .ignore)

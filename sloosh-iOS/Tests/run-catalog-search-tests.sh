@@ -5,6 +5,11 @@ test_dir=$(mktemp -d)
 trap 'rm -rf "$test_dir"' EXIT
 if ! swiftc -parse-as-library -target "$(uname -m)-apple-macosx15.0" \
   sloosh/Sources/Data/Models/Models.swift \
+  sloosh/Sources/Data/Models/StudioLogoRaster.swift \
+  sloosh/Sources/UI/Shared/CatalogFallbackTitleStyle.swift \
+  sloosh/Sources/UI/Shared/CatalogWordmarkLayout.swift \
+  sloosh/Sources/UI/Shared/CatalogFallbackLogoTitle.swift \
+  sloosh/Sources/UI/Shared/StudioBrandLogoPresentation.swift \
   sloosh/Sources/Data/Models/MediaArtworkOverride.swift \
   sloosh/Sources/Data/Models/CatalogArtworkIdentity.swift \
   sloosh/Sources/Data/Models/CatalogSearchPolicy.swift \

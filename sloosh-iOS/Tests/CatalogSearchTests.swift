@@ -1,4 +1,7 @@
 import Foundation
+import CoreGraphics
+import CoreText
+import SwiftUI
 
 // UI-only dependency; production search state/DTOs/policies are compiled below.
 struct PlayerConfig: Identifiable { let id = UUID() }
@@ -129,6 +132,148 @@ struct CatalogSearchTests {
               "A decoded transparent or empty asset falls back to the attribution name")
         check(StudioLogoContrast.detailInk(premultipliedRGBA: [0,0,0,0, 240,240,240,255]) == .light,
               "White monochrome artwork supports contrast on a light appearance")
+
+        // Test production CGImage processing, not just its classifier. Use
+        // real premultiplied images similar to the user-visible TMDB marks.
+        func rasterFixture(_ colors: [(UInt8, UInt8, UInt8)], opaquePlate: Bool = false) -> CGImage {
+            let width = 16
+            var data = [UInt8](repeating: 0, count: width * width * 4)
+            let area = opaquePlate ? 0..<width : 3..<13
+            for y in area {
+                for x in area {
+                    let i = (y * width + x) * 4
+                    let band = min(colors.count - 1, (x - area.lowerBound) * colors.count / area.count)
+                    let rgb = colors[band]
+                    data[i] = rgb.0; data[i+1] = rgb.1; data[i+2] = rgb.2; data[i+3] = 255
+                }
+            }
+            return StudioLogoRaster.makeImage(data, width: width, height: width)!
+        }
+        func rasterPixels(_ image: CGImage) -> [UInt8] {
+            StudioLogoRaster.pixels(image, width: image.width, height: image.height)!
+        }
+        func opaqueColorCount(_ data: [UInt8], _ r: UInt8, _ g: UInt8, _ b: UInt8) -> Int {
+            stride(from: 0, to: data.count, by: 4).filter {
+                data[$0+3] == 255 && data[$0] == r && data[$0+1] == g && data[$0+2] == b
+            }.count
+        }
+        let blackLogo = rasterFixture([(0,0,0)])
+        let whiteOnDark = StudioLogoRaster.prepare(blackLogo, darkBackground: true)!
+        check(whiteOnDark.treatment == .neutralTint &&
+              opaqueColorCount(rasterPixels(whiteOnDark.image), 255,255,255) == 100 &&
+              opaqueColorCount(rasterPixels(whiteOnDark.image), 0,0,0) == 0,
+              "Black TMDB wordmark renders actual opaque white pixels, rather than a SwiftUI template")
+        check(rasterPixels(whiteOnDark.image)[3] == 0 && whiteOnDark.image.width == blackLogo.width,
+              "Baked contrast preserves the transparent canvas and dimensions")
+        let whiteLogo = rasterFixture([(255,255,255)])
+        let blackOnLight = StudioLogoRaster.prepare(whiteLogo, darkBackground: false)!
+        check(blackOnLight.treatment == .neutralTint && opaqueColorCount(rasterPixels(blackOnLight.image), 0,0,0) == 100,
+              "Light appearance bakes actual black pixels")
+        let brightLogo = rasterFixture([(229,9,20)])
+        let brightRendered = StudioLogoRaster.prepare(brightLogo, darkBackground: true)!
+        check(brightRendered.treatment == .original && rasterPixels(brightRendered.image) == rasterPixels(brightLogo),
+              "A recognizable red logo remains its exact colors")
+        let mixedDark = rasterFixture([(0,0,0),(0,0,0),(0,0,0),(0,40,90)])
+        let originalDarkPixels = rasterPixels(mixedDark)
+        let contrasted = StudioLogoRaster.prepare(mixedDark, darkBackground: true)!
+        let contrastedPixels = rasterPixels(contrasted.image)
+        check(contrasted.treatment == .neutralAccentTint &&
+              contrasted.image.width == mixedDark.width && contrasted.image.height == mixedDark.height &&
+              opaqueColorCount(contrastedPixels, 255,255,255) == opaqueColorCount(originalDarkPixels, 0,0,0) &&
+              opaqueColorCount(contrastedPixels, 0,40,90) == opaqueColorCount(originalDarkPixels, 0,40,90),
+              "Mixed logo (Sony/Peacock/HBO Max) adapts only dominant neutral letters; colored accent pixels stay exact")
+        check(stride(from: 3, to: contrastedPixels.count, by: 4).allSatisfy {
+            contrastedPixels[$0] == originalDarkPixels[$0]
+        }, "Mixed-logo adaptation does not add a contour, backdrop or change alpha")
+        check(StudioLogoRaster.prepare(mixedDark, darkBackground: false)?.treatment == .original,
+              "The same dark colored wordmark is already legible on a light appearance")
+        let mixedLight = rasterFixture([(255,255,255),(255,255,255),(255,255,255),(220,0,40)])
+        let lightAdapted = StudioLogoRaster.prepare(mixedLight, darkBackground: false)!
+        check(lightAdapted.treatment == .neutralAccentTint &&
+              opaqueColorCount(rasterPixels(lightAdapted.image), 0,0,0) == opaqueColorCount(rasterPixels(mixedLight), 255,255,255) &&
+              opaqueColorCount(rasterPixels(lightAdapted.image), 220,0,40) == opaqueColorCount(rasterPixels(mixedLight), 220,0,40),
+              "Light appearance changes a dominant white neutral layer without changing the colorful accent")
+        let genuinelyColored = rasterFixture([(30,82,91)])
+        let preserved = StudioLogoRaster.prepare(genuinelyColored, darkBackground: true)!
+        check(preserved.treatment == .original && rasterPixels(preserved.image) == rasterPixels(genuinelyColored),
+              "A discernible dark saturated wordmark retains its brand color; the search caption improves readability")
+        let unrescuableColor = rasterFixture([(12,24,46)])
+        check(StudioLogoRaster.prepare(unrescuableColor, darkBackground: true) == nil,
+              "A saturated mark with almost no contrast uses its readable name instead of a hollow outline")
+        check(!StudioLogoRaster.hasDominantNeutralLayer([0,0,0,255, 0,0,0,255, 0,0,0,255, 255,255,255,255, 240,0,0,255],
+                                                      darkBackground: true),
+              "Significant opposite neutral ink prevents recoloring mixed-polarity shapes")
+        let measuredHBOStyle = Array(repeating: [UInt8(0),0,0,255], count: 11).flatMap { $0 }
+            + Array(repeating: [UInt8(100),20,160,255], count: 9).flatMap { $0 }
+        let noDominantNeutral = Array(repeating: [UInt8(0),0,0,255], count: 10).flatMap { $0 }
+            + Array(repeating: [UInt8(0),40,90,255], count: 10).flatMap { $0 }
+        let darkLetteringPlusBrightAccent = Array(repeating: [UInt8(0),0,0,255], count: 8).flatMap { $0 }
+            + Array(repeating: [UInt8(0),200,255,255], count: 12).flatMap { $0 }
+        let minorNeutralDecoration = Array(repeating: [UInt8(0),0,0,255], count: 2).flatMap { $0 }
+            + Array(repeating: [UInt8(0),200,255,255], count: 18).flatMap { $0 }
+        check(StudioLogoRaster.hasDominantNeutralLayer(measuredHBOStyle, darkBackground: true)
+              && !StudioLogoRaster.hasDominantNeutralLayer(noDominantNeutral, darkBackground: true),
+              "Real mixed black lettering can occupy 55% of visible ink; most low-contrast ink must be neutral")
+        check(StudioLogoRaster.hasDominantNeutralLayer(darkLetteringPlusBrightAccent, darkBackground: true)
+              && !StudioLogoRaster.hasDominantNeutralLayer(minorNeutralDecoration, darkBackground: true),
+              "Adapt a substantial unreadable neutral wordmark beside bright color without recoloring minor decorative elements")
+        let transparentLogo = StudioLogoRaster.makeImage([UInt8](repeating: 0, count: 16*16*4), width: 16, height: 16)!
+        check(StudioLogoRaster.prepare(transparentLogo, darkBackground: true) == nil,
+              "A fully decoded but transparent asset asks the view for its text fallback")
+        check(StudioLogoRaster.prepare(rasterFixture([(0,0,0)], opaquePlate: true), darkBackground: true) == nil,
+              "Do not draw a giant opaque contrast plate when the source has no visible mark")
+
+        // Exercise the same existing Sloosh font and real UI slot in all
+        // loader phases. The iOS-specific loading wave is the same modifier as
+        // RemoteLogoView; test the underlying visible wordmark without Metal.
+        let fontPath = URL(fileURLWithPath: FileManager.default.currentDirectoryPath)
+            .appendingPathComponent("sloosh/Resources/Fonts/\(CatalogFallbackTitleStyle.fontFileName)")
+        var fontError: Unmanaged<CFError>?
+        check(CTFontManagerRegisterFontsForURL(fontPath as CFURL, .process, &fontError),
+              "The actual bundled catalog wordmark font is installed for render tests")
+        let brandFont = CTFontCreateWithName(CatalogFallbackTitleStyle.postScriptName as CFString, 20, nil)
+        check(CTFontCopyPostScriptName(brandFont) as String == CatalogFallbackTitleStyle.postScriptName,
+              "Studio fallback is rendered with the same actual film title font")
+        func tileRaster<Artwork: View>(_ artwork: Artwork, phase: StudioBrandLogoPhase, dark: Bool) -> (CGImage, [UInt8]) {
+            let view = StudioBrandLogoPresentation(title: "Columbia Pictures", phase: phase, maxWidth: 132, height: 38) {
+                artwork
+            }
+            .frame(width: 132, height: 38)
+            .environment(\.colorScheme, dark ? .dark : .light)
+            .background(dark ? Color.black : Color.white)
+            let renderer = ImageRenderer(content: view)
+            renderer.scale = 1
+            guard let image = renderer.cgImage else { fatalError("Studio title-or-logo slot did not render") }
+            return (image, rasterPixels(image))
+        }
+        func brightInk(_ pixels: [UInt8]) -> Int {
+            stride(from: 0, to: pixels.count, by: 4).filter {
+                pixels[$0] > 180 && pixels[$0+1] > 180 && pixels[$0+2] > 180
+            }.count
+        }
+        func redInk(_ pixels: [UInt8]) -> Int {
+            stride(from: 0, to: pixels.count, by: 4).filter {
+                pixels[$0] > 180 && pixels[$0+1] < 110 && pixels[$0+2] < 110
+            }.count
+        }
+        let loadingDarkTile = tileRaster(Color.red, phase: .loading, dark: true)
+        let missingDarkTile = tileRaster(Color.red, phase: .unavailable, dark: true)
+        let invalidDarkTile = tileRaster(Color.clear, phase: .unavailable, dark: true)
+        let loadedDarkTile = tileRaster(Color.red, phase: .loaded, dark: true)
+        check(brightInk(loadingDarkTile.1) > 15 && brightInk(missingDarkTile.1) > 15
+              && redInk(loadingDarkTile.1) == 0 && redInk(missingDarkTile.1) == 0,
+              "Loading and unavailable phases show the actual readable fallback wordmark, not the artwork")
+        check(invalidDarkTile.1 == missingDarkTile.1,
+              "A decoded-but-unusable image renders exactly the same wordmark as a failed or missing image")
+        check(redInk(loadedDarkTile.1) > 100 && brightInk(loadedDarkTile.1) == 0,
+              "Successful artwork replaces the name entirely; no duplicate caption survives")
+        check([loadingDarkTile, missingDarkTile, invalidDarkTile].allSatisfy {
+            $0.0.width == loadedDarkTile.0.width && $0.0.height == loadedDarkTile.0.height
+        }, "All real SwiftUI loader phases occupy identical slot dimensions")
+        let missingLightTile = tileRaster(Color.clear, phase: .unavailable, dark: false)
+        check(stride(from: 0, to: missingLightTile.1.count, by: 4).filter {
+            missingLightTile.1[$0] < 75 && missingLightTile.1[$0+1] < 75 && missingLightTile.1[$0+2] < 75
+        }.count > 15, "The same actual fallback wordmark is dark and readable in a light appearance")
 
         let suite = "sloosh.search.tests.\(UUID().uuidString)"
         let defaults = UserDefaults(suiteName: suite)!
@@ -526,31 +671,39 @@ struct CatalogSearchTests {
               && brandViewSource.contains("Text(title)")
               && brandViewSource.contains(".accessibilityLabel(Text(title))"),
               "The shared logo uses the same cache, local appearance, exact names and stable fallback geometry")
-        check(brandViewSource.contains(".renderingMode(needsContrast ? .template : .original)")
+        check(brandViewSource.contains(".renderingMode(.original)")
+              && !brandViewSource.contains(".template")
               && !brandViewSource.contains(".glassForeground(")
               && !brandViewSource.contains(".backdropForeground(")
-              && brandViewSource.contains("image.withTintColor(colorScheme == .dark ? UIColor.white : UIColor.black, renderingMode: .alwaysOriginal)")
-              && brandViewSource.contains("StudioLogoContrast.detailInk(premultipliedRGBA: rgba)")
-              && brandViewSource.contains("Text(detailCaption)")
+              && brandViewSource.contains("StudioLogoRaster.prepare(cgImage, darkBackground: darkBackground)")
+              && brandViewSource.contains("presentation(.loaded, image: rendered)")
+              && brandViewSource.contains("presentation(.unavailable)")
+              && brandViewSource.contains(".detailLogoLoading(true)")
+              && !brandViewSource.contains("detailCaption")
               && !brandViewSource.contains("glassEffect("),
-              "Details bake neutral contrast into art, label every credit and avoid oversized glass; search/toolbar keep the existing template policy")
+              "Every shared brand surface uses actual RGB/alpha, the movie loading treatment and one title or logo, never duplicate captions")
+        let presentationSource = try String(contentsOfFile: "sloosh/Sources/UI/Shared/StudioBrandLogoPresentation.swift", encoding: .utf8)
+        check(presentationSource.contains("CatalogFallbackLogoTitle(title: title, isOverlay: false, centersInk: centersInk)")
+              && presentationSource.contains("if phase == .loaded")
+              && searchViewSource.contains(".glassEffect(.regular.interactive(), in: RoundedRectangle"),
+              "Search and details reuse the actual film wordmark renderer; native interactive search glass remains")
         let catalogViewSource = try String(contentsOfFile: "sloosh/Sources/UI/Details/StudioCatalogView.swift", encoding: .utf8)
-        check(catalogViewSource.contains("StudioBrandArtwork(brand: brand, maxWidth: 172, maxHeight: 30)")
-              && catalogViewSource.contains("ToolbarScreenTitle(studioName)") && catalogViewSource.contains(".frame(height: 32)"),
-              "Existing catalog toolbar keeps its exact logo slot and text fallback")
+        check(catalogViewSource.contains("StudioBrandArtwork(brand: brand, title: studioName, maxWidth: 172, maxHeight: 30)")
+              && catalogViewSource.contains(".frame(height: 32)"),
+              "Existing catalog toolbar keeps its exact logo slot and uses the shared title fallback")
         let detailViewSource = try String(contentsOfFile: "sloosh/Sources/UI/Details/DetailsView.swift", encoding: .utf8)
         check(detailViewSource.contains("StudioBrandReference.detailLinks(")
               && detailViewSource.contains("StudioBrandDetailLabel(brand: link.brand, title: link.title)")
               && detailViewSource.contains("StudioBrandRelatedLabel(brand: brand, title: label)")
               && detailViewSource.contains("GridItem(.adaptive(minimum: min(brandCellWidth, 168))")
-              && brandViewSource.contains(".frame(height: max(44, artworkHeight + textHeight + 3))")
-              && brandViewSource.contains("maxWidth: 92, maxHeight: 21, detailAppearance: true"),
-              "Details use flexible compact grid credits and a small inline related-studio logo with tappable attribution names")
+              && brandViewSource.contains(".frame(height: max(44, artworkHeight))")
+              && brandViewSource.contains("maxWidth: 92, maxHeight: 21"),
+              "Details use compact logo-only grid links and a small inline related-studio logo with tappable attribution names")
         let tierPickerSource = try String(contentsOfFile: "sloosh/Sources/UI/TierLists/TierItemPickerSheet.swift", encoding: .utf8)
         check(tierPickerSource.contains("StudioBrand.logosByCollectionID(sections)")
-              && tierPickerSource.contains("StudioBrandArtwork(brand: brand, maxWidth: 68, maxHeight: 28)")
+              && tierPickerSource.contains("StudioBrandArtwork(brand: brand, title: studio.name, maxWidth: 160, maxHeight: 28")
               && tierPickerSource.contains("StudioBrandWordmark(brand: brand, title: studio.name"),
-              "Only typed studio and network collections in the tier picker receive shared brand artwork")
+              "Only typed studio and network collections in the tier picker receive shared title-or-logo artwork")
         let filterSheetSource = try String(contentsOfFile: "sloosh/Sources/UI/Search/SearchFilterSheet.swift", encoding: .utf8)
         check(!filterSheetSource.contains("Button(\"Отмена\")") && !filterSheetSource.contains("pickerStyle(.segmented)"), "Filter sheet uses custom non-truncating type selector and avoids redundant cancel footer")
         let source = try String(contentsOfFile: "sloosh/Sources/Data/Repositories/MoviesRepository.swift", encoding: .utf8)

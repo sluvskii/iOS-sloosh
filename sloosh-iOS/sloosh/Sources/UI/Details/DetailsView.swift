@@ -2213,7 +2213,7 @@ private struct DetailsInfoSection: View {
     let backgroundColor: Color
     var studio: StudioBrand? = nil
     @Environment(\.dismiss) private var dismiss
-    @ScaledMetric(relativeTo: .caption2) private var brandCellWidth: CGFloat = 76
+    @ScaledMetric(relativeTo: .caption2) private var brandCellWidth: CGFloat = 96
     @State private var isDescriptionExpanded = false
     @State private var canExpand = false
     @State private var fullHeight: CGFloat = 0

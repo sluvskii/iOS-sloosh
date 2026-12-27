@@ -1,29 +1,22 @@
 import SwiftUI
 import UIKit
 
-/// The same trusted, theme-aware artwork on every company/network surface.
-/// Only an alpha-backed monochrome mark is templated if it would otherwise
-/// disappear against the local appearance; colored and mixed marks stay original.
-struct StudioBrandArtwork<Fallback: View>: View {
+/// Shared title-or-logo behavior for studios and networks. Uses the movie
+/// wordmark typography and loading wave; successful art replaces the title.
+struct StudioBrandArtwork: View {
     let brand: StudioBrand
+    let title: String
     let maxWidth: CGFloat
     let maxHeight: CGFloat
-    private let fallback: () -> Fallback
-    private let detailAppearance: Bool
-    private let detailCaption: String?
-    private let detailCaptionHeight: CGFloat
+    var centersInk = true
     @Environment(\.colorScheme) private var colorScheme
 
-    init(brand: StudioBrand, maxWidth: CGFloat, maxHeight: CGFloat,
-         detailAppearance: Bool = false, detailCaption: String? = nil, detailCaptionHeight: CGFloat = 24,
-         @ViewBuilder fallback: @escaping () -> Fallback) {
+    init(brand: StudioBrand, title: String, maxWidth: CGFloat, maxHeight: CGFloat, centersInk: Bool = true) {
         self.brand = brand
+        self.title = title
         self.maxWidth = maxWidth
         self.maxHeight = maxHeight
-        self.detailAppearance = detailAppearance
-        self.detailCaption = detailCaption
-        self.detailCaptionHeight = detailCaptionHeight
-        self.fallback = fallback
+        self.centersInk = centersInk
     }
 
     var body: some View {
@@ -33,78 +26,84 @@ struct StudioBrandArtwork<Fallback: View>: View {
             maxPixelSize: 540,
             revealsSmoothly: false
         ) {
-            fallback()
+            presentation(.loading)
+                .detailLogoLoading(true)
         } content: { image in
-            if detailAppearance {
-                detailContent(image)
+            if let rendered = StudioLogoDisplayCache.prepared(image, darkBackground: colorScheme == .dark) {
+                presentation(.loaded, image: rendered)
             } else {
-                let ink = sampledRGBA(image).map { StudioLogoContrast.classify(premultipliedRGBA: $0) } ?? .mixed
-                let needsContrast = (ink == .dark && colorScheme == .dark) || (ink == .light && colorScheme == .light)
-                Image(uiImage: image)
-                    .renderingMode(needsContrast ? .template : .original)
-                    .resizable()
-                    .scaledToFit()
-                    .foregroundStyle(.primary)
-                    .frame(maxWidth: maxWidth, maxHeight: maxHeight)
+                // A successfully decoded transparent/unreadable image is not artwork.
+                presentation(.unavailable)
             }
         } fallback: {
-            fallback()
+            presentation(.unavailable)
         }
     }
 
-    @ViewBuilder
-    private func detailContent(_ image: UIImage) -> some View {
-        if let rgba = sampledRGBA(image),
-           let ink = StudioLogoContrast.detailInk(premultipliedRGBA: rgba) {
-            let needsContrast = (ink == .dark && colorScheme == .dark) || (ink == .light && colorScheme == .light)
-            // Bake neutral contrast into actual pixels. A NavigationLink and the
-            // cinematic background must not be able to override a template tint.
-            let rendered = needsContrast
-                ? image.withTintColor(colorScheme == .dark ? UIColor.white : UIColor.black, renderingMode: .alwaysOriginal)
-                : image
-            VStack(spacing: 3) {
-                Image(uiImage: rendered)
+    private func presentation(_ phase: StudioBrandLogoPhase, image: UIImage? = nil) -> some View {
+        StudioBrandLogoPresentation(title: title, phase: phase, maxWidth: maxWidth,
+                                    height: maxHeight, centersInk: centersInk) {
+            if let image {
+                Image(uiImage: image)
                     .renderingMode(.original)
                     .resizable()
                     .scaledToFit()
-                    .frame(maxWidth: maxWidth, maxHeight: maxHeight)
-                    .frame(height: maxHeight)
-                if let detailCaption {
-                    Text(detailCaption)
-                        .font(.caption2.weight(.medium))
-                        .foregroundStyle(colorScheme == .dark ? Color.white : Color.black)
-                        .multilineTextAlignment(.center)
-                        .lineLimit(2)
-                        .minimumScaleFactor(0.82)
-                        .frame(maxWidth: .infinity)
-                        .frame(height: detailCaptionHeight)
-                }
             }
-        } else {
-            // A successful HTTP/PNG decode can still contain no visible ink.
-            fallback()
         }
-    }
-
-    private func sampledRGBA(_ image: UIImage) -> [UInt8]? {
-        guard let cgImage = image.cgImage else { return nil }
-        let size = 64
-        var rgba = [UInt8](repeating: 0, count: size * size * 4)
-        let sampled = rgba.withUnsafeMutableBytes { bytes -> Bool in
-            guard let context = CGContext(data: bytes.baseAddress, width: size, height: size, bitsPerComponent: 8,
-                                          bytesPerRow: size * 4, space: CGColorSpaceCreateDeviceRGB(),
-                                          bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue | CGBitmapInfo.byteOrder32Big.rawValue)
-            else { return false }
-            context.interpolationQuality = .low
-            context.draw(cgImage, in: CGRect(x: 0, y: 0, width: size, height: size))
-            return true
-        }
-        return sampled ? rgba : nil
     }
 }
 
-/// A stable, text-backed wordmark slot for tappable brand surfaces. Its measured
-/// size is independent of image loading, aspect ratio, and the fallback state.
+/// Weak-key cache so scrolling or repeated SwiftUI body evaluation doesn't
+/// repeatedly rasterize artwork, and it does not pin the shared image cache.
+@MainActor
+private enum StudioLogoDisplayCache {
+    private enum Value {
+        case original
+        case transformed(UIImage)
+        case unavailable
+    }
+
+    private final class Entry: NSObject {
+        var variants: [Bool: Value] = [:]
+    }
+
+    private static let entries = NSMapTable<UIImage, Entry>(
+        keyOptions: [.weakMemory, .objectPointerPersonality], valueOptions: .strongMemory
+    )
+
+    static func prepared(_ image: UIImage, darkBackground: Bool) -> UIImage? {
+        let entry: Entry
+        if let existing = entries.object(forKey: image) {
+            entry = existing
+        } else {
+            entry = Entry()
+            entries.setObject(entry, forKey: image)
+        }
+
+        let value: Value
+        if let existing = entry.variants[darkBackground] {
+            value = existing
+        } else if let cgImage = image.cgImage,
+                  let result = StudioLogoRaster.prepare(cgImage, darkBackground: darkBackground) {
+            if result.treatment == .original {
+                value = .original
+            } else {
+                value = .transformed(UIImage(cgImage: result.image, scale: image.scale, orientation: image.imageOrientation))
+            }
+            entry.variants[darkBackground] = value
+        } else {
+            value = .unavailable
+            entry.variants[darkBackground] = value
+        }
+        switch value {
+        case .original: return image
+        case .transformed(let prepared): return prepared
+        case .unavailable: return nil
+        }
+    }
+}
+
+/// Stable tile/section dimensions; title and actual logo are mutually exclusive.
 struct StudioBrandWordmark: View {
     let brand: StudioBrand
     let title: String
@@ -112,69 +111,42 @@ struct StudioBrandWordmark: View {
     let height: CGFloat
 
     var body: some View {
-        StudioBrandArtwork(brand: brand, maxWidth: width, maxHeight: height) {
-            Text(title)
-                .font(.subheadline.weight(.semibold))
-                .foregroundStyle(.primary)
-                .multilineTextAlignment(.center)
-                .lineLimit(2)
-                .minimumScaleFactor(0.82)
-                .allowsTightening(true)
-        }
-        .frame(width: width, height: height)
-        .accessibilityElement(children: .ignore)
-        .accessibilityLabel(Text(title))
+        StudioBrandArtwork(brand: brand, title: title, maxWidth: width, maxHeight: height)
+            .frame(width: width, height: height)
+            .accessibilityElement(children: .ignore)
+            .accessibilityLabel(Text(title))
     }
 }
 
-/// Compact credits tile: a brand mark and its readable attribution. Missing or
-/// invisible art is a centered name, not a vacant glass capsule. Fixed row
-/// height keeps every link tappable and prevents reflow as artwork loads.
+/// Compact logo or fallback wordmark, no extra caption or glass background.
+/// The metadata link maintains a stable, at least 44pt tap target.
 struct StudioBrandDetailLabel: View {
     let brand: StudioBrand
     let title: String
-    @Environment(\.colorScheme) private var colorScheme
-    @ScaledMetric(relativeTo: .caption) private var logoHeight: CGFloat = 28
-    @ScaledMetric(relativeTo: .caption2) private var captionHeight: CGFloat = 26
+    @ScaledMetric(relativeTo: .subheadline) private var logoHeight: CGFloat = 32
 
     var body: some View {
         let artworkHeight = min(logoHeight, 48)
-        let textHeight = min(captionHeight, 64)
-        StudioBrandArtwork(brand: brand, maxWidth: 112, maxHeight: artworkHeight,
-                           detailAppearance: true, detailCaption: title, detailCaptionHeight: textHeight) {
-            Text(title)
-                .font(.caption.weight(.semibold))
-                .foregroundStyle(colorScheme == .dark ? Color.white : Color.black)
-                .multilineTextAlignment(.center)
-                .lineLimit(3)
-                .minimumScaleFactor(0.82)
-        }
-        .frame(maxWidth: .infinity)
-        .frame(height: max(44, artworkHeight + textHeight + 3))
-        .contentShape(Rectangle())
-        .accessibilityElement(children: .ignore)
-        .accessibilityLabel(Text(title))
+        StudioBrandArtwork(brand: brand, title: title, maxWidth: 112, maxHeight: artworkHeight)
+            .frame(maxWidth: .infinity)
+            .frame(height: max(44, artworkHeight))
+            .contentShape(Rectangle())
+            .accessibilityElement(children: .ignore)
+            .accessibilityLabel(Text(title))
     }
 }
 
-/// A much smaller wordmark adjoining "Другие релизы", with the original name
-/// as a visible fallback. No new glass layer on the cinematic details screen.
+/// Small inline logo alongside "Другие релизы", showing the same title
+/// fallback when there is no usable brand artwork.
 struct StudioBrandRelatedLabel: View {
     let brand: StudioBrand
     let title: String
-    @Environment(\.colorScheme) private var colorScheme
 
     var body: some View {
-        StudioBrandArtwork(brand: brand, maxWidth: 92, maxHeight: 21, detailAppearance: true) {
-            Text(title)
-                .font(.caption.weight(.semibold))
-                .foregroundStyle(colorScheme == .dark ? Color.white : Color.black)
-                .lineLimit(2)
-                .minimumScaleFactor(0.82)
-        }
-        .frame(minHeight: 44)
-        .contentShape(Rectangle())
-        .accessibilityElement(children: .ignore)
-        .accessibilityLabel(Text(title))
+        StudioBrandArtwork(brand: brand, title: title, maxWidth: 92, maxHeight: 21)
+            .frame(minHeight: 44)
+            .contentShape(Rectangle())
+            .accessibilityElement(children: .ignore)
+            .accessibilityLabel(Text(title))
     }
 }

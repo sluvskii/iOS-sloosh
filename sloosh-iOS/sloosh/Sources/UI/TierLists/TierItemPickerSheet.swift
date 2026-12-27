@@ -150,14 +150,9 @@ struct TierItemPickerSheet: View {
                                 } label: {
                                     HStack {
                                         if let brand = studioLogos[studio.id] {
-                                            StudioBrandArtwork(brand: brand, maxWidth: 68, maxHeight: 28) {
-                                                Image(systemName: "folder")
-                                                    .foregroundStyle(.secondary)
-                                            }
-                                            .frame(width: 68, height: 32)
-                                            .accessibilityHidden(true)
-                                            Text(studio.name)
-                                                .foregroundStyle(.primary)
+                                            StudioBrandArtwork(brand: brand, title: studio.name, maxWidth: 160, maxHeight: 28,
+                                                               centersInk: false)
+                                                .frame(maxWidth: 160, minHeight: 32, alignment: .leading)
                                         } else {
                                             Label(studio.name, systemImage: "folder")
                                                 .foregroundStyle(.primary)
