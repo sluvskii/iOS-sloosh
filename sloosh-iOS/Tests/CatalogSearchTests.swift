@@ -203,14 +203,17 @@ struct CatalogSearchTests {
         check(!StudioLogoRaster.hasDominantNeutralLayer([0,0,0,255, 0,0,0,255, 0,0,0,255, 255,255,255,255, 240,0,0,255],
                                                       darkBackground: true),
               "Significant opposite neutral ink prevents recoloring mixed-polarity shapes")
-        let measuredHBOStyle = Array(repeating: [UInt8(0),0,0,255], count: 11).flatMap { $0 }
-            + Array(repeating: [UInt8(100),20,160,255], count: 9).flatMap { $0 }
-        let noDominantNeutral = Array(repeating: [UInt8(0),0,0,255], count: 10).flatMap { $0 }
-            + Array(repeating: [UInt8(0),40,90,255], count: 10).flatMap { $0 }
-        let darkLetteringPlusBrightAccent = Array(repeating: [UInt8(0),0,0,255], count: 8).flatMap { $0 }
-            + Array(repeating: [UInt8(0),200,255,255], count: 12).flatMap { $0 }
-        let minorNeutralDecoration = Array(repeating: [UInt8(0),0,0,255], count: 2).flatMap { $0 }
-            + Array(repeating: [UInt8(0),200,255,255], count: 18).flatMap { $0 }
+        func repeatedRGBA(_ rgba: [UInt8], count: Int) -> [UInt8] {
+            Array(repeating: rgba, count: count).flatMap { $0 }
+        }
+        let measuredHBOStyle = repeatedRGBA([0,0,0,255], count: 11)
+            + repeatedRGBA([100,20,160,255], count: 9)
+        let noDominantNeutral = repeatedRGBA([0,0,0,255], count: 10)
+            + repeatedRGBA([0,40,90,255], count: 10)
+        let darkLetteringPlusBrightAccent = repeatedRGBA([0,0,0,255], count: 8)
+            + repeatedRGBA([0,200,255,255], count: 12)
+        let minorNeutralDecoration = repeatedRGBA([0,0,0,255], count: 2)
+            + repeatedRGBA([0,200,255,255], count: 18)
         check(StudioLogoRaster.hasDominantNeutralLayer(measuredHBOStyle, darkBackground: true)
               && !StudioLogoRaster.hasDominantNeutralLayer(noDominantNeutral, darkBackground: true),
               "Real mixed black lettering can occupy 55% of visible ink; most low-contrast ink must be neutral")
