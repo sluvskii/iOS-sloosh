@@ -114,6 +114,22 @@ struct CatalogSearchTests {
         check(StudioLogoContrast.classify(premultipliedRGBA: [255,255,255,255, 255,255,255,255]) == .mixed, "Opaque flat logo cannot become a template rectangle")
         check(StudioLogoContrast.classify(premultipliedRGBA: [0,0,0,0, 0,85,165,255]) == .mixed,
               "Blue studio wordmark must preserve original brand colors")
+        check(StudioLogoContrast.detailInk(premultipliedRGBA: [0,0,0,0, 0,0,0,255, 0,0,0,128]) == .dark,
+              "Alpha-backed black Columbia/Pascal marks require baked detail contrast")
+        check(StudioLogoContrast.detailInk(premultipliedRGBA: [0,0,0,0, 35,35,35,255, 90,90,90,255, 148,150,149,255]) == .dark,
+              "Shaded neutral TSG art is dark ink, rather than a colored mark")
+        check(StudioLogoContrast.detailInk(premultipliedRGBA: [0,0,0,0, 0,85,165,255, 30,30,30,255]) == .mixed,
+              "Actual dark brand colors remain unmodified")
+        check(StudioLogoContrast.detailInk(premultipliedRGBA: [0,0,0,0, 0,0,0,255, 255,255,255,255]) == .mixed,
+              "Mixed light/dark artwork must not be flattened")
+        check(StudioLogoContrast.detailInk(premultipliedRGBA: [0,0,0,255, 0,0,0,255]) == .mixed,
+              "An opaque dark plate must not become a solid white rectangle")
+        check(StudioLogoContrast.detailInk(premultipliedRGBA: [0,0,0,0, 0,0,0,4]) == nil
+              && StudioLogoContrast.detailInk(premultipliedRGBA: []) == nil,
+              "A decoded transparent or empty asset falls back to the attribution name")
+        check(StudioLogoContrast.detailInk(premultipliedRGBA: [0,0,0,0, 240,240,240,255]) == .light,
+              "White monochrome artwork supports contrast on a light appearance")
+
         let suite = "sloosh.search.tests.\(UUID().uuidString)"
         let defaults = UserDefaults(suiteName: suite)!
         defer { defaults.removePersistentDomain(forName: suite) }
@@ -513,17 +529,23 @@ struct CatalogSearchTests {
         check(brandViewSource.contains(".renderingMode(needsContrast ? .template : .original)")
               && !brandViewSource.contains(".glassForeground(")
               && !brandViewSource.contains(".backdropForeground(")
-              && brandViewSource.contains(".glassEffect(.regular.interactive(), in: Capsule())"),
-              "Only monochrome contrast adapts; brand artwork is not blended and interactive capsule behavior is retained")
+              && brandViewSource.contains("image.withTintColor(colorScheme == .dark ? UIColor.white : UIColor.black, renderingMode: .alwaysOriginal)")
+              && brandViewSource.contains("StudioLogoContrast.detailInk(premultipliedRGBA: rgba)")
+              && brandViewSource.contains("Text(detailCaption)")
+              && !brandViewSource.contains("glassEffect("),
+              "Details bake neutral contrast into art, label every credit and avoid oversized glass; search/toolbar keep the existing template policy")
         let catalogViewSource = try String(contentsOfFile: "sloosh/Sources/UI/Details/StudioCatalogView.swift", encoding: .utf8)
         check(catalogViewSource.contains("StudioBrandArtwork(brand: brand, maxWidth: 172, maxHeight: 30)")
               && catalogViewSource.contains("ToolbarScreenTitle(studioName)") && catalogViewSource.contains(".frame(height: 32)"),
               "Existing catalog toolbar keeps its exact logo slot and text fallback")
         let detailViewSource = try String(contentsOfFile: "sloosh/Sources/UI/Details/DetailsView.swift", encoding: .utf8)
         check(detailViewSource.contains("StudioBrandReference.detailLinks(")
-              && detailViewSource.contains("StudioBrandCapsuleLabel(brand: link.brand, title: link.title)")
-              && detailViewSource.contains("StudioBrandCapsuleLabel(brand: brand, title: label)"),
-              "All detail attribution and related-release links use shared wordmarks")
+              && detailViewSource.contains("StudioBrandDetailLabel(brand: link.brand, title: link.title)")
+              && detailViewSource.contains("StudioBrandRelatedLabel(brand: brand, title: label)")
+              && detailViewSource.contains("GridItem(.adaptive(minimum: min(brandCellWidth, 168))")
+              && brandViewSource.contains(".frame(height: max(44, artworkHeight + textHeight + 3))")
+              && brandViewSource.contains("maxWidth: 92, maxHeight: 21, detailAppearance: true"),
+              "Details use flexible compact grid credits and a small inline related-studio logo with tappable attribution names")
         let tierPickerSource = try String(contentsOfFile: "sloosh/Sources/UI/TierLists/TierItemPickerSheet.swift", encoding: .utf8)
         check(tierPickerSource.contains("StudioBrand.logosByCollectionID(sections)")
               && tierPickerSource.contains("StudioBrandArtwork(brand: brand, maxWidth: 68, maxHeight: 28)")

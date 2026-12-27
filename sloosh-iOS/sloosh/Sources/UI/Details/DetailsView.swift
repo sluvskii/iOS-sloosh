@@ -2213,6 +2213,7 @@ private struct DetailsInfoSection: View {
     let backgroundColor: Color
     var studio: StudioBrand? = nil
     @Environment(\.dismiss) private var dismiss
+    @ScaledMetric(relativeTo: .caption2) private var brandCellWidth: CGFloat = 76
     @State private var isDescriptionExpanded = false
     @State private var canExpand = false
     @State private var fullHeight: CGFloat = 0
@@ -2233,10 +2234,14 @@ private struct DetailsInfoSection: View {
                     .backdropForeground()
                     .accessibilityAddTraits(.isHeader)
 
-                FlowLayout(spacing: 8) {
+                LazyVGrid(
+                    columns: [GridItem(.adaptive(minimum: min(brandCellWidth, 168)), spacing: 10, alignment: .top)],
+                    alignment: .leading,
+                    spacing: 8
+                ) {
                     ForEach(links) { link in
                         NavigationLink(destination: StudioCatalogView(brand: link.brand)) {
-                            StudioBrandCapsuleLabel(brand: link.brand, title: link.title)
+                            StudioBrandDetailLabel(brand: link.brand, title: link.title)
                         }
                         .buttonStyle(.plain)
                         .accessibilityLabel(Text(link.title))
@@ -4408,9 +4413,9 @@ private struct RelatedStudioSection: View {
                         .backdropForeground()
                     if let label = response.label, !label.isEmpty, let brand {
                         NavigationLink(destination: StudioCatalogView(brand: brand)) {
-                            StudioBrandCapsuleLabel(brand: brand, title: label)
+                            StudioBrandRelatedLabel(brand: brand, title: label)
                         }
-                        .buttonStyle(.glassPress)
+                        .buttonStyle(.plain)
                         .accessibilityLabel(Text(label))
                     }
                 }

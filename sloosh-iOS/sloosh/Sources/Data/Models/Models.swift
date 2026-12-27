@@ -1768,6 +1768,40 @@ enum StudioLogoContrast {
         guard transparentPixels >= max(1, bytes.count / 4 / 64) else { return .mixed }
         return found ?? .mixed
     }
+
+    /// Details are drawn over cinematic artwork, not a solid system background.
+    /// They also see grayscale wordmarks whose shading made the stricter
+    /// toolbar classifier return .mixed. Only alpha-backed neutral marks qualify
+    /// for contrast tinting; do not recolor a real brand color or opaque plate.
+    /// nil means the decoded asset has no meaningful visible ink.
+    static func detailInk(premultipliedRGBA bytes: [UInt8]) -> Ink? {
+        guard !bytes.isEmpty, bytes.count.isMultiple(of: 4) else { return nil }
+        var visible = 0
+        var transparent = 0
+        var neutral = true
+        var lowest = 255
+        var highest = 0
+        for offset in stride(from: 0, to: bytes.count, by: 4) {
+            let alpha = Int(bytes[offset + 3])
+            if alpha < 16 { transparent += 1 }
+            guard alpha >= 48 else { continue }
+            visible += 1
+            let r = min(255, Int(bytes[offset]) * 255 / alpha)
+            let g = min(255, Int(bytes[offset + 1]) * 255 / alpha)
+            let b = min(255, Int(bytes[offset + 2]) * 255 / alpha)
+            let lower = min(r, min(g, b))
+            let upper = max(r, max(g, b))
+            neutral = neutral && upper - lower <= 12
+            lowest = min(lowest, lower)
+            highest = max(highest, upper)
+        }
+        let count = bytes.count / 4
+        guard visible >= max(1, count / 256) else { return nil }
+        guard neutral, transparent >= max(1, count / 64) else { return .mixed }
+        if highest <= 170 { return .dark }
+        if lowest >= 190 { return .light }
+        return .mixed
+    }
 }
 
 public struct FavoriteDto: Codable, Identifiable {
