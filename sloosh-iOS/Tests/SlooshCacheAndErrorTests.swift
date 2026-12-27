@@ -197,6 +197,30 @@ struct SlooshCacheAndErrorTests {
             ],
             "Proxied image fails over to healthy fallback gateways while preserving path and query"
         )
+        let brandLogo = URL(string: "https://api.sloosh.workers.dev/api/v1/brand-logos/company/4?appearance=dark&v=3")!
+        let brandCandidates = ImageProxyURLRewriter.failoverImageURLs(
+            for: brandLogo,
+            orderedGatewayBases: ["http://api.slooshapp.ru", "https://untrusted.invalid", primary, fb1],
+            knownGatewayHosts: ["api.slooshapp.ru", "api.sloosh.workers.dev"]
+        )
+        check(brandCandidates.map(\.absoluteString) == [
+            "https://api.slooshapp.ru/api/v1/brand-logos/company/4?appearance=dark&v=3",
+            brandLogo.absoluteString
+        ], "Brand resolver tries trusted HTTPS gateways with its complete appearance/version query")
+        for status in [401, 403, 404] {
+            check(ImageProxyURLRewriter.shouldTryNextBrandLogoGateway(url: brandLogo, httpStatus: status, hasNextCandidate: true),
+                  "A legacy mirror denial does not end a public brand-logo request")
+            check(!ImageProxyURLRewriter.shouldTryNextBrandLogoGateway(url: brandLogo, httpStatus: status, hasNextCandidate: false),
+                  "A brand lookup stops after its last candidate")
+            check(!ImageProxyURLRewriter.shouldTryNextBrandLogoGateway(url: primaryImg, httpStatus: status, hasNextCandidate: true),
+                  "Artwork other than typed brand logos keeps its previous HTTP behavior")
+        }
+        let foreignBrandLogo = URL(string: "https://untrusted.invalid/api/v1/brand-logos/company/4?appearance=light&v=3")!
+        check(ImageProxyURLRewriter.failoverImageURLs(
+            for: foreignBrandLogo, orderedGatewayBases: [primary], knownGatewayHosts: ["api.slooshapp.ru"]
+        ) == [foreignBrandLogo], "Untrusted resolver URL is not rewritten into a private gateway request")
+        let malformedBrandLogo = URL(string: "https://api.sloosh.workers.dev/api/v1/brand-logos/invalid/4")!
+        check(!ImageProxyURLRewriter.isBrandLogoURL(malformedBrandLogo), "Only typed positive-ID brand routes qualify")
         let extAvatar = URL(string: "https://avatars.mds.yandex.net/get-kinopoisk-image/123/orig")!
         check(
             ImageProxyURLRewriter.failoverImageURLs(for: extAvatar, orderedGatewayBases: [fb2, primary]) == [extAvatar],

@@ -454,6 +454,14 @@ public final class ImageCache: @unchecked Sendable {
                     }
                     guard !Task.isCancelled else { return nil }
                     if let http = response as? HTTPURLResponse, !(200..<300).contains(http.statusCode) {
+                        // A mirror can lag the typed logo resolver rollout or deny a route.
+                        // Don't negatively cache that result until the other gateways have had a chance.
+                        if ImageProxyURLRewriter.shouldTryNextBrandLogoGateway(
+                            url: url, httpStatus: http.statusCode, hasNextCandidate: hasNextCandidate
+                        ) {
+                            URLCache.shared.removeCachedResponse(for: request)
+                            break
+                        }
                         if http.statusCode == 404 {
                             if usesGatewayFailover && !candidateOrigin.isEmpty {
                                 MoviesApi.markHostHealthy(candidateOrigin)

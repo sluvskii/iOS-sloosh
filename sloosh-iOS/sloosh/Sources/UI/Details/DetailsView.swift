@@ -2224,6 +2224,28 @@ private struct DetailsInfoSection: View {
             .filter { !$0.isEmpty } ?? []
     }
 
+    @ViewBuilder
+    private func brandGroup(title: String, links: [StudioBrandReference]) -> some View {
+        if !links.isEmpty {
+            VStack(alignment: .leading, spacing: 10) {
+                Text(title)
+                    .detailHeading()
+                    .backdropForeground()
+                    .accessibilityAddTraits(.isHeader)
+
+                FlowLayout(spacing: 8) {
+                    ForEach(links) { link in
+                        NavigationLink(destination: StudioCatalogView(brand: link.brand)) {
+                            StudioBrandCapsuleLabel(brand: link.brand, title: link.title)
+                        }
+                        .buttonStyle(.plain)
+                        .accessibilityLabel(Text(link.title))
+                    }
+                }
+            }
+        }
+    }
+
     var body: some View {
         VStack(alignment: .leading, spacing: 18) {
             if !genres.isEmpty {
@@ -2250,64 +2272,15 @@ private struct DetailsInfoSection: View {
                 }
             }
 
-            let companies = details.productionCompanies ?? []
-            let networks = details.networks ?? []
-            if !companies.isEmpty || !networks.isEmpty {
-                VStack(alignment: .leading, spacing: 10) {
-                    Text(details.type == "tv" && !networks.isEmpty ? "Платформа" : "Студия")
-                        .detailHeading()
-                        .backdropForeground()
-
-                    FlowLayout(spacing: 8) {
-                        if !companies.isEmpty {
-                            ForEach(companies) { company in
-                                let brand = StudioBrand.fromTMDB(id: company.id, name: company.name, isNetwork: false, logo: company.logo)
-                                NavigationLink(destination: StudioCatalogView(brand: brand)) {
-                                    Text(company.name)
-                                        .font(.system(size: 14, weight: .semibold))
-                                        .foregroundColor(.primary)
-                                        .padding(.horizontal, 14)
-                                        .padding(.vertical, 8)
-                                        .glassEffect(.regular.interactive(), in: Capsule())
-                                }
-                                .buttonStyle(.plain)
-                            }
-                        }
-                        if !networks.isEmpty {
-                            ForEach(networks) { net in
-                                let brand = StudioBrand.fromTMDB(id: net.id, name: net.name, isNetwork: true, logo: net.logo)
-                                NavigationLink(destination: StudioCatalogView(brand: brand)) {
-                                    Text(net.name)
-                                        .font(.system(size: 14, weight: .semibold))
-                                        .foregroundColor(.primary)
-                                        .padding(.horizontal, 14)
-                                        .padding(.vertical, 8)
-                                        .glassEffect(.regular.interactive(), in: Capsule())
-                                }
-                                .buttonStyle(.plain)
-                            }
-                        }
-                    }
-                }
-            } else if let brand = details.identifiedStudio ?? studio {
-                VStack(alignment: .leading, spacing: 10) {
-                    Text(brand.isNetwork ? "Платформа" : "Студия")
-                        .detailHeading()
-                        .backdropForeground()
-
-                    FlowLayout(spacing: 8) {
-                        NavigationLink(destination: StudioCatalogView(brand: brand)) {
-                            Text(brand.name)
-                                .font(.system(size: 14, weight: .semibold))
-                                .foregroundColor(.primary)
-                                .padding(.horizontal, 14)
-                                .padding(.vertical, 8)
-                                .glassEffect(.regular.interactive(), in: Capsule())
-                        }
-                        .buttonStyle(.plain)
-                    }
-                }
-            }
+            let brandLinks = StudioBrandReference.detailLinks(
+                companies: details.productionCompanies ?? [],
+                networks: details.networks ?? [],
+                fallback: details.identifiedStudio ?? studio
+            )
+            let companies = brandLinks.filter { !$0.brand.isNetwork }
+            let networks = brandLinks.filter { $0.brand.isNetwork }
+            brandGroup(title: companies.count == 1 ? "Студия" : "Студии", links: companies)
+            brandGroup(title: networks.count == 1 ? "Платформа" : "Платформы", links: networks)
 
             let budget = details.formattedBudget
             let revenue = details.formattedRevenue
@@ -4419,28 +4392,26 @@ private struct FranchiseCollectionSection: View {
 private struct RelatedStudioSection: View {
     let response: RelatedStudioResponse
     var onDirectPlay: ((MediaDto) -> Void)? = nil
+    @Environment(\.dynamicTypeSize) private var dynamicTypeSize
 
     var body: some View {
         let items = response.allItems
         if !items.isEmpty {
             let brand = response.brand
+            let headingLayout = dynamicTypeSize.isAccessibilitySize
+                ? AnyLayout(VStackLayout(alignment: .leading, spacing: 8))
+                : AnyLayout(HStackLayout(spacing: 8))
             VStack(alignment: .leading, spacing: 12) {
-                HStack(spacing: 8) {
+                headingLayout {
                     Text("Другие релизы")
                         .detailHeading()
                         .backdropForeground()
                     if let label = response.label, !label.isEmpty, let brand {
                         NavigationLink(destination: StudioCatalogView(brand: brand)) {
-                            Text(label)
-                                .font(.system(size: 13, weight: .semibold))
-                                .foregroundStyle(.primary)
-                                .glassForeground()
-                                .padding(.horizontal, 12)
-                                .padding(.vertical, 6)
-                                .contentShape(.capsule)
-                                .glassEffect(.regular.interactive(), in: Capsule())
+                            StudioBrandCapsuleLabel(brand: brand, title: label)
                         }
                         .buttonStyle(.glassPress)
+                        .accessibilityLabel(Text(label))
                     }
                 }
                 .padding(.horizontal)

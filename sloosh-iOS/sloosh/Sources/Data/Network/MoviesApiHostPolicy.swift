@@ -497,7 +497,25 @@ public enum ImageProxyURLRewriter {
         return "\(scheme)://\(host)"
     }
 
-    /// Produces ordered failover gateway URLs for proxied sloosh image paths (`/api/v1/images/...`).
+    /// A brand-logo resolver is a typed gateway route, not a generic external image.
+    public static func isBrandLogoURL(_ url: URL) -> Bool {
+        let parts = url.path.split(separator: "/")
+        guard parts.count == 5, parts[3] == "company" || parts[3] == "network",
+              let id = Int(parts[4]), id > 0 else { return false }
+        return url.path == "/api/v1/brand-logos/\(parts[3])/\(id)"
+    }
+
+    /// A legacy gateway can deny an otherwise public logo route. Never attach credentials;
+    /// just try the same anonymous GET on the next approved image gateway, if available.
+    public static func shouldTryNextBrandLogoGateway(url: URL, httpStatus: Int, hasNextCandidate: Bool) -> Bool {
+        guard hasNextCandidate, isBrandLogoURL(url) else { return false }
+        switch httpStatus {
+        case 400, 401, 403, 404, 410: return true
+        default: return false
+        }
+    }
+
+    /// Produces ordered failover gateway URLs for proxied sloosh image and brand-logo paths.
     /// Non-gateway external URLs (avatars, third-party CDNs) return `[effectiveURL]` unchanged.
     public static func failoverImageURLs(
         for effectiveURL: URL,
@@ -505,7 +523,8 @@ public enum ImageProxyURLRewriter {
         knownGatewayHosts: Set<String> = []
     ) -> [URL] {
         let path = effectiveURL.path
-        guard path.hasPrefix("/api/v1/images/") || path.hasPrefix("/api/v2/images/"),
+        let isBrandLogo = isBrandLogoURL(effectiveURL)
+        guard path.hasPrefix("/api/v1/images/") || path.hasPrefix("/api/v2/images/") || isBrandLogo,
               let host = effectiveURL.host?.lowercased() else {
             return [effectiveURL]
         }
@@ -517,6 +536,12 @@ public enum ImageProxyURLRewriter {
             || knownGatewayHosts.contains(host)
         guard isSlooshGateway else {
             return [effectiveURL]
+        }
+        if isBrandLogo {
+            guard effectiveURL.scheme?.lowercased() == "https",
+                  effectiveURL.user == nil, effectiveURL.password == nil,
+                  effectiveURL.port == nil || effectiveURL.port == 443,
+                  knownGatewayHosts.contains(host) else { return [effectiveURL] }
         }
 
         var result: [URL] = []
@@ -531,6 +556,11 @@ public enum ImageProxyURLRewriter {
                   !baseScheme.isEmpty, !baseHost.isEmpty,
                   var targetComponents = URLComponents(url: effectiveURL, resolvingAgainstBaseURL: false) else {
                 continue
+            }
+            if isBrandLogo {
+                guard baseScheme.lowercased() == "https", knownGatewayHosts.contains(baseHost.lowercased()),
+                      baseComponents.user == nil, baseComponents.password == nil,
+                      baseComponents.port == nil || baseComponents.port == 443 else { continue }
             }
             targetComponents.scheme = baseScheme
             targetComponents.host = baseHost

@@ -580,46 +580,10 @@ struct SearchDiscoveryView: View {
                     .padding(.vertical, 4)
                 }
 
-                // 4. Studios and Streaming Services Horizontal Rail
-                VStack(alignment: .leading, spacing: 4) {
-                    Text("Студии и стриминги")
-                        .font(.system(size: 18, weight: .bold))
-                        .foregroundStyle(.primary)
-                        .padding(.horizontal, 16)
-
-                    ScrollView(.horizontal, showsIndicators: false) {
-                        HStack(spacing: 10) {
-                            ForEach(studioBrands) { brand in
-                                NavigationLink(destination: StudioCatalogView(brand: brand)) {
-                                    HStack(spacing: 9) {
-                                        Image(systemName: brand.isNetwork ? "play.tv.fill" : "film.stack.fill")
-                                            .font(.system(size: 14, weight: .semibold))
-                                            .foregroundStyle(Color.slooshAccent)
-
-                                        VStack(alignment: .leading, spacing: 1) {
-                                            Text(brand.name)
-                                                .font(.system(size: 14, weight: .semibold))
-                                                .foregroundStyle(.primary)
-                                                .lineLimit(1)
-                                            Text(brand.isNetwork ? "Стриминг" : "Студия")
-                                                .font(.system(size: 11, weight: .medium))
-                                                .foregroundStyle(.secondary)
-                                                .lineLimit(1)
-                                        }
-                                    }
-                                    .padding(.horizontal, 14)
-                                    .padding(.vertical, 11)
-                                    .contentShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
-                                    .glassEffect(.regular.interactive(), in: RoundedRectangle(cornerRadius: 14, style: .continuous))
-                                }
-                                .buttonStyle(.glassPress)
-                            }
-                        }
-                        .padding(.horizontal, 16)
-                        .padding(.vertical, 8)
-                    }
-                    .scrollClipDisabled()
-                }
+                // 4. Both types are immediately discoverable; the existing
+                // catalog routes remain unchanged and each rail loads lazily.
+                StudioBrandRail(title: "Студии", brands: studioBrands.filter { !$0.isNetwork })
+                StudioBrandRail(title: "Стриминги", brands: studioBrands.filter { $0.isNetwork })
             }
             .padding(.top, 12)
             .padding(.bottom, 24)
@@ -637,6 +601,52 @@ struct SearchDiscoveryView: View {
             geometry.contentOffset.y + geometry.contentInsets.top
         } action: { _, newOffset in
             scrollOffset = newOffset
+        }
+    }
+}
+
+
+/// Horizontal wordmark tiles with equal bounds, not variable-width text pills.
+private struct StudioBrandRail: View {
+    let title: String
+    let brands: [StudioBrand]
+    @ScaledMetric(relativeTo: .subheadline) private var tileWidth: CGFloat = 156
+    @ScaledMetric(relativeTo: .subheadline) private var logoHeight: CGFloat = 38
+
+    var body: some View {
+        if !brands.isEmpty {
+            VStack(alignment: .leading, spacing: 8) {
+                Text(title)
+                    .font(.system(size: 18, weight: .bold))
+                    .foregroundStyle(.primary)
+                    .accessibilityAddTraits(.isHeader)
+                    .padding(.horizontal, 16)
+
+                ScrollView(.horizontal, showsIndicators: false) {
+                    LazyHStack(spacing: 10) {
+                        ForEach(brands) { brand in
+                            NavigationLink(destination: StudioCatalogView(brand: brand)) {
+                                StudioBrandWordmark(
+                                    brand: brand,
+                                    title: brand.name,
+                                    width: min(tileWidth, 220) - 24,
+                                    height: min(logoHeight, 80)
+                                )
+                                .padding(.horizontal, 12)
+                                .padding(.vertical, 14)
+                                .contentShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
+                                .glassEffect(.regular.interactive(), in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+                            }
+                            .buttonStyle(.glassPress)
+                            .accessibilityLabel(Text(brand.name))
+                            .accessibilityHint(Text(brand.isNetwork ? "Открыть каталог платформы" : "Открыть каталог студии"))
+                        }
+                    }
+                    .padding(.horizontal, 16)
+                    .padding(.vertical, 4)
+                }
+                .scrollClipDisabled()
+            }
         }
     }
 }

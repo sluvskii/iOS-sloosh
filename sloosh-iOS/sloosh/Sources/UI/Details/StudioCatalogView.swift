@@ -77,7 +77,6 @@ struct StudioCatalogView: View {
     @Namespace private var navigationTransition
     @AppStorage("cardDensity") private var cardDensity: CardDensity = .regular
     @Environment(\.dismiss) private var dismiss
-    @Environment(\.colorScheme) private var colorScheme
     @State private var scrollOffset: CGFloat = 0
 
     init(brand: StudioBrand) {
@@ -88,23 +87,7 @@ struct StudioCatalogView: View {
     }
 
     private var studioToolbarTitle: some View {
-        AsyncCachedImage(
-            url: brand.logoURL(for: colorScheme == .dark ? .dark : .light),
-            fallbackUrl: brand.fallbackLogoURL,
-            maxPixelSize: 540,
-            revealsSmoothly: false
-        ) {
-            ToolbarScreenTitle(studioName)
-        } content: { image in
-            let ink = logoInk(image)
-            let needsContrast = (ink == .dark && colorScheme == .dark) || (ink == .light && colorScheme == .light)
-            Image(uiImage: image)
-                .renderingMode(needsContrast ? .template : .original)
-                .resizable()
-                .scaledToFit()
-                .foregroundStyle(.primary)
-                .frame(maxWidth: 172, maxHeight: 30)
-        } fallback: {
+        StudioBrandArtwork(brand: brand, maxWidth: 172, maxHeight: 30) {
             ToolbarScreenTitle(studioName)
         }
         .frame(maxWidth: 172)
@@ -112,23 +95,6 @@ struct StudioCatalogView: View {
         .accessibilityElement(children: .ignore)
         .accessibilityLabel(studioName)
         .accessibilityAddTraits(.isHeader)
-    }
-
-    private func logoInk(_ image: UIImage) -> StudioLogoContrast.Ink {
-        guard let cgImage = image.cgImage else { return .mixed }
-        let size = 64
-        var rgba = [UInt8](repeating: 0, count: size * size * 4)
-        let sampled = rgba.withUnsafeMutableBytes { bytes -> Bool in
-            guard let context = CGContext(data: bytes.baseAddress, width: size, height: size, bitsPerComponent: 8,
-                                          bytesPerRow: size * 4, space: CGColorSpaceCreateDeviceRGB(),
-                                          bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue | CGBitmapInfo.byteOrder32Big.rawValue)
-            else { return false }
-            context.interpolationQuality = .low
-            context.draw(cgImage, in: CGRect(x: 0, y: 0, width: size, height: size))
-            return true
-        }
-        guard sampled else { return .mixed }
-        return StudioLogoContrast.classify(premultipliedRGBA: rgba)
     }
 
     private var columns: [GridItem] {

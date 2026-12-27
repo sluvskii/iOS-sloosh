@@ -33,6 +33,56 @@ struct CatalogSearchTests {
         let serverBrands = StudioBrand.fromCategories(categories)
         check(serverBrands.map(\.id) == ["prime-video", "network:123456"], "Server list remains authoritative and preserves legacy compatibility")
         check(serverBrands.last?.logoURL?.path == "/api/v1/brand-logos/network/123456", "Server supplied logo URL resolves")
+        let brandSections = [
+            CategorySectionDto(section: "Studios", items: [
+                CategoryItemDto(id: "marvel", name: "Marvel Studios", type: "movie", tmdbId: 420),
+                CategoryItemDto(id: "shared", name: "Other company", type: "movie", tmdbId: 56),
+                CategoryItemDto(id: "wrong-kind", name: "Wrong kind", type: "tv", tmdbId: 56),
+                CategoryItemDto(id: "legacy", name: "Unknown legacy studio")
+            ]),
+            CategorySectionDto(section: "Networks", items: [
+                CategoryItemDto(id: "amazon", name: "Prime Video"),
+                CategoryItemDto(id: "shared", name: "Cartoon Network", type: "tv", tmdbId: 56)
+            ]),
+            CategorySectionDto(section: "Collections", items: [
+                CategoryItemDto(id: "some-franchise", name: "Film series", type: "movie", tmdbId: 420),
+                CategoryItemDto(id: "legacy", name: "Unrelated franchise")
+            ])
+        ]
+        let railBrands = StudioBrand.fromCategories(brandSections)
+        check(railBrands.filter { !$0.isNetwork }.map(\.id) == ["marvel", "company:56", "legacy"],
+              "Studio rail uses production-company categories, never franchise TMDB IDs or wrong-kind metadata")
+        check(railBrands.filter(\.isNetwork).map(\.id) == ["prime-video", "cartoon-network"],
+              "Network rail keeps legacy aliases and same-number company/network identities independent")
+        let collectionLogos = StudioBrand.logosByCollectionID(brandSections)
+        check(collectionLogos["amazon"]?.id == "prime-video" && collectionLogos["marvel"]?.id == "marvel",
+              "Tier picker shows typed brand art without changing its persisted collection ID")
+        check(collectionLogos["shared"] == nil && collectionLogos["legacy"] == nil && collectionLogos["some-franchise"] == nil && collectionLogos["wrong-kind"] == nil,
+              "Ambiguous collection IDs, generic collections and mismatched types never acquire a guessed studio logo")
+        let detailLinks = StudioBrandReference.detailLinks(
+            companies: [.init(id: 420, name: "Marvel Studios"), .init(id: 56, name: "Independent Company"), .init(id: 420, name: "Marvel duplicate")],
+            networks: [.init(id: 56, name: "Cartoon Network")],
+            fallback: StudioBrand.find(by: "pixar")
+        )
+        check(detailLinks.map(\.id) == ["marvel", "company:56", "cartoon-network"],
+              "Details expose one navigation link per typed brand and never append a speculative fallback")
+        check(detailLinks.first?.title == "Marvel Studios" && detailLinks.first?.brand.name == "Marvel",
+              "Visual text fallback and accessibility retain the attribution name without changing canonical routes")
+        check(detailLinks.map { $0.brand.logoURL(for: .dark)?.path } == ["/api/v1/brand-logos/company/420", "/api/v1/brand-logos/company/56", "/api/v1/brand-logos/network/56"],
+              "Detail logo requests use the same typed resolver as the catalog toolbar")
+        let brandFallback = StudioBrand.find(by: "netflix")
+        let fallbackLinks = StudioBrandReference.detailLinks(companies: [], networks: [], fallback: brandFallback)
+        check(fallbackLinks.count == 1 && fallbackLinks.first?.brand == brandFallback && fallbackLinks.first?.title == brandFallback?.name,
+              "A detail reached through its brand collection retains a linked wordmark if the details omit attribution")
+        check(StudioBrandReference.detailLinks(companies: [], networks: [], fallback: nil).isEmpty,
+              "Details without identity do not invent brand links")
+        let relatedBrand = RelatedStudioResponse(label: "Independent", tmdbId: 56, type: "movie").brand
+        check(relatedBrand?.id == "company:56" && relatedBrand?.logoURL(for: .light)?.path == "/api/v1/brand-logos/company/56",
+              "Related-releases chip has the same typed logo resolver")
+        check(StudioBrand.all.allSatisfy { brand in
+            brand.logoURL(for: .light)?.query == "appearance=light&v=3" &&
+            brand.logoURL(for: .dark)?.query == "appearance=dark&v=3"
+        }, "All established brand cache keys remain the working 2834 version in both appearances")
         let darkLogo = knownNetwork.logoURL(for: .dark)
         let lightLogo = knownNetwork.logoURL(for: .light)
         check(darkLogo?.path == "/api/v1/brand-logos/network/56" && darkLogo?.query == "appearance=dark&v=3", "Dark toolbar logo is versioned by appearance")
@@ -447,6 +497,38 @@ struct CatalogSearchTests {
         check(!searchViewSource.contains(".ultraThinMaterial") && !searchViewSource.contains("design: .rounded"), "Search UI complies with design system rules")
         check(searchViewSource.contains(".scrollClipDisabled()") && searchViewSource.contains(".scrollEdgeEffectStyle(.soft, for: .all)") && !searchViewSource.contains(".scrollEdgeEffectStyle(.soft, for: .bottom)"), "Search glass rails disable scroll clipping and use soft edges on all sides")
         check(!searchViewSource.contains(".buttonStyle(.cardPress)") && searchViewSource.contains(".minimumScaleFactor(0.84)"), "Interactive glass tiles avoid conflicting cardPress scaling and keep genre titles legible")
+        check(searchViewSource.contains("StudioBrandRail(title: \"Студии\", brands: studioBrands.filter { !$0.isNetwork })")
+              && searchViewSource.contains("StudioBrandRail(title: \"Стриминги\", brands: studioBrands.filter { $0.isNetwork })")
+              && searchViewSource.contains("StudioBrandWordmark(")
+              && searchViewSource.contains("LazyHStack(spacing: 10)"),
+              "Discovery has distinct lazy brand rails with wordmarks in equal-sized tappable slots")
+        let brandViewSource = try String(contentsOfFile: "sloosh/Sources/UI/Shared/StudioBrandLogo.swift", encoding: .utf8)
+        check(brandViewSource.contains("brand.logoURL(for: colorScheme == .dark ? .dark : .light)")
+              && brandViewSource.contains("fallbackUrl: brand.fallbackLogoURL")
+              && brandViewSource.contains("maxPixelSize: 540")
+              && brandViewSource.contains(".frame(width: width, height: height)")
+              && brandViewSource.contains("Text(title)")
+              && brandViewSource.contains(".accessibilityLabel(Text(title))"),
+              "The shared logo uses the same cache, local appearance, exact names and stable fallback geometry")
+        check(brandViewSource.contains(".renderingMode(needsContrast ? .template : .original)")
+              && !brandViewSource.contains(".glassForeground(")
+              && !brandViewSource.contains(".backdropForeground(")
+              && brandViewSource.contains(".glassEffect(.regular.interactive(), in: Capsule())"),
+              "Only monochrome contrast adapts; brand artwork is not blended and interactive capsule behavior is retained")
+        let catalogViewSource = try String(contentsOfFile: "sloosh/Sources/UI/Details/StudioCatalogView.swift", encoding: .utf8)
+        check(catalogViewSource.contains("StudioBrandArtwork(brand: brand, maxWidth: 172, maxHeight: 30)")
+              && catalogViewSource.contains("ToolbarScreenTitle(studioName)") && catalogViewSource.contains(".frame(height: 32)"),
+              "Existing catalog toolbar keeps its exact logo slot and text fallback")
+        let detailViewSource = try String(contentsOfFile: "sloosh/Sources/UI/Details/DetailsView.swift", encoding: .utf8)
+        check(detailViewSource.contains("StudioBrandReference.detailLinks(")
+              && detailViewSource.contains("StudioBrandCapsuleLabel(brand: link.brand, title: link.title)")
+              && detailViewSource.contains("StudioBrandCapsuleLabel(brand: brand, title: label)"),
+              "All detail attribution and related-release links use shared wordmarks")
+        let tierPickerSource = try String(contentsOfFile: "sloosh/Sources/UI/TierLists/TierItemPickerSheet.swift", encoding: .utf8)
+        check(tierPickerSource.contains("StudioBrand.logosByCollectionID(sections)")
+              && tierPickerSource.contains("StudioBrandArtwork(brand: brand, maxWidth: 68, maxHeight: 28)")
+              && tierPickerSource.contains("StudioBrandWordmark(brand: brand, title: studio.name"),
+              "Only typed studio and network collections in the tier picker receive shared brand artwork")
         let filterSheetSource = try String(contentsOfFile: "sloosh/Sources/UI/Search/SearchFilterSheet.swift", encoding: .utf8)
         check(!filterSheetSource.contains("Button(\"Отмена\")") && !filterSheetSource.contains("pickerStyle(.segmented)"), "Filter sheet uses custom non-truncating type selector and avoids redundant cancel footer")
         let source = try String(contentsOfFile: "sloosh/Sources/Data/Repositories/MoviesRepository.swift", encoding: .utf8)

@@ -1666,28 +1666,82 @@ struct StudioBrand: Identifiable, Hashable {
                            tmdbId: id, logo: logo, aliases: known?.aliases ?? [])
     }
 
+    private static func fromCategory(_ item: CategoryItemDto, section: String) -> StudioBrand? {
+        let key = normalized(section)
+        guard key == "studios" || key == "networks" else { return nil }
+        let network = key == "networks"
+        // A movie/TV collection is not a company/network. An explicit type must
+        // agree with a brand section; absent legacy types still use the section.
+        if let type = item.type?.lowercased(),
+           type == "movie" || type == "tv",
+           (type == "tv") != network { return nil }
+        let known = item.tmdbId.flatMap { find(tmdbId: $0, isNetwork: network) }
+            ?? (item.tmdbId == nil ? find(by: item.id).flatMap { $0.isNetwork == network ? $0 : nil } : nil)
+        let route = known?.id ?? item.tmdbId.flatMap { $0 > 0 ? "\(network ? "network" : "company"):\($0)" : nil } ?? item.id
+        guard !route.isEmpty else { return nil }
+        return StudioBrand(id: route, name: known?.name ?? item.name, slug: item.slug ?? route, isNetwork: network,
+                           tmdbId: item.tmdbId ?? known?.tmdbId, logo: item.logo, aliases: known?.aliases ?? [])
+    }
+
     static func fromCategories(_ sections: [CategorySectionDto]) -> [StudioBrand] {
         var seen = Set<String>()
         return sections.flatMap { section -> [StudioBrand] in
-            let key = normalized(section.section)
-            return section.items.compactMap { item in
-                let network: Bool
-                switch item.type?.lowercased() {
-                case "tv": network = true
-                case "movie": network = false
-                default:
-                    if key == "networks" { network = true }
-                    else if key == "studios" { network = false }
-                    else { return nil }
-                }
-                let known = item.tmdbId.flatMap { find(tmdbId: $0, isNetwork: network) }
-                    ?? (item.tmdbId == nil ? find(by: item.id).flatMap { $0.isNetwork == network ? $0 : nil } : nil)
-                let route = known?.id ?? item.tmdbId.flatMap { $0 > 0 ? "\(network ? "network" : "company"):\($0)" : nil } ?? item.id
-                guard !route.isEmpty, seen.insert(route).inserted else { return nil }
-                return StudioBrand(id: route, name: known?.name ?? item.name, slug: item.slug ?? route, isNetwork: network,
-                                   tmdbId: item.tmdbId ?? known?.tmdbId, logo: item.logo, aliases: known?.aliases ?? [])
+            section.items.compactMap { item -> StudioBrand? in
+                guard let brand = fromCategory(item, section: section.section),
+                      seen.insert(brand.id).inserted else { return nil }
+                return brand
             }
         }
+    }
+
+    /// The tier picker also contains non-brand collections. Its stored route is
+    /// the original category ID (including legacy aliases), so map by that ID,
+    /// and never guess a logo from a generic movie/TV collection.
+    static func logosByCollectionID(_ sections: [CategorySectionDto]) -> [String: StudioBrand] {
+        var result: [String: StudioBrand] = [:]
+        var ambiguous = Set(sections.filter {
+            let key = normalized($0.section)
+            return key != "studios" && key != "networks"
+        }.flatMap { $0.items.map(\.id) })
+        for section in sections {
+            let key = normalized(section.section)
+            guard key == "studios" || key == "networks" else { continue }
+            for item in section.items {
+                guard !ambiguous.contains(item.id),
+                      let brand = fromCategory(item, section: section.section),
+                      brand.isNetwork == (key == "networks") else { continue }
+                if let existing = result[item.id], existing.id != brand.id {
+                    result.removeValue(forKey: item.id)
+                    ambiguous.insert(item.id)
+                } else {
+                    result[item.id] = brand
+                }
+            }
+        }
+        return result
+    }
+}
+
+/// Preserve the displayed attribution name even when its navigation route uses
+/// the canonical brand name; duplicate typed identities are one link.
+struct StudioBrandReference: Identifiable {
+    let brand: StudioBrand
+    let title: String
+    var id: String { brand.id }
+
+    static func detailLinks(companies: [ProductionCompanyDto], networks: [NetworkDto], fallback: StudioBrand?) -> [StudioBrandReference] {
+        let companyLinks = companies.map {
+            StudioBrandReference(brand: .fromTMDB(id: $0.id, name: $0.name, isNetwork: false, logo: $0.logo), title: $0.name)
+        }
+        let networkLinks = networks.map {
+            StudioBrandReference(brand: .fromTMDB(id: $0.id, name: $0.name, isNetwork: true, logo: $0.logo), title: $0.name)
+        }
+        var seen: Set<String> = []
+        let links = (companyLinks + networkLinks).filter { seen.insert($0.id).inserted }
+        if links.isEmpty, let fallback {
+            return [StudioBrandReference(brand: fallback, title: fallback.name)]
+        }
+        return links
     }
 }
 

@@ -31,6 +31,7 @@ struct TierItemPickerSheet: View {
     @State private var favoriteItems: [TierListItem] = []
     @State private var popularItems: [TierListItem] = []
     @State private var studios: [CategoryItemDto] = []
+    @State private var studioLogos: [String: StudioBrand] = [:]
     private var selectedStudio: CategoryItemDto? {
         get {
             let collection: TierPickerCollection?
@@ -91,7 +92,7 @@ struct TierItemPickerSheet: View {
                             .foregroundStyle(.primary)
                         }
                     }
-                    Section("\(studio.name)") {
+                    Section {
                         if isLoadingStudio && studioItems.isEmpty {
                             HStack {
                                 Spacer()
@@ -112,6 +113,13 @@ struct TierItemPickerSheet: View {
                                     .tint(.primary)
                                     .disabled(isLoadingStudio)
                             }
+                        }
+                    } header: {
+                        if let brand = studioLogos[studio.id] {
+                            StudioBrandWordmark(brand: brand, title: studio.name, width: 116, height: 30)
+                                .accessibilityAddTraits(.isHeader)
+                        } else {
+                            Text(studio.name)
                         }
                     }
                 } else {
@@ -141,11 +149,17 @@ struct TierItemPickerSheet: View {
                                     selectedStudio = studio
                                 } label: {
                                     HStack {
-                                        Label {
+                                        if let brand = studioLogos[studio.id] {
+                                            StudioBrandArtwork(brand: brand, maxWidth: 68, maxHeight: 28) {
+                                                Image(systemName: "folder")
+                                                    .foregroundStyle(.secondary)
+                                            }
+                                            .frame(width: 68, height: 32)
+                                            .accessibilityHidden(true)
                                             Text(studio.name)
                                                 .foregroundStyle(.primary)
-                                        } icon: {
-                                            Image(systemName: "folder")
+                                        } else {
+                                            Label(studio.name, systemImage: "folder")
                                                 .foregroundStyle(.primary)
                                         }
                                         Spacer()
@@ -154,6 +168,7 @@ struct TierItemPickerSheet: View {
                                             .foregroundStyle(.secondary)
                                     }
                                 }
+                                .accessibilityLabel(Text(studio.name))
                             }
                         }
                     }
@@ -301,7 +316,12 @@ struct TierItemPickerSheet: View {
         // 3. Подборки и студии
         let sections = await MoviesRepository.shared.getCategories()
         let allStudios = sections.flatMap(\.items)
-        await MainActor.run { studios = allStudios; didLoadInitial = true }
+        let brandLogos = StudioBrand.logosByCollectionID(sections)
+        await MainActor.run {
+            studios = allStudios
+            studioLogos = brandLogos
+            didLoadInitial = true
+        }
     }
 
     private func loadStudioItems(_ studio: CategoryItemDto) async {
