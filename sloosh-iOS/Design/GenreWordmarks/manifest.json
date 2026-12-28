@@ -1,37 +1,30 @@
 {
   "action": {
     "title": "Боевик",
-    "source": "approved concept 03",
-    "source_sha256": "62b5b7c41d0fbce0cbe589269bb78ecb555a41da69e1b362bf88e7a87a8c7b1a",
-    "crop": [
-      0,
-      0,
-      614,
-      370
+    "source": "Sloosh refresh concept suite, expressive lettering",
+    "source_board": "upgrade0.svg",
+    "source_sha256": "730299892620fce085fce05755469603885973dbff45790bc94101cf924a475e",
+    "source_board_crop": [
+      46,
+      81,
+      743,
+      498
     ],
-    "crop_ink_box": [
-      38,
-      79,
-      584,
-      338
-    ],
-    "trace_iou": 0.9963757489420538,
-    "topology": [
-      4,
-      4
-    ],
-    "specks_removed": 0,
-    "svg_sha256": "a752263af824b33cc072c2d87800de00dc65a4b5870162345b619fe5c7cb3ec3",
+    "trace_iou_vs_reviewed_board": 0.9999840230919578,
+    "source_paths": 10,
+    "design": "Impact lettering, sculptural athletic broad surfaces on two fitted registers.",
+    "svg_sha256": "b15b8bc52434fab5e747614e1d3838492b09aedf7de08a39fa482ee71ebb957f",
     "assets": {
-      "light": "38704bbb94bbc3ee10f643b5ab1bd5ddaa1d0ea4a4d52940edfb656f494ebb6a",
-      "dark": "dfbb40aa9584a4c8073d041825986f9dddd4c18cbbd5778be46b9701c9892a12"
+      "light": "1bcd97bbf2efa1d279ec8dc917404b122b0a2b65cdac252df20338c60a76fa66",
+      "dark": "7d321c320bb8bea9b54502f5b7546f8084ce158a816a51683cedede555ae1974"
     },
     "mobile_ink_box_3x": [
-      45,
-      2,
-      339,
-      141
-    ]
+      73,
+      1,
+      311,
+      143
+    ],
+    "role": "refreshed discovery artwork"
   },
   "comedy": {
     "title": "Комедия",
@@ -103,37 +96,30 @@
   },
   "scifi": {
     "title": "Фантастика",
-    "source": "approved concept 03",
-    "source_sha256": "62b5b7c41d0fbce0cbe589269bb78ecb555a41da69e1b362bf88e7a87a8c7b1a",
-    "crop": [
-      614,
-      375,
-      1235,
-      678
+    "source": "Sloosh refresh concept suite, expressive lettering",
+    "source_board": "upgrade0.svg",
+    "source_sha256": "730299892620fce085fce05755469603885973dbff45790bc94101cf924a475e",
+    "source_board_crop": [
+      804,
+      90,
+      1504,
+      451
     ],
-    "crop_ink_box": [
-      11,
-      38,
-      596,
-      256
-    ],
-    "trace_iou": 0.9946358843559774,
-    "topology": [
-      8,
-      2
-    ],
-    "specks_removed": 0,
-    "svg_sha256": "78eed0fe8be9e1e6c74dd73b2426f2d03e4c9be977d0be0259d12c8d10c63863",
+    "trace_iou_vs_reviewed_board": 0.9999603605603431,
+    "source_paths": 14,
+    "design": "Tubular expanded futuristic modular shapes on two rows, open slits and round counters.",
+    "svg_sha256": "7dc1982b84d7abcb8c7728619dc55939d596be07b23b63685eb4c079eb1699df",
     "assets": {
-      "light": "7d1ff9d79bbfa2f867a46e37439b27a067f7956f2eb69b2717f37abdc1c40cee",
-      "dark": "6fca7ab03e6f45c95c9e2e68a8015ef6377622c9c94de3dc85ac617fca042529"
+      "light": "9313c462c0d362cf530846fb474ce4f154107515c534f0cb0dbeae956bbbb688",
+      "dark": "cef6db359f576d47fc1df8da6c537a0eaa420976b839155c69661091302a1061"
     },
     "mobile_ink_box_3x": [
-      7,
-      3,
-      377,
-      141
-    ]
+      54,
+      2,
+      330,
+      142
+    ],
+    "role": "refreshed discovery artwork"
   },
   "thriller": {
     "title": "Триллер",
@@ -171,137 +157,138 @@
   },
   "horror": {
     "title": "Ужасы",
-    "source": "approved concept 03",
-    "source_sha256": "62b5b7c41d0fbce0cbe589269bb78ecb555a41da69e1b362bf88e7a87a8c7b1a",
-    "crop": [
-      614,
-      684,
-      1235,
-      980
+    "source": "Sloosh refresh concept suite, expressive lettering",
+    "source_board": "upgrade0.svg",
+    "source_sha256": "730299892620fce085fce05755469603885973dbff45790bc94101cf924a475e",
+    "source_board_crop": [
+      56,
+      559,
+      733,
+      971
     ],
-    "crop_ink_box": [
-      20,
-      22,
-      574,
-      285
-    ],
-    "trace_iou": 0.9930469584682958,
-    "topology": [
-      5,
-      2
-    ],
-    "specks_removed": 0,
-    "svg_sha256": "297430337fc0ed721ef8fc9d25960a15710487ad05df755fd5dc3a356ae4558d",
+    "trace_iou_vs_reviewed_board": 0.9999246087733847,
+    "source_paths": 8,
+    "design": "Sharp organic thorn-like contrast, mouth-shaped tapering optical silhouette.",
+    "svg_sha256": "9266ee78ae40f1ff97592152fa6136d2e55028d968e286d874070f36df5df540",
     "assets": {
-      "light": "fa6276002642a80d8c400359f42ea632eac67ac017d9c181b2ffda42aa2e60f8",
-      "dark": "86541c6d8b98967d5f18bc3900d98ad804e83e5aa7d471d5f665a43fdfc486c7"
+      "light": "b4db9628fcf402505da78dd8f70930866c49071740070002b0c9e3d09620551a",
+      "dark": "318b52614c7b1cb933f300203034885b3f733b76b13ad3271ffacc6213f9a045"
     },
     "mobile_ink_box_3x": [
-      45,
-      2,
-      338,
-      142
-    ]
+      75,
+      1,
+      309,
+      143
+    ],
+    "role": "refreshed discovery artwork"
   },
   "animation": {
     "title": "Мультфильм",
-    "source": "approved concept 03",
-    "source_sha256": "62b5b7c41d0fbce0cbe589269bb78ecb555a41da69e1b362bf88e7a87a8c7b1a",
-    "crop": [
-      0,
-      980,
-      600,
-      1274
+    "source": "Sloosh refresh concept suite, expressive lettering",
+    "source_board": "upgrade1.svg",
+    "source_sha256": "d17401b1653d955e9555749b5155be44f57af92b24702c6cedd019737bb93bc8",
+    "source_board_crop": [
+      815,
+      104,
+      1484,
+      467
     ],
-    "crop_ink_box": [
-      26,
-      20,
-      578,
-      268
-    ],
-    "trace_iou": 0.9935265038840977,
-    "topology": [
-      10,
-      4
-    ],
-    "specks_removed": 0,
-    "svg_sha256": "b0e118d607daed5d7b37569be105c2523806f32106314dd70ae9c38f61e9edd3",
+    "trace_iou_vs_reviewed_board": 0.9999381933928737,
+    "source_paths": 14,
+    "design": "Soft inflated animated forms fit into a two-line bouncy lockup.",
+    "svg_sha256": "920550c289fc913c98d4c575a494161a2714bd5bb84ffaa105c38f00f6e77b83",
     "assets": {
-      "light": "e2af689a72fb142a00bc50f7236f56c3039efa99643d01b607684d56eb17db38",
-      "dark": "615f0b0cbe4e7deaead5eaf43029aeed238f6943055d8ad3de11981d15d38878"
+      "light": "9007844875b768e92aa17896a1428d771dbb5d8bc9be51885a71bdf83383bce3",
+      "dark": "20f11017abb938853c8eecbfb4db67b0f601eb124a1a6043f6bf76dae839b6e0"
     },
     "mobile_ink_box_3x": [
-      37,
-      3,
-      347,
+      61,
+      2,
+      323,
       142
-    ]
+    ],
+    "role": "refreshed discovery artwork"
   },
   "anime": {
     "title": "Аниме",
-    "source": "approved concept 03",
-    "source_sha256": "62b5b7c41d0fbce0cbe589269bb78ecb555a41da69e1b362bf88e7a87a8c7b1a",
-    "crop": [
-      600,
-      980,
-      1235,
-      1274
+    "source": "Sloosh refresh concept suite, expressive lettering",
+    "source_board": "upgrade1.svg",
+    "source_sha256": "d17401b1653d955e9555749b5155be44f57af92b24702c6cedd019737bb93bc8",
+    "source_board_crop": [
+      30,
+      571,
+      739,
+      965
     ],
-    "crop_ink_box": [
-      13,
-      34,
-      610,
-      266
-    ],
-    "trace_iou": 0.9930988801084462,
-    "topology": [
-      4,
-      1
-    ],
-    "specks_removed": 0,
-    "svg_sha256": "0ee01ff309f418ab0f1368217d27c0c9f318a579df9adbe363bc35b4ed44303c",
+    "trace_iou_vs_reviewed_board": 0.9999803234819566,
+    "source_paths": 6,
+    "design": "Sharp and broad contrasting manga-like graphic planes, crafted Cyrillic lettering.",
+    "svg_sha256": "e30696aae678f1b66c19cf6f55276dfbd013a60d089da32c7d34091bd6eb9eb7",
     "assets": {
-      "light": "8fb1a507986d25bdbf578d335c1cd1389fe597e6026b585f8f6f83c5ce808859",
-      "dark": "2c46a1a129e40d991244720729621771b373477e54a493a94cae2a48c24b99d5"
+      "light": "cbda979dcf4410b046a32887f9e945cfcefa1b523576e707a22046499216728f",
+      "dark": "c8de9986b697e860750dc93dda1902f3e7fc5ab28299422b4065aaab73c4f96d"
     },
     "mobile_ink_box_3x": [
-      14,
-      3,
-      370,
-      141
-    ]
+      64,
+      1,
+      320,
+      143
+    ],
+    "role": "refreshed discovery artwork"
   },
   "mystery": {
     "title": "Детектив",
-    "source": "accepted-existing-six/detective_clean.svg",
-    "svg_sha256": "960b3f9985849a961e8b57544f8bc5d9602f864e65b7d5c06e16acfc1a022314",
-    "source_preserved_exactly": true,
+    "source": "Sloosh refresh concept suite, expressive lettering",
+    "source_board": "upgrade4.svg",
+    "source_sha256": "142124cc05a0404bd35379deb659d6df668ce320222d92d2c394a20bc70bc49f",
+    "source_board_crop": [
+      45,
+      1016,
+      1156,
+      1284
+    ],
+    "trace_iou_vs_reviewed_board": 1.0,
+    "source_paths": 11,
+    "design": "Contemporary noir high contrast; horizontally aligned black-white vertical interruptions form each letter.",
+    "svg_sha256": "e6901f14c0e60b967b733f0de2bf2934e01a3326afbad303cd4a0ec84223cbce",
     "assets": {
-      "light": "741deb5acff196bbd3cb798204399d594c1d83ec050184cce8edd39fb13bcd8c",
-      "dark": "032abae451b005b6fd2b139528fae49e56a9eb2c4fa49978a2486c8cc025f8f4"
+      "light": "87664c36221e8a7e372877469d0996e7f942bbc1ce3718202544975301d3b0e3",
+      "dark": "9a315787f243de1191297022a8a8f510c6bf45179fdf9a9b266e1a5587358022"
     },
     "mobile_ink_box_3x": [
-      11,
       1,
-      373,
-      143
-    ]
+      27,
+      383,
+      117
+    ],
+    "role": "refreshed discovery artwork"
   },
   "romance": {
     "title": "Мелодрама",
-    "source": "accepted-existing-six/romance_clean.svg",
-    "svg_sha256": "a1aede3578bfece315014ade6b0387e45ae2f324111dfced386ed8ce84afe151",
-    "source_preserved_exactly": true,
+    "source": "Sloosh refresh concept suite, expressive lettering",
+    "source_board": "upgrade1.svg",
+    "source_sha256": "d17401b1653d955e9555749b5155be44f57af92b24702c6cedd019737bb93bc8",
+    "source_board_crop": [
+      51,
+      139,
+      750,
+      439
+    ],
+    "trace_iou_vs_reviewed_board": 0.9998316655756102,
+    "source_paths": 11,
+    "design": "Dramatically contrasted romantic lettering with expressive optical joins and a sweeping internal curve.",
+    "svg_sha256": "007d6d0a9c36f454c9617568db36e39b6a7946697f6370a0a3ab85764c2d4e74",
     "assets": {
-      "light": "826989f6277b1ca2d84940f8fc46707955f75e4f325abdc34ddecbef89cc7b62",
-      "dark": "27c928b34f75bb096f6893e2a94676d6d6b8b0c2aebacfa1c2e5f6efc99a6fb8"
+      "light": "2ca2b691114e53f9dd9a49698b1677444b8c80379929042db8931ec67a6fba88",
+      "dark": "d6cdeda4eee48e1fa49a58946e20c66755986ca7e15545fea1dccaf692dedf90"
     },
     "mobile_ink_box_3x": [
-      0,
       26,
-      384,
-      118
-    ]
+      2,
+      358,
+      142
+    ],
+    "role": "refreshed discovery artwork"
   },
   "adventure": {
     "title": "Приключения",
@@ -347,35 +334,57 @@
   },
   "crime": {
     "title": "Криминал",
-    "source": "accepted-existing-six/crime_clean.svg",
-    "svg_sha256": "bbda5b44ce237d0fe655b3ebb40500a3cf4382e4b6de5da829d5d28a1d3cdbd6",
-    "source_preserved_exactly": true,
+    "source": "Sloosh refresh concept suite, expressive lettering",
+    "source_board": "upgrade1.svg",
+    "source_sha256": "d17401b1653d955e9555749b5155be44f57af92b24702c6cedd019737bb93bc8",
+    "source_board_crop": [
+      798,
+      611,
+      1501,
+      907
+    ],
+    "trace_iou_vs_reviewed_board": 0.9999793873933298,
+    "source_paths": 12,
+    "design": "Condensed monolithic letters fitted into an angular silhouette and clear redaction-like interior notches.",
+    "svg_sha256": "a8ed94d2068047dacbf21a0b566d0ba232341409e18429ba8a1e704dd6824262",
     "assets": {
-      "light": "fb749d1596ffee88a81109a46ecd81297eab46899e98f8e823235a6a72f05d04",
-      "dark": "4c710675f6637f4a9d6836260881c74c1676eaa8d6b0a61a883799770137825f"
+      "light": "813c17d5ef862d6d9e0142511390e1c7fa05900207447b3fd44cd3daaa596d20",
+      "dark": "0449a42a2b48c9a30712514f9da1d45949fde2ea799ad8c3e57fea02f8c6341c"
     },
     "mobile_ink_box_3x": [
-      0,
-      33,
-      384,
-      111
-    ]
+      23,
+      2,
+      361,
+      142
+    ],
+    "role": "refreshed discovery artwork"
   },
   "family": {
     "title": "Семейный",
-    "source": "accepted-existing-six/family_clean.svg",
-    "svg_sha256": "21bcdc7577181a3845c35eff85f4383ec896ad5725b9c2e4c09737f749230254",
-    "source_preserved_exactly": true,
+    "source": "Sloosh refresh concept suite, expressive lettering",
+    "source_board": "upgrade2.svg",
+    "source_sha256": "6414a7a8ec79e601aba85e138e43539a05621210561b181c7340a27ec5c85e6d",
+    "source_board_crop": [
+      50,
+      110,
+      845,
+      390
+    ],
+    "trace_iou_vs_reviewed_board": 0.9998980361767645,
+    "source_paths": 12,
+    "design": "Warm rounded organic shape with gently rising optical rhythm.",
+    "svg_sha256": "a02fe9b9cc2cc55d38e2aff6f5b8a661da37b6eee51fdf3df110c416db4f2a2c",
     "assets": {
-      "light": "3160c9ce9ef9746e6eed3487b92df53b4818022925641b39b4e3c2a17425e3de",
-      "dark": "924013eb949f551043660bdc81064ed3b5c80fb361651e0e87043f662b36fa1e"
+      "light": "0d2026236fee94789d758fef831f3710817d89452b48b89eac9702b0c9db4415",
+      "dark": "476d75b84abddafb72048da327b930ed2ca4555adeff9d2a8472403c4841a1fa"
     },
     "mobile_ink_box_3x": [
-      0,
-      29,
-      384,
-      115
-    ]
+      2,
+      6,
+      382,
+      138
+    ],
+    "role": "refreshed discovery artwork"
   },
   "documentary": {
     "title": "Документальный",
@@ -443,115 +452,192 @@
   },
   "western": {
     "title": "Вестерн",
-    "source": "western_final_b.svg",
-    "svg_sha256": "1d7c24df5a6bcc6332447734b218828ac43c1f7c8c4a2e5302f64c218044b441",
-    "source_preserved_exactly": true,
+    "source": "Sloosh refresh concept suite, expressive lettering",
+    "source_board": "upgrade2.svg",
+    "source_sha256": "6414a7a8ec79e601aba85e138e43539a05621210561b181c7340a27ec5c85e6d",
+    "source_board_crop": [
+      932,
+      141,
+      1729,
+      404
+    ],
+    "trace_iou_vs_reviewed_board": 0.999910115950424,
+    "source_paths": 10,
+    "design": "Contemporary custom frontier slab lettering with fitted carved edges and shallow arched baseline.",
+    "svg_sha256": "af185bbe8dd8c78470162cc4ee3ae4f1b96d6de1e6f94974d8ced8839cfd9c9a",
     "assets": {
-      "light": "ed9d7b5b698a9f55d14c8d2ba4ce2c991e39f153354dc0c6c79c18f971cfab5c",
-      "dark": "debd05621cea9dd1a65c29088d62e1f49ecd339272792d3242c3e9323161d2fb"
+      "light": "437ac3ae4f4eb478762383298ad41bfa62399ef17c5f9e1cac2ca6826632c722",
+      "dark": "fa61d6a1d54031d26a49b29bfe6765c9836e643875d4ec86e7870138ae9b8b65"
     },
     "mobile_ink_box_3x": [
-      1,
-      10,
-      383,
-      134
-    ]
+      2,
+      11,
+      382,
+      133
+    ],
+    "role": "refreshed discovery artwork"
   },
   "kids": {
     "title": "Детский",
-    "source": "accepted-other-two/kids_clean.svg",
-    "svg_sha256": "313322941b7fe9680613f9cf3baa117efe9968df81d3e20265f24293149dd713",
-    "source_preserved_exactly": true,
+    "source": "Sloosh refresh concept suite, expressive lettering",
+    "source_board": "upgrade2.svg",
+    "source_sha256": "6414a7a8ec79e601aba85e138e43539a05621210561b181c7340a27ec5c85e6d",
+    "source_board_crop": [
+      41,
+      528,
+      849,
+      789
+    ],
+    "trace_iou_vs_reviewed_board": 0.9999344698139879,
+    "source_paths": 9,
+    "design": "Constructive playful asymmetrical letters and chunky varied geometric counters.",
+    "svg_sha256": "5b6c5429f66d91fb18d2d4c7f99d51627591c83e57677afd5432fc2c03874711",
     "assets": {
-      "light": "03d1e5f3add0d12fe0ea12ecf97d0db114e26bca11975008fa34ca283d4b93bf",
-      "dark": "1457e5576913371c7707b1687965a0439b294ecf34235a0e71b39634df6403f1"
+      "light": "d3c6efee4e35d4e12bf0dc3c0c8fc05e2dd279c91c6ddcbdbf5f903252e1e17a",
+      "dark": "51b9aab7a25836740447d54ed734757ac8c646595a088ab0c02352bcb2f43224"
     },
     "mobile_ink_box_3x": [
-      0,
-      22,
-      384,
-      122
-    ]
+      2,
+      12,
+      382,
+      132
+    ],
+    "role": "refreshed discovery artwork"
   },
   "tv_movie": {
     "title": "Телефильм",
-    "source": "tvfilm_final_b.svg",
-    "svg_sha256": "ac0e80e31a746b306a9390abb09cfb41508c520e8db91b45363cfc6e20eba9a8",
-    "source_preserved_exactly": true,
+    "source": "Sloosh refresh concept suite, expressive lettering",
+    "source_board": "upgrade4.svg",
+    "source_sha256": "142124cc05a0404bd35379deb659d6df668ce320222d92d2c394a20bc70bc49f",
+    "source_board_crop": [
+      82,
+      76,
+      1114,
+      402
+    ],
+    "trace_iou_vs_reviewed_board": 1.0,
+    "source_paths": 10,
+    "design": "Sleek retro-broadcast signal-like monoline with individually bent linked Cyrillic letterforms.",
+    "svg_sha256": "264a15e8c040d8146bd927bf927614e11db1676b586a5e87a0cf5f3a86486818",
     "assets": {
-      "light": "f85ce91e48720874ee65de07dfca2d2d8e56037b34224cedbbb3c4511c4f71f8",
-      "dark": "cb857c4773ba9f0e636630a4bc128753bd7b81bcec0943a29acb037f06dae36b"
+      "light": "88371dddd53a5cd0201133410ac5324f144a77c119c1fcea9bcff8d800aee166",
+      "dark": "b284b06a13a209a0988c1f78be676d2f942a9525affc00912ef96aaa654301ab"
     },
     "mobile_ink_box_3x": [
-      0,
-      31,
-      384,
-      113
-    ]
+      1,
+      13,
+      383,
+      131
+    ],
+    "role": "refreshed discovery artwork"
   },
   "reality": {
     "title": "Реалити",
-    "source": "reality_final_a.svg",
-    "svg_sha256": "f08e7786be320d0d5010c7058ced6fb345d80833e066c976c43ef8b3dbd61c8e",
-    "source_preserved_exactly": true,
+    "source": "Sloosh refresh concept suite, expressive lettering",
+    "source_board": "upgrade3.svg",
+    "source_sha256": "b41ef8c4aff1027d3dc5b4be00f8ca187806b0d30fa8bae871aaf76f5f1f3fd5",
+    "source_board_crop": [
+      74,
+      113,
+      706,
+      447
+    ],
+    "trace_iou_vs_reviewed_board": 0.9999816747450498,
+    "source_paths": 9,
+    "design": "Artistic contrasting thick-and-thin abstract geometric lettering, distinct from round comedy.",
+    "svg_sha256": "ce5c2223294f01514dd79536232b905f6efcbd15562ed5e8cbca85654e5b43dc",
     "assets": {
-      "light": "b6d4bce47005cf640aa0227d7e616a00b06aaffb5d2430d7121ff3b1ca34dc60",
-      "dark": "4f467dbab2c5946841c0634dca3eba63278a7d07ca42abf8b136184c20f5b049"
+      "light": "65facdcf0bea535043ceef0871e5e9dc4b0220c550d8c441c20d99fa8e2cda70",
+      "dark": "7f656ee5455ea77003cc2c600f0c1f5b82c47b317785b7df968281854174d8f9"
     },
     "mobile_ink_box_3x": [
-      1,
-      14,
-      384,
-      130
-    ]
+      57,
+      2,
+      327,
+      142
+    ],
+    "role": "refreshed discovery artwork"
   },
   "talk": {
     "title": "Ток-шоу",
-    "source": "talk_final_b.svg",
-    "svg_sha256": "44f71453fa1cf654a5905b7e4ad4fd0e748db7217c58ef072b6b2fcc3c32ee66",
-    "source_preserved_exactly": true,
+    "source": "Sloosh refresh concept suite, expressive lettering",
+    "source_board": "upgrade3.svg",
+    "source_sha256": "b41ef8c4aff1027d3dc5b4be00f8ca187806b0d30fa8bae871aaf76f5f1f3fd5",
+    "source_board_crop": [
+      799,
+      120,
+      1483,
+      425
+    ],
+    "trace_iou_vs_reviewed_board": 0.9999894927079394,
+    "source_paths": 9,
+    "design": "Asymmetric vowel shapes and broad flared terminals form a conversational typographic rhythm.",
+    "svg_sha256": "0675c9c1c7c84b1610b1876370f14852448f230d98ccc99ef2c08e4e491f7e5f",
     "assets": {
-      "light": "9f2b2d47cc70ebd8002de0b9c552a03bc304233e4713be0acbec556ebc53ce73",
-      "dark": "619a1acee0d699986714f8f384c6e7c64b4b37fd396381ce4410cf273f60ec15"
+      "light": "cdd585780a8824d36e44281779475d431058f7a4b13a268c09b04c70b1e71224",
+      "dark": "32a14de3d5a2d377e3ef655add5a4bdd724b3de4dbaf182c97d92761358af3fe"
     },
     "mobile_ink_box_3x": [
-      1,
-      29,
-      383,
-      115
-    ]
+      32,
+      2,
+      352,
+      142
+    ],
+    "role": "refreshed discovery artwork"
   },
   "news": {
     "title": "Новости",
-    "source": "news_final_b.svg",
-    "svg_sha256": "edf8d5da644efc6f584618e77b4ba55253bd184dbdc29f6f29e4fce9ca2b836e",
-    "source_preserved_exactly": true,
+    "source": "Sloosh refresh concept suite, expressive lettering",
+    "source_board": "upgrade3.svg",
+    "source_sha256": "b41ef8c4aff1027d3dc5b4be00f8ca187806b0d30fa8bae871aaf76f5f1f3fd5",
+    "source_board_crop": [
+      79,
+      580,
+      686,
+      926
+    ],
+    "trace_iou_vs_reviewed_board": 0.9999372347186154,
+    "source_paths": 7,
+    "design": "Stacked monumental geometric glyphs fitted into one compact identity.",
+    "svg_sha256": "cd8a21e8ba99aae08e2b1e568136019f7bcb3ff86e7f696640bc5950828a2f2c",
     "assets": {
-      "light": "7fc5c7f7aa6b474e8c8dc7d39a8e755030aeebaab7c136ef5431b1841ac93f41",
-      "dark": "9b94c2d317b161cb62d27fbbd7b88f5c04c237f9888b58be072d598d0e576f47"
+      "light": "a691ae409dfa994e84776a5f49a8b22c1b7739a3f72d36324e255f51aabeb7fb",
+      "dark": "949cb269bd8cb7777a59e170b302db0c273296e6a1eac6af42cf07e6d4b7e732"
     },
     "mobile_ink_box_3x": [
-      1,
-      36,
-      384,
-      107
-    ]
+      67,
+      2,
+      317,
+      142
+    ],
+    "role": "refreshed discovery artwork"
   },
   "soap": {
     "title": "Мыльная опера",
-    "source": "accepted-other-two/soap_clean.svg",
-    "svg_sha256": "da1f135179d7905818f2a5360265a9087069e8d0ebec6679b55d5766dfccc5d9",
-    "source_preserved_exactly": true,
+    "source": "Sloosh refresh concept suite, expressive lettering",
+    "source_board": "upgrade4.svg",
+    "source_sha256": "142124cc05a0404bd35379deb659d6df668ce320222d92d2c394a20bc70bc49f",
+    "source_board_crop": [
+      53,
+      473,
+      1138,
+      946
+    ],
+    "trace_iou_vs_reviewed_board": 1.0,
+    "source_paths": 20,
+    "design": "Sculpted bulbous contrasting letters in an interlocking two-tier gently billowing silhouette.",
+    "svg_sha256": "f4191b59e83e7cbe4a9c62b486aa2c5dcf944b75463c3268fb907d7cd57be5f0",
     "assets": {
-      "light": "df0893ce19ca4d5f43ae3e6be1d0ef75594b2237e9f2bb2ae85ae097b9c6f4f7",
-      "dark": "9af752ea64983cdd1a1f5797d01e76f2c60ba22be9827654e4cc795ad0c9d5f6"
+      "light": "54d6f90774487d9efc9a76ae2c720812f4e78186b2004b19f20376da531da5d8",
+      "dark": "72f2d4957f7e7c5581f0fa56c657a481bb5caf1dff3d68af8d2758d5c6b5d961"
     },
     "mobile_ink_box_3x": [
-      41,
-      0,
-      343,
-      144
-    ]
+      28,
+      1,
+      356,
+      143
+    ],
+    "role": "refreshed discovery artwork"
   },
   "action_adventure_tv": {
     "title": "Боевик и приключения",

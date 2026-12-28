@@ -2,7 +2,9 @@
 
 The catalogue contains **25 discovery marks plus three complete TV detail labels**: Боевик и приключения (10759), НФ и фэнтези (10765) and Война и политика (10768). Mapping artwork never changes the original details link, scope or discovery filter. Unknown labels continue to display as text.
 
-The three TV marks and the replacement Приключения are the exact outlined lettering from the user's approved second concept sheet. The other 24 source designs and PDF pairs are unchanged. The SVGs use paths, not live text or external images. Приключения is a sculptural rising two-tier composition; Боевик и приключения interlocks condensed upright capitals across a diagonal incision; НФ и фэнтези uses expressive high-contrast pointed lettering; Война и политика uses monumental stepped geometric letterforms. The delivered theme PDFs reuse identical contours.
+The three TV marks and the replacement Приключения are the exact outlined lettering from the user's approved second concept sheet. The refreshed collection then introduces 16 individually designed wordmarks for the remaining categories and retains eight previous artwork designs (Комедия, Драма, Триллер, Фэнтези, Документальный, История, Музыка and Военный) byte-for-byte, including the corrected История and stencil cuts in Военный. All four marks from the approved sheet remain byte-for-byte unchanged. No catalog keys, filters, navigation or presentation logic are changed during this refinement.
+
+The updated artwork uses SVG paths, not live text or external images. Each of the 16 replacements has a distinct typographic vocabulary and provenance describing its source contour. The delivered theme PDFs reuse identical contours; both are monochrome and transparent.
 
 The original concept and tracing provenance and the source hashes for the additions are in `manifest.json`.
 
