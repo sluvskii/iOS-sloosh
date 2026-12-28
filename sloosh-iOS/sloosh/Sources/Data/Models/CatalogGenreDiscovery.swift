@@ -42,6 +42,57 @@ enum CatalogGenreDiscovery: String, CaseIterable, Identifiable {
         }
     }
 
+    /// Artwork matching is strictly a presentation concern. Details supplies
+    /// localized TMDB labels (and older sources may supply English or numeric
+    /// labels); exact aliases may use the approved artwork without replacing
+    /// the original genre token or movie/TV filter sent by the catalog link.
+    static func wordmark(for genre: String) -> Self? {
+        switch CatalogSearchQuery.key(genre) {
+        case "28", "боевик", "боевики", "action", "экшн": return .action
+        case "35", "комедия", "комедии", "comedy": return .comedy
+        case "18", "драма", "драмы", "drama": return .drama
+        case "878", "фантастика", "научная фантастика", "sci fi", "scifi", "science fiction": return .scifi
+        case "53", "триллер", "триллеры", "thriller": return .thriller
+        case "27", "ужасы", "ужас", "хоррор", "horror": return .horror
+        case "9648", "детектив", "детективы", "mystery": return .mystery
+        case "10749", "мелодрама", "мелодрамы", "романтика", "romance": return .romance
+        case "12", "приключения", "приключение", "adventure", "adventures": return .adventure
+        case "14", "фэнтези", "фентези", "fantasy": return .fantasy
+        case "16", "мультфильм", "мультфильмы", "мультик", "анимация", "animation", "animated": return .animation
+        case "80", "криминал", "криминальный", "crime": return .crime
+        case "10751", "семейный", "семейное", "семья", "family": return .family
+        case "аниме", "anime": return .anime
+        case "99", "документальный", "документалка", "документальное", "documentary": return .documentary
+        case "36", "история", "исторический", "history", "history movie": return .history
+        case "10402", "музыка", "мюзикл", "музыкальный", "music", "musical": return .music
+        case "10752", "военный", "война", "war": return .war
+        case "37", "вестерн", "вестерны", "western": return .western
+        case "10770", "телефильм", "tv movie": return .tvMovie
+        case "10762", "детский", "детские", "kids", "children", "kids tv": return .kids
+        case "10764", "реалити", "реалити шоу", "reality": return .reality
+        case "10767", "ток шоу", "talk", "talk show": return .talk
+        case "10763", "новости", "news": return .news
+        case "10766", "мыльная опера", "soap", "soap opera": return .soap
+        // Combined TV genres are different categories, never a single artwork.
+        // 10759, 10765 and 10768 keep their complete labels.
+        default: return nil
+        }
+    }
+
+    static func presentationTitle(for genre: String) -> String {
+        if let category = wordmark(for: genre) { return category.title }
+        switch CatalogSearchQuery.key(genre) {
+        case "10759", "боевик и приключения", "приключения и боевик", "action adventure", "action and adventure":
+            return "Боевик и приключения"
+        case "10765", "нф и фэнтези", "научная фантастика и фэнтези", "sci fi fantasy", "sci fi and fantasy", "scifi fantasy":
+            return "НФ и фэнтези"
+        case "10768", "война и политика", "war politics", "war and politics":
+            return "Война и политика"
+        default:
+            return genre.trimmingCharacters(in: .whitespacesAndNewlines)
+        }
+    }
+
     /// The two explicit branch-only aliases preserve animation within their
     /// genres without treating family films as Kids or nonexistent TV History
     /// as movie History. All other tokens reuse the existing search contract.

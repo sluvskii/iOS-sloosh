@@ -743,6 +743,63 @@ struct CatalogSearchTests {
         check(CatalogGenreDiscovery.genres.count == 19 && CatalogGenreDiscovery.formats.count == 6 &&
               CatalogGenreDiscovery.genres + CatalogGenreDiscovery.formats == genreCategories,
               "No omitted or duplicate artwork in the two rails")
+        // The API's real TMDB detail genre labels and exact legacy aliases
+        // select the 25 approved assets, never by substring or guessed category.
+        for category in genreCategories {
+            check(CatalogGenreDiscovery.wordmark(for: category.title) == category &&
+                  CatalogGenreDiscovery.wordmark(for: category.routeGenre) == category &&
+                  CatalogGenreDiscovery.presentationTitle(for: category.title) == category.title,
+                  "Discovery and detail labels resolve to the same artwork: \(category.title)")
+        }
+        let genreAliases: [(String, CatalogGenreDiscovery)] = [
+            ("28", .action), ("12", .adventure), ("16", .animation), ("35", .comedy),
+            ("80", .crime), ("99", .documentary), ("18", .drama), ("10751", .family),
+            ("14", .fantasy), ("36", .history), ("27", .horror), ("10402", .music),
+            ("9648", .mystery), ("10749", .romance), ("878", .scifi), ("10770", .tvMovie),
+            ("53", .thriller), ("10752", .war), ("37", .western), ("10762", .kids),
+            ("10763", .news), ("10764", .reality), ("10766", .soap), ("10767", .talk),
+            (" SCI-FI ", .scifi), ("  РЕАЛИТИ-ШОУ ", .reality), ("animation", .animation),
+            ("детские", .kids), ("исторический", .history), ("soap opera", .soap),
+            ("talk show", .talk), ("anime", .anime)
+        ]
+        for (alias, expected) in genreAliases {
+            check(CatalogGenreDiscovery.wordmark(for: alias) == expected &&
+                  CatalogGenreDiscovery.presentationTitle(for: alias) == expected.title,
+                  "Exact supported detail alias selects the approved artwork: \(alias)")
+        }
+        let compositeGenres: [(String, String)] = [
+            ("10759", "Боевик и приключения"), ("боевик и приключения", "Боевик и приключения"),
+            ("Action & Adventure", "Боевик и приключения"),
+            ("10765", "НФ и фэнтези"), ("НФ и Фэнтези", "НФ и фэнтези"),
+            ("Sci-Fi & Fantasy", "НФ и фэнтези"), ("научная фантастика и фэнтези", "НФ и фэнтези"),
+            ("10768", "Война и политика"), ("война и политика", "Война и политика"),
+            ("War & Politics", "Война и политика")
+        ]
+        for (raw, title) in compositeGenres {
+            check(CatalogGenreDiscovery.wordmark(for: raw) == nil &&
+                  CatalogGenreDiscovery.presentationTitle(for: raw) == title,
+                  "Combined TV genres keep complete titles instead of an unrelated single logo: \(raw)")
+        }
+        check(CatalogGenreDiscovery.wordmark(for: "Музыкальная комедия") == nil &&
+              CatalogGenreDiscovery.presentationTitle(for: "Музыкальная комедия") == "Музыкальная комедия",
+              "An unknown combined label never guesses an approved logo by substring")
+        // The legacy detail catalog deliberately sends the original label and
+        // media type, even if a different short title was selected for art.
+        let detailRoutes: [(String, String, String)] = [
+            ("реалити-шоу", "tv", "TV_SERIES"), ("НФ и Фэнтези", "tv", "TV_SERIES"),
+            ("боевик и приключения", "tv", "TV_SERIES"), ("война и политика", "tv", "TV_SERIES"),
+            ("детский", "tv", "TV_SERIES"), ("история", "movie", "FILM"),
+            ("фантастика", "movie", "FILM")
+        ]
+        for (genre, mediaType, normalizedType) in detailRoutes {
+            let filters = SearchFilters(type: mediaType, genres: genre)
+            for page in [1, 2] {
+                let query = CatalogSearchRequest.discoveryItems(filters: filters, page: page)
+                check(query.first(where: { $0.name == "genres" })?.value == genre.lowercased() &&
+                      query.first(where: { $0.name == "type" })?.value == normalizedType,
+                      "Detail route keeps its exact original genre and movie/TV scope on each page")
+            }
+        }
         let tvKids = MediaDto(originalId: .string("tv_101"), title: "Kids", type: "tv",
                               genres: [GenreDto(id: "10762", name: nil), GenreDto(id: "16", name: nil)])
         let familyMovie = MediaDto(originalId: .string("movie_101"), title: "Family", type: "movie",
@@ -864,6 +921,39 @@ struct CatalogSearchTests {
             lightMissingGenre.1[$0] < 60 && lightMissingGenre.1[$0+1] < 60 && lightMissingGenre.1[$0+2] < 60
         }, "Missing artwork and accessibility-size text stay legible in both appearances")
 
+        func detailGenreRaster(title: String, artwork: Image?, dark: Bool) -> (CGImage, [UInt8]) {
+            let view = GenreWordmark(title: title, width: 100, height: 38, artwork: artwork)
+                .environment(\.dynamicTypeSize, .large)
+                .environment(\.colorScheme, dark ? .dark : .light)
+                .frame(width: 108, height: 44)
+                .background(dark ? Color(red: 0.25, green: 0.17, blue: 0.12) : Color.white)
+            let renderer = ImageRenderer(content: view)
+            renderer.scale = 1
+            guard let image = renderer.cgImage else { fatalError("The detail genre mark did not render") }
+            return (image, rasterPixels(image))
+        }
+        let detailGenreLogo = detailGenreRaster(title: "История", artwork: genreImage, dark: true)
+        let detailGenreFallback = detailGenreRaster(title: "История", artwork: nil, dark: true)
+        check(detailGenreLogo.0.width == 108 && detailGenreLogo.0.height == 44 &&
+              detailGenreFallback.0.width == 108 && detailGenreFallback.0.height == 44 &&
+              brightInk(detailGenreLogo.1) > 30 && brightInk(detailGenreFallback.1) > 30 &&
+              detailGenreLogo.1 != detailGenreFallback.1,
+              "The same approved art or readable fallback occupies a stable, compact detail hit area")
+        let combinedTitles = ["НФ и фэнтези", "Боевик и приключения", "Война и политика"]
+        for title in combinedTitles {
+            let plan = CatalogWordmarkLayout.fit(title: title, in: CGSize(width: 100, height: 38))
+            check(!plan.isTruncated && !plan.lines.isEmpty &&
+                  plan.inkSize.width <= 100.01 && plan.inkSize.height <= 38.01,
+                  "Combined detail label fits the complete title, not a truncated word: \(title)")
+            let combinedDark = detailGenreRaster(title: title, artwork: nil, dark: true)
+            let combinedLight = detailGenreRaster(title: title, artwork: nil, dark: false)
+            let darkInk = stride(from: 0, to: combinedLight.1.count, by: 4).filter {
+                combinedLight.1[$0] < 60 && combinedLight.1[$0+1] < 60 && combinedLight.1[$0+2] < 60
+            }.count
+            check(brightInk(combinedDark.1) > 15 && darkInk > 15,
+                  "Unknown/combined exact title remains visible in both themes without a plate")
+        }
+
         let searchViewSource = try String(contentsOfFile: "sloosh/Sources/UI/Search/SearchView.swift", encoding: .utf8)
         check(!searchViewSource.contains(".searchSuggestions {") && searchViewSource.contains("GenreCatalogView") && searchViewSource.contains("StudioCatalogView") && searchViewSource.contains(".navigationDestination(item: $viewModel.suggestionDestination)"), "Discovery uses clean typed navigation without jarring suggestion overlays")
         check(!searchViewSource.contains("insufficientMetadata") && searchViewSource.contains("MoviePosterCardPlaceholder()"), "Search uses poster skeletons and omits internal metadata diagnostics")
@@ -880,7 +970,8 @@ struct CatalogSearchTests {
         let genreCatalogSource = try String(contentsOfFile: "sloosh/Sources/UI/Details/GenreCatalogView.swift", encoding: .utf8)
         check(genreCatalogSource.contains("discoveryCategory?.filters ?? SearchFilters(type: mediaType, genres: genre)") &&
               genreCatalogSource.contains("discoveryCategory?.accepts(item) != false") &&
-              genreCatalogSource.contains("GenreWordmark(category: discoveryCategory, width: 128, height: 30)") &&
+              genreCatalogSource.contains("discoveryCategory ?? CatalogGenreDiscovery.wordmark(for: genre)") &&
+              genreCatalogSource.contains("GenreWordmark(category: wordmarkCategory, width: 128, height: 30)") &&
               genreCatalogSource.contains("Set(items.map(\\.artworkIdentifier))"),
               "Opened genre catalog uses the selected route, correct branch, typed pagination identity and compact logo header")
         guard let brandRailStart = searchViewSource.range(of: "private struct StudioBrandRail: View {") else {
@@ -943,6 +1034,22 @@ struct CatalogSearchTests {
               && brandViewSource.contains(".frame(height: max(44, artworkHeight))")
               && brandViewSource.contains("maxWidth: 92, maxHeight: 21"),
               "Details use compact logo-only grid links and a small inline related-studio logo with tappable attribution names")
+        guard let infoRange = detailViewSource.range(of: "private struct DetailsInfoSection: View"),
+              let genreStart = detailViewSource.range(of: "if !genres.isEmpty {", range: infoRange.upperBound..<detailViewSource.endIndex),
+              let genreEnd = detailViewSource.range(of: "let brandLinks = StudioBrandReference.detailLinks(", range: genreStart.upperBound..<detailViewSource.endIndex) else {
+            fatalError("Missing real details genre row")
+        }
+        let detailGenreSource = String(detailViewSource[genreStart.lowerBound..<genreEnd.lowerBound])
+        check(detailGenreSource.contains("CatalogGenreDiscovery.wordmark(for: genre)") &&
+              detailGenreSource.contains("CatalogGenreDiscovery.presentationTitle(for: genre)") &&
+              detailGenreSource.contains("GenreCatalogView(genre: genre, mediaType: details.type)") &&
+              detailGenreSource.contains("GenreWordmark(title: title, category: category,") &&
+              detailGenreSource.contains("GridItem(.adaptive(minimum: genreTileWidth)") &&
+              detailGenreSource.contains(".frame(height: genreTileHeight)") &&
+              detailGenreSource.contains(".contentShape(Rectangle())") &&
+              detailGenreSource.contains(".accessibilityLabel(Text(title))") &&
+              !detailGenreSource.contains(".glassEffect("),
+              "Real portrait and landscape detail genre links use bare wordmarks, exact routes, adaptive full hit areas and accessibility names")
         let tierPickerSource = try String(contentsOfFile: "sloosh/Sources/UI/TierLists/TierItemPickerSheet.swift", encoding: .utf8)
         check(tierPickerSource.contains("StudioBrand.logosByCollectionID(sections)")
               && tierPickerSource.contains("StudioBrandArtwork(brand: brand, title: studio.name, maxWidth: 160, maxHeight: 28")

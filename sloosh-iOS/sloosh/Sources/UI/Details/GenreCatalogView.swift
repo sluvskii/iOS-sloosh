@@ -33,13 +33,13 @@ struct GenreCatalogView: View {
         return [GridItem(.adaptive(minimum: minWidth), spacing: spacing)]
     }
 
+    /// Display artwork is independent of the legacy route and its media type.
+    private var wordmarkCategory: CatalogGenreDiscovery? {
+        discoveryCategory ?? CatalogGenreDiscovery.wordmark(for: genre)
+    }
+
     private var displayTitle: String {
-        if let discoveryCategory { return discoveryCategory.title }
-        let lower = genre.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-        if lower == "нф и фэнтези" || lower == "научная фантастика и фэнтези" {
-            return "НФ и фэнтези"
-        }
-        return genre.capitalized
+        discoveryCategory?.title ?? CatalogGenreDiscovery.presentationTitle(for: genre)
     }
 
     var body: some View {
@@ -118,8 +118,8 @@ struct GenreCatalogView: View {
         .navigationBarTitleDisplayMode(.inline)
         .toolbar {
             ToolbarItem(placement: .principal) {
-                if let discoveryCategory, !dynamicTypeSize.isAccessibilitySize {
-                    GenreWordmark(category: discoveryCategory, width: 128, height: 30)
+                if let wordmarkCategory, !dynamicTypeSize.isAccessibilitySize {
+                    GenreWordmark(category: wordmarkCategory, width: 128, height: 30)
                         .accessibilityAddTraits(.isHeader)
                 } else {
                     ToolbarScreenTitle(displayTitle)

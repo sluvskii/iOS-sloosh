@@ -2083,14 +2083,17 @@ private struct DetailsSkeletonView: View {
                         PosterShimmerPlaceholder(cornerRadius: 4)
                             .frame(width: 70, height: 20)
                         
-                        HStack(spacing: 8) {
-                            PosterShimmerPlaceholder(cornerRadius: .infinity)
-                                .frame(width: 88, height: 32)
-                            PosterShimmerPlaceholder(cornerRadius: .infinity)
-                                .frame(width: 108, height: 32)
-                            PosterShimmerPlaceholder(cornerRadius: .infinity)
-                                .frame(width: 76, height: 32)
-                            Spacer()
+                        LazyVGrid(
+                            columns: [GridItem(.adaptive(minimum: 108), spacing: 10)],
+                            alignment: .leading,
+                            spacing: 8
+                        ) {
+                            ForEach(0..<3, id: \.self) { _ in
+                                PosterShimmerPlaceholder(cornerRadius: 4)
+                                    .frame(width: 100, height: 34)
+                                    .frame(maxWidth: .infinity)
+                                    .frame(height: 44)
+                            }
                         }
                     }
                     
@@ -2214,15 +2217,21 @@ private struct DetailsInfoSection: View {
     var studio: StudioBrand? = nil
     @Environment(\.dismiss) private var dismiss
     @ScaledMetric(relativeTo: .caption2) private var brandCellWidth: CGFloat = 96
+    @ScaledMetric(relativeTo: .caption2) private var genreCellWidth: CGFloat = 108
+    @ScaledMetric(relativeTo: .caption2) private var genreArtworkHeight: CGFloat = 38
+
+    private var genreTileWidth: CGFloat { min(max(108, genreCellWidth), 220) }
+    private var genreTileHeight: CGFloat { max(44, min(genreArtworkHeight, 90) + 6) }
     @State private var isDescriptionExpanded = false
     @State private var canExpand = false
     @State private var fullHeight: CGFloat = 0
     @State private var visibleHeight: CGFloat = 0
 
     private var genres: [String] {
-        details.genres?
+        var seen = Set<String>()
+        return (details.genres ?? [])
             .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
-            .filter { !$0.isEmpty } ?? []
+            .filter { !$0.isEmpty && seen.insert($0).inserted }
     }
 
     @ViewBuilder
@@ -2258,20 +2267,29 @@ private struct DetailsInfoSection: View {
                     Text("Жанры")
                         .detailHeading()
                         .backdropForeground()
+                        .accessibilityAddTraits(.isHeader)
 
-                    FlowLayout(spacing: 8) {
+                    LazyVGrid(
+                        columns: [GridItem(.adaptive(minimum: genreTileWidth), spacing: 10)],
+                        alignment: .leading,
+                        spacing: 8
+                    ) {
                         ForEach(genres, id: \.self) { genre in
+                            let title = CatalogGenreDiscovery.presentationTitle(for: genre)
+                            let category = CatalogGenreDiscovery.wordmark(for: genre)
+                            // Keep the exact localized API genre and original
+                            // media-type scope; only the label's artwork changes.
                             NavigationLink(destination: GenreCatalogView(genre: genre, mediaType: details.type)) {
-                                HStack(spacing: 6) {
-                                    Text(genre)
-                                        .font(.system(size: 14, weight: .semibold))
-                                        .foregroundColor(.primary)
-                                }
-                                .padding(.horizontal, 14)
-                                .padding(.vertical, 8)
-                                .glassEffect(.regular.interactive(), in: Capsule())
+                                GenreWordmark(title: title, category: category,
+                                              width: genreTileWidth - 8, height: genreTileHeight - 6)
+                                    .accessibilityHidden(true)
+                                    .frame(maxWidth: .infinity)
+                                    .frame(height: genreTileHeight)
+                                    .contentShape(Rectangle())
                             }
                             .buttonStyle(.plain)
+                            .accessibilityLabel(Text(title))
+                            .accessibilityHint(Text("Открыть каталог жанра"))
                         }
                     }
                 }
