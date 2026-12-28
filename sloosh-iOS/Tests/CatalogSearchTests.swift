@@ -311,10 +311,11 @@ struct CatalogSearchTests {
         check(CTFontCopyPostScriptName(brandFont) as String == CatalogFallbackTitleStyle.postScriptName,
               "Studio fallback is rendered with the same actual film title font")
         func tileRaster<Artwork: View>(_ artwork: Artwork, phase: StudioBrandLogoPhase, dark: Bool) -> (CGImage, [UInt8]) {
-            let view = StudioBrandLogoPresentation(title: "Columbia Pictures", phase: phase, maxWidth: 132, height: 38) {
+            let view = StudioBrandLogoPresentation(title: "Columbia Pictures", phase: phase, maxWidth: 128, height: 48) {
                 artwork
             }
-            .frame(width: 132, height: 38)
+            .frame(width: 128, height: 48)
+            .frame(width: 140, height: 58)
             .environment(\.colorScheme, dark ? .dark : .light)
             .background(dark ? Color.black : Color.white)
             let renderer = ImageRenderer(content: view)
@@ -343,9 +344,10 @@ struct CatalogSearchTests {
               "A decoded-but-unusable image renders exactly the same wordmark as a failed or missing image")
         check(redInk(loadedDarkTile.1) > 100 && brightInk(loadedDarkTile.1) == 0,
               "Successful artwork replaces the name entirely; no duplicate caption survives")
-        check([loadingDarkTile, missingDarkTile, invalidDarkTile].allSatisfy {
-            $0.0.width == loadedDarkTile.0.width && $0.0.height == loadedDarkTile.0.height
-        }, "All real SwiftUI loader phases occupy identical slot dimensions")
+        check(loadedDarkTile.0.width == 140 && loadedDarkTile.0.height == 58 &&
+              [loadingDarkTile, missingDarkTile, invalidDarkTile].allSatisfy {
+                  $0.0.width == loadedDarkTile.0.width && $0.0.height == loadedDarkTile.0.height
+              }, "All real SwiftUI brand loader phases share the stable 140 x 58 pt genre hit envelope")
         let missingLightTile = tileRaster(Color.clear, phase: .unavailable, dark: false)
         check(stride(from: 0, to: missingLightTile.1.count, by: 4).filter {
             missingLightTile.1[$0] < 75 && missingLightTile.1[$0+1] < 75 && missingLightTile.1[$0+2] < 75
@@ -872,20 +874,37 @@ struct CatalogSearchTests {
               searchViewSource.contains("GenreWordmarkRail(title: \"ТВ и форматы\", categories: CatalogGenreDiscovery.formats)") &&
               searchViewSource.contains("LazyHGrid(rows: rows, spacing: 12)") &&
               searchViewSource.contains("GenreCatalogView(category: category)") &&
-              searchViewSource.contains(".buttonStyle(GenreWordmarkPressStyle())") &&
+              searchViewSource.contains(".buttonStyle(DiscoveryWordmarkPressStyle())") &&
               searchViewSource.contains(".accessibilityLabel(Text(category.title))"),
-              "Search uses two horizontal accessible wordmark rows, separate from the unchanged interactive studio glass")
+              "Search uses two horizontal accessible genre wordmark rows with shared press feedback")
         let genreCatalogSource = try String(contentsOfFile: "sloosh/Sources/UI/Details/GenreCatalogView.swift", encoding: .utf8)
         check(genreCatalogSource.contains("discoveryCategory?.filters ?? SearchFilters(type: mediaType, genres: genre)") &&
               genreCatalogSource.contains("discoveryCategory?.accepts(item) != false") &&
               genreCatalogSource.contains("GenreWordmark(category: discoveryCategory, width: 128, height: 30)") &&
               genreCatalogSource.contains("Set(items.map(\\.artworkIdentifier))"),
               "Opened genre catalog uses the selected route, correct branch, typed pagination identity and compact logo header")
+        guard let brandRailStart = searchViewSource.range(of: "private struct StudioBrandRail: View {") else {
+            fatalError("Missing discovery studio/streaming rail")
+        }
+        let brandRailSource = String(searchViewSource[brandRailStart.lowerBound...])
         check(searchViewSource.contains("StudioBrandRail(title: \"Студии\", brands: studioBrands.filter { !$0.isNetwork })")
               && searchViewSource.contains("StudioBrandRail(title: \"Стриминги\", brands: studioBrands.filter { $0.isNetwork })")
-              && searchViewSource.contains("StudioBrandWordmark(")
-              && searchViewSource.contains("LazyHStack(spacing: 10)"),
-              "Discovery has distinct lazy brand rails with wordmarks in equal-sized tappable slots")
+              && brandRailSource.contains("StudioBrandWordmark(")
+              && brandRailSource.contains("LazyHStack(spacing: 12)")
+              && brandRailSource.contains("NavigationLink(destination: StudioCatalogView(brand: brand))"),
+              "The same studio/network identities stay accessible via distinct lazy horizontal brand rails")
+        check(brandRailSource.contains("scaledTileWidth: CGFloat = 140")
+              && brandRailSource.contains("scaledTileHeight: CGFloat = 58")
+              && brandRailSource.contains("width: tileWidth - 12")
+              && brandRailSource.contains("height: tileHeight - 10")
+              && brandRailSource.contains(".frame(width: tileWidth, height: tileHeight)")
+              && brandRailSource.contains(".contentShape(Rectangle())")
+              && brandRailSource.contains(".buttonStyle(DiscoveryWordmarkPressStyle())")
+              && brandRailSource.contains(".accessibilityLabel(Text(brand.name))")
+              && !brandRailSource.contains(".glassEffect(")
+              && !brandRailSource.contains(".background(")
+              && !brandRailSource.contains(".buttonStyle(.glassPress)"),
+              "Discovery brand wordmarks have the same rhythm, full hit targets and quiet press response as genres, with no plates")
         let brandViewSource = try String(contentsOfFile: "sloosh/Sources/UI/Shared/StudioBrandLogo.swift", encoding: .utf8)
         check(brandViewSource.contains("brand.logoURL(for: colorScheme == .dark ? .dark : .light)")
               && brandViewSource.contains("fallbackUrl: brand.fallbackLogoURL")
@@ -910,8 +929,8 @@ struct CatalogSearchTests {
         let presentationSource = try String(contentsOfFile: "sloosh/Sources/UI/Shared/StudioBrandLogoPresentation.swift", encoding: .utf8)
         check(presentationSource.contains("CatalogFallbackLogoTitle(title: title, isOverlay: false, centersInk: centersInk)")
               && presentationSource.contains("if phase == .loaded")
-              && searchViewSource.contains(".glassEffect(.regular.interactive(), in: RoundedRectangle"),
-              "Search and details reuse the actual film wordmark renderer; native interactive search glass remains")
+              && searchViewSource.contains(".glassEffect(.regular.interactive(), in: Capsule())"),
+              "Search and details retain the actual film wordmark renderer; unrelated interactive capsule controls remain")
         let catalogViewSource = try String(contentsOfFile: "sloosh/Sources/UI/Details/StudioCatalogView.swift", encoding: .utf8)
         check(catalogViewSource.contains("StudioBrandArtwork(brand: brand, title: studioName, maxWidth: 172, maxHeight: 30)")
               && catalogViewSource.contains(".frame(height: 32)"),

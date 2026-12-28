@@ -574,7 +574,7 @@ private struct GenreWordmarkRail: View {
                                 .frame(width: tileWidth, height: tileHeight)
                                 .contentShape(Rectangle())
                         }
-                        .buttonStyle(GenreWordmarkPressStyle())
+                        .buttonStyle(DiscoveryWordmarkPressStyle())
                         .accessibilityLabel(Text(category.title))
                         .accessibilityHint(Text("Открыть каталог"))
                     }
@@ -589,7 +589,7 @@ private struct GenreWordmarkRail: View {
 }
 
 /// A quiet press response; never scales/reflows the artwork or adds a card.
-private struct GenreWordmarkPressStyle: ButtonStyle {
+private struct DiscoveryWordmarkPressStyle: ButtonStyle {
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     func makeBody(configuration: Configuration) -> some View {
@@ -599,12 +599,15 @@ private struct GenreWordmarkPressStyle: ButtonStyle {
     }
 }
 
-/// Horizontal wordmark tiles with equal bounds, not variable-width text pills.
+/// The same bare wordmark slots as genres, while keeping each brand rail lazy.
 private struct StudioBrandRail: View {
     let title: String
     let brands: [StudioBrand]
-    @ScaledMetric(relativeTo: .subheadline) private var tileWidth: CGFloat = 156
-    @ScaledMetric(relativeTo: .subheadline) private var logoHeight: CGFloat = 38
+    @ScaledMetric(relativeTo: .subheadline) private var scaledTileWidth: CGFloat = 140
+    @ScaledMetric(relativeTo: .subheadline) private var scaledTileHeight: CGFloat = 58
+
+    private var tileWidth: CGFloat { min(max(140, scaledTileWidth), 260) }
+    private var tileHeight: CGFloat { min(max(58, scaledTileHeight), 110) }
 
     var body: some View {
         if !brands.isEmpty {
@@ -616,21 +619,20 @@ private struct StudioBrandRail: View {
                     .padding(.horizontal, 16)
 
                 ScrollView(.horizontal, showsIndicators: false) {
-                    LazyHStack(spacing: 10) {
+                    LazyHStack(spacing: 12) {
                         ForEach(brands) { brand in
                             NavigationLink(destination: StudioCatalogView(brand: brand)) {
                                 StudioBrandWordmark(
                                     brand: brand,
                                     title: brand.name,
-                                    width: min(tileWidth, 220) - 24,
-                                    height: min(logoHeight, 80)
+                                    width: tileWidth - 12,
+                                    height: tileHeight - 10
                                 )
-                                .padding(.horizontal, 12)
-                                .padding(.vertical, 14)
-                                .contentShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
-                                .glassEffect(.regular.interactive(), in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+                                .accessibilityHidden(true)
+                                .frame(width: tileWidth, height: tileHeight)
+                                .contentShape(Rectangle())
                             }
-                            .buttonStyle(.glassPress)
+                            .buttonStyle(DiscoveryWordmarkPressStyle())
                             .accessibilityLabel(Text(brand.name))
                             .accessibilityHint(Text(brand.isNetwork ? "Открыть каталог платформы" : "Открыть каталог студии"))
                         }
