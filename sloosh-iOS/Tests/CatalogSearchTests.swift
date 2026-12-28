@@ -728,12 +728,159 @@ struct CatalogSearchTests {
         check(yearDiscoverItems.contains { $0.name == "release" && $0.value == "released" }, "Year sorting defaults to released titles to avoid future stubs")
         let futureYearItems = CatalogSearchRequest.discoveryItems(filters: SearchFilters(order: "YEAR", yearFrom: 2030), page: 1)
         check(!futureYearItems.contains { $0.name == "release" && $0.value == "released" }, "Explicit future year range preserves upcoming scope")
+        // The actual discovery route, not a second hand-maintained tile model.
+        let genreCategories = CatalogGenreDiscovery.allCases
+        let expectedGenreTitles = [
+            "Боевик", "Комедия", "Драма", "Фантастика", "Триллер", "Ужасы", "Детектив",
+            "Мелодрама", "Приключения", "Фэнтези", "Мультфильм", "Криминал", "Семейный", "Аниме",
+            "Документальный", "История", "Музыка", "Военный", "Вестерн", "Телефильм",
+            "Детский", "Реалити", "Ток-шоу", "Новости", "Мыльная опера"
+        ]
+        check(genreCategories.map(\.title) == expectedGenreTitles && Set(genreCategories.map(\.id)).count == 25,
+              "Discovery includes exactly the 25 selected genre/format identities in the intended order")
+        check(CatalogGenreDiscovery.genres.count == 19 && CatalogGenreDiscovery.formats.count == 6 &&
+              CatalogGenreDiscovery.genres + CatalogGenreDiscovery.formats == genreCategories,
+              "No omitted or duplicate artwork in the two rails")
+        let tvKids = MediaDto(originalId: .string("tv_101"), title: "Kids", type: "tv",
+                              genres: [GenreDto(id: "10762", name: nil), GenreDto(id: "16", name: nil)])
+        let familyMovie = MediaDto(originalId: .string("movie_101"), title: "Family", type: "movie",
+                                   genres: [GenreDto(id: "10751", name: nil)])
+        let historicalMovie = MediaDto(originalId: .string("movie_102"), title: "History", type: "movie",
+                                      genres: [GenreDto(id: "36", name: nil), GenreDto(id: "16", name: nil)])
+        let historicalTv = MediaDto(originalId: .string("tv_102"), title: "History", type: "tv",
+                                   genres: [GenreDto(id: "36", name: nil)])
+        check(CatalogGenreDiscovery.kids.accepts(tvKids) && !CatalogGenreDiscovery.kids.accepts(familyMovie),
+              "Kids is TV only, including animated Kids, never broad movie Family")
+        check(CatalogGenreDiscovery.history.accepts(historicalMovie) && !CatalogGenreDiscovery.history.accepts(historicalTv),
+              "History is movie only without throwing out genuine historical animation")
+        let tvFormats: [CatalogGenreDiscovery] = [.reality, .talk, .news, .soap]
+        check(CatalogGenreDiscovery.music.requiredBranch == "movie" &&
+              CatalogGenreDiscovery.tvMovie.requiredBranch == "movie" &&
+              tvFormats.allSatisfy { $0.requiredBranch == "tv" },
+              "The branch-specific catalog formats cannot accept opposite-namespace cards")
+        check(CatalogSearchPolicy.matches(tvKids, filters: CatalogGenreDiscovery.kids.filters, serverFiltered: true) &&
+              !CatalogSearchPolicy.matches(familyMovie, filters: CatalogGenreDiscovery.kids.filters, serverFiltered: true) &&
+              CatalogSearchPolicy.matches(historicalMovie, filters: CatalogGenreDiscovery.history.filters, serverFiltered: true),
+              "Even the legacy metadata adapter understands the typed genre tokens")
+        for category in genreCategories {
+            let query = CatalogSearchRequest.discoveryItems(filters: category.filters, page: 2)
+            let expected = category == .kids ? "kids_tv" : category == .history ? "history_movie" : category.title.lowercased()
+            check(query.first(where: { $0.name == "genres" })?.value == expected &&
+                  !query.contains(where: { $0.name == "type" }) &&
+                  query.contains(where: { $0.name == "page" && $0.value == "2" }),
+                  "Exact genre token survives actual discovery request without live-action scope: \(category.title)")
+        }
+
+        // Decode and render the real compiled-design inputs (all 50 vector
+        // PDFs) at the same 3x geometry used by the search wordmark tiles.
+        let assets = URL(fileURLWithPath: FileManager.default.currentDirectoryPath)
+            .appendingPathComponent("sloosh/Resources/Assets.xcassets")
+        let files = try FileManager.default.contentsOfDirectory(atPath: assets.path)
+        check(Set(files.filter { $0.hasPrefix("GenreMark-") }) ==
+              Set(genreCategories.map { $0.assetName + ".imageset" }),
+              "Every discoverable mark has one and only one bundled imageset")
+        func genrePDF(_ url: URL) -> CGImage {
+            guard let document = CGPDFDocument(url as CFURL), document.numberOfPages == 1,
+                  let page = document.page(at: 1) else { fatalError("Missing or unreadable genre vector PDF: \(url)") }
+            let box = page.getBoxRect(.mediaBox)
+            check(abs(box.width - 128) < 0.01 && abs(box.height - 48) < 0.01,
+                  "Genre PDFs carry the common 128 x 48 pt optical slot")
+            guard let context = CGContext(data: nil, width: 384, height: 144,
+                                          bitsPerComponent: 8, bytesPerRow: 384 * 4,
+                                          space: CGColorSpaceCreateDeviceRGB(),
+                                          bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue) else {
+                fatalError("Could not allocate the genre PDF render surface")
+            }
+            context.clear(CGRect(x: 0, y: 0, width: 384, height: 144))
+            context.scaleBy(x: 3, y: 3)
+            context.drawPDFPage(page)
+            guard let image = context.makeImage() else { fatalError("Could not render genre PDF") }
+            return image
+        }
+        var actualHistoryDark: CGImage?
+        for category in genreCategories {
+            let folder = assets.appendingPathComponent(category.assetName + ".imageset")
+            let json = try JSONSerialization.jsonObject(with: Data(contentsOf: folder.appendingPathComponent("Contents.json")))
+            guard let catalog = json as? [String: Any],
+                  let variants = catalog["images"] as? [[String: Any]],
+                  let properties = catalog["properties"] as? [String: Any] else {
+                fatalError("Invalid asset catalog JSON")
+            }
+            let darkAppearance = variants.last?["appearances"] as? [[String: String]]
+            let vectorPreserved = properties["preserves-vector-representation"] as? Bool
+            let originalIntent = properties["template-rendering-intent"] as? String
+            check(variants.count == 2 && variants.first?["filename"] as? String == "light.pdf" &&
+                  variants.last?["filename"] as? String == "dark.pdf" &&
+                  darkAppearance == [["appearance": "luminosity", "value": "dark"]] &&
+                  vectorPreserved == true && originalIntent == "original",
+                  "Actual asset catalog selects the original high-contrast vector variant for \(category.title)")
+            let light = genrePDF(folder.appendingPathComponent("light.pdf"))
+            let dark = genrePDF(folder.appendingPathComponent("dark.pdf"))
+            let lightPixels = rasterPixels(light), darkPixels = rasterPixels(dark)
+            var opaqueInk = 0, clearArea = 0, coverageDifferences = 0, wrongColor = 0
+            for i in stride(from: 0, to: lightPixels.count, by: 4) {
+                let la = lightPixels[i+3], da = darkPixels[i+3]
+                if (la > 127) != (da > 127) { coverageDifferences += 1 }
+                if la < 8 && da < 8 { clearArea += 1 }
+                if la > 245 && da > 245 {
+                    opaqueInk += 1
+                    if lightPixels[i] > 10 || lightPixels[i+1] > 10 || lightPixels[i+2] > 10 ||
+                        darkPixels[i] < 235 || darkPixels[i+1] < 235 || darkPixels[i+2] < 235 {
+                        wrongColor += 1
+                    }
+                }
+            }
+            check(opaqueInk > 300 && clearArea > 300 && wrongColor == 0 && coverageDifferences < 100,
+                  "Real PDF pixels have visible black/white ink, transparency and matching contours: \(category.title)")
+            if category == .history { actualHistoryDark = dark }
+        }
+        // Render the actual shared SwiftUI component with real accepted vector
+        // artwork and missing artwork. It must not depend on remote loading or
+        // introduce a second text caption, and the slot may never collapse.
+        func genreTileRaster(artwork: Image?, dark: Bool, accessibility: Bool = false) -> (CGImage, [UInt8]) {
+            let view = GenreWordmark(category: .history, width: 128, height: 48, artwork: artwork)
+                .environment(\.dynamicTypeSize, accessibility ? .accessibility1 : .large)
+                .environment(\.colorScheme, dark ? .dark : .light)
+                .background(dark ? Color.black : Color.white)
+            let renderer = ImageRenderer(content: view)
+            renderer.scale = 1
+            guard let image = renderer.cgImage else { fatalError("The genre wordmark did not render") }
+            return (image, rasterPixels(image))
+        }
+        guard let actualHistoryDark else { fatalError("History artwork is missing") }
+        let genreImage = Image(decorative: actualHistoryDark, scale: 3)
+        let loadedGenre = genreTileRaster(artwork: genreImage, dark: true)
+        let missingGenre = genreTileRaster(artwork: nil, dark: true)
+        let accessibleGenre = genreTileRaster(artwork: genreImage, dark: true, accessibility: true)
+        let lightMissingGenre = genreTileRaster(artwork: nil, dark: false)
+        check(loadedGenre.0.width == 128 && loadedGenre.0.height == 48 &&
+              missingGenre.0.width == 128 && missingGenre.0.height == 48 &&
+              brightInk(loadedGenre.1) > 30 && brightInk(missingGenre.1) > 30 &&
+              loadedGenre.1 != missingGenre.1,
+              "The real SwiftUI wordmark replaces the fallback and both have the same visible fixed slot")
+        check(brightInk(accessibleGenre.1) > 15 && stride(from: 0, to: lightMissingGenre.1.count, by: 4).contains {
+            lightMissingGenre.1[$0] < 60 && lightMissingGenre.1[$0+1] < 60 && lightMissingGenre.1[$0+2] < 60
+        }, "Missing artwork and accessibility-size text stay legible in both appearances")
+
         let searchViewSource = try String(contentsOfFile: "sloosh/Sources/UI/Search/SearchView.swift", encoding: .utf8)
         check(!searchViewSource.contains(".searchSuggestions {") && searchViewSource.contains("GenreCatalogView") && searchViewSource.contains("StudioCatalogView") && searchViewSource.contains(".navigationDestination(item: $viewModel.suggestionDestination)"), "Discovery uses clean typed navigation without jarring suggestion overlays")
         check(!searchViewSource.contains("insufficientMetadata") && searchViewSource.contains("MoviePosterCardPlaceholder()"), "Search uses poster skeletons and omits internal metadata diagnostics")
         check(!searchViewSource.contains(".ultraThinMaterial") && !searchViewSource.contains("design: .rounded"), "Search UI complies with design system rules")
         check(searchViewSource.contains(".scrollClipDisabled()") && searchViewSource.contains(".scrollEdgeEffectStyle(.soft, for: .all)") && !searchViewSource.contains(".scrollEdgeEffectStyle(.soft, for: .bottom)"), "Search glass rails disable scroll clipping and use soft edges on all sides")
-        check(!searchViewSource.contains(".buttonStyle(.cardPress)") && searchViewSource.contains(".minimumScaleFactor(0.84)"), "Interactive glass tiles avoid conflicting cardPress scaling and keep genre titles legible")
+        check(!searchViewSource.contains(".buttonStyle(.cardPress)") &&
+              searchViewSource.contains("GenreWordmarkRail(title: \"Жанры\", categories: CatalogGenreDiscovery.genres)") &&
+              searchViewSource.contains("GenreWordmarkRail(title: \"ТВ и форматы\", categories: CatalogGenreDiscovery.formats)") &&
+              searchViewSource.contains("LazyHGrid(rows: rows, spacing: 12)") &&
+              searchViewSource.contains("GenreCatalogView(category: category)") &&
+              searchViewSource.contains(".buttonStyle(GenreWordmarkPressStyle())") &&
+              searchViewSource.contains(".accessibilityLabel(Text(category.title))"),
+              "Search uses two horizontal accessible wordmark rows, separate from the unchanged interactive studio glass")
+        let genreCatalogSource = try String(contentsOfFile: "sloosh/Sources/UI/Details/GenreCatalogView.swift", encoding: .utf8)
+        check(genreCatalogSource.contains("discoveryCategory?.filters ?? SearchFilters(type: mediaType, genres: genre)") &&
+              genreCatalogSource.contains("discoveryCategory?.accepts(item) != false") &&
+              genreCatalogSource.contains("GenreWordmark(category: discoveryCategory, width: 128, height: 30)") &&
+              genreCatalogSource.contains("Set(items.map(\\.artworkIdentifier))"),
+              "Opened genre catalog uses the selected route, correct branch, typed pagination identity and compact logo header")
         check(searchViewSource.contains("StudioBrandRail(title: \"Студии\", brands: studioBrands.filter { !$0.isNetwork })")
               && searchViewSource.contains("StudioBrandRail(title: \"Стриминги\", brands: studioBrands.filter { $0.isNetwork })")
               && searchViewSource.contains("StudioBrandWordmark(")

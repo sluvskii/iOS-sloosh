@@ -1,0 +1,546 @@
+{
+  "action": {
+    "title": "Боевик",
+    "source": "approved concept 03",
+    "source_sha256": "62b5b7c41d0fbce0cbe589269bb78ecb555a41da69e1b362bf88e7a87a8c7b1a",
+    "crop": [
+      0,
+      0,
+      614,
+      370
+    ],
+    "crop_ink_box": [
+      38,
+      79,
+      584,
+      338
+    ],
+    "trace_iou": 0.9963757489420538,
+    "topology": [
+      4,
+      4
+    ],
+    "specks_removed": 0,
+    "svg_sha256": "a752263af824b33cc072c2d87800de00dc65a4b5870162345b619fe5c7cb3ec3",
+    "assets": {
+      "light": "38704bbb94bbc3ee10f643b5ab1bd5ddaa1d0ea4a4d52940edfb656f494ebb6a",
+      "dark": "dfbb40aa9584a4c8073d041825986f9dddd4c18cbbd5778be46b9701c9892a12"
+    },
+    "mobile_ink_box_3x": [
+      45,
+      2,
+      339,
+      141
+    ]
+  },
+  "comedy": {
+    "title": "Комедия",
+    "source": "approved concept 03",
+    "source_sha256": "62b5b7c41d0fbce0cbe589269bb78ecb555a41da69e1b362bf88e7a87a8c7b1a",
+    "crop": [
+      614,
+      0,
+      1235,
+      370
+    ],
+    "crop_ink_box": [
+      16,
+      62,
+      581,
+      343
+    ],
+    "trace_iou": 0.9912274545582146,
+    "topology": [
+      7,
+      3
+    ],
+    "specks_removed": 0,
+    "svg_sha256": "5e141a5afef35291c59ea0a66f1b535741eaeb97bc61ef5fcbe5044a4fa11c7d",
+    "assets": {
+      "light": "9a531fb0bbbdf3196e0bb94f49059592314df9b5b12e595b18268db19acca5d8",
+      "dark": "28383e942697f1d5c1c5af02c3cac7575e0e9d491eb0a473124a3eb08aec8516"
+    },
+    "mobile_ink_box_3x": [
+      52,
+      2,
+      332,
+      142
+    ]
+  },
+  "drama": {
+    "title": "Драма",
+    "source": "approved concept 03",
+    "source_sha256": "62b5b7c41d0fbce0cbe589269bb78ecb555a41da69e1b362bf88e7a87a8c7b1a",
+    "crop": [
+      0,
+      375,
+      614,
+      678
+    ],
+    "crop_ink_box": [
+      35,
+      33,
+      584,
+      279
+    ],
+    "trace_iou": 0.9856656855624785,
+    "topology": [
+      2,
+      4
+    ],
+    "specks_removed": 0,
+    "svg_sha256": "510946f71a37b0273a6924fbd309600dc4131866416af6d5e3cff554af10bc2e",
+    "assets": {
+      "light": "7237349ce99ac94391f6b600ed6f5120d837a61aaa0f4a566f7318a8a78cd42c",
+      "dark": "5c9d000b35fd83b6b4d3835d9bb2b26c80a78109f380171784af70f499406411"
+    },
+    "mobile_ink_box_3x": [
+      37,
+      2,
+      347,
+      142
+    ]
+  },
+  "scifi": {
+    "title": "Фантастика",
+    "source": "approved concept 03",
+    "source_sha256": "62b5b7c41d0fbce0cbe589269bb78ecb555a41da69e1b362bf88e7a87a8c7b1a",
+    "crop": [
+      614,
+      375,
+      1235,
+      678
+    ],
+    "crop_ink_box": [
+      11,
+      38,
+      596,
+      256
+    ],
+    "trace_iou": 0.9946358843559774,
+    "topology": [
+      8,
+      2
+    ],
+    "specks_removed": 0,
+    "svg_sha256": "78eed0fe8be9e1e6c74dd73b2426f2d03e4c9be977d0be0259d12c8d10c63863",
+    "assets": {
+      "light": "7d1ff9d79bbfa2f867a46e37439b27a067f7956f2eb69b2717f37abdc1c40cee",
+      "dark": "6fca7ab03e6f45c95c9e2e68a8015ef6377622c9c94de3dc85ac617fca042529"
+    },
+    "mobile_ink_box_3x": [
+      7,
+      3,
+      377,
+      141
+    ]
+  },
+  "thriller": {
+    "title": "Триллер",
+    "source": "approved concept 03",
+    "source_sha256": "62b5b7c41d0fbce0cbe589269bb78ecb555a41da69e1b362bf88e7a87a8c7b1a",
+    "crop": [
+      0,
+      684,
+      614,
+      980
+    ],
+    "crop_ink_box": [
+      52,
+      25,
+      562,
+      282
+    ],
+    "trace_iou": 0.9907350828227445,
+    "topology": [
+      9,
+      1
+    ],
+    "specks_removed": 0,
+    "svg_sha256": "e7c3823c07f4efbc5e7f223261a8ce96abcda2906802ca1b2e420ca24aafcfbf",
+    "assets": {
+      "light": "5473758f953f44f53fe841c226cf7d0e8180b7422ccc77bd48a5c593c1a0047c",
+      "dark": "aa545755e497f348f2b55c63f05fb0ab9624da59dc28ddafa439f4e169641d3e"
+    },
+    "mobile_ink_box_3x": [
+      54,
+      2,
+      330,
+      141
+    ]
+  },
+  "horror": {
+    "title": "Ужасы",
+    "source": "approved concept 03",
+    "source_sha256": "62b5b7c41d0fbce0cbe589269bb78ecb555a41da69e1b362bf88e7a87a8c7b1a",
+    "crop": [
+      614,
+      684,
+      1235,
+      980
+    ],
+    "crop_ink_box": [
+      20,
+      22,
+      574,
+      285
+    ],
+    "trace_iou": 0.9930469584682958,
+    "topology": [
+      5,
+      2
+    ],
+    "specks_removed": 0,
+    "svg_sha256": "297430337fc0ed721ef8fc9d25960a15710487ad05df755fd5dc3a356ae4558d",
+    "assets": {
+      "light": "fa6276002642a80d8c400359f42ea632eac67ac017d9c181b2ffda42aa2e60f8",
+      "dark": "86541c6d8b98967d5f18bc3900d98ad804e83e5aa7d471d5f665a43fdfc486c7"
+    },
+    "mobile_ink_box_3x": [
+      45,
+      2,
+      338,
+      142
+    ]
+  },
+  "animation": {
+    "title": "Мультфильм",
+    "source": "approved concept 03",
+    "source_sha256": "62b5b7c41d0fbce0cbe589269bb78ecb555a41da69e1b362bf88e7a87a8c7b1a",
+    "crop": [
+      0,
+      980,
+      600,
+      1274
+    ],
+    "crop_ink_box": [
+      26,
+      20,
+      578,
+      268
+    ],
+    "trace_iou": 0.9935265038840977,
+    "topology": [
+      10,
+      4
+    ],
+    "specks_removed": 0,
+    "svg_sha256": "b0e118d607daed5d7b37569be105c2523806f32106314dd70ae9c38f61e9edd3",
+    "assets": {
+      "light": "e2af689a72fb142a00bc50f7236f56c3039efa99643d01b607684d56eb17db38",
+      "dark": "615f0b0cbe4e7deaead5eaf43029aeed238f6943055d8ad3de11981d15d38878"
+    },
+    "mobile_ink_box_3x": [
+      37,
+      3,
+      347,
+      142
+    ]
+  },
+  "anime": {
+    "title": "Аниме",
+    "source": "approved concept 03",
+    "source_sha256": "62b5b7c41d0fbce0cbe589269bb78ecb555a41da69e1b362bf88e7a87a8c7b1a",
+    "crop": [
+      600,
+      980,
+      1235,
+      1274
+    ],
+    "crop_ink_box": [
+      13,
+      34,
+      610,
+      266
+    ],
+    "trace_iou": 0.9930988801084462,
+    "topology": [
+      4,
+      1
+    ],
+    "specks_removed": 0,
+    "svg_sha256": "0ee01ff309f418ab0f1368217d27c0c9f318a579df9adbe363bc35b4ed44303c",
+    "assets": {
+      "light": "8fb1a507986d25bdbf578d335c1cd1389fe597e6026b585f8f6f83c5ce808859",
+      "dark": "2c46a1a129e40d991244720729621771b373477e54a493a94cae2a48c24b99d5"
+    },
+    "mobile_ink_box_3x": [
+      14,
+      3,
+      370,
+      141
+    ]
+  },
+  "mystery": {
+    "title": "Детектив",
+    "source": "accepted-existing-six/detective_clean.svg",
+    "svg_sha256": "960b3f9985849a961e8b57544f8bc5d9602f864e65b7d5c06e16acfc1a022314",
+    "source_preserved_exactly": true,
+    "assets": {
+      "light": "741deb5acff196bbd3cb798204399d594c1d83ec050184cce8edd39fb13bcd8c",
+      "dark": "032abae451b005b6fd2b139528fae49e56a9eb2c4fa49978a2486c8cc025f8f4"
+    },
+    "mobile_ink_box_3x": [
+      11,
+      1,
+      373,
+      143
+    ]
+  },
+  "romance": {
+    "title": "Мелодрама",
+    "source": "accepted-existing-six/romance_clean.svg",
+    "svg_sha256": "a1aede3578bfece315014ade6b0387e45ae2f324111dfced386ed8ce84afe151",
+    "source_preserved_exactly": true,
+    "assets": {
+      "light": "826989f6277b1ca2d84940f8fc46707955f75e4f325abdc34ddecbef89cc7b62",
+      "dark": "27c928b34f75bb096f6893e2a94676d6d6b8b0c2aebacfa1c2e5f6efc99a6fb8"
+    },
+    "mobile_ink_box_3x": [
+      0,
+      26,
+      384,
+      118
+    ]
+  },
+  "adventure": {
+    "title": "Приключения",
+    "source": "accepted-existing-six/adventure_clean.svg",
+    "svg_sha256": "bbe72a45faf019a252ccfeeb965134d77a017f6f5947ed34b8e88c09027c6dae",
+    "source_preserved_exactly": true,
+    "assets": {
+      "light": "a7c0a4c86e545f1a72750bc97dcb8a8fa1efdcabd5f4c5a4a0b7de4835cf261e",
+      "dark": "6c684fc4e3b8563cef80730890bcfd139f8baa1a574d5198ed9cf64273fdb6f5"
+    },
+    "mobile_ink_box_3x": [
+      14,
+      1,
+      370,
+      144
+    ]
+  },
+  "fantasy": {
+    "title": "Фэнтези",
+    "source": "accepted-existing-six/fantasy_clean.svg",
+    "svg_sha256": "2d25b883b0ff91343d3ce7cda560d2c9d1dc86fd1662368a42bcef6e71a44844",
+    "source_preserved_exactly": true,
+    "assets": {
+      "light": "aa2c4142dd5b56a33c14001b33bd5036c801312c106a58b956b5677931b1e7bf",
+      "dark": "f4fafe3cc059655439bb8ccfbe0df16d65d6cb31bbe7ba39608446ccb2add815"
+    },
+    "mobile_ink_box_3x": [
+      0,
+      21,
+      384,
+      123
+    ]
+  },
+  "crime": {
+    "title": "Криминал",
+    "source": "accepted-existing-six/crime_clean.svg",
+    "svg_sha256": "bbda5b44ce237d0fe655b3ebb40500a3cf4382e4b6de5da829d5d28a1d3cdbd6",
+    "source_preserved_exactly": true,
+    "assets": {
+      "light": "fb749d1596ffee88a81109a46ecd81297eab46899e98f8e823235a6a72f05d04",
+      "dark": "4c710675f6637f4a9d6836260881c74c1676eaa8d6b0a61a883799770137825f"
+    },
+    "mobile_ink_box_3x": [
+      0,
+      33,
+      384,
+      111
+    ]
+  },
+  "family": {
+    "title": "Семейный",
+    "source": "accepted-existing-six/family_clean.svg",
+    "svg_sha256": "21bcdc7577181a3845c35eff85f4383ec896ad5725b9c2e4c09737f749230254",
+    "source_preserved_exactly": true,
+    "assets": {
+      "light": "3160c9ce9ef9746e6eed3487b92df53b4818022925641b39b4e3c2a17425e3de",
+      "dark": "924013eb949f551043660bdc81064ed3b5c80fb361651e0e87043f662b36fa1e"
+    },
+    "mobile_ink_box_3x": [
+      0,
+      29,
+      384,
+      115
+    ]
+  },
+  "documentary": {
+    "title": "Документальный",
+    "source": "redesigned-nine/documentary_v2_alt_wide.svg",
+    "svg_sha256": "207c3e11551a9f7794f9863fd048eb29f3f682fbb57a1ca96c1d022fc41d0a33",
+    "source_preserved_exactly": true,
+    "assets": {
+      "light": "8181df4886e4c46b2d20ed3848fa3fe8cd0efc44c0f4ccda5bd3be1becd25900",
+      "dark": "838c48ef6c7bdb3e75e84bc93f3d47065fe65c96f87ce8f437fb65bded78fd55"
+    },
+    "mobile_ink_box_3x": [
+      58,
+      0,
+      326,
+      144
+    ]
+  },
+  "history": {
+    "title": "История",
+    "source": "history-matching-i.svg",
+    "svg_sha256": "88a84966784869bb20c3717265a857ede059f84e5c7c9bc5eee86838bb01f6b1",
+    "source_preserved_exactly": true,
+    "assets": {
+      "light": "690635b8b96b6d6614b2d3866ce8067d94d58dff2393183644b322b07dc54f29",
+      "dark": "bb3f09333ff2c37afb9ba39a33c805489964779dbf737fc5ff6ce6032d834b81"
+    },
+    "mobile_ink_box_3x": [
+      17,
+      1,
+      374,
+      143
+    ]
+  },
+  "music": {
+    "title": "Музыка",
+    "source": "music-final.svg",
+    "svg_sha256": "cc569b980966c80df7566256114dc2b5097043dba05f4f854315ba7e15170ec5",
+    "source_preserved_exactly": true,
+    "assets": {
+      "light": "46137a327ded9df9c84ba1d4463e7f950466994feed5c212a772f09ca2c46f14",
+      "dark": "9c71353173e165b99cf5905a8e4c500973ff6f48af128d1044e85e5ab5aefb9f"
+    },
+    "mobile_ink_box_3x": [
+      0,
+      2,
+      384,
+      143
+    ]
+  },
+  "war": {
+    "title": "Военный",
+    "source": "war-final.svg",
+    "svg_sha256": "93a21a3766687a366883c5b6b4b956a7223876cdd9f2cf1a5469e613e6baacac",
+    "source_preserved_exactly": true,
+    "assets": {
+      "light": "0ad135b53d167ea97f770a0d0f1d9e7220157c5ab92e5e65b31f2c8f45a59566",
+      "dark": "e6e28d05f51c11580451a93b4c0d5643adb7ee3dcb1c15c9330910321d86f111"
+    },
+    "mobile_ink_box_3x": [
+      17,
+      1,
+      367,
+      143
+    ]
+  },
+  "western": {
+    "title": "Вестерн",
+    "source": "western_final_b.svg",
+    "svg_sha256": "1d7c24df5a6bcc6332447734b218828ac43c1f7c8c4a2e5302f64c218044b441",
+    "source_preserved_exactly": true,
+    "assets": {
+      "light": "ed9d7b5b698a9f55d14c8d2ba4ce2c991e39f153354dc0c6c79c18f971cfab5c",
+      "dark": "debd05621cea9dd1a65c29088d62e1f49ecd339272792d3242c3e9323161d2fb"
+    },
+    "mobile_ink_box_3x": [
+      1,
+      10,
+      383,
+      134
+    ]
+  },
+  "kids": {
+    "title": "Детский",
+    "source": "accepted-other-two/kids_clean.svg",
+    "svg_sha256": "313322941b7fe9680613f9cf3baa117efe9968df81d3e20265f24293149dd713",
+    "source_preserved_exactly": true,
+    "assets": {
+      "light": "03d1e5f3add0d12fe0ea12ecf97d0db114e26bca11975008fa34ca283d4b93bf",
+      "dark": "1457e5576913371c7707b1687965a0439b294ecf34235a0e71b39634df6403f1"
+    },
+    "mobile_ink_box_3x": [
+      0,
+      22,
+      384,
+      122
+    ]
+  },
+  "tv_movie": {
+    "title": "Телефильм",
+    "source": "tvfilm_final_b.svg",
+    "svg_sha256": "ac0e80e31a746b306a9390abb09cfb41508c520e8db91b45363cfc6e20eba9a8",
+    "source_preserved_exactly": true,
+    "assets": {
+      "light": "f85ce91e48720874ee65de07dfca2d2d8e56037b34224cedbbb3c4511c4f71f8",
+      "dark": "cb857c4773ba9f0e636630a4bc128753bd7b81bcec0943a29acb037f06dae36b"
+    },
+    "mobile_ink_box_3x": [
+      0,
+      31,
+      384,
+      113
+    ]
+  },
+  "reality": {
+    "title": "Реалити",
+    "source": "reality_final_a.svg",
+    "svg_sha256": "f08e7786be320d0d5010c7058ced6fb345d80833e066c976c43ef8b3dbd61c8e",
+    "source_preserved_exactly": true,
+    "assets": {
+      "light": "b6d4bce47005cf640aa0227d7e616a00b06aaffb5d2430d7121ff3b1ca34dc60",
+      "dark": "4f467dbab2c5946841c0634dca3eba63278a7d07ca42abf8b136184c20f5b049"
+    },
+    "mobile_ink_box_3x": [
+      1,
+      14,
+      384,
+      130
+    ]
+  },
+  "talk": {
+    "title": "Ток-шоу",
+    "source": "talk_final_b.svg",
+    "svg_sha256": "44f71453fa1cf654a5905b7e4ad4fd0e748db7217c58ef072b6b2fcc3c32ee66",
+    "source_preserved_exactly": true,
+    "assets": {
+      "light": "9f2b2d47cc70ebd8002de0b9c552a03bc304233e4713be0acbec556ebc53ce73",
+      "dark": "619a1acee0d699986714f8f384c6e7c64b4b37fd396381ce4410cf273f60ec15"
+    },
+    "mobile_ink_box_3x": [
+      1,
+      29,
+      383,
+      115
+    ]
+  },
+  "news": {
+    "title": "Новости",
+    "source": "news_final_b.svg",
+    "svg_sha256": "edf8d5da644efc6f584618e77b4ba55253bd184dbdc29f6f29e4fce9ca2b836e",
+    "source_preserved_exactly": true,
+    "assets": {
+      "light": "7fc5c7f7aa6b474e8c8dc7d39a8e755030aeebaab7c136ef5431b1841ac93f41",
+      "dark": "9b94c2d317b161cb62d27fbbd7b88f5c04c237f9888b58be072d598d0e576f47"
+    },
+    "mobile_ink_box_3x": [
+      1,
+      36,
+      384,
+      107
+    ]
+  },
+  "soap": {
+    "title": "Мыльная опера",
+    "source": "accepted-other-two/soap_clean.svg",
+    "svg_sha256": "da1f135179d7905818f2a5360265a9087069e8d0ebec6679b55d5766dfccc5d9",
+    "source_preserved_exactly": true,
+    "assets": {
+      "light": "df0893ce19ca4d5f43ae3e6be1d0ef75594b2237e9f2bb2ae85ae097b9c6f4f7",
+      "dark": "9af752ea64983cdd1a1f5797d01e76f2c60ba22be9827654e4cc795ad0c9d5f6"
+    },
+    "mobile_ink_box_3x": [
+      41,
+      0,
+      343,
+      144
+    ]
+  }
+}

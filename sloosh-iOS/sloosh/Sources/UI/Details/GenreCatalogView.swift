@@ -3,18 +3,28 @@ import SwiftUI
 struct GenreCatalogView: View {
     let genre: String
     let mediaType: String?
+    private let discoveryCategory: CatalogGenreDiscovery?
     @StateObject private var viewModel: GenreCatalogViewModel
     @ObservedObject private var networkMonitor = NetworkMonitor.shared
     @State private var pendingPlayerConfig: PlayerConfig? = nil
     @Namespace private var navigationTransition
     @AppStorage("cardDensity") private var cardDensity: CardDensity = .regular
     @Environment(\.dismiss) private var dismiss
+    @Environment(\.dynamicTypeSize) private var dynamicTypeSize
     @State private var scrollOffset: CGFloat = 0
 
     init(genre: String, mediaType: String? = nil) {
         self.genre = genre
         self.mediaType = mediaType
+        self.discoveryCategory = nil
         _viewModel = StateObject(wrappedValue: GenreCatalogViewModel(genre: genre, mediaType: mediaType))
+    }
+
+    init(category: CatalogGenreDiscovery) {
+        self.genre = category.title
+        self.mediaType = nil
+        self.discoveryCategory = category
+        _viewModel = StateObject(wrappedValue: GenreCatalogViewModel(genre: category.title, discoveryCategory: category))
     }
 
     private var columns: [GridItem] {
@@ -24,6 +34,7 @@ struct GenreCatalogView: View {
     }
 
     private var displayTitle: String {
+        if let discoveryCategory { return discoveryCategory.title }
         let lower = genre.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
         if lower == "нф и фэнтези" || lower == "научная фантастика и фэнтези" {
             return "НФ и фэнтези"
@@ -78,7 +89,7 @@ struct GenreCatalogView: View {
                                     .tint(nil)
                                 }
                                 .onAppear {
-                                    if movie.id == viewModel.items.last?.id {
+                                    if movie.artworkIdentifier == viewModel.items.last?.artworkIdentifier {
                                         Task {
                                             await viewModel.loadNextPage()
                                         }
@@ -107,7 +118,12 @@ struct GenreCatalogView: View {
         .navigationBarTitleDisplayMode(.inline)
         .toolbar {
             ToolbarItem(placement: .principal) {
-                ToolbarScreenTitle(displayTitle)
+                if let discoveryCategory, !dynamicTypeSize.isAccessibilitySize {
+                    GenreWordmark(category: discoveryCategory, width: 128, height: 30)
+                        .accessibilityAddTraits(.isHeader)
+                } else {
+                    ToolbarScreenTitle(displayTitle)
+                }
             }
         }
         .fullWidthSwipeBack()
@@ -147,6 +163,7 @@ struct GenreCatalogView: View {
 class GenreCatalogViewModel: ObservableObject {
     let genre: String
     let mediaType: String?
+    private let discoveryCategory: CatalogGenreDiscovery?
     @Published var items: [MediaDto] = []
     @Published var isLoading = false
     @Published var isAppending = false
@@ -157,9 +174,14 @@ class GenreCatalogViewModel: ObservableObject {
 
     private var page = 1
 
-    init(genre: String, mediaType: String? = nil) {
+    init(genre: String, mediaType: String? = nil, discoveryCategory: CatalogGenreDiscovery? = nil) {
         self.genre = genre
         self.mediaType = mediaType
+        self.discoveryCategory = discoveryCategory
+    }
+
+    private var filters: SearchFilters {
+        discoveryCategory?.filters ?? SearchFilters(type: mediaType, genres: genre)
     }
 
     func loadInitial(force: Bool = false) async {
@@ -169,7 +191,6 @@ class GenreCatalogViewModel: ObservableObject {
         defer { isLoading = false }
 
         do {
-            let filters = SearchFilters(type: mediaType, genres: genre)
             let response = try await MoviesRepository.shared.searchMoviesResponse(query: "", page: 1, filters: filters)
             let raw = response.results ?? []
             let valid = filterValidItems(raw)
@@ -194,7 +215,6 @@ class GenreCatalogViewModel: ObservableObject {
 
         let nextPage = page + 1
         do {
-            let filters = SearchFilters(type: mediaType, genres: genre)
             let response = try await MoviesRepository.shared.searchMoviesResponse(query: "", page: nextPage, filters: filters)
             let raw = response.results ?? []
             if raw.isEmpty {
@@ -202,8 +222,8 @@ class GenreCatalogViewModel: ObservableObject {
                 return
             }
             let valid = filterValidItems(raw)
-            let existing = Set(items.map(\.id))
-            let unique = valid.filter { !existing.contains($0.id) }
+            var existing = Set(items.map(\.artworkIdentifier))
+            let unique = valid.filter { existing.insert($0.artworkIdentifier).inserted }
             items.append(contentsOf: unique)
             page = nextPage
         } catch {
@@ -213,6 +233,7 @@ class GenreCatalogViewModel: ObservableObject {
 
     private func filterValidItems(_ items: [MediaDto]) -> [MediaDto] {
         return items.filter { item in
+            guard discoveryCategory?.accepts(item) != false else { return false }
             let poster = item.poster ?? item.posterUrl ?? item.poster_path ?? ""
             let hasPoster = !poster.isEmpty && !poster.lowercased().contains("no-poster")
             let hasTitle = !(item.title ?? item.name ?? "").isEmpty

@@ -401,34 +401,6 @@ struct SearchDiscoveryView: View {
     let navigationTransition: Namespace.ID
     @Binding var scrollOffset: CGFloat
 
-    private struct GenreTile: Identifiable {
-        let name: String
-        let icon: String
-        var id: String { name }
-    }
-
-    private let genreTiles: [GenreTile] = [
-        GenreTile(name: "Боевик", icon: "bolt.fill"),
-        GenreTile(name: "Комедия", icon: "face.smiling.fill"),
-        GenreTile(name: "Драма", icon: "theatermasks.fill"),
-        GenreTile(name: "Фантастика", icon: "sparkles"),
-        GenreTile(name: "Триллер", icon: "eye.fill"),
-        GenreTile(name: "Ужасы", icon: "moon.stars.fill"),
-        GenreTile(name: "Детектив", icon: "magnifyingglass"),
-        GenreTile(name: "Мелодрама", icon: "heart.fill"),
-        GenreTile(name: "Приключения", icon: "map.fill"),
-        GenreTile(name: "Фэнтези", icon: "wand.and.stars"),
-        GenreTile(name: "Мультфильм", icon: "paintpalette.fill"),
-        GenreTile(name: "Криминал", icon: "flame.fill"),
-        GenreTile(name: "Семейный", icon: "figure.2.and.child.holdinghands"),
-        GenreTile(name: "Аниме", icon: "star.fill")
-    ]
-
-    private let tileColumns = [
-        GridItem(.flexible(), spacing: 10),
-        GridItem(.flexible(), spacing: 10)
-    ]
-
     var body: some View {
         ScrollView(showsIndicators: false) {
             VStack(alignment: .leading, spacing: 18) {
@@ -541,44 +513,10 @@ struct SearchDiscoveryView: View {
                     }
                 }
 
-                // 3. Genres 2-Column Cinema Tiles
-                VStack(alignment: .leading, spacing: 8) {
-                    Text("Жанры")
-                        .font(.system(size: 18, weight: .bold))
-                        .foregroundStyle(.primary)
-                        .padding(.horizontal, 16)
-
-                    LazyVGrid(columns: tileColumns, spacing: 10) {
-                        ForEach(genreTiles) { tile in
-                            NavigationLink(destination: GenreCatalogView(genre: tile.name)) {
-                                HStack(spacing: 8) {
-                                    Image(systemName: tile.icon)
-                                        .font(.system(size: 13.5, weight: .semibold))
-                                        .foregroundStyle(Color.slooshAccent)
-                                        .frame(width: 28, height: 28)
-                                        .background(Color.slooshAccent.opacity(0.14), in: Circle())
-
-                                    Text(tile.name)
-                                        .font(.system(size: 14, weight: .semibold))
-                                        .foregroundStyle(.primary)
-                                        .lineLimit(1)
-                                        .minimumScaleFactor(0.84)
-                                        .allowsTightening(true)
-
-                                    Spacer(minLength: 0)
-                                }
-                                .padding(.horizontal, 10)
-                                .padding(.vertical, 10)
-                                .frame(maxWidth: .infinity, alignment: .leading)
-                                .contentShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
-                                .glassEffect(.regular.interactive(), in: RoundedRectangle(cornerRadius: 14, style: .continuous))
-                            }
-                            .buttonStyle(.glassPress)
-                        }
-                    }
-                    .padding(.horizontal, 16)
-                    .padding(.vertical, 4)
-                }
+                // 3. Two horizontally scrollable wordmark rows, with all
+                // formats in their own rail and no permanent glass backplates.
+                GenreWordmarkRail(title: "Жанры", categories: CatalogGenreDiscovery.genres)
+                GenreWordmarkRail(title: "ТВ и форматы", categories: CatalogGenreDiscovery.formats)
 
                 // 4. Both types are immediately discoverable; the existing
                 // catalog routes remain unchanged and each rail loads lazily.
@@ -605,6 +543,61 @@ struct SearchDiscoveryView: View {
     }
 }
 
+
+/// Equal hit areas, not cards: each genre is its own typographic identity.
+private struct GenreWordmarkRail: View {
+    let title: String
+    let categories: [CatalogGenreDiscovery]
+    @ScaledMetric(relativeTo: .subheadline) private var scaledTileWidth: CGFloat = 140
+    @ScaledMetric(relativeTo: .subheadline) private var scaledTileHeight: CGFloat = 58
+
+    private var tileWidth: CGFloat { min(max(140, scaledTileWidth), 260) }
+    private var tileHeight: CGFloat { min(max(58, scaledTileHeight), 110) }
+    private var rows: [GridItem] {
+        [GridItem(.fixed(tileHeight), spacing: 4), GridItem(.fixed(tileHeight))]
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            Text(title)
+                .font(.system(size: 18, weight: .bold))
+                .foregroundStyle(.primary)
+                .accessibilityAddTraits(.isHeader)
+                .padding(.horizontal, 16)
+
+            ScrollView(.horizontal, showsIndicators: false) {
+                LazyHGrid(rows: rows, spacing: 12) {
+                    ForEach(categories) { category in
+                        NavigationLink(destination: GenreCatalogView(category: category)) {
+                            GenreWordmark(category: category, width: tileWidth - 12, height: tileHeight - 10)
+                                .accessibilityHidden(true)
+                                .frame(width: tileWidth, height: tileHeight)
+                                .contentShape(Rectangle())
+                        }
+                        .buttonStyle(GenreWordmarkPressStyle())
+                        .accessibilityLabel(Text(category.title))
+                        .accessibilityHint(Text("Открыть каталог"))
+                    }
+                }
+                .padding(.horizontal, 16)
+                .padding(.vertical, 4)
+            }
+            .frame(height: tileHeight * 2 + 12)
+            .scrollClipDisabled()
+        }
+    }
+}
+
+/// A quiet press response; never scales/reflows the artwork or adds a card.
+private struct GenreWordmarkPressStyle: ButtonStyle {
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+
+    func makeBody(configuration: Configuration) -> some View {
+        configuration.label
+            .opacity(configuration.isPressed ? 0.62 : 1)
+            .animation(reduceMotion ? nil : .easeOut(duration: 0.14), value: configuration.isPressed)
+    }
+}
 
 /// Horizontal wordmark tiles with equal bounds, not variable-width text pills.
 private struct StudioBrandRail: View {

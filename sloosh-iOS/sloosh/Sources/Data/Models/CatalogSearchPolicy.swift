@@ -128,7 +128,11 @@ enum CatalogSearchPolicy {
         ["12", "приключения", "adventure"], ["16", "мультфильм", "animation"],
         ["80", "криминал", "crime"], ["10751", "семейный", "family"],
         ["99", "документальный", "documentary"], ["10752", "10768", "военный", "war", "war & politics"],
-        ["36", "история", "history"], ["аниме", "anime"]
+        ["36", "история", "history", "history_movie"], ["аниме", "anime"],
+        ["10402", "музыка", "music"], ["37", "вестерн", "western"],
+        ["10770", "телефильм", "tv movie"], ["10762", "детский", "kids", "kids_tv"],
+        ["10764", "реалити", "реалити-шоу", "reality"], ["10767", "ток-шоу", "talk", "talk show"],
+        ["10763", "новости", "news"], ["10766", "мыльная опера", "soap", "soap opera"]
     ]
     private static let countryGroups = [
         ["россия", "ru", "russia"], ["сша", "us", "usa", "united states", "united states of america"],
