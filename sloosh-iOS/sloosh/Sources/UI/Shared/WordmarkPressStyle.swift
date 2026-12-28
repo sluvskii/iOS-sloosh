@@ -88,10 +88,22 @@ private struct WordmarkPressStateKey: EnvironmentKey {
     static let defaultValue: Bool? = nil
 }
 
+/// Render fixtures can request reduced motion without writing SwiftUI's
+/// read-only system accessibility key. This only adds a motion constraint;
+/// even an explicit false can never override the user's system preference.
+private struct WordmarkPressReducedMotionOverrideKey: EnvironmentKey {
+    static let defaultValue: Bool? = nil
+}
+
 extension EnvironmentValues {
     var wordmarkPressState: Bool? {
         get { self[WordmarkPressStateKey.self] }
         set { self[WordmarkPressStateKey.self] = newValue }
+    }
+
+    var wordmarkPressReducedMotionOverride: Bool? {
+        get { self[WordmarkPressReducedMotionOverrideKey.self] }
+        set { self[WordmarkPressReducedMotionOverrideKey.self] = newValue }
     }
 }
 
@@ -135,6 +147,7 @@ private struct WordmarkPressInkSurface<Content: View>: View {
     let content: Content
     let pressed: Bool
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @Environment(\.wordmarkPressReducedMotionOverride) private var reducedMotionOverride
     @Environment(\.accessibilityReduceTransparency) private var reduceTransparency
     @Environment(\.colorSchemeContrast) private var contrast
     @Environment(\.dynamicTypeSize) private var dynamicTypeSize
@@ -145,7 +158,8 @@ private struct WordmarkPressInkSurface<Content: View>: View {
     @State private var motion = WordmarkPressMotion()
 
     private var allowsMotion: Bool {
-        WordmarkPressMotion.allowsMotion(reduceMotion: reduceMotion, increasedContrast: contrast == .increased,
+        WordmarkPressMotion.allowsMotion(reduceMotion: reduceMotion || (reducedMotionOverride == true),
+                                        increasedContrast: contrast == .increased,
                                         reduceTransparency: reduceTransparency, accessibilityType: dynamicTypeSize.isAccessibilitySize,
                                         lowPower: lowPowerMode)
     }

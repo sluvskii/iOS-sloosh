@@ -61,7 +61,7 @@ enum WordmarkPressTests {
         func render<V: View>(_ view: V, state: Bool?, reduce: Bool, active: Bool = true) -> (CGImage, [UInt8]) {
             let renderer = ImageRenderer(content: view
                 .environment(\.wordmarkPressState, state)
-                .environment(\.accessibilityReduceMotion, reduce)
+                .environment(\.wordmarkPressReducedMotionOverride, reduce ? true : nil)
                 .environment(\.dynamicTypeSize, .large)
                 .environment(\.scenePhase, active ? .active : .inactive))
             renderer.scale = 1
