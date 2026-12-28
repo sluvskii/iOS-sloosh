@@ -731,7 +731,8 @@ struct CatalogSearchTests {
         let futureYearItems = CatalogSearchRequest.discoveryItems(filters: SearchFilters(order: "YEAR", yearFrom: 2030), page: 1)
         check(!futureYearItems.contains { $0.name == "release" && $0.value == "released" }, "Explicit future year range preserves upcoming scope")
         // The actual discovery route, not a second hand-maintained tile model.
-        let genreCategories = CatalogGenreDiscovery.allCases
+        let genreCategories = CatalogGenreDiscovery.discoveryCases
+        let artworkCategories = CatalogGenreDiscovery.allCases
         let expectedGenreTitles = [
             "Боевик", "Комедия", "Драма", "Фантастика", "Триллер", "Ужасы", "Детектив",
             "Мелодрама", "Приключения", "Фэнтези", "Мультфильм", "Криминал", "Семейный", "Аниме",
@@ -743,8 +744,13 @@ struct CatalogSearchTests {
         check(CatalogGenreDiscovery.genres.count == 19 && CatalogGenreDiscovery.formats.count == 6 &&
               CatalogGenreDiscovery.genres + CatalogGenreDiscovery.formats == genreCategories,
               "No omitted or duplicate artwork in the two rails")
-        // The API's real TMDB detail genre labels and exact legacy aliases
-        // select the 25 approved assets, never by substring or guessed category.
+        let detailOnly: Set<CatalogGenreDiscovery> = [.actionAdventureTV, .scifiFantasyTV, .warPoliticsTV]
+        check(Set(artworkCategories.filter { $0.isDetailOnly }) == detailOnly &&
+              Set(artworkCategories.map { $0.assetName }).count == 28 &&
+              Set(genreCategories).isDisjoint(with: detailOnly),
+              "All 28 wordmarks have unique assets; the three composite TV labels do not duplicate discovery links")
+        // The API's real TMDB labels and exact legacy aliases select artwork,
+        // never by substring or guessed category.
         for category in genreCategories {
             check(CatalogGenreDiscovery.wordmark(for: category.title) == category &&
                   CatalogGenreDiscovery.wordmark(for: category.routeGenre) == category &&
@@ -767,18 +773,19 @@ struct CatalogSearchTests {
                   CatalogGenreDiscovery.presentationTitle(for: alias) == expected.title,
                   "Exact supported detail alias selects the approved artwork: \(alias)")
         }
-        let compositeGenres: [(String, String)] = [
-            ("10759", "Боевик и приключения"), ("боевик и приключения", "Боевик и приключения"),
-            ("Action & Adventure", "Боевик и приключения"),
-            ("10765", "НФ и фэнтези"), ("НФ и Фэнтези", "НФ и фэнтези"),
-            ("Sci-Fi & Fantasy", "НФ и фэнтези"), ("научная фантастика и фэнтези", "НФ и фэнтези"),
-            ("10768", "Война и политика"), ("война и политика", "Война и политика"),
-            ("War & Politics", "Война и политика")
+        let compositeGenres: [(String, CatalogGenreDiscovery)] = [
+            ("10759", .actionAdventureTV), ("боевик и приключения", .actionAdventureTV),
+            ("Action & Adventure", .actionAdventureTV),
+            ("10765", .scifiFantasyTV), ("НФ и Фэнтези", .scifiFantasyTV),
+            ("Sci-Fi & Fantasy", .scifiFantasyTV), ("научная фантастика и фэнтези", .scifiFantasyTV),
+            ("10768", .warPoliticsTV), ("война и политика", .warPoliticsTV),
+            ("War & Politics", .warPoliticsTV)
         ]
-        for (raw, title) in compositeGenres {
-            check(CatalogGenreDiscovery.wordmark(for: raw) == nil &&
-                  CatalogGenreDiscovery.presentationTitle(for: raw) == title,
-                  "Combined TV genres keep complete titles instead of an unrelated single logo: \(raw)")
+        for (raw, expected) in compositeGenres {
+            check(CatalogGenreDiscovery.wordmark(for: raw) == expected &&
+                  CatalogGenreDiscovery.presentationTitle(for: raw) == expected.title &&
+                  expected.requiredBranch == "tv" && expected.isDetailOnly,
+                  "Combined TV genres resolve to dedicated complete artwork without changing discovery: \(raw)")
         }
         check(CatalogGenreDiscovery.wordmark(for: "Музыкальная комедия") == nil &&
               CatalogGenreDiscovery.presentationTitle(for: "Музыкальная комедия") == "Музыкальная комедия",
@@ -830,14 +837,14 @@ struct CatalogSearchTests {
                   "Exact genre token survives actual discovery request without live-action scope: \(category.title)")
         }
 
-        // Decode and render the real compiled-design inputs (all 50 vector
+        // Decode and render the real compiled-design inputs (all 56 vector
         // PDFs) at the same 3x geometry used by the search wordmark tiles.
         let assets = URL(fileURLWithPath: FileManager.default.currentDirectoryPath)
             .appendingPathComponent("sloosh/Resources/Assets.xcassets")
         let files = try FileManager.default.contentsOfDirectory(atPath: assets.path)
         check(Set(files.filter { $0.hasPrefix("GenreMark-") }) ==
-              Set(genreCategories.map { $0.assetName + ".imageset" }),
-              "Every discoverable mark has one and only one bundled imageset")
+              Set(artworkCategories.map { $0.assetName + ".imageset" }),
+              "Every discovery or detail mark has one and only one bundled imageset")
         func genrePDF(_ url: URL) -> CGImage {
             guard let document = CGPDFDocument(url as CFURL), document.numberOfPages == 1,
                   let page = document.page(at: 1) else { fatalError("Missing or unreadable genre vector PDF: \(url)") }
@@ -857,7 +864,7 @@ struct CatalogSearchTests {
             return image
         }
         var actualHistoryDark: CGImage?
-        for category in genreCategories {
+        for category in artworkCategories {
             let folder = assets.appendingPathComponent(category.assetName + ".imageset")
             let json = try JSONSerialization.jsonObject(with: Data(contentsOf: folder.appendingPathComponent("Contents.json")))
             guard let catalog = json as? [String: Any],
@@ -951,7 +958,7 @@ struct CatalogSearchTests {
                 combinedLight.1[$0] < 60 && combinedLight.1[$0+1] < 60 && combinedLight.1[$0+2] < 60
             }.count
             check(brightInk(combinedDark.1) > 15 && darkInk > 15,
-                  "Unknown/combined exact title remains visible in both themes without a plate")
+                  "When artwork is unavailable the complete title remains visible in both themes without a plate")
         }
 
         let searchViewSource = try String(contentsOfFile: "sloosh/Sources/UI/Search/SearchView.swift", encoding: .utf8)
@@ -964,7 +971,7 @@ struct CatalogSearchTests {
               searchViewSource.contains("GenreWordmarkRail(title: \"ТВ и форматы\", categories: CatalogGenreDiscovery.formats)") &&
               searchViewSource.contains("LazyHGrid(rows: rows, spacing: 12)") &&
               searchViewSource.contains("GenreCatalogView(category: category)") &&
-              searchViewSource.contains(".buttonStyle(DiscoveryWordmarkPressStyle())") &&
+              searchViewSource.contains(".buttonStyle(.wordmarkPress)") &&
               searchViewSource.contains(".accessibilityLabel(Text(category.title))"),
               "Search uses two horizontal accessible genre wordmark rows with shared press feedback")
         let genreCatalogSource = try String(contentsOfFile: "sloosh/Sources/UI/Details/GenreCatalogView.swift", encoding: .utf8)
@@ -990,7 +997,7 @@ struct CatalogSearchTests {
               && brandRailSource.contains("height: tileHeight - 10")
               && brandRailSource.contains(".frame(width: tileWidth, height: tileHeight)")
               && brandRailSource.contains(".contentShape(Rectangle())")
-              && brandRailSource.contains(".buttonStyle(DiscoveryWordmarkPressStyle())")
+              && brandRailSource.contains(".buttonStyle(.wordmarkPress)")
               && brandRailSource.contains(".accessibilityLabel(Text(brand.name))")
               && !brandRailSource.contains(".glassEffect(")
               && !brandRailSource.contains(".background(")
@@ -1062,6 +1069,7 @@ struct CatalogSearchTests {
         let homeSource = try String(contentsOfFile: "sloosh/Sources/UI/Home/HomeView.swift", encoding: .utf8)
         check(homeSource.contains("if key.searchFilters.isEmpty, (cachedItems[key]"), "Home network recovery cannot show unfiltered cached shelves under selected filters")
         check(homeSource.contains("filter: key.filter, searchFilters: key.searchFilters"), "Home uses the captured filter snapshot instead of mutable selection state")
+        try WordmarkPressTests.run(check)
         print("PASS: \(count) production catalog search policy/state/transport-contract checks")
     }
 }

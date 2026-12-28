@@ -574,7 +574,7 @@ private struct GenreWordmarkRail: View {
                                 .frame(width: tileWidth, height: tileHeight)
                                 .contentShape(Rectangle())
                         }
-                        .buttonStyle(DiscoveryWordmarkPressStyle())
+                        .buttonStyle(.wordmarkPress)
                         .accessibilityLabel(Text(category.title))
                         .accessibilityHint(Text("Открыть каталог"))
                     }
@@ -585,17 +585,6 @@ private struct GenreWordmarkRail: View {
             .frame(height: tileHeight * 2 + 12)
             .scrollClipDisabled()
         }
-    }
-}
-
-/// A quiet press response; never scales/reflows the artwork or adds a card.
-private struct DiscoveryWordmarkPressStyle: ButtonStyle {
-    @Environment(\.accessibilityReduceMotion) private var reduceMotion
-
-    func makeBody(configuration: Configuration) -> some View {
-        configuration.label
-            .opacity(configuration.isPressed ? 0.62 : 1)
-            .animation(reduceMotion ? nil : .easeOut(duration: 0.14), value: configuration.isPressed)
     }
 }
 
@@ -632,7 +621,7 @@ private struct StudioBrandRail: View {
                                 .frame(width: tileWidth, height: tileHeight)
                                 .contentShape(Rectangle())
                             }
-                            .buttonStyle(DiscoveryWordmarkPressStyle())
+                            .buttonStyle(.wordmarkPress)
                             .accessibilityLabel(Text(brand.name))
                             .accessibilityHint(Text(brand.isNetwork ? "Открыть каталог платформы" : "Открыть каталог студии"))
                         }

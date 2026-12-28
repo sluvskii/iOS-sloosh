@@ -145,7 +145,7 @@ struct TierItemPickerSheet: View {
                                 .padding(.vertical, 4)
                         } else {
                             ForEach(studios, id: \.id) { studio in
-                                Button {
+                                let button = Button {
                                     selectedStudio = studio
                                 } label: {
                                     HStack {
@@ -162,8 +162,16 @@ struct TierItemPickerSheet: View {
                                             .font(.caption)
                                             .foregroundStyle(.secondary)
                                     }
+                                    .contentShape(Rectangle())
                                 }
-                                .accessibilityLabel(Text(studio.name))
+                                if studioLogos[studio.id] != nil {
+                                    button
+                                        .buttonStyle(.wordmarkPress)
+                                        .accessibilityLabel(Text(studio.name))
+                                } else {
+                                    button
+                                        .accessibilityLabel(Text(studio.name))
+                                }
                             }
                         }
                     }

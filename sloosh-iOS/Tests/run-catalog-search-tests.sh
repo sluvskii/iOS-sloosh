@@ -15,10 +15,12 @@ if ! swiftc -parse-as-library -target "$(uname -m)-apple-macosx15.0" \
   sloosh/Sources/Data/Models/CatalogSearchPolicy.swift \
   sloosh/Sources/Data/Models/CatalogGenreDiscovery.swift \
   sloosh/Sources/UI/Shared/GenreWordmark.swift \
+  sloosh/Sources/UI/Shared/WordmarkPressStyle.swift \
   sloosh/Sources/Data/Repositories/CatalogLogoRepository.swift \
   sloosh/Sources/Data/Repositories/ArtworkOverrideStore.swift \
   sloosh/Sources/UI/Search/SearchViewModel.swift \
   Tests/CatalogLogoTestSupport.swift \
+  Tests/WordmarkPressTests.swift \
   Tests/CatalogSearchTests.swift \
   -o "$test_dir/catalog-search-tests" >"$test_dir/compiler.log" 2>&1; then
   cat "$test_dir/compiler.log"

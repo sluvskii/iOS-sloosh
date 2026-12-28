@@ -35,6 +35,7 @@ struct StudioBrandLogoPresentation<Artwork: View>: View {
         }
         .frame(maxWidth: maxWidth, maxHeight: height, alignment: centersInk ? .center : .leading)
         .frame(height: height)
+        .wordmarkPressInk(enabled: phase != .loading)
         .accessibilityElement(children: .ignore)
         .accessibilityLabel(Text(title))
     }

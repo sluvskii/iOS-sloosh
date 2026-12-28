@@ -9,6 +9,12 @@ enum CatalogGenreDiscovery: String, CaseIterable, Identifiable {
     case tvMovie = "tv_movie"
     case kids, reality, talk, news, soap
 
+    // Official composite TV labels from detail metadata. These have their own
+    // lettering; they are not new filters in the curated discovery rails.
+    case actionAdventureTV = "action_adventure_tv"
+    case scifiFantasyTV = "scifi_fantasy_tv"
+    case warPoliticsTV = "war_politics_tv"
+
     var id: String { rawValue }
     var assetName: String { "GenreMark-\(rawValue)" }
 
@@ -39,6 +45,9 @@ enum CatalogGenreDiscovery: String, CaseIterable, Identifiable {
         case .talk: return "Ток-шоу"
         case .news: return "Новости"
         case .soap: return "Мыльная опера"
+        case .actionAdventureTV: return "Боевик и приключения"
+        case .scifiFantasyTV: return "НФ и фэнтези"
+        case .warPoliticsTV: return "Война и политика"
         }
     }
 
@@ -73,24 +82,15 @@ enum CatalogGenreDiscovery: String, CaseIterable, Identifiable {
         case "10767", "ток шоу", "talk", "talk show": return .talk
         case "10763", "новости", "news": return .news
         case "10766", "мыльная опера", "soap", "soap opera": return .soap
-        // Combined TV genres are different categories, never a single artwork.
-        // 10759, 10765 and 10768 keep their complete labels.
+        case "10759", "боевик и приключения", "приключения и боевик", "action adventure", "action and adventure": return .actionAdventureTV
+        case "10765", "нф и фэнтези", "научная фантастика и фэнтези", "sci fi fantasy", "sci fi and fantasy", "scifi fantasy": return .scifiFantasyTV
+        case "10768", "война и политика", "war politics", "war and politics": return .warPoliticsTV
         default: return nil
         }
     }
 
     static func presentationTitle(for genre: String) -> String {
-        if let category = wordmark(for: genre) { return category.title }
-        switch CatalogSearchQuery.key(genre) {
-        case "10759", "боевик и приключения", "приключения и боевик", "action adventure", "action and adventure":
-            return "Боевик и приключения"
-        case "10765", "нф и фэнтези", "научная фантастика и фэнтези", "sci fi fantasy", "sci fi and fantasy", "scifi fantasy":
-            return "НФ и фэнтези"
-        case "10768", "война и политика", "war politics", "war and politics":
-            return "Война и политика"
-        default:
-            return genre.trimmingCharacters(in: .whitespacesAndNewlines)
-        }
+        wordmark(for: genre)?.title ?? genre.trimmingCharacters(in: .whitespacesAndNewlines)
     }
 
     /// The two explicit branch-only aliases preserve animation within their
@@ -111,7 +111,7 @@ enum CatalogGenreDiscovery: String, CaseIterable, Identifiable {
     var requiredBranch: String? {
         switch self {
         case .history, .music, .tvMovie: return "movie"
-        case .kids, .reality, .talk, .news, .soap: return "tv"
+        case .kids, .reality, .talk, .news, .soap, .actionAdventureTV, .scifiFantasyTV, .warPoliticsTV: return "tv"
         default: return nil
         }
     }
@@ -128,6 +128,14 @@ enum CatalogGenreDiscovery: String, CaseIterable, Identifiable {
         }
     }
 
-    static var genres: [Self] { allCases.filter { !$0.isFormat } }
-    static var formats: [Self] { allCases.filter { $0.isFormat } }
+    var isDetailOnly: Bool {
+        switch self {
+        case .actionAdventureTV, .scifiFantasyTV, .warPoliticsTV: return true
+        default: return false
+        }
+    }
+
+    static var discoveryCases: [Self] { allCases.filter { !$0.isDetailOnly } }
+    static var genres: [Self] { discoveryCases.filter { !$0.isFormat } }
+    static var formats: [Self] { discoveryCases.filter { $0.isFormat } }
 }

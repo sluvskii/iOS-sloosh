@@ -28,8 +28,8 @@ struct GenreWordmark: View {
     init(title: String, category: CatalogGenreDiscovery?, width: CGFloat, height: CGFloat) {
         // Check the actual bundled asset exists. The named SwiftUI Image
         // selects its luminosity variant from the view's own environment.
-        // Combined/unknown labels have no single approved asset, so they use
-        // the complete title fallback instead of a misleading neighboring logo.
+        // Unknown labels or missing artwork use the complete title fallback
+        // instead of a misleading neighboring logo.
         let image: Image? = category.flatMap { category in
             let name = category.assetName
             return UIImage(named: name) == nil ? nil : Image(name)
@@ -61,6 +61,7 @@ struct GenreWordmark: View {
             }
         }
         .frame(width: width, height: height)
+        .wordmarkPressInk()
         .accessibilityElement(children: .ignore)
         .accessibilityLabel(Text(title))
     }

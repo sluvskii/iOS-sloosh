@@ -213,3 +213,57 @@ static inline float2 posterLattice(float2 point, float pitch) {
     float3 ink = mix(base, glint * float(color.a), crest * (0.28 + 0.72 * dots));
     return half4(half3(ink), color.a);
 }
+
+// A restrained optical press gleam for *existing* wordmark ink. Reuse the
+// poster skeleton's flowing front and lattice, not its surface/feather mask.
+// There is no sampling outside the current pixel, no new alpha and no plate.
+static inline half4 wordmarkPressInk(
+    float2 position, half4 color, float2 size, float time, float amount
+) {
+    if (color.a <= 0.001h || min(size.x, size.y) < 1.0 || amount <= 0.0) return color;
+    float strength = clamp(amount, 0.0, 1.0);
+    float u = max(time, 0.0) * 1.22;
+    float2 p = (position - 0.5 * size) / size;
+    // The same organic advection as posterHalftoneWave, at a quieter amplitude.
+    float2 flow = float2(
+        sin(5.3 * p.y - u * 1.7 + 1.2 * sin(3.6 * p.x + u)),
+        cos(5.8 * p.x + u * 1.3 + 1.1 * cos(4.2 * p.y - u))
+    );
+    float2 warped = p + 0.026 * flow;
+    float angle = 0.62 + 0.16 * sin(u + 0.45);
+    float2 axis = float2(cos(angle), sin(angle));
+    float across = dot(warped, axis);
+    float along = dot(warped, float2(-axis.y, axis.x));
+    float bend = 0.075 * sin(5.2 * along - u * 1.6) + 0.35 * along * along * along;
+    // Begin with the crest entering the left edge; a normal short tap can
+    // show it, and a long hold travels smoothly without a flashing loop seam.
+    float travel = (across + bend) * 0.82 + 0.27 - u * 0.53;
+    float d = fract(travel + 0.5) - 0.5;
+    float crest = exp(-72.0 * d * d) * (1.0 - smoothstep(0.37, 0.49, abs(d)));
+    float shortSide = min(size.x, size.y);
+    float2 grid = posterLattice(position + min(shortSide, 64.0) * 0.014 * flow,
+                               clamp(shortSide * 0.037, 1.5, 2.45));
+    float dots = 1.0 - smoothstep(0.16, 0.39, length(fract(grid) - 0.5));
+    float sheen = crest * (0.78 + 0.22 * dots);
+
+    // Work in straight RGB, then restore the *exact* source alpha. Even
+    // antialiased edges retain their coverage. White ink has a moving bright
+    // crest against a slightly dimmed base; black ink gains only charcoal
+    // sheen on light backgrounds. Saturated brands get less neutral lift.
+    float alpha = float(color.a);
+    float3 ink = clamp(float3(color.rgb) / alpha, 0.0, 1.0);
+    float chroma = max(ink.r, max(ink.g, ink.b)) - min(ink.r, min(ink.g, ink.b));
+    float luminance = dot(ink, float3(0.2126, 0.7152, 0.0722));
+    float brightInk = smoothstep(0.40, 0.88, luminance);
+    float lift = mix(0.24, 0.12, smoothstep(0.12, 0.55, chroma));
+    float3 base = ink * (1.0 - strength * (0.035 + 0.105 * brightInk));
+    float3 highlight = mix(ink, float3(1.0), strength * lift);
+    float3 result = mix(base, highlight, sheen);
+    return half4(half3(clamp(result, 0.0, 1.0) * alpha), color.a);
+}
+
+[[ stitchable ]] half4 wordmarkPressWave(
+    float2 position, half4 color, float2 size, float time, float amount
+) {
+    return wordmarkPressInk(position, color, size, time, amount);
+}

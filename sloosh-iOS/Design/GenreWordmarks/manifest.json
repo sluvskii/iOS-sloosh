@@ -305,19 +305,29 @@
   },
   "adventure": {
     "title": "Приключения",
-    "source": "accepted-existing-six/adventure_clean.svg",
-    "svg_sha256": "bbe72a45faf019a252ccfeeb965134d77a017f6f5947ed34b8e88c09027c6dae",
-    "source_preserved_exactly": true,
+    "source": "User-approved four-mark concept sheet, revision 2: exact outline extraction",
+    "source_sha256": "d6f2365f310648ba8ad247735b2482ca6093f4bb4d1f32991433e86e9628cec4",
+    "source_board_crop": [
+      59,
+      55,
+      712,
+      472
+    ],
+    "trace_iou_vs_approved_board": 0.9999591386425857,
+    "source_paths": 14,
+    "design": "Approved sculptural, rising two-tier lettering. Broad weight and organically fitted letter silhouettes.",
+    "svg_sha256": "d56c4b154ed5408d969ba78249364372fe7150904ae7ef2344353a807ffe316c",
     "assets": {
-      "light": "a7c0a4c86e545f1a72750bc97dcb8a8fa1efdcabd5f4c5a4a0b7de4835cf261e",
-      "dark": "6c684fc4e3b8563cef80730890bcfd139f8baa1a574d5198ed9cf64273fdb6f5"
+      "light": "d78f7bcc6ecb0d8fe6512df4fb2237888af6ba72e4174388e26f05f95bbf804f",
+      "dark": "ecd402ac254d360ea20e308d95f83e08fb9e1abcc0678a8050e93159ae763a47"
     },
     "mobile_ink_box_3x": [
-      14,
+      80,
       1,
-      370,
-      144
-    ]
+      304,
+      143
+    ],
+    "role": "replacement discovery artwork"
   },
   "fantasy": {
     "title": "Фэнтези",
@@ -542,5 +552,83 @@
       343,
       144
     ]
+  },
+  "action_adventure_tv": {
+    "title": "Боевик и приключения",
+    "source": "User-approved four-mark concept sheet, revision 2: exact outline extraction",
+    "source_sha256": "d6f2365f310648ba8ad247735b2482ca6093f4bb4d1f32991433e86e9628cec4",
+    "source_board_crop": [
+      840,
+      46,
+      1484,
+      461
+    ],
+    "trace_iou_vs_approved_board": 0.9999942673041424,
+    "source_paths": 24,
+    "design": "Approved exceptionally condensed upright capitals; one clean diagonal split between two registers.",
+    "svg_sha256": "27718a3f2bdcb840df222d789f4afe7f2038418d6327708319390f6ce11e1b79",
+    "assets": {
+      "light": "2c098b2f93eaa3d84fe3ebedebacc2c16d520323404c418c1e9238ed2ba0d906",
+      "dark": "72d5330a39685f6265790babf030899d7db8cbe5d4042bc393efad9bf14e5a96"
+    },
+    "mobile_ink_box_3x": [
+      82,
+      1,
+      302,
+      143
+    ],
+    "role": "additional TV label; used for presentation only"
+  },
+  "scifi_fantasy_tv": {
+    "title": "НФ и фэнтези",
+    "source": "User-approved four-mark concept sheet, revision 2: exact outline extraction",
+    "source_sha256": "d6f2365f310648ba8ad247735b2482ca6093f4bb4d1f32991433e86e9628cec4",
+    "source_board_crop": [
+      51,
+      549,
+      731,
+      990
+    ],
+    "trace_iou_vs_approved_board": 0.9999239505171365,
+    "source_paths": 14,
+    "design": "Approved articulated high-contrast pointed Cyrillic letterforms, continuous curved optical silhouette, complete words.",
+    "svg_sha256": "ea01b2d7daa81b45bd3d73f9a08fa0d2fa363b7e8c7cabf6dc6e6494b4cf376d",
+    "assets": {
+      "light": "3d5d9189f10c1745d9857a42baf0e9c4d2392664282e34aa5cdbdd02bda39999",
+      "dark": "e9e5f4f8d0adcd673e97bc96bd09e2f8328f39f86b728863559bd243bb98c74a"
+    },
+    "mobile_ink_box_3x": [
+      82,
+      1,
+      302,
+      143
+    ],
+    "role": "additional TV label; used for presentation only"
+  },
+  "war_politics_tv": {
+    "title": "Война и политика",
+    "source": "User-approved four-mark concept sheet, revision 2: exact outline extraction",
+    "source_sha256": "d6f2365f310648ba8ad247735b2482ca6093f4bb4d1f32991433e86e9628cec4",
+    "source_board_crop": [
+      797,
+      551,
+      1517,
+      977
+    ],
+    "trace_iou_vs_approved_board": 0.9999371381874083,
+    "source_paths": 16,
+    "design": "Approved stepped constructivist geometric lettering with strong positive and negative forms.",
+    "svg_sha256": "139b8ad210e4e5c4646b8508d68f8d739627e9cd85bc18b5cbbc895a9a66ecdf",
+    "assets": {
+      "light": "11803dd093883c9c86df24994488812ae82f94a55f45d024d84cdd81bf7d2085",
+      "dark": "531b6fb17ca5c16894b93ab7bc48f985e07b13e3c149d18b2755929356bc4953"
+    },
+    "mobile_ink_box_3x": [
+      72,
+      1,
+      312,
+      143
+    ],
+    "role": "additional TV label; used for presentation only"
   }
 }

@@ -2252,7 +2252,7 @@ private struct DetailsInfoSection: View {
                         NavigationLink(destination: StudioCatalogView(brand: link.brand)) {
                             StudioBrandDetailLabel(brand: link.brand, title: link.title)
                         }
-                        .buttonStyle(.plain)
+                        .buttonStyle(.wordmarkPress)
                         .accessibilityLabel(Text(link.title))
                     }
                 }
@@ -2287,7 +2287,7 @@ private struct DetailsInfoSection: View {
                                     .frame(height: genreTileHeight)
                                     .contentShape(Rectangle())
                             }
-                            .buttonStyle(.plain)
+                            .buttonStyle(.wordmarkPress)
                             .accessibilityLabel(Text(title))
                             .accessibilityHint(Text("Открыть каталог жанра"))
                         }
@@ -4433,7 +4433,7 @@ private struct RelatedStudioSection: View {
                         NavigationLink(destination: StudioCatalogView(brand: brand)) {
                             StudioBrandRelatedLabel(brand: brand, title: label)
                         }
-                        .buttonStyle(.plain)
+                        .buttonStyle(.wordmarkPress)
                         .accessibilityLabel(Text(label))
                     }
                 }
