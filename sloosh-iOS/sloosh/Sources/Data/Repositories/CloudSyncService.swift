@@ -49,6 +49,7 @@ public final class CloudSyncService: ObservableObject {
     }
 
     public func syncAllDataAsync(force: Bool = false) async {
+        guard AppDatabase.shared.isPersistent else { return }
         guard AuthRepository.shared.isAuthenticated, let user = AuthRepository.shared.currentUser else { return }
         if let active = activeSyncTask {
             await active.value
@@ -99,6 +100,8 @@ public final class CloudSyncService: ObservableObject {
     }
 
     public func makeURL(path: String, idToken: String? = nil) async -> URL? {
+        // A recovery-only RAM store must never overwrite durable account data.
+        guard AppDatabase.shared.isPersistent else { return nil }
         let safePath = path.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed) ?? path
         var urlString = "\(databaseBaseURL)/\(safePath).json"
         

@@ -236,7 +236,11 @@ struct slooshApp: App {
     var body: some Scene {
         WindowGroup {
             ZStack {
-                if authRepo.isAuthenticated {
+                if !AppDatabase.shared.isPersistent {
+                    ContentUnavailableView("Не удалось открыть медиатеку",
+                        systemImage: "externaldrive.badge.exclamationmark",
+                        description: Text("Данные оставлены на устройстве. Разблокируйте iPhone, проверьте свободное место и заново откройте Sloosh. Не удаляйте приложение."))
+                } else if authRepo.isAuthenticated {
                     ContentView()
                         .transition(.opacity)
                 } else {
@@ -244,7 +248,7 @@ struct slooshApp: App {
                         .transition(.opacity)
                 }
                 
-                if isSplashActive {
+                if isSplashActive && AppDatabase.shared.isPersistent {
                     LaunchSplashView(isPresented: $isSplashActive)
                         .transition(.opacity)
                         .zIndex(999)
@@ -269,6 +273,7 @@ struct slooshApp: App {
                     ShareSheet(items: [diagnostics.getCrashURL()])
                 }
                 .onOpenURL { url in
+                    guard AppDatabase.shared.isPersistent else { return }
                     DeepLinkManager.shared.handleURL(url)
                 }
                 .onChange(of: authRepo.isAuthenticated) { _, isAuth in

@@ -467,6 +467,16 @@ public final class AuthRepository: ObservableObject {
             return (false, "Требуется авторизация")
         }
 
+        // All awaits below can yield to signOut, sign-in or a token refresh on MainActor.
+        // Never allow an older edit to re-create a session or roll back its current tokens.
+        let editGeneration = tokenRefreshGeneration
+        let changedSession = (false, "Сеанс изменился. Откройте профиль ещё раз.")
+        func liveUser() -> UserProfile? {
+            guard tokenRefreshGeneration == editGeneration,
+                  let live = currentUser, !live.isAnonymous, live.id == user.id else { return nil }
+            return live
+        }
+
         let newName = displayName?.trimmingCharacters(in: .whitespacesAndNewlines).nilIfEmpty
         let oldTag = user.tag
         let rawTag = tag?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
@@ -480,12 +490,14 @@ public final class AuthRepository: ObservableObject {
             }
 
             let check = await MessengerRepository.shared.checkUserTagAvailability(tag: newTag)
+            guard liveUser() != nil else { return changedSession }
             guard check.isAvailable else {
                 return (false, check.message)
             }
 
             // Claim new tag BEFORE releasing the old one so failed claims never orphan the user's tag
             let claimed = await MessengerRepository.shared.claimUserTag(newTag, userId: user.id)
+            guard liveUser() != nil else { return changedSession }
             guard claimed else {
                 return (false, "Не удалось закрепить никнейм. Проверьте подключение и попробуйте снова.")
             }
@@ -499,31 +511,40 @@ public final class AuthRepository: ObservableObject {
         }
 
         // 2. Update Firebase Auth display name if token exists
-        if let idToken = await ensureFreshToken(), let name = newName, name != user.displayName {
+        guard liveUser() != nil else { return changedSession }
+        let idToken = await ensureFreshToken()
+        guard liveUser() != nil else { return changedSession }
+        if let idToken, let name = newName, name != user.displayName {
             await updateDisplayName(idToken: idToken, name: name)
         }
 
         // 3. Update local user profile state
+        guard let latest = liveUser() else { return changedSession }
         let finalTag = newTag.isEmpty ? nil : newTag
-        let finalPhoto = photoURL?.nilIfEmpty ?? user.photoURL
+        let finalPhoto = photoURL?.nilIfEmpty ?? latest.photoURL
 
         let updatedUser = UserProfile(
-            id: user.id,
-            email: user.email,
-            displayName: newName ?? user.displayName,
+            id: latest.id,
+            email: latest.email,
+            displayName: newName ?? latest.displayName,
             tag: finalTag,
             photoURL: finalPhoto,
             isAnonymous: false,
-            provider: user.provider,
-            idToken: user.idToken,
-            refreshToken: user.refreshToken,
-            createdAt: user.createdAt
+            provider: latest.provider,
+            idToken: latest.idToken,
+            refreshToken: latest.refreshToken,
+            createdAt: latest.createdAt
         )
 
-        saveUser(updatedUser)
+        // This is a metadata edit, not a login or token refresh.
+        self.currentUser = updatedUser
+        if let data = try? JSONEncoder().encode(updatedUser) {
+            UserDefaults.standard.set(data, forKey: userDefaultsKey)
+        }
 
         // 4. Synchronize sanitized profile to Firebase Realtime Database
         await MessengerRepository.shared.syncCurrentUserProfile()
+        guard liveUser() != nil else { return changedSession }
 
         return (true, "Профиль успешно обновлен")
     }

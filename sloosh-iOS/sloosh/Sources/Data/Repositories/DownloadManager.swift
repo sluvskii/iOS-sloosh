@@ -1024,18 +1024,24 @@ final class DownloadManager: NSObject, ObservableObject, URLSessionDownloadDeleg
         }
 
         // Write clean local HLS playlists (used as fallback if remux cannot run)
-        if let audioParsed {
-            try? videoParsed.rewrittenPlaylist.write(to: taskDir.appendingPathComponent("video.m3u8"), atomically: true, encoding: .utf8)
-            try? audioParsed.rewrittenPlaylist.write(to: taskDir.appendingPathComponent("audio.m3u8"), atomically: true, encoding: .utf8)
-            let localMaster = HlsDownloadPlaylistParser.buildLocalMasterPlaylist(
-                videoPlaylistName: "video.m3u8",
-                audioPlaylistName: "audio.m3u8",
-                audioName: masterSelection.audioDisplayName ?? item.translationName,
-                bandwidth: masterSelection.selectedBandwidth
-            )
-            try? localMaster.write(to: taskDir.appendingPathComponent("local.m3u8"), atomically: true, encoding: .utf8)
-        } else {
-            try? videoParsed.rewrittenPlaylist.write(to: taskDir.appendingPathComponent("local.m3u8"), atomically: true, encoding: .utf8)
+        do {
+            if let audioParsed {
+                try videoParsed.rewrittenPlaylist.write(to: taskDir.appendingPathComponent("video.m3u8"), atomically: true, encoding: .utf8)
+                try audioParsed.rewrittenPlaylist.write(to: taskDir.appendingPathComponent("audio.m3u8"), atomically: true, encoding: .utf8)
+                let localMaster = HlsDownloadPlaylistParser.buildLocalMasterPlaylist(
+                    videoPlaylistName: "video.m3u8",
+                    audioPlaylistName: "audio.m3u8",
+                    audioName: masterSelection.audioDisplayName ?? item.translationName,
+                    bandwidth: masterSelection.selectedBandwidth
+                )
+                try localMaster.write(to: taskDir.appendingPathComponent("local.m3u8"), atomically: true, encoding: .utf8)
+            } else {
+                try videoParsed.rewrittenPlaylist.write(to: taskDir.appendingPathComponent("local.m3u8"), atomically: true, encoding: .utf8)
+            }
+            try JSONEncoder().encode(manifest).write(to: manifestUrl, options: .atomic)
+        } catch {
+            await finishWithError(id: itemId, message: "Не удалось сохранить офлайн-плейлист")
+            return
         }
 
         let hasCachedSegments = downloadedSegmentsCache[itemId] != nil
@@ -1048,9 +1054,6 @@ final class DownloadManager: NSObject, ObservableObject, URLSessionDownloadDeleg
         }
 
         activeManifests[itemId] = manifest
-        if let md = try? JSONEncoder().encode(manifest) {
-            try? md.write(to: manifestUrl, options: .atomic)
-        }
 
         AppDiagnostics.shared.log("[DownloadManager] Enqueued \(itemId): source=\(resolvedSourceOrigin), videoSegs=\(videoParsed.segments.count), audioSegs=\(audioParsed?.segments.count ?? 0), fMP4=\(videoParsed.isFmp4), keys=\(allResourcesKeys.count), inits=\(allResourcesInits.count), failoverHosts=\(failoverHosts.count)")
         await enqueueNextBatch(for: itemId)
@@ -1343,8 +1346,17 @@ final class DownloadManager: NSObject, ObservableObject, URLSessionDownloadDeleg
         }
 
         let finalUrl = taskDir.appendingPathComponent(comps.fileName)
-        try? FileManager.default.removeItem(at: finalUrl)
-        try? FileManager.default.moveItem(at: location, to: finalUrl)
+        do {
+            try OfflineHLSPackage.commitSegment(from: location, to: finalUrl, expectedSize: fileSize)
+        } catch {
+            Task { @MainActor in
+                guard let item = self.downloads.first(where: { $0.id == comps.itemId }),
+                      item.status == .downloading || item.status == .pending else { return }
+                self.downloadedSegmentsCache.removeValue(forKey: comps.itemId)
+                await self.finishWithError(id: comps.itemId, message: "Не удалось сохранить фрагмент на устройстве")
+            }
+            return
+        }
 
         Task { @MainActor in
             var bgTaskId: UIBackgroundTaskIdentifier = .invalid
@@ -2069,7 +2081,7 @@ final class DownloadManager: NSObject, ObservableObject, URLSessionDownloadDeleg
         if let manifest, !manifest.entries.isEmpty {
             for entry in manifest.entries {
                 let segUrl = taskDir.appendingPathComponent(entry.fileName)
-                guard fm.fileExists(atPath: segUrl.path) else { continue }
+                guard fm.fileExists(atPath: segUrl.path) else { throw OfflineHLSPackage.Invalid.incomplete }
                 let segInput = OfflineMediaRemuxer.SegmentInput(
                     url: segUrl,
                     mediaSequence: entry.mediaSequence,
@@ -2203,6 +2215,7 @@ final class DownloadManager: NSObject, ObservableObject, URLSessionDownloadDeleg
             case alreadyAssembled(Int64)
             case assembledMp4(Int64)
             case readyLocalHls(Int64)
+            case incomplete
             case skipped
         }
 
@@ -2268,6 +2281,17 @@ final class DownloadManager: NSObject, ObservableObject, URLSessionDownloadDeleg
             }
 
             // Case B: Assemble downloaded HLS segments (MPEG-TS or fMP4, muxed or split video+audio) into clean MP4
+            func verifyPackage() throws {
+                let manifestURL = taskDir.appendingPathComponent("manifest.json")
+                let manifest: DownloadManifest?
+                if fm.fileExists(atPath: manifestURL.path) {
+                    manifest = try JSONDecoder().decode(DownloadManifest.self, from: Data(contentsOf: manifestURL))
+                } else {
+                    manifest = nil // Legacy: require its on-disk playlist tree to be self-contained.
+                }
+                try OfflineHLSPackage.validate(directory: taskDir, manifest: manifest)
+            }
+            do { try verifyPackage() } catch { return .incomplete }
             let files = (try? fm.contentsOfDirectory(atPath: taskDir.path)) ?? []
             let segmentFiles = files.filter { Self.isSegmentFileName($0) }
             guard !segmentFiles.isEmpty else { return .skipped }
@@ -2307,6 +2331,7 @@ final class DownloadManager: NSObject, ObservableObject, URLSessionDownloadDeleg
             // Remux failed or failed validation: NEVER leave a broken video.mp4, preserve local.m3u8 + segments!
             try? fm.removeItem(at: tempOut)
             try? Data().write(to: taskDir.appendingPathComponent(".remux_attempted"))
+            do { try verifyPackage() } catch { return .incomplete }
             return .readyLocalHls(totalSegmentBytes)
         }.value
 
@@ -2348,6 +2373,16 @@ final class DownloadManager: NSObject, ObservableObject, URLSessionDownloadDeleg
                     subtitle: "«\(itemTitle)» сохранено",
                     icon: "checkmark.circle.fill"
                 )
+            }
+        case .incomplete:
+            downloadedSegmentsCache.removeValue(forKey: itemId)
+            if silent {
+                updateItem(id: itemId) {
+                    $0.status = .failed
+                    $0.errorMessage = "Загрузка неполная. Возобновите скачивание."
+                }
+            } else {
+                await finishWithError(id: itemId, message: "Загрузка неполная. Возобновите скачивание.")
             }
         case .skipped:
             break

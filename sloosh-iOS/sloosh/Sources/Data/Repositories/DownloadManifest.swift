@@ -1,4 +1,9 @@
 import Foundation
+#if canImport(Darwin)
+import Darwin
+#elseif canImport(Glibc)
+import Glibc
+#endif
 
 struct DownloadManifest: Codable {
     let itemId: String
@@ -133,5 +138,97 @@ struct DownloadManifest: Codable {
             return false
         }
         return true
+    }
+}
+
+
+/// Disk, not the delegate index cache, is authoritative for an offline HLS package.
+enum OfflineHLSPackage {
+    enum Invalid: Error { case file, playlist, incomplete }
+
+    static func commitSegment(from temp: URL, to destination: URL, expectedSize: Int64) throws {
+        let fm = FileManager.default
+        guard expectedSize > 0 else { throw Invalid.file }
+        try fm.createDirectory(at: destination.deletingLastPathComponent(), withIntermediateDirectories: true)
+        guard regularSize(temp) == expectedSize else { throw Invalid.file }
+        // POSIX rename atomically replaces a sibling on the same volume. On
+        // another volume, stage a checked copy next to the destination first.
+        if rename(temp.path, destination.path) != 0 {
+            let code = errno
+            guard code == EXDEV else { throw NSError(domain: NSPOSIXErrorDomain, code: Int(code)) }
+            let stage = destination.deletingLastPathComponent()
+                .appendingPathComponent(".segment-" + UUID().uuidString)
+            defer { try? fm.removeItem(at: stage) }
+            try fm.copyItem(at: temp, to: stage)
+            guard regularSize(stage) == expectedSize else { throw Invalid.file }
+            guard rename(stage.path, destination.path) == 0 else {
+                throw NSError(domain: NSPOSIXErrorDomain, code: Int(errno))
+            }
+        }
+        guard regularSize(destination) == expectedSize else { throw Invalid.file }
+    }
+
+    private static func regularSize(_ url: URL) -> Int64? {
+        guard let a = try? FileManager.default.attributesOfItem(atPath: url.path),
+              a[.type] as? FileAttributeType == .typeRegular else { return nil }
+        return (a[.size] as? NSNumber)?.int64Value
+    }
+
+    /// The app writes flat, local-only playlists. Check actual referenced tracks, segments, keys
+    /// and maps as well as the expected manifest, so neither a truncated playlist nor a
+    /// partially written package can earn a completion notification.
+    static func validate(directory: URL, manifest: DownloadManifest?) throws {
+        var seen = Set<String>(), active = Set<String>(), media = Set<String>()
+        func member(_ name: String) throws -> URL {
+            guard !name.isEmpty, name != ".", name != "..", !name.contains("/"),
+                  !name.contains("\\"), !name.contains(":") else { throw Invalid.file }
+            let url = directory.appendingPathComponent(name)
+            guard (regularSize(url) ?? 0) > 0 else { throw Invalid.file }
+            return url
+        }
+        func scan(_ name: String) throws {
+            if seen.contains(name) { return }
+            guard active.insert(name).inserted, active.count <= 3 else { throw Invalid.playlist }
+            defer { active.remove(name) }
+            let url = try member(name)
+            let lines = try String(contentsOf: url, encoding: .utf8).components(separatedBy: .newlines)
+                .map { $0.trimmingCharacters(in: .whitespaces) }.filter { !$0.isEmpty }
+            guard lines.first == "#EXTM3U" else { throw Invalid.playlist }
+            var playableEntries = 0
+            for line in lines.dropFirst() {
+                if line.hasPrefix("#") {
+                    if let start = line.range(of: "URI=\"") {
+                        let rest = line[start.upperBound...]
+                        guard let end = rest.firstIndex(of: "\"") else { throw Invalid.playlist }
+                        let local = String(rest[..<end])
+                        if local.lowercased().hasSuffix(".m3u8") { try scan(local) }
+                        else {
+                            let path = try member(local)
+                            if line.hasPrefix("#EXT-X-KEY:"), regularSize(path) != 16 { throw Invalid.file }
+                        }
+                    }
+                } else {
+                    if line.lowercased().hasSuffix(".m3u8") { try scan(line) }
+                    else { _ = try member(line); media.insert(line) }
+                    playableEntries += 1
+                }
+            }
+            guard playableEntries > 0 else { throw Invalid.playlist }
+            seen.insert(name)
+        }
+        try scan("local.m3u8")
+        guard !media.isEmpty else { throw Invalid.incomplete }
+        if let m = manifest {
+            guard !m.entries.isEmpty, Set(m.entries.map(\.fileName)) == media else { throw Invalid.incomplete }
+            if m.isSplitAudio && (!seen.contains("video.m3u8") || !seen.contains("audio.m3u8")) {
+                throw Invalid.incomplete
+            }
+            for entry in m.entries {
+                let seg = try member(entry.fileName)
+                if let length = entry.byteRangeLength, length > 0, regularSize(seg) != length { throw Invalid.file }
+                if let key = entry.keyFileName, regularSize(try member(key)) != 16 { throw Invalid.file }
+                if let map = entry.initFileName { _ = try member(map) }
+            }
+        }
     }
 }
