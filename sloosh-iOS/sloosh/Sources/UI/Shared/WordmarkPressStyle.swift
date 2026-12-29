@@ -1,27 +1,34 @@
 import SwiftUI
 import Combine
 
-/// Clock and transition state of an individual *pressed* wordmark. There is
-/// no repeating animation in the idle state, and re-pressing during release
-/// continues from its current intensity instead of flashing or jumping.
+/// A short optical impulse starts on contact, not after a full animation
+/// frame. The light stays alive during a hold; a separate signed pose springs
+/// through its neutral position on release rather than just scaling back.
 struct WordmarkPressMotion: Equatable {
-    static let frameInterval = 1.0 / 30.0
-    static let attackDuration = 0.085
-    static let releaseDuration = 0.18
+    static let frameInterval = 1.0 / 60.0
+    static let attackDuration = 0.065
+    static let releaseDuration = 0.27
 
     enum Phase: Equatable {
         case idle
-        case held(start: TimeInterval, offset: TimeInterval, initial: Double)
-        case releasing(start: TimeInterval, time: TimeInterval, initial: Double)
+        case held(start: TimeInterval, offset: TimeInterval, initial: Double, pose: Double)
+        case releasing(start: TimeInterval, time: TimeInterval, initial: Double, pose: Double)
     }
 
     struct Sample: Equatable {
         let elapsed: TimeInterval
         let amount: Double
-        var scaleX: CGFloat { CGFloat(1 - 0.027 * amount) }
-        var scaleY: CGFloat { CGFloat(1 - 0.043 * amount) }
+        let pose: Double
+        // Slight widening/vertical compression, tilt and displacement are
+        // independent from the passing light. Never change the hit envelope.
+        var scaleX: CGFloat { CGFloat(1 + 0.016 * pose) }
+        var scaleY: CGFloat { CGFloat(1 - 0.035 * pose) }
+        var rotationDegrees: Double { -3.4 * pose + 0.48 * amount * sin(elapsed * 5.2) }
+        var offsetY: CGFloat { CGFloat(2.2 * pose) }
+        var flex: Double { pose }
 
-        static let idle = Sample(elapsed: 0, amount: 0)
+        static let idle = Sample(elapsed: 0, amount: 0, pose: 0)
+        static let initialContact = Sample(elapsed: 0, amount: 0.58, pose: 0.24)
     }
 
     private(set) var phase: Phase = .idle
@@ -29,7 +36,7 @@ struct WordmarkPressMotion: Equatable {
     var needsTimeline: Bool { phase != .idle }
 
     var releaseDeadline: TimeInterval? {
-        guard case .releasing(let start, _, _) = phase else { return nil }
+        guard case .releasing(let start, _, _, _) = phase else { return nil }
         return start + Self.releaseDuration
     }
 
@@ -44,18 +51,23 @@ struct WordmarkPressMotion: Equatable {
         switch phase {
         case .idle:
             return .idle
-        case .held(let start, let offset, let initial):
+        case .held(let start, let offset, let initial, let pose):
             let dt = max(0, now - start)
             let progress = min(1, dt / Self.attackDuration)
             let ease = 1 - pow(1 - progress, 3)
-            return Sample(elapsed: offset + dt, amount: initial + (1 - initial) * ease)
-        case .releasing(let start, let time, let initial):
-            let progress = min(1, max(0, now - start) / Self.releaseDuration)
+            return Sample(elapsed: offset + dt, amount: initial + (1 - initial) * ease,
+                          pose: pose + (1 - pose) * ease)
+        case .releasing(let start, let time, let initial, let pose):
+            let dt = max(0, now - start)
+            let progress = min(1, dt / Self.releaseDuration)
             if progress >= 1 { return .idle }
-            // Freeze the moving crest at release and fade the same pixels back
-            // to their original color; the ink scale restores continuously.
+            // The ink visibly springs past neutral and settles; the front
+            // drifts slightly while its color fades. No looping after release.
             let ease = progress * progress * (3 - 2 * progress)
-            return Sample(elapsed: time, amount: initial * (1 - ease))
+            let envelope = 1 - ease
+            let spring = cos(progress * 2 * .pi) * exp(-2.6 * progress) * envelope
+            return Sample(elapsed: time + dt * 0.65, amount: initial * envelope,
+                          pose: pose * spring)
         }
     }
 
@@ -64,22 +76,50 @@ struct WordmarkPressMotion: Equatable {
         if pressed {
             if case .held = phase { return }
             let previous = sample(at: now)
-            phase = .held(start: now, offset: previous.elapsed, initial: previous.amount)
+            // A normal quick tap must already have a light front on its first
+            // frame, even when navigation starts immediately after lift.
+            let startsFromRest = previous == .idle
+            phase = .held(start: now, offset: previous.elapsed,
+                          initial: startsFromRest ? Sample.initialContact.amount : previous.amount,
+                          pose: startsFromRest ? Sample.initialContact.pose : previous.pose)
         } else {
             guard case .held = phase else { return }
             let previous = sample(at: now)
-            phase = previous.amount > 0.001
-                ? .releasing(start: now, time: previous.elapsed, initial: previous.amount)
+            phase = previous.amount > 0.001 || abs(previous.pose) > 0.001
+                ? .releasing(start: now, time: previous.elapsed, initial: previous.amount, pose: previous.pose)
                 : .idle
         }
     }
 
     mutating func finishRelease(deadline: TimeInterval) {
-        // A cancelled release task cannot stop a newer press.
         if releaseDeadline == deadline { reset() }
     }
 
     mutating func reset() { phase = .idle }
+}
+
+/// A touch observer is visual feedback only. A drag leaving the small tap
+/// slop ends it; no resulting gesture can activate a button or navigation.
+struct WordmarkContactTracking: Equatable {
+    static let movementLimit: CGFloat = 9
+    private(set) var origin: CGPoint?
+
+    var isDown: Bool { origin != nil }
+
+    mutating func begin(at point: CGPoint) {
+        origin = point.x.isFinite && point.y.isFinite ? point : nil
+    }
+
+    mutating func move(to point: CGPoint) {
+        guard let origin else { return }
+        let dx = point.x - origin.x, dy = point.y - origin.y
+        if !dx.isFinite || !dy.isFinite ||
+            dx * dx + dy * dy > Self.movementLimit * Self.movementLimit {
+            end()
+        }
+    }
+
+    mutating func end() { origin = nil }
 }
 
 /// nil means a passive wordmark, not an idle button. Passive titles never
@@ -107,13 +147,37 @@ extension EnvironmentValues {
     }
 }
 
-/// Keep native Button/NavigationLink touch arbitration. Only the wordmark
-/// renderer consumes isPressed; neither the surrounding tap area nor other
-/// row content is transformed. No separate gesture can steal a scroll or tap.
+/// The native Button/NavigationLink is the only control that can activate its
+/// action. A passive contact observer supplies earlier ink feedback inside
+/// scrolling containers, where the system may delay isPressed until the tap
+/// is disambiguated. Keyboard/accessible activation still uses isPressed.
 struct WordmarkPressStyle: ButtonStyle {
     func makeBody(configuration: Configuration) -> some View {
-        configuration.label
-            .environment(\.wordmarkPressState, configuration.isPressed)
+        WordmarkPressLabel(configuration: configuration)
+    }
+}
+
+private struct WordmarkPressLabel: View {
+    let configuration: ButtonStyle.Configuration
+    @Environment(\.isEnabled) private var enabled
+    @Environment(\.scenePhase) private var scenePhase
+    @State private var touching = false
+
+    private var active: Bool { enabled && scenePhase == .active }
+
+    var body: some View {
+        let label = configuration.label
+            .environment(\.wordmarkPressState, active && (touching || configuration.isPressed))
+        #if canImport(UIKit)
+        label
+            .simultaneousGesture(WordmarkTouchObserver { touching = $0 }, isEnabled: active)
+            .onChange(of: active) { _, isActive in
+                if !isActive { touching = false }
+            }
+            .onDisappear { touching = false }
+        #else
+        label
+        #endif
     }
 }
 
@@ -167,22 +231,34 @@ private struct WordmarkPressInkSurface<Content: View>: View {
     private var activeControl: Bool { controlEnabled && scenePhase == .active }
     private var canAnimate: Bool { visible && allowsMotion && activeControl }
     private var animatedPress: Bool { canAnimate && pressed }
-    private var shouldTick: Bool { canAnimate && motion.needsTimeline }
+    private var shouldTick: Bool { canAnimate && (pressed || motion.needsTimeline) }
     private var staticPress: Bool { activeControl && pressed && !allowsMotion }
 
     var body: some View {
         TimelineView(.animation(minimumInterval: WordmarkPressMotion.frameInterval, paused: !shouldTick)) { timeline in
-            let sample = shouldTick ? motion.sample(at: timeline.date.timeIntervalSinceReferenceDate) : .idle
+            // The very first body after the contact already shows a front;
+            // it does not wait for onChange to initialize the clock.
+            let sample = shouldTick
+                ? (motion.needsTimeline ? motion.sample(at: timeline.date.timeIntervalSinceReferenceDate) : .initialContact)
+                : .idle
             let amount = Float(sample.amount)
             let time = Float(sample.elapsed)
+            let flex = Float(sample.flex)
             content
                 .visualEffect { ink, proxy in
-                    ink.colorEffect(
+                    ink.distortionEffect(
+                        ShaderLibrary.wordmarkPressFlex(.float2(proxy.size), .float(time), .float(flex)),
+                        maxSampleOffset: CGSize(width: 3, height: 3),
+                        isEnabled: abs(flex) > 0.001
+                    )
+                    .colorEffect(
                         ShaderLibrary.wordmarkPressWave(.float2(proxy.size), .float(time), .float(amount)),
                         isEnabled: amount > 0.001
                     )
                 }
                 .scaleEffect(x: sample.scaleX, y: sample.scaleY, anchor: .center)
+                .rotationEffect(.degrees(sample.rotationDegrees))
+                .offset(y: sample.offsetY)
                 // No sweep, scale, or animated flash with accessibility/power
                 // constraints. A quiet stationary response still confirms a tap.
                 .opacity(staticPress ? 0.86 : 1)

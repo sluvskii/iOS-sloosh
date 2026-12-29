@@ -214,9 +214,8 @@ static inline float2 posterLattice(float2 point, float pitch) {
     return half4(half3(ink), color.a);
 }
 
-// A restrained optical press gleam for *existing* wordmark ink. Reuse the
-// poster skeleton's flowing front and lattice, not its surface/feather mask.
-// There is no sampling outside the current pixel, no new alpha and no plate.
+// A pearlescent front for *existing* wordmark ink. Reuse the poster
+// skeleton's warped flow and halftone lattice, not its surface/feather mask.
 static inline half4 wordmarkPressInk(
     float2 position, half4 color, float2 size, float time, float amount
 ) {
@@ -224,46 +223,72 @@ static inline half4 wordmarkPressInk(
     float strength = clamp(amount, 0.0, 1.0);
     float u = max(time, 0.0) * 1.22;
     float2 p = (position - 0.5 * size) / size;
-    // The same organic advection as posterHalftoneWave, at a quieter amplitude.
     float2 flow = float2(
         sin(5.3 * p.y - u * 1.7 + 1.2 * sin(3.6 * p.x + u)),
         cos(5.8 * p.x + u * 1.3 + 1.1 * cos(4.2 * p.y - u))
     );
-    float2 warped = p + 0.026 * flow;
-    float angle = 0.62 + 0.16 * sin(u + 0.45);
+    float2 warped = p + 0.034 * flow;
+    float angle = 0.66 + 0.19 * sin(u + 0.45);
     float2 axis = float2(cos(angle), sin(angle));
     float across = dot(warped, axis);
     float along = dot(warped, float2(-axis.y, axis.x));
-    float bend = 0.075 * sin(5.2 * along - u * 1.6) + 0.35 * along * along * along;
-    // Begin with the crest entering the left edge; a normal short tap can
-    // show it, and a long hold travels smoothly without a flashing loop seam.
-    float travel = (across + bend) * 0.82 + 0.27 - u * 0.53;
+    float bend = 0.09 * sin(5.2 * along - u * 1.6) + 0.35 * along * along * along;
+    // The first frame puts the luminous front on existing central ink, not
+    // offscreen. Broad, softly curved crest + a fine crystallized core.
+    float travel = (across + bend) * 0.82 + 0.025 - u * 0.63;
     float d = fract(travel + 0.5) - 0.5;
-    float crest = exp(-72.0 * d * d) * (1.0 - smoothstep(0.37, 0.49, abs(d)));
+    float crest = exp(-40.0 * d * d) * (1.0 - smoothstep(0.31, 0.46, abs(d)));
+    float core = exp(-170.0 * d * d);
     float shortSide = min(size.x, size.y);
-    float2 grid = posterLattice(position + min(shortSide, 64.0) * 0.014 * flow,
-                               clamp(shortSide * 0.037, 1.5, 2.45));
-    float dots = 1.0 - smoothstep(0.16, 0.39, length(fract(grid) - 0.5));
-    float sheen = crest * (0.78 + 0.22 * dots);
+    float2 grid = posterLattice(position + min(shortSide, 64.0) * 0.022 * flow,
+                               clamp(shortSide * 0.041, 1.55, 2.55));
+    float dots = 1.0 - smoothstep(0.15, 0.43, length(fract(grid) - 0.5));
+    float sheen = clamp(crest * 0.75 + core * dots * 0.25, 0.0, 1.0);
 
-    // Work in straight RGB, then restore the *exact* source alpha. Even
-    // antialiased edges retain their coverage. White ink has a moving bright
-    // crest against a slightly dimmed base; black ink gains only charcoal
-    // sheen on light backgrounds. Saturated brands get less neutral lift.
+    // Preserve the original pixels AWAY from the front. The previous base
+    // dimming confused the effect with default button opacity. Neutral ink
+    // gets a clearly visible cool/mint pearl; actual colored brands retain
+    // their color ordering and get only a bounded neutral specular lift.
     float alpha = float(color.a);
     float3 ink = clamp(float3(color.rgb) / alpha, 0.0, 1.0);
     float chroma = max(ink.r, max(ink.g, ink.b)) - min(ink.r, min(ink.g, ink.b));
     float luminance = dot(ink, float3(0.2126, 0.7152, 0.0722));
-    float brightInk = smoothstep(0.40, 0.88, luminance);
-    float lift = mix(0.24, 0.12, smoothstep(0.12, 0.55, chroma));
-    float3 base = ink * (1.0 - strength * (0.035 + 0.105 * brightInk));
-    float3 highlight = mix(ink, float3(1.0), strength * lift);
-    float3 result = mix(base, highlight, sheen);
+    float pearlescence = smoothstep(-0.15, 0.15, d + 0.04 * flow.y);
+    float brightInk = smoothstep(0.42, 0.88, luminance);
+    float3 darkPearl = mix(float3(0.24, 0.39, 0.45), float3(0.39, 0.46, 0.22), pearlescence);
+    float3 lightPearl = mix(float3(0.48, 0.88, 1.0), float3(0.83, 1.0, 0.48), pearlescence);
+    float3 neutralPearl = mix(darkPearl, lightPearl, brightInk);
+    float3 brandPearl = mix(ink, float3(1.0), 0.31);
+    float3 highlight = mix(neutralPearl, brandPearl, smoothstep(0.08, 0.34, chroma));
+    float3 result = mix(ink, highlight, strength * sheen);
     return half4(half3(clamp(result, 0.0, 1.0) * alpha), color.a);
+}
+
+// A small moving flex across the letters, independent from brightness.
+// It tapers to zero at the view edges, so a wordmark filling its slot is not
+// cropped. Maximum source offset below 3pt per axis at every frame.
+static inline float2 wordmarkPressFlexPosition(
+    float2 position, float2 size, float time, float pose
+) {
+    if (min(size.x, size.y) < 1.0 || abs(pose) <= 0.001) return position;
+    float2 uv = clamp(position / size, 0.0, 1.0);
+    float edge = smoothstep(0.0, 0.13, uv.x) * (1.0 - smoothstep(0.87, 1.0, uv.x))
+               * smoothstep(0.0, 0.16, uv.y) * (1.0 - smoothstep(0.84, 1.0, uv.y));
+    float t = max(0.0, time) * 4.7;
+    float wave = sin(6.6 * uv.x - t + 0.9 * sin(5.1 * uv.y + t * 0.65));
+    float curl = cos(6.1 * uv.y + 3.2 * uv.x - t * 0.72);
+    float2 bend = float2(1.25 * curl, 2.45 * wave);
+    return position + bend * edge * clamp(pose, -1.0, 1.0);
 }
 
 [[ stitchable ]] half4 wordmarkPressWave(
     float2 position, half4 color, float2 size, float time, float amount
 ) {
     return wordmarkPressInk(position, color, size, time, amount);
+}
+
+[[ stitchable ]] float2 wordmarkPressFlex(
+    float2 position, float2 size, float time, float pose
+) {
+    return wordmarkPressFlexPosition(position, size, time, pose);
 }
