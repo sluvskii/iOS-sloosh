@@ -979,7 +979,11 @@ struct CatalogSearchTests {
               genreCatalogSource.contains("discoveryCategory?.accepts(item) != false") &&
               genreCatalogSource.contains("discoveryCategory ?? CatalogGenreDiscovery.wordmark(for: genre)") &&
               genreCatalogSource.contains("GenreWordmark(category: wordmarkCategory, width: 128, height: 30)") &&
-              genreCatalogSource.contains("Set(items.map(\\.artworkIdentifier))"),
+              genreCatalogSource.contains("Set(replacing ? [] : items.map(\\.artworkIdentifier))") &&
+              genreCatalogSource.contains("existing.insert($0.artworkIdentifier).inserted") &&
+              genreCatalogSource.contains("filterValidItems(response.allItems)") &&
+              genreCatalogSource.contains("filters: filters, cursor: requestCursor") &&
+              genreCatalogSource.contains("nextCursor = requestCursor"),
               "Opened genre catalog uses the selected route, correct branch, typed pagination identity and compact logo header")
         guard let brandRailStart = searchViewSource.range(of: "private struct StudioBrandRail: View {") else {
             fatalError("Missing discovery studio/streaming rail")
