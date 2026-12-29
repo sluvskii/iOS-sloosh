@@ -19,4 +19,10 @@ let capped = PlayerCheckpoint.read(file)
 precondition(capped.count == 32 && capped.allSatisfy { $0.hasSuffix(" ready") })
 print("PASS legacy import, privacy, dismissal, background, repeated launches and bounded history")
 SWIFT
-swift "$tmp/main.swift" "$tmp/events"
+swiftc "$tmp/main.swift" -o "$tmp/player-checkpoints"
+"$tmp/player-checkpoints" "$tmp/events"
+
+# Test the independent diagnostic privacy policy on inert fixtures.
+swiftc -parse-as-library sloosh/Sources/App/DiagnosticLogPrivacy.swift \
+  Tests/DiagnosticLogPrivacyTests.swift -o "$tmp/diagnostic-privacy"
+"$tmp/diagnostic-privacy"

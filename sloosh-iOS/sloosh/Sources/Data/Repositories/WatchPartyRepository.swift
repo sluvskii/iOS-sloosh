@@ -51,6 +51,7 @@ public final class WatchPartyRepository: ObservableObject {
 
     // MARK: - Private State
 
+    private var observationGeneration: UUID?
     private var realtimeStreamTask: Task<Void, Never>?
     private var pollingTask: Task<Void, Never>?
     private var toastDismissTask: Task<Void, Never>?
@@ -817,10 +818,10 @@ public final class WatchPartyRepository: ObservableObject {
             do {
                 let (_, resp) = try await URLSession.shared.data(for: req)
                 if let http = resp as? HTTPURLResponse, !(200...299).contains(http.statusCode) {
-                    AppDiagnostics.shared.log("WatchPartyRepository: Failed to write to chats/\(chatId)/watch_party: \(http.statusCode)")
+                    AppDiagnostics.shared.log("WatchPartyRepository: Failed to write to chat watch party: \(http.statusCode)")
                 }
             } catch {
-                AppDiagnostics.shared.log("WatchPartyRepository: Error writing to chats/\(chatId)/watch_party: \(error)")
+                AppDiagnostics.shared.log("WatchPartyRepository: Error writing to chat watch party: \(DiagnosticLogPrivacy.errorSummary(error))")
             }
         }
 
@@ -882,7 +883,7 @@ public final class WatchPartyRepository: ObservableObject {
                 let (data, resp) = try await URLSession.shared.data(from: url)
                 guard let http = resp as? HTTPURLResponse, (200...299).contains(http.statusCode) else { continue }
                 if data.isEmpty || String(data: data, encoding: .utf8) == "null" { continue }
-                if let decoded = try? JSONDecoder().decode(WatchPartySession.self, from: data) {
+                if let decoded = try? JSONDecoder().decode(WatchPartySession.self, from: data), decoded.id == partyId {
                     fetchedSession = decoded
                     activeTargetUrl = url
                     break
@@ -991,7 +992,7 @@ public final class WatchPartyRepository: ObservableObject {
                 }
             }
         } catch {
-            AppDiagnostics.shared.log("WatchPartyRepository: Failed to accept invite from chat: \(error)")
+            AppDiagnostics.shared.log("WatchPartyRepository: Failed to accept invite from chat: \(DiagnosticLogPrivacy.errorSummary(error))")
         }
     }
 
@@ -1004,6 +1005,7 @@ public final class WatchPartyRepository: ObservableObject {
         let myId = currentUserId
         let myName = currentUserName
 
+        observationGeneration = nil
         realtimeStreamTask?.cancel()
         realtimeStreamTask = nil
         pollingTask?.cancel()
@@ -1397,6 +1399,8 @@ public final class WatchPartyRepository: ObservableObject {
     private func startObservingSession(chatId: String, partyId: String) {
         realtimeStreamTask?.cancel()
         pollingTask?.cancel()
+        let generation = UUID()
+        observationGeneration = generation
 
         // 1. Firebase SSE fallback stream (stays quiet while primary WebSocket is healthy)
         realtimeStreamTask = Task { [weak self] in
@@ -1435,7 +1439,7 @@ public final class WatchPartyRepository: ObservableObject {
                         } else if trimmed.hasPrefix("data: ") {
                             let dataStr = String(trimmed.dropFirst(6)).trimmingCharacters(in: .whitespaces)
                             if currentEvent == "put" || currentEvent == "patch" {
-                                await self.handleStreamPayload(dataStr, chatId: chatId, partyId: partyId)
+                                await self.handleStreamPayload(dataStr, chatId: chatId, partyId: partyId, generation: generation)
                             }
                         }
                     }
@@ -1455,93 +1459,74 @@ public final class WatchPartyRepository: ObservableObject {
                 try? await Task.sleep(nanoseconds: sleepSec * 1_000_000_000)
                 if Task.isCancelled { break }
                 if !SlooshRealtimeClient.shared.isConnected {
-                    await self?.pollSessionState(chatId: chatId, partyId: partyId)
+                    await self?.pollSessionState(chatId: chatId, partyId: partyId, generation: generation)
                 }
             }
         }
     }
 
-    private func handleStreamPayload(_ jsonString: String, chatId: String, partyId: String) async {
-        guard let data = jsonString.data(using: .utf8),
+    private func isCurrentObservation(partyId: String, generation: UUID) -> Bool {
+        observationGeneration == generation && activeSession?.id == partyId
+    }
+
+    private func handleStreamPayload(_ jsonString: String, chatId: String, partyId: String, generation: UUID) async {
+        guard isCurrentObservation(partyId: partyId, generation: generation),
+              let data = jsonString.data(using: .utf8),
               let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
-              let path = json["path"] as? String else {
+              let path = json["path"] as? String else { return }
+        if path == "/", let dict = json["data"] as? [String: Any],
+           let encoded = try? JSONSerialization.data(withJSONObject: dict),
+           let remote = try? JSONDecoder().decode(WatchPartySession.self, from: encoded) {
+            guard remote.id == partyId else { return }
+            processRemoteSessionUpdate(remote)
             return
         }
-
-        let rawData = json["data"]
-
-        if path == "/" {
-            if let dict = rawData as? [String: Any],
-               let encoded = try? JSONSerialization.data(withJSONObject: dict),
-               let remote = try? JSONDecoder().decode(WatchPartySession.self, from: encoded) {
-                await MainActor.run {
-                    self.processRemoteSessionUpdate(remote)
-                }
-            } else if rawData is NSNull {
-                await MainActor.run {
-                    self.leaveSession()
-                }
-            }
-        } else if path == "/playback" || path.hasPrefix("/playback") {
-            if let dict = rawData as? [String: Any],
-               let encoded = try? JSONSerialization.data(withJSONObject: dict),
-               let playback = try? JSONDecoder().decode(WatchPartyPlayback.self, from: encoded) {
-                await MainActor.run {
-                    if var current = self.activeSession {
-                        current.playback = playback
-                        self.processRemoteSessionUpdate(current)
-                    }
-                }
-            } else {
-                await self.pollSessionState(chatId: chatId, partyId: partyId)
-            }
-        } else {
-            await self.pollSessionState(chatId: chatId, partyId: partyId)
-        }
+        // The stream is on the mutable chat alias. A partial event or null carries
+        // no room identity: reconcile a tagged snapshot rather than applying it to the active room.
+        await pollSessionState(chatId: chatId, partyId: partyId, generation: generation,
+                               confirmRemoval: path == "/" && json["data"] is NSNull)
     }
 
-    private func pollSessionState(chatId: String, partyId: String) async {
-        // Poll primary chat path first, fallback to watch_parties/{partyId}
+    private func pollSessionState(chatId: String, partyId: String, generation: UUID, confirmRemoval: Bool = false) async {
+        guard isCurrentObservation(partyId: partyId, generation: generation) else { return }
         let query = await freshAuthQueryParam()
-        let primaryUrl = URL(string: "\(databaseBaseURL)/chats/\(chatId)/watch_party.json\(query)")
-        let fallbackUrl = URL(string: "\(databaseBaseURL)/watch_parties/\(partyId).json\(query)")
-
-        var fetchedData: Data?
-        if let primaryUrl {
-            do {
-                let (data, resp) = try await URLSession.shared.data(from: primaryUrl)
-                syncServerTime(from: resp)
-                if let http = resp as? HTTPURLResponse {
-                    if http.statusCode == 401 {
-                        _ = await AuthRepository.shared.ensureFreshToken(force: true)
-                        return
-                    }
-                    if (200...299).contains(http.statusCode) && !data.isEmpty && String(data: data, encoding: .utf8) != "null" {
-                        fetchedData = data
-                    }
-                }
-            } catch {}
+        let paths = ["chats/\(chatId)/watch_party", "watch_parties/\(partyId)"]
+        var confirmedMissing = 0
+        for path in paths {
+            guard isCurrentObservation(partyId: partyId, generation: generation),
+                  let url = URL(string: "\(databaseBaseURL)/\(path).json\(query)") else { return }
+            guard let (data, response) = try? await URLSession.shared.data(from: url),
+                  let http = response as? HTTPURLResponse else { continue }
+            guard isCurrentObservation(partyId: partyId, generation: generation) else { return }
+            syncServerTime(from: http)
+            if http.statusCode == 401 {
+                _ = await AuthRepository.shared.ensureFreshToken(force: true)
+                return
+            }
+            guard (200...299).contains(http.statusCode) else { continue }
+            if String(data: data, encoding: .utf8)?.trimmingCharacters(in: .whitespacesAndNewlines) == "null" {
+                confirmedMissing += 1
+                continue
+            }
+            guard let remote = try? JSONDecoder().decode(WatchPartySession.self, from: data),
+                  remote.id == partyId else { continue }
+            processRemoteSessionUpdate(remote)
+            return
         }
-        if fetchedData == nil, let fallbackUrl {
-            do {
-                let (data, resp) = try await URLSession.shared.data(from: fallbackUrl)
-                syncServerTime(from: resp)
-                if let http = resp as? HTTPURLResponse, (200...299).contains(http.statusCode), !data.isEmpty && String(data: data, encoding: .utf8) != "null" {
-                    fetchedData = data
-                }
-            } catch {}
-        }
-
-        guard let data = fetchedData, let remote = try? JSONDecoder().decode(WatchPartySession.self, from: data) else { return }
-
-        await MainActor.run {
-            self.processRemoteSessionUpdate(remote)
+        // The observed room was removed, not a local user's request to leave. Never
+        // write a close event to a chat alias which could now point at a different room.
+        if confirmRemoval, confirmedMissing == paths.count,
+           isCurrentObservation(partyId: partyId, generation: generation), var ended = activeSession {
+            ended.status = .closed
+            processRemoteSessionUpdate(ended)
         }
     }
 
     private func processRemoteSessionUpdate(_ remote: WatchPartySession, wsSeq: Int? = nil) {
+        guard activeSession?.id == remote.id else { return }
         // 1. Check if session was terminated
         if remote.status == .closed {
+            observationGeneration = nil
             let friendName = peerUser?.displayTitle ?? "Друг"
             showToast("\(friendName) вышел из совместного просмотра")
             AppDiagnostics.shared.log("[WatchParty] Remote session closed by \(friendName)")

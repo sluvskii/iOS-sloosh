@@ -2435,6 +2435,13 @@ public final class MessengerRepository: ObservableObject {
             self.subscribedChannels = loadSubscribedChannelsFromDisk(userId: targetUid)
         }
 
+        // A 2xx alone is not a valid Firebase snapshot. A JSON null, however, really is empty.
+        func firebaseMap(_ data: Data) -> [String: Any]? {
+            guard let json = try? JSONSerialization.jsonObject(with: data, options: [.fragmentsAllowed]) else { return nil }
+            if json is NSNull { return [:] }
+            return json as? [String: Any]
+        }
+
         // 1. Read user's subscription IDs and per-channel mute flags.
         var subscribedIds = Set<String>()
         var remoteMutedIds = Set<String>()
@@ -2442,16 +2449,12 @@ public final class MessengerRepository: ObservableObject {
         if let subUrl = await makeURL(path: "user_channel_subscriptions/\(targetUid)"),
            let (data, response) = try? await URLSession.shared.data(from: subUrl),
            let httpResp = response as? HTTPURLResponse, (200...299).contains(httpResp.statusCode),
-           accountScope == targetUid {
+           accountScope == targetUid, let rawDict = firebaseMap(data) {
             didFetchSubscriptions = true
-            let trimmed = String(data: data, encoding: .utf8)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
-            if !data.isEmpty && trimmed != "null",
-               let rawDict = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any] {
-                for (chId, val) in rawDict where MessageMutation.validKey(chId) {
-                    subscribedIds.insert(chId)
-                    if let obj = val as? [String: Any], (obj["isMuted"] as? Bool) == true {
-                        remoteMutedIds.insert(chId)
-                    }
+            for (chId, val) in rawDict where MessageMutation.validKey(chId) {
+                subscribedIds.insert(chId)
+                if let obj = val as? [String: Any], (obj["isMuted"] as? Bool) == true {
+                    remoteMutedIds.insert(chId)
                 }
             }
         }
@@ -2462,17 +2465,20 @@ public final class MessengerRepository: ObservableObject {
         if let allChannelsUrl = await makeURL(path: "channels"),
            let (channelsData, resp2) = try? await URLSession.shared.data(from: allChannelsUrl),
            let httpResp2 = resp2 as? HTTPURLResponse, (200...299).contains(httpResp2.statusCode),
-           accountScope == targetUid {
+           accountScope == targetUid, let rawDict = firebaseMap(channelsData) {
             didFetchChannels = true
-            let trimmed = String(data: channelsData, encoding: .utf8)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
-            if !channelsData.isEmpty && trimmed != "null",
-               let rawDict = (try? JSONSerialization.jsonObject(with: channelsData)) as? [String: Any] {
-                for (chId, val) in rawDict {
-                    if let chDict = val as? [String: Any],
-                       let ch = parseChannelDict(chDict, fallbackId: chId) {
-                        canonicalById[ch.id] = ch
-                    }
+            for (chId, val) in rawDict {
+                guard MessageMutation.validKey(chId), var chDict = val as? [String: Any] else {
+                    didFetchChannels = false
+                    break
                 }
+                // /channels/{id} is authoritative; older records may contain a stale embedded ID.
+                chDict["id"] = chId
+                guard let ch = parseChannelDict(chDict, fallbackId: chId) else {
+                    didFetchChannels = false
+                    break
+                }
+                canonicalById[chId] = ch
             }
         }
 
@@ -2486,33 +2492,24 @@ public final class MessengerRepository: ObservableObject {
             savePublicChannelsToDisk(publicList)
         }
 
-        guard didFetchSubscriptions || didFetchChannels else {
+        guard didFetchSubscriptions else {
             return self.subscribedChannels
         }
 
-        if didFetchSubscriptions {
-            var nextMuted = Set<String>()
-            for chId in subscribedIds {
-                let muted = remoteMutedIds.contains(chId)
-                if muted { nextMuted.insert(chId) }
-                UserDefaults.standard.set(muted, forKey: ChannelPolicy.muteDefaultsKey(accountId: targetUid, channelId: chId))
-            }
-            self.channelMutedIds = nextMuted
+        var nextMuted = Set<String>()
+        for chId in subscribedIds {
+            let muted = remoteMutedIds.contains(chId)
+            if muted { nextMuted.insert(chId) }
+            UserDefaults.standard.set(muted, forKey: ChannelPolicy.muteDefaultsKey(accountId: targetUid, channelId: chId))
         }
+        self.channelMutedIds = nextMuted
 
         var combinedMap: [String: ChannelModel] = [:]
         if didFetchChannels {
-            // Prune deleted channels that no longer exist in canonical /channels.
+            // Snapshot hydration may hide deleted channels in this view, never unsubscribe the user.
             for (chId, ch) in canonicalById {
                 if ch.ownerId == targetUid || subscribedIds.contains(chId) {
                     combinedMap[chId] = ch
-                }
-            }
-            if didFetchSubscriptions {
-                for orphanId in subscribedIds where canonicalById[orphanId] == nil {
-                    if let subUrl = await makeURL(path: "user_channel_subscriptions/\(targetUid)/\(orphanId)") {
-                        _ = await confirmedWrite(subUrl, method: "DELETE")
-                    }
                 }
             }
         } else {

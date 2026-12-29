@@ -1706,7 +1706,7 @@ public struct AdminDashboardView: View {
                 }
             }
         } catch {
-            AppDiagnostics.shared.log("Artwork search error: \(error)")
+            AppDiagnostics.shared.log("Artwork search error: \(DiagnosticLogPrivacy.errorSummary(error))")
         }
     }
 

@@ -1346,7 +1346,7 @@ public final class PlaybackProgressStore: ObservableObject {
 
 
     public func syncRemoteProgressToLocal(_ remoteRecords: [PlaybackProgressRecord], userId: String) async {
-        guard !userId.isEmpty else { return }
+        guard !userId.isEmpty, userId == currentUserId else { return }
         let predicate = #Predicate<ProgressRecordModel> { $0.userId == userId }
         let existing = (try? context.fetch(FetchDescriptor<ProgressRecordModel>(predicate: predicate))) ?? []
         var existingByMediaId: [String: ProgressRecordModel] = [:]
@@ -1398,6 +1398,8 @@ public final class PlaybackProgressStore: ObservableObject {
                 } else {
                     // Локальная запись новее облачной (смотрели офлайн)!
                     hasLocalNewerOrOffline = true
+                    // A losing cloud row must not rewrite the locally selected episode/voiceover.
+                    continue
                 }
             } else {
                 let model = ProgressRecordModel(

@@ -34,11 +34,106 @@ struct OfflineDownloadsTests {
         step("5/5 Testing CDN failover, manifest compatibility, and silent-audio recovery remux")
         await testFailoverCompatibilityAndSilentAudioRecovery()
 
+        testLocalPackageCompletion()
+
         if failed > 0 {
             fputs("\nOfflineDownloadsTests: \(passed) passed, \(failed) FAILED\n", stderr)
             exit(1)
         }
         print("OfflineDownloadsTests: all \(passed) checks passed")
+    }
+
+    static func testLocalPackageCompletion() {
+        let fm = FileManager.default
+        let dir = fm.temporaryDirectory.appendingPathComponent("sloosh-completion-" + UUID().uuidString)
+        defer { try? fm.removeItem(at: dir) }
+        func url(_ s: String) -> URL { dir.appendingPathComponent(s) }
+        func write(_ s: String, _ d: Data) throws { try d.write(to: url(s), options: .atomic) }
+        let manifest = DownloadManifest(itemId: "test", segmentUrls: [
+            URL(fileURLWithPath: "/synthetic/0"), URL(fileURLWithPath: "/synthetic/1")
+        ], headers: [:], keyUrl: nil, localDirectory: "test")
+        func accepts(_ m: DownloadManifest?) -> Bool {
+            do { try OfflineHLSPackage.validate(directory: dir, manifest: m); return true }
+            catch { return false }
+        }
+        let full = "#EXTM3U\n#EXTINF:4,\nsegment_0.ts\n#EXTINF:4,\nsegment_1.ts\n#EXT-X-ENDLIST"
+        do {
+            try fm.createDirectory(at: dir, withIntermediateDirectories: true)
+            try write("local.m3u8", Data(full.utf8))
+            try write("segment_0.ts", Data([1]))
+            check(!accepts(manifest), "One missing segment prevents completion on remux fallback")
+            try write("segment_1.ts", Data())
+            check(!accepts(manifest), "A zero-byte expected segment prevents completion")
+            try write("temp", Data([2, 3]))
+            try OfflineHLSPackage.commitSegment(from: url("temp"), to: url("segment_1.ts"), expectedSize: 2)
+            check(accepts(manifest), "Completes only after the final segment commits")
+            do {
+                try OfflineHLSPackage.commitSegment(from: url("absent-temp"), to: url("segment_1.ts"), expectedSize: 2)
+                check(false, "Missing temporary file must fail without replacing valid bytes")
+            } catch {
+                check((try? Data(contentsOf: url("segment_1.ts"))) == Data([2, 3]), "Failed commit keeps previously good segment")
+            }
+            try write("blocked", Data([7]))
+            try write("temp2", Data([9]))
+            do {
+                try OfflineHLSPackage.commitSegment(from: url("temp2"), to: url("blocked").appendingPathComponent("seg"), expectedSize: 1)
+                check(false, "Unwritable destination must not complete")
+            } catch { check(true, "Disk failure returned to caller; index must not advance") }
+            try write("local.m3u8", Data("#EXTM3U\nsegment_0.ts\n".utf8))
+            check(!accepts(manifest), "Playlist shortened after download cannot satisfy manifest")
+            try write("local.m3u8", Data("#EXTM3U\n#EXT-X-MEDIA:TYPE=AUDIO,URI=\"audio.m3u8\"\nvideo.m3u8".utf8))
+            try write("video.m3u8", Data("#EXTM3U\nsegment_0.ts".utf8))
+            check(!accepts(nil), "Even without a manifest, missing split-audio playlist is incomplete")
+            try write("audio.m3u8", Data("#EXTM3U\n#EXT-X-MAP:URI=\"init.mp4\"\nsegment_1.ts".utf8))
+            check(!accepts(manifest), "Missing init map prevents success")
+            try write("init.mp4", Data([4]))
+            check(accepts(manifest), "Both tracks and init are locally available")
+            try write("audio.m3u8", Data("#EXTM3U\nlocal.m3u8".utf8))
+            check(!accepts(nil), "Cyclic local playlists cannot be counted as ready")
+            // Run real parser output, with split tracks, encryption key, init
+            // maps and byte ranges (no network, no cryptographic material).
+            let videoSource = """
+            #EXTM3U
+            #EXT-X-VERSION:6
+            #EXT-X-MEDIA-SEQUENCE:0
+            #EXT-X-KEY:METHOD=AES-128,URI="fixture.key"
+            #EXT-X-MAP:URI="fixture-init.mp4"
+            #EXTINF:4.0,
+            #EXT-X-BYTERANGE:4@0
+            fixture-video.mp4
+            #EXT-X-ENDLIST
+            """
+            let audioSource = """
+            #EXTM3U
+            #EXT-X-VERSION:6
+            #EXT-X-MAP:URI="fixture-audio-init.mp4"
+            #EXTINF:4.0,
+            fixture-audio.mp4
+            #EXT-X-ENDLIST
+            """
+            let base = URL(string: "https://example.invalid/fixture.m3u8")!
+            let video = HlsDownloadPlaylistParser.parseMediaPlaylist(content: videoSource, baseUrl: base, trackKind: "video", filePrefix: "v_")
+            let audio = HlsDownloadPlaylistParser.parseMediaPlaylist(content: audioSource, baseUrl: base, trackKind: "audio", filePrefix: "a_")
+            let entries = video.segments + audio.segments
+            let split = DownloadManifest(itemId: "test-split", segmentUrls: entries.map(\.url), headers: [:],
+                keyUrl: nil, localDirectory: "test", entries: entries, isSplitAudio: true, isFmp4: true)
+            try write("local.m3u8", Data(HlsDownloadPlaylistParser.buildLocalMasterPlaylist(videoPlaylistName: "video.m3u8", audioPlaylistName: "audio.m3u8", audioName: "Test", bandwidth: 1_000_000).utf8))
+            try write("video.m3u8", Data(video.rewrittenPlaylist.utf8))
+            try write("audio.m3u8", Data(audio.rewrittenPlaylist.utf8))
+            for map in video.initMaps + audio.initMaps { try write(map.fileName, Data([1])) }
+            for seg in entries { try write(seg.fileName, Data(repeating: 1, count: Int(seg.byteRangeLength ?? 4))) }
+            guard entries.count == 2, let key = video.keys.first, let videoSegment = video.segments.first else {
+                check(false, "Split fixture parser must produce two segments and a key")
+                return
+            }
+            check(!accepts(split), "Parser-generated HLS with an absent key cannot be completed")
+            try write(key.fileName, Data(repeating: 0, count: 15))
+            check(!accepts(split), "Wrong-sized AES-128 key cannot be completed")
+            try write(key.fileName, Data(repeating: 0, count: 16))
+            check(accepts(split), "Complete parser-generated encrypted split-audio package accepted")
+            try write(videoSegment.fileName, Data([1, 2, 3]))
+            check(!accepts(split), "File shorter than expected byte-range length is incomplete")
+        } catch { check(false, "Offline package fixture failed unexpectedly: \(error)") }
     }
 
     // MARK: - 1. HLS Playlist Parser Tests

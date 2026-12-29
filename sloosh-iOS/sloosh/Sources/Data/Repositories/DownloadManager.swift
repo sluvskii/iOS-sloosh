@@ -255,11 +255,11 @@ final class DownloadManager: NSObject, ObservableObject, URLSessionDownloadDeleg
                     case .fragmentedMp4(hasMoov: true), .mpegTS:
                         // Auto-repair legacy raw-stitched fMP4 / raw-TS video.mp4 silently in background
                         if !fm.fileExists(atPath: taskDir.appendingPathComponent(".repair_attempted").path) {
-                            AppDiagnostics.shared.log("[DownloadManager] Legacy broken video.mp4 detected (\(container)) for \(item.id); attempting auto-repair...")
+                            AppDiagnostics.shared.log("[DownloadManager] Legacy broken video.mp4 detected (\(container)); attempting auto-repair...")
                             await DownloadManager.shared.finalizeAndAssembleMP4(for: item.id, silent: true)
                         }
                     case .fragmentedMp4(hasMoov: false), .unknown:
-                        AppDiagnostics.shared.log("[DownloadManager] Unplayable video.mp4 detected for \(item.id): \(container)")
+                        AppDiagnostics.shared.log("[DownloadManager] Unplayable video.mp4 detected: \(container)")
                         if fm.fileExists(atPath: taskDir.appendingPathComponent("local.m3u8").path) {
                             try? fm.removeItem(at: finalMp4)
                             let files = (try? fm.contentsOfDirectory(atPath: taskDir.path)) ?? []
@@ -645,7 +645,7 @@ final class DownloadManager: NSObject, ObservableObject, URLSessionDownloadDeleg
         forceRefresh: Bool = false
     ) async {
         guard !preparingItemIds.contains(itemId) else {
-            AppDiagnostics.shared.log("[DownloadManager] Coalesced duplicate prepareAndEnqueue for \(itemId)")
+            AppDiagnostics.shared.log("[DownloadManager] Coalesced duplicate prepareAndEnqueue")
             return
         }
         preparingItemIds.insert(itemId)
@@ -702,7 +702,7 @@ final class DownloadManager: NSObject, ObservableObject, URLSessionDownloadDeleg
             do {
                 resolved = try await resolver.resolve(iframeUrl: item.iframeUrl)
             } catch {
-                AppDiagnostics.shared.log("[DownloadManager] Primary resolver error for \(itemId): \(error.localizedDescription)")
+                AppDiagnostics.shared.log("[DownloadManager] Primary resolver error: \(DiagnosticLogPrivacy.errorSummary(error))")
             }
 
             if let resolved {
@@ -775,7 +775,7 @@ final class DownloadManager: NSObject, ObservableObject, URLSessionDownloadDeleg
 
         // 3. Multi-source fallback (or fresh backup refresh): fetch fresh Backup stream
         if streamUrlString.isEmpty {
-            AppDiagnostics.shared.log("[DownloadManager] Fetching backup stream for item \(itemId) (forceRefresh=\(forceRefresh))...")
+            AppDiagnostics.shared.log("[DownloadManager] Fetching backup stream (forceRefresh=\(forceRefresh))...")
             let isTv = item.season != nil
             if let collaps = try? await CollapsRepository.shared.fetchMedia(
                 kpId: item.kpId > 0 ? item.kpId : nil,
@@ -930,7 +930,7 @@ final class DownloadManager: NSObject, ObservableObject, URLSessionDownloadDeleg
                     }
                 }
             } catch {
-                AppDiagnostics.shared.log("[DownloadManager] Audio playlist fetch failed for \(itemId): \(error.localizedDescription)")
+                AppDiagnostics.shared.log("[DownloadManager] Audio playlist fetch failed: \(DiagnosticLogPrivacy.errorSummary(error))")
                 await finishWithError(id: itemId, message: "Не удалось загрузить аудиодорожку")
                 return
             }
@@ -972,7 +972,7 @@ final class DownloadManager: NSObject, ObservableObject, URLSessionDownloadDeleg
         // Source-switch hygiene: if source switched (e.g. Primary -> Backup) or stream layout changed,
         // wipe stale incompatible segments BEFORE writing new keys/inits/playlists so streams are NEVER mixed.
         if let prev = previousManifest, !manifest.isCompatible(with: prev) {
-            AppDiagnostics.shared.log("[DownloadManager] Stream changed for \(itemId) (\(prev.sourceOrigin)/\(prev.entries.count) -> \(manifest.sourceOrigin)/\(manifest.entries.count)); wiping incompatible segments")
+            AppDiagnostics.shared.log("[DownloadManager] Stream changed (\(prev.sourceOrigin)/\(prev.entries.count) -> \(manifest.sourceOrigin)/\(manifest.entries.count)); wiping incompatible segments")
             clearDownloadedMediaFiles(in: taskDir)
             downloadedSegmentsCache.removeValue(forKey: itemId)
             preferredHostByItem.removeValue(forKey: itemId)
@@ -997,7 +997,7 @@ final class DownloadManager: NSObject, ObservableObject, URLSessionDownloadDeleg
                 }
                 try writeExcludedFile(data: keyData, to: taskDir.appendingPathComponent(keyRes.fileName))
             } catch {
-                AppDiagnostics.shared.log("[DownloadManager] Failed to fetch key \(keyRes.fileName): \(error.localizedDescription)")
+                AppDiagnostics.shared.log("[DownloadManager] Failed to fetch key: \(DiagnosticLogPrivacy.errorSummary(error))")
                 await finishWithError(id: itemId, message: "Не удалось загрузить ключ видео")
                 return
             }
@@ -1017,25 +1017,31 @@ final class DownloadManager: NSObject, ObservableObject, URLSessionDownloadDeleg
                 }
                 try writeExcludedFile(data: initData, to: taskDir.appendingPathComponent(initRes.fileName))
             } catch {
-                AppDiagnostics.shared.log("[DownloadManager] Failed to fetch init map \(initRes.fileName): \(error.localizedDescription)")
+                AppDiagnostics.shared.log("[DownloadManager] Failed to fetch init map: \(DiagnosticLogPrivacy.errorSummary(error))")
                 await finishWithError(id: itemId, message: "Не удалось загрузить заголовок видео")
                 return
             }
         }
 
         // Write clean local HLS playlists (used as fallback if remux cannot run)
-        if let audioParsed {
-            try? videoParsed.rewrittenPlaylist.write(to: taskDir.appendingPathComponent("video.m3u8"), atomically: true, encoding: .utf8)
-            try? audioParsed.rewrittenPlaylist.write(to: taskDir.appendingPathComponent("audio.m3u8"), atomically: true, encoding: .utf8)
-            let localMaster = HlsDownloadPlaylistParser.buildLocalMasterPlaylist(
-                videoPlaylistName: "video.m3u8",
-                audioPlaylistName: "audio.m3u8",
-                audioName: masterSelection.audioDisplayName ?? item.translationName,
-                bandwidth: masterSelection.selectedBandwidth
-            )
-            try? localMaster.write(to: taskDir.appendingPathComponent("local.m3u8"), atomically: true, encoding: .utf8)
-        } else {
-            try? videoParsed.rewrittenPlaylist.write(to: taskDir.appendingPathComponent("local.m3u8"), atomically: true, encoding: .utf8)
+        do {
+            if let audioParsed {
+                try videoParsed.rewrittenPlaylist.write(to: taskDir.appendingPathComponent("video.m3u8"), atomically: true, encoding: .utf8)
+                try audioParsed.rewrittenPlaylist.write(to: taskDir.appendingPathComponent("audio.m3u8"), atomically: true, encoding: .utf8)
+                let localMaster = HlsDownloadPlaylistParser.buildLocalMasterPlaylist(
+                    videoPlaylistName: "video.m3u8",
+                    audioPlaylistName: "audio.m3u8",
+                    audioName: masterSelection.audioDisplayName ?? item.translationName,
+                    bandwidth: masterSelection.selectedBandwidth
+                )
+                try localMaster.write(to: taskDir.appendingPathComponent("local.m3u8"), atomically: true, encoding: .utf8)
+            } else {
+                try videoParsed.rewrittenPlaylist.write(to: taskDir.appendingPathComponent("local.m3u8"), atomically: true, encoding: .utf8)
+            }
+            try JSONEncoder().encode(manifest).write(to: manifestUrl, options: .atomic)
+        } catch {
+            await finishWithError(id: itemId, message: "Не удалось сохранить офлайн-плейлист")
+            return
         }
 
         let hasCachedSegments = downloadedSegmentsCache[itemId] != nil
@@ -1048,11 +1054,8 @@ final class DownloadManager: NSObject, ObservableObject, URLSessionDownloadDeleg
         }
 
         activeManifests[itemId] = manifest
-        if let md = try? JSONEncoder().encode(manifest) {
-            try? md.write(to: manifestUrl, options: .atomic)
-        }
 
-        AppDiagnostics.shared.log("[DownloadManager] Enqueued \(itemId): source=\(resolvedSourceOrigin), videoSegs=\(videoParsed.segments.count), audioSegs=\(audioParsed?.segments.count ?? 0), fMP4=\(videoParsed.isFmp4), keys=\(allResourcesKeys.count), inits=\(allResourcesInits.count), failoverHosts=\(failoverHosts.count)")
+        AppDiagnostics.shared.log("[DownloadManager] Enqueued: source=\(resolvedSourceOrigin), videoSegs=\(videoParsed.segments.count), audioSegs=\(audioParsed?.segments.count ?? 0), fMP4=\(videoParsed.isFmp4), keys=\(allResourcesKeys.count), inits=\(allResourcesInits.count), failoverHosts=\(failoverHosts.count)")
         await enqueueNextBatch(for: itemId)
     }
 
@@ -1275,12 +1278,10 @@ final class DownloadManager: NSObject, ObservableObject, URLSessionDownloadDeleg
 
         let taskUrl = downloadTask.currentRequest?.url ?? downloadTask.originalRequest?.url
         let failedHost = taskUrl?.host
-        let logHost = failedHost ?? "unknown"
-        let logFile = taskUrl?.lastPathComponent ?? comps.fileName
 
         if let httpResponse = downloadTask.response as? HTTPURLResponse {
             guard (200...299).contains(httpResponse.statusCode) else {
-                AppDiagnostics.shared.log("[DownloadManager] HTTP \(httpResponse.statusCode) on \(comps.isDirect ? "direct" : "seg \(comps.index)") (host=\(logHost), file=\(logFile)) for \(comps.itemId)")
+                AppDiagnostics.shared.log("[DownloadManager] HTTP \(httpResponse.statusCode) on \(comps.isDirect ? "direct" : "seg \(comps.index)") (upstream)")
                 Task { @MainActor in
                     await self.handleSegmentFailure(comps: comps, statusCode: httpResponse.statusCode, failedHost: failedHost)
                 }
@@ -1290,7 +1291,7 @@ final class DownloadManager: NSObject, ObservableObject, URLSessionDownloadDeleg
 
         let fileSize = (try? FileManager.default.attributesOfItem(atPath: location.path)[.size] as? Int64) ?? 0
         guard fileSize > 0 else {
-            AppDiagnostics.shared.log("[DownloadManager] Zero-byte download on \(comps.isDirect ? "direct" : "seg \(comps.index)") (host=\(logHost), file=\(logFile)) for \(comps.itemId)")
+            AppDiagnostics.shared.log("[DownloadManager] Zero-byte download on \(comps.isDirect ? "direct" : "seg \(comps.index)") (upstream)")
             Task { @MainActor in
                 await self.handleSegmentFailure(comps: comps, statusCode: 0, failedHost: failedHost)
             }
@@ -1312,7 +1313,7 @@ final class DownloadManager: NSObject, ObservableObject, URLSessionDownloadDeleg
                 baselineSps: nil,
                 declaredMaxFps: nil
             ) {
-                AppDiagnostics.shared.log("[DownloadManager] Rejected swapped banner on seg \(comps.index) (\(reason), host=\(logHost)) for \(comps.itemId); routing to failover")
+                AppDiagnostics.shared.log("[DownloadManager] Rejected swapped banner on seg \(comps.index) (\(reason)); routing to failover")
                 Task { @MainActor in
                     await self.handleSegmentFailure(comps: comps, statusCode: 409, failedHost: failedHost)
                 }
@@ -1343,8 +1344,17 @@ final class DownloadManager: NSObject, ObservableObject, URLSessionDownloadDeleg
         }
 
         let finalUrl = taskDir.appendingPathComponent(comps.fileName)
-        try? FileManager.default.removeItem(at: finalUrl)
-        try? FileManager.default.moveItem(at: location, to: finalUrl)
+        do {
+            try OfflineHLSPackage.commitSegment(from: location, to: finalUrl, expectedSize: fileSize)
+        } catch {
+            Task { @MainActor in
+                guard let item = self.downloads.first(where: { $0.id == comps.itemId }),
+                      item.status == .downloading || item.status == .pending else { return }
+                self.downloadedSegmentsCache.removeValue(forKey: comps.itemId)
+                await self.finishWithError(id: comps.itemId, message: "Не удалось сохранить фрагмент на устройстве")
+            }
+            return
+        }
 
         Task { @MainActor in
             var bgTaskId: UIBackgroundTaskIdentifier = .invalid
@@ -1443,7 +1453,7 @@ final class DownloadManager: NSObject, ObservableObject, URLSessionDownloadDeleg
                 )
             }
         case .failure(let error):
-            AppDiagnostics.shared.log("[DownloadManager] Direct download validation failed for \(itemId): \(error.localizedDescription)")
+            AppDiagnostics.shared.log("[DownloadManager] Direct download validation failed: \(DiagnosticLogPrivacy.errorSummary(error))")
             await finishWithError(id: itemId, message: "Загруженный файл повреждён или не поддерживается")
         }
     }
@@ -1476,7 +1486,7 @@ final class DownloadManager: NSObject, ObservableObject, URLSessionDownloadDeleg
             return false
         }
         reResolveAttemptsByItem[itemId] = usedAttempts + 1
-        AppDiagnostics.shared.log("[DownloadManager] Coalesced stream re-resolve #\(usedAttempts + 1) for \(itemId) (\(reason))...")
+        AppDiagnostics.shared.log("[DownloadManager] Coalesced stream re-resolve #\(usedAttempts + 1) (\(reason))...")
         await prepareAndEnqueue(itemId: itemId, item: item, preferredQuality: item.preferredQuality, forceRefresh: true)
         return true
     }
@@ -1634,10 +1644,10 @@ final class DownloadManager: NSObject, ObservableObject, URLSessionDownloadDeleg
                 if !attemptHostLower.isEmpty && attemptHostLower != failedLower {
                     if preferredHostByItem[itemId] != attemptHostLower {
                         preferredHostByItem[itemId] = attemptHostLower
-                        AppDiagnostics.shared.log("[DownloadManager] Recovered seg \(index) for \(itemId) via failover host \(attemptHostLower) (promoted)")
+                        AppDiagnostics.shared.log("[DownloadManager] Recovered seg \(index) via failover (promoted)")
                     }
                 } else {
-                    AppDiagnostics.shared.log("[DownloadManager] Recovered seg \(index) for \(itemId) via fresh connection (\(attemptHostLower))")
+                    AppDiagnostics.shared.log("[DownloadManager] Recovered seg \(index) via fresh connection")
                 }
 
                 if downloadedSegmentsCache[itemId] != nil {
@@ -1680,7 +1690,7 @@ final class DownloadManager: NSObject, ObservableObject, URLSessionDownloadDeleg
                 let silentTs = synthesizeSilentAudioSegment(for: entry, at: index, in: manifest, taskDir: taskDir)
                 if (try? writeExcludedFile(data: silentTs, to: finalUrl)) != nil {
                     synthesizedSegmentsByItem[itemId] = currentSynthesized + 1
-                    AppDiagnostics.shared.log("[DownloadManager] Missing CDN audio seg \(index) (\(entry.fileName), 404 on all mirrors) for \(itemId); substituted silent AAC TS (\(silentTs.count)B, count=\(currentSynthesized + 1)/\(maxAllowed))")
+                    AppDiagnostics.shared.log("[DownloadManager] Missing CDN audio seg \(index) (404 on all mirrors); substituted silent AAC TS (\(silentTs.count)B, count=\(currentSynthesized + 1)/\(maxAllowed))")
                     if downloadedSegmentsCache[itemId] != nil {
                         downloadedSegmentsCache[itemId]?.insert(index)
                     }
@@ -1829,7 +1839,7 @@ final class DownloadManager: NSObject, ObservableObject, URLSessionDownloadDeleg
             case .standardMp4:
                 return finalMp4Url
             case .fragmentedMp4(hasMoov: true), .mpegTS:
-                AppDiagnostics.shared.log("[DownloadManager] Repairing legacy \(container) video.mp4 before playback for \(item.id)")
+                AppDiagnostics.shared.log("[DownloadManager] Repairing legacy \(container) video.mp4 before playback")
                 await finalizeAndAssembleMP4(for: item.id, silent: true)
                 if fm.fileExists(atPath: finalMp4Url.path),
                    await OfflineMediaRemuxer.isPlayableStandardMp4(at: finalMp4Url) {
@@ -1840,7 +1850,7 @@ final class DownloadManager: NSObject, ObservableObject, URLSessionDownloadDeleg
                 }
                 throw NSError(domain: "ru.sloosh.download", code: 422, userInfo: [NSLocalizedDescriptionKey: "Файл загрузки повреждён. Удалите и скачайте заново."])
             case .fragmentedMp4(hasMoov: false), .unknown:
-                AppDiagnostics.shared.log("[DownloadManager] Corrupted video.mp4 for \(item.id): \(container)")
+                AppDiagnostics.shared.log("[DownloadManager] Corrupted video.mp4: \(container)")
                 if fm.fileExists(atPath: m3u8Url.path) {
                     try? fm.removeItem(at: finalMp4Url)
                     return try makeLocalProxyUrl(for: item.localDirectory, fileName: "local.m3u8")
@@ -2069,7 +2079,7 @@ final class DownloadManager: NSObject, ObservableObject, URLSessionDownloadDeleg
         if let manifest, !manifest.entries.isEmpty {
             for entry in manifest.entries {
                 let segUrl = taskDir.appendingPathComponent(entry.fileName)
-                guard fm.fileExists(atPath: segUrl.path) else { continue }
+                guard fm.fileExists(atPath: segUrl.path) else { throw OfflineHLSPackage.Invalid.incomplete }
                 let segInput = OfflineMediaRemuxer.SegmentInput(
                     url: segUrl,
                     mediaSequence: entry.mediaSequence,
@@ -2159,7 +2169,7 @@ final class DownloadManager: NSObject, ObservableObject, URLSessionDownloadDeleg
                     outputUrl: outputUrl
                 )
             } catch {
-                AppDiagnostics.shared.log("[DownloadManager] Pure-Swift fMP4 remux failed (\(error.localizedDescription)); trying AVAssetReader fallback...")
+                AppDiagnostics.shared.log("[DownloadManager] Pure-Swift fMP4 remux failed (\(DiagnosticLogPrivacy.errorSummary(error))); trying AVAssetReader fallback...")
                 guard audioSegments.isEmpty else { throw error }
                 let tempStitched = fm.temporaryDirectory.appendingPathComponent("stitched_\(UUID().uuidString).mp4")
                 defer { try? fm.removeItem(at: tempStitched) }
@@ -2203,6 +2213,7 @@ final class DownloadManager: NSObject, ObservableObject, URLSessionDownloadDeleg
             case alreadyAssembled(Int64)
             case assembledMp4(Int64)
             case readyLocalHls(Int64)
+            case incomplete
             case skipped
         }
 
@@ -2224,7 +2235,7 @@ final class DownloadManager: NSObject, ObservableObject, URLSessionDownloadDeleg
                     let existingSize = (try? fm.attributesOfItem(atPath: finalMp4Url.path)[.size]) as? Int64 ?? 0
                     let free = Self.availableDiskBytes(at: docs)
                     guard free > existingSize + 100_000_000 else {
-                        AppDiagnostics.shared.log("[DownloadManager] Insufficient space to repair \(itemId)")
+                        AppDiagnostics.shared.log("[DownloadManager] Insufficient space to repair")
                         return .skipped
                     }
                     let tempOut = taskDir.appendingPathComponent("video_assembling.mp4")
@@ -2246,11 +2257,11 @@ final class DownloadManager: NSObject, ObservableObject, URLSessionDownloadDeleg
                             try? fm.removeItem(at: finalMp4Url)
                             try fm.moveItem(at: tempOut, to: finalMp4Url)
                             try? fm.removeItem(at: taskDir.appendingPathComponent(".repair_attempted"))
-                            AppDiagnostics.shared.log("[DownloadManager] Auto-repaired broken video.mp4 for \(itemId) -> clean standard MP4 (\(newSize) bytes)")
+                            AppDiagnostics.shared.log("[DownloadManager] Auto-repaired broken video.mp4 -> clean standard MP4 (\(newSize) bytes)")
                             return .assembledMp4(newSize)
                         }
                     } catch {
-                        AppDiagnostics.shared.log("[DownloadManager] Auto-repair failed for \(itemId): \(error.localizedDescription)")
+                        AppDiagnostics.shared.log("[DownloadManager] Auto-repair failed: \(DiagnosticLogPrivacy.errorSummary(error))")
                     }
                     try? fm.removeItem(at: tempOut)
                     try? Data().write(to: taskDir.appendingPathComponent(".repair_attempted"))
@@ -2268,6 +2279,17 @@ final class DownloadManager: NSObject, ObservableObject, URLSessionDownloadDeleg
             }
 
             // Case B: Assemble downloaded HLS segments (MPEG-TS or fMP4, muxed or split video+audio) into clean MP4
+            func verifyPackage() throws {
+                let manifestURL = taskDir.appendingPathComponent("manifest.json")
+                let manifest: DownloadManifest?
+                if fm.fileExists(atPath: manifestURL.path) {
+                    manifest = try JSONDecoder().decode(DownloadManifest.self, from: Data(contentsOf: manifestURL))
+                } else {
+                    manifest = nil // Legacy: require its on-disk playlist tree to be self-contained.
+                }
+                try OfflineHLSPackage.validate(directory: taskDir, manifest: manifest)
+            }
+            do { try verifyPackage() } catch { return .incomplete }
             let files = (try? fm.contentsOfDirectory(atPath: taskDir.path)) ?? []
             let segmentFiles = files.filter { Self.isSegmentFileName($0) }
             guard !segmentFiles.isEmpty else { return .skipped }
@@ -2297,16 +2319,17 @@ final class DownloadManager: NSObject, ObservableObject, URLSessionDownloadDeleg
                     for f in cleanupFiles where f != "video.mp4" && f != "poster.jpg" {
                         try? fm.removeItem(at: taskDir.appendingPathComponent(f))
                     }
-                    AppDiagnostics.shared.log("[DownloadManager] Successfully remuxed and validated clean video.mp4 for \(itemId) (\(exactSize) bytes)")
+                    AppDiagnostics.shared.log("[DownloadManager] Successfully remuxed and validated clean video.mp4 (\(exactSize) bytes)")
                     return .assembledMp4(exactSize)
                 }
             } catch {
-                AppDiagnostics.shared.log("[DownloadManager] Remux failed for \(itemId): \(error.localizedDescription). Preserving local.m3u8 intact.")
+                AppDiagnostics.shared.log("[DownloadManager] Remux failed: \(DiagnosticLogPrivacy.errorSummary(error)). Preserving local.m3u8 intact.")
             }
 
             // Remux failed or failed validation: NEVER leave a broken video.mp4, preserve local.m3u8 + segments!
             try? fm.removeItem(at: tempOut)
             try? Data().write(to: taskDir.appendingPathComponent(".remux_attempted"))
+            do { try verifyPackage() } catch { return .incomplete }
             return .readyLocalHls(totalSegmentBytes)
         }.value
 
@@ -2349,6 +2372,16 @@ final class DownloadManager: NSObject, ObservableObject, URLSessionDownloadDeleg
                     icon: "checkmark.circle.fill"
                 )
             }
+        case .incomplete:
+            downloadedSegmentsCache.removeValue(forKey: itemId)
+            if silent {
+                updateItem(id: itemId) {
+                    $0.status = .failed
+                    $0.errorMessage = "Загрузка неполная. Возобновите скачивание."
+                }
+            } else {
+                await finishWithError(id: itemId, message: "Загрузка неполная. Возобновите скачивание.")
+            }
         case .skipped:
             break
         }
@@ -2388,7 +2421,7 @@ final class DownloadManager: NSObject, ObservableObject, URLSessionDownloadDeleg
             }.value
 
             if container != .standardMp4 {
-                AppDiagnostics.shared.log("[DownloadManager] exportAsMP4 detected non-standard video.mp4 (\(container)) for \(item.id); repairing before export...")
+                AppDiagnostics.shared.log("[DownloadManager] exportAsMP4 detected non-standard video.mp4 (\(container)); repairing before export...")
                 try? fm.removeItem(at: taskDir.appendingPathComponent(".repair_attempted"))
                 await finalizeAndAssembleMP4(for: item.id, silent: true)
             }

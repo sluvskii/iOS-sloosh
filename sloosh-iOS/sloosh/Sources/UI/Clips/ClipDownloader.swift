@@ -92,7 +92,7 @@ public final class ClipDownloader: ObservableObject {
                     )
                 }
             } catch {
-                AppDiagnostics.shared.log("[ClipDownloader] Error: \(error.localizedDescription)")
+                AppDiagnostics.shared.log("[ClipDownloader] Error: \(DiagnosticLogPrivacy.errorSummary(error))")
                 ToastManager.shared.showError(error, fallback: "Не удалось скачать момент")
             }
 
@@ -460,7 +460,7 @@ public final class ClipDownloader: ObservableObject {
                     try await session.export(to: outputUrl, as: .mp4)
                 } catch {
                     try Task.checkCancellation()
-                    AppDiagnostics.shared.log("[ClipDownloader] Preset \(preset) failed: \(error.localizedDescription)")
+                    AppDiagnostics.shared.log("[ClipDownloader] Preset \(preset) failed: \(DiagnosticLogPrivacy.errorSummary(error))")
                     continue
                 }
 
@@ -494,7 +494,7 @@ public final class ClipDownloader: ObservableObject {
                         try await session.export(to: outputUrl, as: .mp4)
                     } catch {
                         try Task.checkCancellation()
-                        AppDiagnostics.shared.log("[ClipDownloader] Preset \(preset) failed: \(error.localizedDescription)")
+                        AppDiagnostics.shared.log("[ClipDownloader] Preset \(preset) failed: \(DiagnosticLogPrivacy.errorSummary(error))")
                         continue
                     }
 

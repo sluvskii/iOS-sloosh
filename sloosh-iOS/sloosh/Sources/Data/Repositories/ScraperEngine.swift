@@ -192,7 +192,7 @@ final class ScraperEngine: @unchecked Sendable {
             let dto = try JSONDecoder().decode(CollapsStreamResponseDto.self, from: data)
             return dto.toCatalog()
         } catch {
-            AppDiagnostics.shared.log("ScraperEngine parse JSON decode error: \(error)")
+            AppDiagnostics.shared.log("ScraperEngine parse JSON decode error: \(DiagnosticLogPrivacy.errorSummary(error))")
             return nil
         }
     }

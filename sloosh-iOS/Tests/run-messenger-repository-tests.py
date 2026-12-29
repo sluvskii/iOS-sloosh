@@ -47,7 +47,7 @@ with TemporaryDirectory() as tmp:
     folder = Path(tmp)
     (folder / "Models.swift").write_text(model)
     (folder / "Fixture.swift").write_text(harness)
-    (folder / "Policy.swift").write_text((ui / "MessengerInteractionPolicy.swift").read_text().replace("import CoreGraphics", ""))
+    (folder / "Policy.swift").write_text((ui / "MessengerInteractionPolicy.swift").read_text().replace("import CoreGraphics", "#if canImport(CoreGraphics)\nimport CoreGraphics\n#endif"))
     run(["swiftc", "-parse-as-library", models / "WatchPartyModels.swift", models / "UserProfile.swift",
          ui / "MessengerReliability.swift", *folder.glob("*.swift"), "-o", folder / "test"], check=True)
     run([folder / "test"], check=True)

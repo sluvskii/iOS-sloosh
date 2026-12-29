@@ -1368,7 +1368,7 @@ struct MediaArtworkPickerSheet: View {
                 }
             }
         } catch {
-            AppDiagnostics.shared.log("MediaArtworkPickerSheet: failed to load images for id=\(effectiveId): \(error)")
+            AppDiagnostics.shared.log("MediaArtworkPickerSheet: failed to load images: \(DiagnosticLogPrivacy.errorSummary(error))")
             if effectiveId != mediaId && !mediaId.isEmpty {
                 do {
                     let fallbackRes = try await MoviesApi.shared.getMediaImages(id: mediaId, type: mediaType)
@@ -1414,7 +1414,7 @@ struct MediaArtworkPickerSheet: View {
                         }
                     }
                 } catch {
-                    AppDiagnostics.shared.log("MediaArtworkPickerSheet: fallback also failed for id=\(mediaId): \(error)")
+                    AppDiagnostics.shared.log("MediaArtworkPickerSheet: fallback also failed: \(DiagnosticLogPrivacy.errorSummary(error))")
                 }
             }
         }

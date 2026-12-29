@@ -77,8 +77,20 @@ jobs:
           swiftc -parse-as-library sloosh/Sources/UI/Player/Controls/PlayerTransportGeometry.swift sloosh/Sources/UI/Player/Controls/BottomMenuDensityLayout.swift Tests/PlayerPresentationRegressionTests.swift -o "$test_dir/player-presentation-tests"
           "$test_dir/player-presentation-tests"
 
+      - name: Test player diagnostic checkpoints and privacy
+        run: bash sloosh-iOS/Tests/run-player-checkpoints.sh
+
       - name: Test clip playback policy
         run: bash sloosh-iOS/Tests/run-clip-playback-tests.sh
+
+      - name: Test non-destructive local store startup
+        run: |
+          cd sloosh-iOS
+          swiftc -parse-as-library -target "$(uname -m)-apple-macosx15.0" sloosh/Sources/Data/Models/LocalStoreOpenPolicy.swift Tests/LocalStoreOpenPolicyTests.swift -o "$RUNNER_TEMP/local-store-open-tests"
+          "$RUNNER_TEMP/local-store-open-tests"
+
+      - name: Test progress merge across account and device races
+        run: python3 sloosh-iOS/Tests/run-progress-cloud-merge-isolated.py
 
       - name: Test local media path containment
         run: bash sloosh-iOS/Tests/run-local-media-path-tests.sh
@@ -88,6 +100,18 @@ jobs:
 
       - name: Test messenger search
         run: bash sloosh-iOS/Tests/run-messenger-search-tests.sh
+
+      - name: Test messenger reliability and account-scoped queues
+        run: bash sloosh-iOS/Tests/run-messenger-reliability-tests.sh
+
+      - name: Test messenger repository on isolated transport
+        run: python3 sloosh-iOS/Tests/run-messenger-repository-tests.py
+
+      - name: Test profile editing across session changes
+        run: python3 sloosh-iOS/Tests/run-profile-edit-session-tests.py
+
+      - name: Test read-only channel subscription refresh
+        run: python3 sloosh-iOS/Tests/run-channel-refresh-tests.py
 
       - name: Test translation availability
         run: bash sloosh-iOS/Tests/run-translation-availability-tests.sh
@@ -238,7 +262,7 @@ jobs:
 
       - name: Create Release
         uses: softprops/action-gh-release@v2
-        if: github.event_name == 'push' || github.event_name == 'workflow_dispatch'
+        if: github.ref == 'refs/heads/main' && (github.event_name == 'push' || github.event_name == 'workflow_dispatch')
         with:
           tag_name: build-${{ github.run_number }}
           target_commitish: ${{ github.sha }}
@@ -253,7 +277,7 @@ jobs:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
 
       - name: Generate AltStore JSON
-        if: github.event_name == 'push' || github.event_name == 'workflow_dispatch'
+        if: github.ref == 'refs/heads/main' && (github.event_name == 'push' || github.event_name == 'workflow_dispatch')
         env:
           IS_PUBLIC_INPUT: ${{ github.event.inputs.publish_public }}
           ALTSTORE_PRIVATE_PATH: ${{ secrets.ALTSTORE_PRIVATE_PATH }}
@@ -340,7 +364,7 @@ jobs:
           fi
 
       - name: Publish TV pairing page
-        if: github.event_name == 'push' || github.event_name == 'workflow_dispatch'
+        if: github.ref == 'refs/heads/main' && (github.event_name == 'push' || github.event_name == 'workflow_dispatch')
         run: |
           # Страница привязки телевизора: https://sluvskii.github.io/iOS-sloosh/pair/
           rm -rf altstore/pair
@@ -348,14 +372,14 @@ jobs:
           test -f altstore/pair/index.html
 
       - name: Upload Pages Artifact
-        if: github.event_name == 'push' || github.event_name == 'workflow_dispatch'
+        if: github.ref == 'refs/heads/main' && (github.event_name == 'push' || github.event_name == 'workflow_dispatch')
         uses: actions/upload-pages-artifact@v3
         with:
           path: ./altstore
 
   deploy-altstore:
     needs: build
-    if: github.event_name == 'push' || github.event_name == 'workflow_dispatch'
+    if: github.ref == 'refs/heads/main' && (github.event_name == 'push' || github.event_name == 'workflow_dispatch')
     runs-on: ubuntu-latest
     permissions:
       pages: write

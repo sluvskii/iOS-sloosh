@@ -6,6 +6,7 @@ public final class AppDatabase {
     public static let shared = AppDatabase()
     
     public let container: ModelContainer
+    public let isPersistent: Bool
     
     private init() {
         let schema = Schema([
@@ -19,60 +20,22 @@ public final class AppDatabase {
         let modelConfiguration = ModelConfiguration(schema: schema, isStoredInMemoryOnly: false)
         
         do {
-            container = try ModelContainer(for: schema, configurations: [modelConfiguration])
+            let opened = try LocalStoreOpenPolicy.open(
+                persistent: { try ModelContainer(for: schema, configurations: [modelConfiguration]) },
+                recoveryOnly: {
+                    let memory = ModelConfiguration(schema: schema, isStoredInMemoryOnly: true)
+                    return try ModelContainer(for: schema, configurations: [memory])
+                },
+                onFailure: { error in
+                    let reason = error as NSError
+                    AppDiagnostics.shared.log("AppDatabase: open failed (\(reason.domain):\(reason.code)); preserving files")
+                })
+            container = opened.value
+            isPersistent = opened.isPersistent
         } catch {
-            print("AppDatabase: Failed to create ModelContainer on first attempt: \(error)")
-            AppDiagnostics.shared.log("AppDatabase: Failed to create ModelContainer on first attempt: \(error)")
-            Self.purgeDatabaseFiles()
-            
-            do {
-                container = try ModelContainer(for: schema, configurations: [modelConfiguration])
-            } catch {
-                print("AppDatabase: Failed to create ModelContainer after purge: \(error). Falling back to in-memory store.")
-                AppDiagnostics.shared.log("AppDatabase: ModelContainer purge failed: \(error). Falling back to in-memory store.")
-                let fallbackConfig = ModelConfiguration(schema: schema, isStoredInMemoryOnly: true)
-                if let memoryContainer = try? ModelContainer(for: schema, configurations: [fallbackConfig]) {
-                    container = memoryContainer
-                } else {
-                    let msg = "AppDatabase: Critical — all ModelContainer fallbacks exhausted. Cannot launch."
-                    print(msg)
-                    AppDiagnostics.shared.log(msg)
-                    fatalError(msg)
-                }
-            }
-        }
-    }
-    
-    private static func purgeDatabaseFiles() {
-        let fileManager = FileManager.default
-        let searchDirectories: [FileManager.SearchPathDirectory] = [.applicationSupportDirectory, .documentDirectory]
-        
-        let fileNames = [
-            "default.store", "default.store-wal", "default.store-shm",
-            "default.sqlite", "default.sqlite-wal", "default.sqlite-shm"
-        ]
-        
-        for searchDir in searchDirectories {
-            guard let dirUrl = fileManager.urls(for: searchDir, in: .userDomainMask).first else { continue }
-            
-            for fileName in fileNames {
-                let fileUrl = dirUrl.appendingPathComponent(fileName)
-                if fileManager.fileExists(atPath: fileUrl.path) {
-                    let backupUrl = dirUrl.appendingPathComponent("\(fileName).corrupted.\(Int(Date().timeIntervalSince1970)).bak")
-                    try? fileManager.moveItem(at: fileUrl, to: backupUrl)
-                    try? fileManager.removeItem(at: fileUrl)
-                }
-            }
-            
-            if let files = try? fileManager.contentsOfDirectory(at: dirUrl, includingPropertiesForKeys: [.creationDateKey]) {
-                let cutoff = Date().addingTimeInterval(-7 * 24 * 60 * 60)
-                for file in files where file.pathExtension == "bak" {
-                    if let attrs = try? fileManager.attributesOfItem(atPath: file.path),
-                       let creationDate = attrs[.creationDate] as? Date, creationDate < cutoff {
-                        try? fileManager.removeItem(at: file)
-                    }
-                }
-            }
+            // The final in-memory initialization can also fail (e.g. invalid model schema).
+            // Preserve disk even on that path.
+            fatalError("AppDatabase: unable to initialize a model container; files retained.")
         }
     }
 }

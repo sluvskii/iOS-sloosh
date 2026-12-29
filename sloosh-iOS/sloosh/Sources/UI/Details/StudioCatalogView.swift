@@ -19,7 +19,7 @@ final class StudioCatalogViewModel: ObservableObject {
         self.studioId = studioId
         self.studioName = studioName
         if let cached = MoviesRepository.shared.getCachedCollection(id: studioId, page: 1) {
-            self.items = cached.items
+            self.items = uniqueItems(cached.items)
             self.totalPages = cached.totalPages
         }
         Task {
@@ -28,14 +28,14 @@ final class StudioCatalogViewModel: ObservableObject {
     }
     
     func loadInitial(force: Bool = false) async {
-        guard !isLoading else { return }
+        guard !isLoading, !isAppending else { return }
         isLoading = true
         hasError = false
         defer { isLoading = false }
         
         do {
             let result = try await MoviesRepository.shared.getCollection(id: studioId, page: 1, force: force)
-            self.items = result.items
+            self.items = uniqueItems(result.items)
             self.currentPage = 1
             self.totalPages = result.totalPages
             self.hasError = false
@@ -53,9 +53,7 @@ final class StudioCatalogViewModel: ObservableObject {
         
         do {
             let result = try await MoviesRepository.shared.getCollection(id: studioId, page: nextPage)
-            let newItems = result.items.filter { newItem in
-                !self.items.contains { $0.id == newItem.id }
-            }
+            let newItems = uniqueItems(result.items, excluding: items)
             self.items.append(contentsOf: newItems)
             self.currentPage = nextPage
             self.totalPages = result.totalPages
@@ -64,6 +62,11 @@ final class StudioCatalogViewModel: ObservableObject {
         }
         
         isAppending = false
+    }
+
+    private func uniqueItems(_ candidates: [MediaDto], excluding existing: [MediaDto] = []) -> [MediaDto] {
+        var seen = Set(existing.map(\.artworkIdentifier))
+        return candidates.filter { seen.insert($0.artworkIdentifier).inserted }
     }
 }
 
@@ -148,7 +151,7 @@ struct StudioCatalogView: View {
                                     .tint(nil)
                                 }
                                 .onAppear {
-                                    if movie.id == viewModel.items.last?.id {
+                                    if movie.artworkIdentifier == viewModel.items.last?.artworkIdentifier {
                                         Task {
                                             await viewModel.loadNextPage()
                                         }

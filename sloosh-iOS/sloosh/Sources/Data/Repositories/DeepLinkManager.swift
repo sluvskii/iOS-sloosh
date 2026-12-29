@@ -52,9 +52,10 @@ final class DeepLinkManager: ObservableObject {
 
     /// Handles incoming deep links such as `https://sluvskii.github.io/iOS-sloosh/details?id=301`, `?clipId=abc`, or `sloosh://...`.
     func handleURL(_ url: URL) {
-        AppDiagnostics.shared.log("DeepLinkManager: handleURL called with \(url.absoluteString)")
+        AppDiagnostics.shared.log("DeepLinkManager: route=unknown result=received")
         
         guard let components = URLComponents(url: url, resolvingAgainstBaseURL: true) else {
+            AppDiagnostics.shared.log("DeepLinkManager: route=unknown result=invalid")
             return
         }
 
@@ -64,9 +65,13 @@ final class DeepLinkManager: ObservableObject {
         if let queryItems = components.queryItems,
            let clipId = queryItems.first(where: { $0.name == "clipId" || $0.name == "clip" || (components.host == "clip" && $0.name == "id") })?.value,
            !clipId.isEmpty {
-            guard MomentsFeature.isEnabled else { MomentsFeature.showUnavailable(); return }
+            guard MomentsFeature.isEnabled else {
+                AppDiagnostics.shared.log("DeepLinkManager: route=clip result=disabled")
+                MomentsFeature.showUnavailable()
+                return
+            }
             let cleanClipId = clipId.trimmingCharacters(in: .whitespacesAndNewlines)
-            AppDiagnostics.shared.log("DeepLinkManager: extracted clipId=\(cleanClipId)")
+            AppDiagnostics.shared.log("DeepLinkManager: route=clip result=accepted")
             withAnimation(.spring(response: 0.35, dampingFraction: 0.85)) {
                 self.targetClipId = cleanClipId
             }
@@ -78,7 +83,7 @@ final class DeepLinkManager: ObservableObject {
             let candidate = components.queryItems?.first(where: { $0.name == "id" || $0.name == "tier" || $0.name == "tierId" })?.value
                 ?? pathComponents.first
             if let tierId = candidate?.trimmingCharacters(in: .whitespacesAndNewlines), !tierId.isEmpty {
-                AppDiagnostics.shared.log("DeepLinkManager: extracted tierId from host=\(tierId)")
+                AppDiagnostics.shared.log("DeepLinkManager: route=tier source=host result=accepted")
                 withAnimation(.spring(response: 0.35, dampingFraction: 0.85)) {
                     self.targetTierId = tierId
                 }
@@ -90,7 +95,7 @@ final class DeepLinkManager: ObservableObject {
            let tierId = queryItems.first(where: { $0.name == "tier" || $0.name == "tierId" })?.value,
            !tierId.isEmpty {
             let cleanTierId = tierId.trimmingCharacters(in: .whitespacesAndNewlines)
-            AppDiagnostics.shared.log("DeepLinkManager: extracted tierId=\(cleanTierId)")
+            AppDiagnostics.shared.log("DeepLinkManager: route=tier source=query result=accepted")
             withAnimation(.spring(response: 0.35, dampingFraction: 0.85)) {
                 self.targetTierId = cleanTierId
             }
@@ -100,7 +105,7 @@ final class DeepLinkManager: ObservableObject {
         if let tierIdx = pathComponents.firstIndex(of: "tier"), tierIdx + 1 < pathComponents.count {
             let tierId = pathComponents[tierIdx + 1].trimmingCharacters(in: .whitespacesAndNewlines)
             if !tierId.isEmpty {
-                AppDiagnostics.shared.log("DeepLinkManager: extracted tierId from path=\(tierId)")
+                AppDiagnostics.shared.log("DeepLinkManager: route=tier source=path result=accepted")
                 withAnimation(.spring(response: 0.35, dampingFraction: 0.85)) {
                     self.targetTierId = tierId
                 }
@@ -126,10 +131,12 @@ final class DeepLinkManager: ObservableObject {
         
         if let rawId, !rawId.isEmpty {
             let cleanId = rawId.replacingOccurrences(of: "kp_", with: "").trimmingCharacters(in: .whitespacesAndNewlines)
-            AppDiagnostics.shared.log("DeepLinkManager: extracted cleanId=\(cleanId)")
+            AppDiagnostics.shared.log("DeepLinkManager: route=movie result=accepted")
             withAnimation(.spring(response: 0.35, dampingFraction: 0.85)) {
                 self.targetMovieId = cleanId
             }
+        } else {
+            AppDiagnostics.shared.log("DeepLinkManager: route=unknown result=unmatched")
         }
     }
     
