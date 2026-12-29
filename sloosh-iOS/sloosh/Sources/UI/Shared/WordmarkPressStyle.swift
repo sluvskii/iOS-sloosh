@@ -170,7 +170,10 @@ private struct WordmarkPressLabel: View {
             .environment(\.wordmarkPressState, active && (touching || configuration.isPressed))
         #if canImport(UIKit)
         label
-            .simultaneousGesture(WordmarkTouchObserver { touching = $0 }, isEnabled: active)
+            // UIKit representables use SwiftUI's dedicated one-argument gesture overload.
+            .gesture(WordmarkTouchObserver(isEnabled: active) { isDown in
+                if active { touching = isDown }
+            })
             .onChange(of: active) { _, isActive in
                 if !isActive { touching = false }
             }

@@ -8,6 +8,7 @@ import UIKit.UIGestureRecognizerSubclass
 /// delayed button press. This is purely visual: only the native SwiftUI
 /// Button/NavigationLink can activate the actual action.
 struct WordmarkTouchObserver: UIGestureRecognizerRepresentable {
+    let isEnabled: Bool
     let onContact: (Bool) -> Void
 
     func makeUIGestureRecognizer(context: Context) -> WordmarkPassiveTouchRecognizer {
@@ -16,11 +17,15 @@ struct WordmarkTouchObserver: UIGestureRecognizerRepresentable {
         recognizer.cancelsTouchesInView = false
         recognizer.delaysTouchesBegan = false
         recognizer.delaysTouchesEnded = false
+        recognizer.isEnabled = isEnabled
         return recognizer
     }
 
     func updateUIGestureRecognizer(_ recognizer: WordmarkPassiveTouchRecognizer, context: Context) {
         recognizer.onContact = onContact
+        if recognizer.isEnabled != isEnabled {
+            recognizer.isEnabled = isEnabled
+        }
     }
 
     func handleUIGestureRecognizerAction(_ recognizer: WordmarkPassiveTouchRecognizer, context: Context) {

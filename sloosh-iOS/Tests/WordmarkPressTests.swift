@@ -140,13 +140,15 @@ enum WordmarkPressTests {
         let style = try String(contentsOfFile: path, encoding: .utf8)
         check(style.contains("configuration.isPressed") &&
               style.contains("touching || configuration.isPressed") &&
-              style.contains(".simultaneousGesture(WordmarkTouchObserver") &&
+              style.contains(".gesture(WordmarkTouchObserver(isEnabled: active)") &&
+              style.contains("if active { touching = isDown }") &&
               style.contains("paused: !shouldTick") && style.contains("isEnabled: amount > 0.001") &&
               style.contains("ink.distortionEffect(") && style.contains(".rotationEffect(.degrees(sample.rotationDegrees))") &&
               style.contains(".offset(y: sample.offsetY)") &&
               style.contains("motion.reset()") && style.contains(".task(id: motion.releaseDeadline)") &&
               !style.contains("LongPressGesture(") && !style.contains("DragGesture(") &&
-              !style.contains(".gesture("),
+              style.components(separatedBy: ".gesture(").count == 2 &&
+              !style.contains(".simultaneousGesture("),
               "Native touch feedback, actual deformation/pose, finite release and disabled idle shader are part of production")
         let observer = try String(contentsOfFile: "sloosh/Sources/UI/Shared/WordmarkTouchObserver.swift", encoding: .utf8)
         check(observer.contains("UIGestureRecognizerRepresentable") &&
@@ -154,6 +156,8 @@ enum WordmarkPressTests {
               observer.contains("override func touchesEnded") && observer.contains("override func touchesCancelled") &&
               observer.contains("cancelsTouchesInView = false") && observer.contains("delaysTouchesBegan = false") &&
               observer.contains("delaysTouchesEnded = false") && observer.contains("state = .failed") &&
+              observer.contains("if recognizer.isEnabled != isEnabled") &&
+              observer.components(separatedBy: "recognizer.isEnabled = isEnabled").count == 3 &&
               observer.contains("canPrevent(") && observer.contains("canBePrevented(by") &&
               !observer.contains("state = .recognized") && !observer.contains("state = .began") &&
               !observer.contains("state = .ended"),
