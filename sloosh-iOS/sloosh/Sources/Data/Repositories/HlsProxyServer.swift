@@ -892,7 +892,7 @@ class HlsProxyServer {
                         return try await self.transport.data(for: request)
                     } catch {
                         guard !Task.isCancelled else { throw error }
-                        AppDiagnostics.shared.log("HlsProxyServer playlist fetch failed: \(error), retrying on failover session in 350ms...")
+                        AppDiagnostics.shared.log("HlsProxyServer playlist fetch failed: \(DiagnosticLogPrivacy.errorSummary(error)), retrying on failover session in 350ms...")
                         try? await Task.sleep(nanoseconds: 350_000_000)
                         return try await self.transport.data(for: buildPlaylistRetryRequest(from: nil), fallback: true)
                     }
@@ -900,7 +900,7 @@ class HlsProxyServer {
                 guard !Task.isCancelled else { return }
                 if let firstHttp = response as? HTTPURLResponse,
                    AllohaPlaybackResiliencePolicy.isRetryableHTTPStatus(firstHttp.statusCode) {
-                    AppDiagnostics.shared.log("HlsProxyServer playlist HTTP \(firstHttp.statusCode) for \(realUrl.path), retrying on failover session in 350ms...")
+                    AppDiagnostics.shared.log("HlsProxyServer playlist HTTP \(firstHttp.statusCode), retrying on failover session in 350ms...")
                     try? await Task.sleep(nanoseconds: 350_000_000)
                     guard !Task.isCancelled else { return }
                     if let retried = try? await self.transport.data(for: buildPlaylistRetryRequest(from: nil), fallback: true) {
@@ -911,7 +911,7 @@ class HlsProxyServer {
                 if let firstHttp = response as? HTTPURLResponse,
                    firstHttp.statusCode == 403,
                    !currentIsCollaps {
-                    AppDiagnostics.shared.log("HlsProxyServer: playlist HTTP 403 on \(realUrl.host ?? "") (\(realUrl.lastPathComponent)), refreshing playlist/edge token...")
+                    AppDiagnostics.shared.log("HlsProxyServer: playlist HTTP 403, refreshing playlist/edge token...")
                     if let refreshedHeaders = await self.refreshAllohaHeadersFor403(
                         isPlaylist: true,
                         rejectedHash: request.value(forHTTPHeaderField: "Accepts-Controls"),
@@ -926,16 +926,16 @@ class HlsProxyServer {
                 }
                 guard !Task.isCancelled else { return }
                 guard let httpResponse = response as? HTTPURLResponse else {
-                    AppDiagnostics.shared.log("HlsProxyServer fetchAndServe: invalid response for \(realUrl.path)")
+                    AppDiagnostics.shared.log("HlsProxyServer fetchAndServe: invalid response")
                     self.send503(on: connection)
                     return
                 }
 
                 let statusCode = httpResponse.statusCode
-                AppDiagnostics.shared.log("HlsProxyServer fetchAndServe: \(realUrl.lastPathComponent) returned \(statusCode)")
+                AppDiagnostics.shared.log("HlsProxyServer fetchAndServe: media returned \(statusCode)")
 
                 guard statusCode >= 200 && statusCode < 300 else {
-                    AppDiagnostics.shared.log("HlsProxyServer fetchAndServe: HTTP error \(statusCode) for \(realUrl.lastPathComponent)")
+                    AppDiagnostics.shared.log("HlsProxyServer fetchAndServe: HTTP error \(statusCode)")
                     self.sendResponse(data: data, statusCode: statusCode, contentType: httpResponse.mimeType ?? "text/plain", contentRange: nil, connection: connection)
                     return
                 }
@@ -1030,7 +1030,7 @@ class HlsProxyServer {
                                 }
                             }
                         }
-                        AppDiagnostics.shared.log("HlsProxyServer: media playlist served for \(realUrl.lastPathComponent) (\(content.count) bytes)")
+                        AppDiagnostics.shared.log("HlsProxyServer: media playlist served (\(content.count) bytes)")
                         rewritten = self.rewriteM3u8(content: content, baseUrl: finalUrl, isCollaps: currentIsCollaps)
                     }
 
@@ -1095,7 +1095,7 @@ class HlsProxyServer {
             }
         } catch {
             if Task.isCancelled { return }
-            AppDiagnostics.shared.log("HlsProxyServer fetch failed: \(error)")
+            AppDiagnostics.shared.log("HlsProxyServer fetch failed: \(DiagnosticLogPrivacy.errorSummary(error))")
             self.send503(on: connection)
         }
     }
@@ -2635,7 +2635,7 @@ final class ProxyStreamContext: @unchecked Sendable {
         guard stillAlive else { return }
 
         guard let refreshedHeaders, !refreshedHeaders.isEmpty else {
-            AppDiagnostics.shared.log("HlsProxyServer: edge token refresh failed for \(realUrl.lastPathComponent), returning 503")
+            AppDiagnostics.shared.log("HlsProxyServer: edge token refresh failed, returning 503")
             lock.withLock { isCancelled = true }
             finishVideoInspectionOnce()
             HlsProxyServer.send503(on: connection)
@@ -2737,7 +2737,7 @@ final class ProxyStreamContext: @unchecked Sendable {
                     if case .urlSession(let oldTask, _, _, _, _) = info.oldHandle {
                         sessionDelegate?.unregister(task: oldTask)
                     }
-                    AppDiagnostics.shared.log("HlsProxyServer: upstream HTTP 403 on \(stateCheck.activeTargetKey) (\(realUrl.lastPathComponent)), refreshing edge token...")
+                    AppDiagnostics.shared.log("HlsProxyServer: upstream HTTP 403, refreshing edge token...")
                     completionHandler(.cancel)
                     Task { [weak self] in
                         await self?.retryAfterAuthRefresh(refreshHandler: refreshHandler, rejectedHash: info.rejectedHash)
@@ -2748,7 +2748,7 @@ final class ProxyStreamContext: @unchecked Sendable {
             if stateCheck.hasFallback,
                (inspectionMode != .none || AllohaPlaybackResiliencePolicy.isRetryableHTTPStatus(statusCode)),
                trySwitchToFallback(fromTaskId: taskId, cancelOldTask: false) {
-                AppDiagnostics.shared.log("HlsProxyServer: upstream HTTP \(statusCode) on \(stateCheck.activeTargetKey) (\(realUrl.lastPathComponent)), switching to fallback")
+                AppDiagnostics.shared.log("HlsProxyServer: upstream HTTP \(statusCode), switching to fallback")
                 completionHandler(.cancel)
                 return
             }
@@ -2756,7 +2756,7 @@ final class ProxyStreamContext: @unchecked Sendable {
                 completionHandler(.cancel)
                 return
             }
-            AppDiagnostics.shared.log("HlsProxyServer: upstream HTTP \(statusCode) on \(stateCheck.activeTargetKey) (\(realUrl.lastPathComponent)), returning 503")
+            AppDiagnostics.shared.log("HlsProxyServer: upstream HTTP \(statusCode), returning 503")
             lock.withLock { isCancelled = true }
             finishVideoInspectionOnce()
             HlsProxyServer.send503(on: connection)
@@ -2776,7 +2776,7 @@ final class ProxyStreamContext: @unchecked Sendable {
            eTag?.lowercased().hasSuffix(HlsSegmentShield.knownBannerETagSuffix) == true {
             onHostPoisoned?(stateCheck.activeTargetKey)
             if trySwitchToFallback(fromTaskId: taskId, cancelOldTask: false) {
-                AppDiagnostics.shared.log("HlsProxyServer: blocked swapped segment (Content-Length 268088 + banner ETag) on \(stateCheck.activeTargetKey) (\(realUrl.lastPathComponent)), switching to fallback")
+                AppDiagnostics.shared.log("HlsProxyServer: blocked swapped segment (Content-Length 268088 + banner ETag), switching to fallback")
                 completionHandler(.cancel)
                 return
             }
@@ -2915,7 +2915,7 @@ final class ProxyStreamContext: @unchecked Sendable {
                         lock.withLock { self.lastSuspectPts90k = ptsInPacket }
                     }
                     if trySwitchToFallback(fromTaskId: taskId, cancelOldTask: true) {
-                        AppDiagnostics.shared.log("HlsProxyServer: blocked swapped segment (\(reason)) on \(targetKey) (\(realUrl.lastPathComponent)), switching to fallback")
+                        AppDiagnostics.shared.log("HlsProxyServer: blocked swapped segment (\(reason)), switching to fallback")
                         return
                     }
                     if sendExhaustedReplacementIfNeeded(taskId: taskId, buffer: buffer) {
@@ -2966,7 +2966,7 @@ final class ProxyStreamContext: @unchecked Sendable {
                     }
                     onHostPoisoned?(targetKey)
                     if trySwitchToFallback(fromTaskId: taskId, cancelOldTask: true) {
-                        AppDiagnostics.shared.log("HlsProxyServer: blocked swapped audio (\(reason)) on \(targetKey) (\(realUrl.lastPathComponent)), switching to fallback")
+                        AppDiagnostics.shared.log("HlsProxyServer: blocked swapped audio (\(reason)), switching to fallback")
                         return
                     }
                     if sendExhaustedReplacementIfNeeded(taskId: taskId, buffer: buffer) {
@@ -3021,7 +3021,7 @@ final class ProxyStreamContext: @unchecked Sendable {
         guard let item = cancelledHandle else { return false }
 
         item.oldHandle?.cancel()
-        AppDiagnostics.shared.log("HlsProxyServer: all nodes returned banner on \(realUrl.lastPathComponent), substituted clean black \(dims.width)x\(dims.height) TS (\(replacementTs.count)B, pts=\(ptsStart90k / 90_000)s)")
+        AppDiagnostics.shared.log("HlsProxyServer: all nodes returned banner, substituted clean black \(dims.width)x\(dims.height) TS (\(replacementTs.count)B, pts=\(ptsStart90k / 90_000)s)")
         connection.send(content: item.payload, contentContext: .finalMessage, isComplete: true, completion: .contentProcessed { [weak self] _ in
             self?.connection.cancel()
         })
@@ -3056,7 +3056,7 @@ final class ProxyStreamContext: @unchecked Sendable {
         guard let item = cancelledHandle else { return false }
 
         item.oldHandle?.cancel()
-        AppDiagnostics.shared.log("HlsProxyServer: unverified audio (range=\(audioRange != nil)) on \(realUrl.lastPathComponent), substituted silent AAC TS (\(silentTs.count)B, pts=\(ptsStart90k / 90_000)s)")
+        AppDiagnostics.shared.log("HlsProxyServer: unverified audio (range=\(audioRange != nil)), substituted silent AAC TS (\(silentTs.count)B, pts=\(ptsStart90k / 90_000)s)")
         connection.send(content: item.payload, contentContext: .finalMessage, isComplete: true, completion: .contentProcessed { [weak self] _ in
             self?.connection.cancel()
         })
@@ -3243,7 +3243,7 @@ final class ProxyStreamContext: @unchecked Sendable {
                             lock.withLock { self.lastSuspectPts90k = ptsInPacket }
                         }
                         if trySwitchToFallback(fromTaskId: taskId, cancelOldTask: false) {
-                            AppDiagnostics.shared.log("HlsProxyServer: blocked swapped short segment (\(reason)) on \(targetKey) (\(realUrl.lastPathComponent)), switching to fallback")
+                            AppDiagnostics.shared.log("HlsProxyServer: blocked swapped short segment (\(reason)), switching to fallback")
                             return
                         }
                         if sendBlackReplacementIfNeeded(taskId: taskId, buffer: buffer) {
@@ -3289,7 +3289,7 @@ final class ProxyStreamContext: @unchecked Sendable {
                     }
                     onHostPoisoned?(targetKey)
                     if trySwitchToFallback(fromTaskId: taskId, cancelOldTask: false) {
-                        AppDiagnostics.shared.log("HlsProxyServer: blocked swapped audio (\(reason)) on \(targetKey) (\(realUrl.lastPathComponent)), switching to fallback")
+                        AppDiagnostics.shared.log("HlsProxyServer: blocked swapped audio (\(reason)), switching to fallback")
                         return
                     }
                     if sendSilentAudioReplacementIfNeeded(taskId: taskId) {
@@ -3315,7 +3315,7 @@ final class ProxyStreamContext: @unchecked Sendable {
                 if let info = parsedInfo, !info.isDigitalSilence, onCheckAudioDuplicate?(info.payloadFingerprint) == true {
                     onHostPoisoned?(targetKey)
                     if trySwitchToFallback(fromTaskId: taskId, cancelOldTask: false) {
-                        AppDiagnostics.shared.log("HlsProxyServer: blocked repeated audio ad jingle on \(targetKey) (\(realUrl.lastPathComponent)), switching to fallback")
+                        AppDiagnostics.shared.log("HlsProxyServer: blocked repeated audio ad jingle, switching to fallback")
                         return
                     }
                     if sendSilentAudioReplacementIfNeeded(taskId: taskId) {
@@ -3349,7 +3349,7 @@ final class ProxyStreamContext: @unchecked Sendable {
                             }
                             self.onHostPoisoned?(targetKey)
                             if self.trySwitchToFallback(fromTaskId: taskId, cancelOldTask: false) {
-                                AppDiagnostics.shared.log("HlsProxyServer: shadow video probe \(confirmedBanner ? "caught ad" : "rejected uncertain audio") on \(targetKey) for \(self.realUrl.lastPathComponent), switching audio to fallback")
+                                AppDiagnostics.shared.log("HlsProxyServer: shadow video probe \(confirmedBanner ? "caught ad" : "rejected uncertain audio"), switching audio to fallback")
                                 return
                             }
                             if self.sendSilentAudioReplacementIfNeeded(taskId: taskId) {
@@ -3371,7 +3371,7 @@ final class ProxyStreamContext: @unchecked Sendable {
                     // No edge can supply missing timeline metadata. Avoid a long chain
                     // of identical downloads when the playlists cannot be paired.
                     if strictAudio {
-                        AppDiagnostics.shared.log("[ClipPlayback] audio without matching video segment=\(realUrl.lastPathComponent) duration=\(fallbackDurationSeconds)")
+                        AppDiagnostics.shared.log("[ClipPlayback] audio without matching video duration=\(fallbackDurationSeconds)")
                         if !sendSilentAudioReplacementIfNeeded(taskId: taskId) { connection.cancel() }
                         return
                     }
@@ -3399,7 +3399,7 @@ final class ProxyStreamContext: @unchecked Sendable {
 
         case .failedBeforeCommit:
             if trySwitchToFallback(fromTaskId: taskId, cancelOldTask: false) {
-                AppDiagnostics.shared.log("HlsProxyServer: segment fetch error before commit on \(realUrl.lastPathComponent), trying fallback")
+                AppDiagnostics.shared.log("HlsProxyServer: segment fetch error before commit, trying fallback")
                 return
             }
             if sendExhaustedReplacementIfNeeded(taskId: taskId, buffer: Data()) {

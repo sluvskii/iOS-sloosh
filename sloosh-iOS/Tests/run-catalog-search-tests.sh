@@ -29,3 +29,6 @@ if ! swiftc -parse-as-library -target "$(uname -m)-apple-macosx15.0" \
 fi
 cat "$test_dir/compiler.log"
 "$test_dir/catalog-search-tests"
+
+# Test production genre/studio paging methods on injected local responses.
+python3 Tests/run-catalog-pagination-tests.py

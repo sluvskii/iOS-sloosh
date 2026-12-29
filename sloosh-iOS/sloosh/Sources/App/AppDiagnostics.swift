@@ -93,8 +93,8 @@ class AppDiagnostics: ObservableObject {
         try? handle.seek(toOffset: end > 32768 ? end - 32768 : 0)
         guard let data = try? handle.read(upToCount: 32768) else { return [] }
         return String(decoding: data, as: UTF8.self).split(separator: "\n")
-            .filter { $0.contains(" -> [ClipPlayback] ") && !$0.contains("[Previous session]") && !$0.contains("://") }
-            .suffix(12).map { String($0.prefix(320)) }
+            .compactMap { DiagnosticLogPrivacy.previousPlaybackEvent(String($0)) }
+            .suffix(12).map { $0 }
     }
 
     /// Записывает сообщение в скрытый файл логов.
@@ -105,7 +105,7 @@ class AppDiagnostics: ObservableObject {
         ioQueue.async { [weak self] in
             guard let self = self else { return }
             let timestamp = self.ioDateFormatter.string(from: now)
-            let logMessage = "[\(timestamp)] [\(fileName):\(line)] \(function) -> \(message)\n"
+            let logMessage = "[\(timestamp)] [\(fileName):\(line)] \(function) -> \(DiagnosticLogPrivacy.message(message))\n"
 
             #if DEBUG
             print(logMessage, terminator: "")
@@ -143,7 +143,7 @@ class AppDiagnostics: ObservableObject {
             --- CRASH REPORT ---
             Time: \(timestamp)
             Name: \(exception.name.rawValue)
-            Reason: \(exception.reason ?? "Unknown")
+            Reason: [free-form exception text omitted for privacy]
             
             Stack Trace:
             \(stack)

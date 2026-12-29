@@ -45,7 +45,7 @@ struct GenreCatalogView: View {
     var body: some View {
         ScrollView {
             LazyVStack(spacing: 0) {
-                if viewModel.isLoading && viewModel.items.isEmpty {
+                if (viewModel.isLoading || viewModel.isAppending) && viewModel.items.isEmpty {
                     let spacing: CGFloat = cardDensity == .compact ? 8 : 16
                     let padding: CGFloat = cardDensity == .compact ? 12 : 16
                     LazyVGrid(columns: columns, spacing: spacing) {
@@ -57,9 +57,17 @@ struct GenreCatalogView: View {
                 } else if viewModel.items.isEmpty {
                     if !networkMonitor.isConnected || viewModel.hasError {
                         AppEmptyStateView.networkError {
-                            Task { await viewModel.loadInitial(force: true) }
+                            Task { await viewModel.retryLoad() }
                         }
                         .padding(.top, 60)
+                    } else if viewModel.canLoadMore {
+                        AppEmptyStateView(
+                            icon: "film",
+                            title: "Продолжить загрузку",
+                            description: "На следующих страницах могут быть другие результаты"
+                        )
+                        .padding(.top, 60)
+                        continuationButton
                     } else {
                         AppEmptyStateView(
                             icon: "film",
@@ -104,6 +112,9 @@ struct GenreCatalogView: View {
                         }
                     }
                     .padding(padding)
+                    if viewModel.needsContinuation && !viewModel.isLoading && !viewModel.isAppending {
+                        continuationButton
+                    }
                 }
             }
         }
@@ -111,8 +122,8 @@ struct GenreCatalogView: View {
         .refreshable {
             await viewModel.loadInitial(force: true)
         }
-        .autoRetryOnReconnect(when: viewModel.items.isEmpty && !viewModel.isLoading) {
-            await viewModel.loadInitial(force: true)
+        .autoRetryOnReconnect(when: viewModel.items.isEmpty && !viewModel.isLoading && !viewModel.isAppending) {
+            await viewModel.retryLoad()
         }
         .navigationTitle("")
         .navigationBarTitleDisplayMode(.inline)
@@ -157,6 +168,22 @@ struct GenreCatalogView: View {
             }
         }
     }
+
+    private var continuationButton: some View {
+        Button {
+            Task { await viewModel.retryLoad() }
+        } label: {
+            Text(viewModel.hasError ? "Повторить загрузку" : "Продолжить загрузку")
+                .font(.system(size: 14, weight: .semibold))
+                .foregroundStyle(.primary)
+                .glassForeground()
+                .padding(.horizontal, 18)
+                .padding(.vertical, 9)
+                .glassEffect(.regular.interactive(), in: Capsule())
+        }
+        .buttonStyle(.glassPress)
+        .padding(.vertical, 16)
+    }
 }
 
 @MainActor
@@ -168,11 +195,16 @@ class GenreCatalogViewModel: ObservableObject {
     @Published var isLoading = false
     @Published var isAppending = false
     @Published var hasError = false
-    @Published var canLoadMore = true
+    @Published private(set) var canLoadMore = false
+    @Published private(set) var needsContinuation = false
     @Published var directPlaybackMovie: MediaDto? = nil
     @Published var playerConfig: PlayerConfig? = nil
 
-    private var page = 1
+    private var page = 0
+    private var nextCursor: String?
+    // Match the existing SearchViewModel window and page limit.
+    private let scanLimit = 2
+    private let pageLimit = 500
 
     init(genre: String, mediaType: String? = nil, discoveryCategory: CatalogGenreDiscovery? = nil) {
         self.genre = genre
@@ -185,50 +217,75 @@ class GenreCatalogViewModel: ObservableObject {
     }
 
     func loadInitial(force: Bool = false) async {
-        guard !isLoading else { return }
+        guard !isLoading, !isAppending else { return }
         isLoading = true
         hasError = false
         defer { isLoading = false }
 
         do {
-            let response = try await MoviesRepository.shared.searchMoviesResponse(query: "", page: 1, filters: filters)
-            let raw = response.results ?? []
-            let valid = filterValidItems(raw)
-            if !valid.isEmpty || items.isEmpty {
-                items = valid
-            }
-            page = 1
-            canLoadMore = !raw.isEmpty
-            hasError = false
+            try await loadPageWindow(startPage: 1, cursor: nil, replacing: true)
         } catch {
-            if items.isEmpty {
+            if !Task.isCancelled && items.isEmpty {
                 hasError = true
             }
             print("Failed to load genre catalog: \(error)")
         }
     }
 
+    func retryLoad() async {
+        if page > 0 && canLoadMore && needsContinuation {
+            await loadNextPage()
+        } else {
+            await loadInitial(force: true)
+        }
+    }
+
     func loadNextPage() async {
         guard !isLoading, !isAppending, canLoadMore else { return }
         isAppending = true
+        hasError = false
         defer { isAppending = false }
 
-        let nextPage = page + 1
         do {
-            let response = try await MoviesRepository.shared.searchMoviesResponse(query: "", page: nextPage, filters: filters)
-            let raw = response.results ?? []
-            if raw.isEmpty {
-                canLoadMore = false
-                return
-            }
-            let valid = filterValidItems(raw)
-            var existing = Set(items.map(\.artworkIdentifier))
-            let unique = valid.filter { existing.insert($0.artworkIdentifier).inserted }
-            items.append(contentsOf: unique)
-            page = nextPage
+            try await loadPageWindow(startPage: page + 1, cursor: nextCursor, replacing: false)
         } catch {
+            if !Task.isCancelled {
+                hasError = true
+                needsContinuation = true
+            }
             print("Failed to load next page of genre catalog: \(error)")
         }
+    }
+
+    private func loadPageWindow(startPage: Int, cursor: String?, replacing: Bool) async throws {
+        var requestPage = startPage
+        var requestCursor = cursor
+        var existing = Set(replacing ? [] : items.map(\.artworkIdentifier))
+        var additions: [MediaDto] = []
+        var more = false
+        for index in 0..<scanLimit {
+            let response = try await MoviesRepository.shared.searchMoviesResponse(
+                query: "", page: requestPage, filters: filters, cursor: requestCursor
+            )
+            try Task.checkCancellation()
+            additions.append(contentsOf: filterValidItems(response.allItems).filter {
+                existing.insert($0.artworkIdentifier).inserted
+            })
+            requestCursor = response.nextCursor
+            more = requestPage < pageLimit && (requestCursor != nil || requestPage < response.effectiveTotalPages)
+            // Post-filtered or duplicate-only pages may be followed by usable results.
+            // Never scan indefinitely, and do not request the next page on failure.
+            if !additions.isEmpty || !more || index + 1 == scanLimit { break }
+            requestPage += 1
+        }
+        // Commit the bounded window atomically. Failed/cancelled requests keep the
+        // displayed items and exact page/cursor, so retry repeats the same window.
+        items = replacing ? additions : items + additions
+        page = requestPage
+        nextCursor = requestCursor
+        canLoadMore = more
+        needsContinuation = more && additions.isEmpty
+        hasError = false
     }
 
     private func filterValidItems(_ items: [MediaDto]) -> [MediaDto] {

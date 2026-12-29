@@ -818,10 +818,10 @@ public final class WatchPartyRepository: ObservableObject {
             do {
                 let (_, resp) = try await URLSession.shared.data(for: req)
                 if let http = resp as? HTTPURLResponse, !(200...299).contains(http.statusCode) {
-                    AppDiagnostics.shared.log("WatchPartyRepository: Failed to write to chats/\(chatId)/watch_party: \(http.statusCode)")
+                    AppDiagnostics.shared.log("WatchPartyRepository: Failed to write to chat watch party: \(http.statusCode)")
                 }
             } catch {
-                AppDiagnostics.shared.log("WatchPartyRepository: Error writing to chats/\(chatId)/watch_party: \(error)")
+                AppDiagnostics.shared.log("WatchPartyRepository: Error writing to chat watch party: \(DiagnosticLogPrivacy.errorSummary(error))")
             }
         }
 
@@ -992,7 +992,7 @@ public final class WatchPartyRepository: ObservableObject {
                 }
             }
         } catch {
-            AppDiagnostics.shared.log("WatchPartyRepository: Failed to accept invite from chat: \(error)")
+            AppDiagnostics.shared.log("WatchPartyRepository: Failed to accept invite from chat: \(DiagnosticLogPrivacy.errorSummary(error))")
         }
     }
 

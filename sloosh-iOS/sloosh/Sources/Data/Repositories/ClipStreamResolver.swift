@@ -108,7 +108,7 @@ public final class ClipStreamResolver {
     }
 
     private func doResolve(clip: MovieClip, source: MediaStreamSource, refresh: Bool) async -> ResolvedClipPlayback? {
-        AppDiagnostics.shared.log("[ClipStreamResolver] Resolving clip=\(clip.id) source=\(source.rawValue) kpId=\(clip.kpId ?? 0) tmdbId=\(clip.tmdbId ?? 0) title=\(clip.title)")
+        AppDiagnostics.shared.log("[ClipStreamResolver] Resolving source=\(source.rawValue)")
 
         let isClipTv = (clip.season != nil && (clip.season ?? 0) > 0) || (clip.episode != nil && (clip.episode ?? 0) > 0)
 
@@ -150,7 +150,7 @@ public final class ClipStreamResolver {
                     }
 
                     if let streamUrlString, let url = URL(string: streamUrlString) {
-                        AppDiagnostics.shared.log("[ClipStreamResolver] Resolved via Source 2 (Collaps) clip=\(clip.id) voice=\(matchedVoice ?? "default")")
+                        AppDiagnostics.shared.log("[ClipStreamResolver] Resolved via Source 2 (Collaps) matchedVoice=\(matchedVoice != nil)")
                         return ResolvedClipPlayback(url: url, headers: CollapsRepository.streamHeaders,
                                                     backupVoices: voices, preferredVoice: matchedVoice)
                     }
@@ -260,7 +260,7 @@ public final class ClipStreamResolver {
                     if headers["Referer"] == nil && headers["referer"] == nil {
                         headers["Referer"] = "https://api.alloha.tv/"
                     }
-                    AppDiagnostics.shared.log("[ClipStreamResolver] Successfully resolved clip=\(clip.id) quality=\(chosenUrl.lastPathComponent) host=\(chosenUrl.host ?? "") variants=\(qualityMap.keys)")
+                    AppDiagnostics.shared.log("[ClipStreamResolver] Successfully resolved variants=\(qualityMap.count)")
                     var playback = ResolvedClipPlayback(url: chosenUrl, headers: headers, qualityUrls: qualityMap,
                                                         preferredVoice: clip.translationName)
                     playback.edgeConfig = AllohaEdgeSessionConfig(dictionary: resolved["edgeSession"] as? [String: Any],
@@ -268,7 +268,7 @@ public final class ClipStreamResolver {
                     return playback
                 }
             } catch {
-                AppDiagnostics.shared.log("[ClipStreamResolver] Stream resolution failed for clip \(clip.id): \(error)")
+                AppDiagnostics.shared.log("[ClipStreamResolver] Stream resolution failed for clip: \(DiagnosticLogPrivacy.errorSummary(error))")
             }
         }
 
@@ -280,7 +280,7 @@ public final class ClipStreamResolver {
            let directUrl = URL(string: directStr) {
             let realUrl = extractRealUrl(from: directUrl)
             if let host = realUrl.host?.lowercased(), host != "127.0.0.1" && host != "localhost" {
-                AppDiagnostics.shared.log("[ClipStreamResolver] Using direct streamUrl for clip=\(clip.id)")
+                AppDiagnostics.shared.log("[ClipStreamResolver] Using direct streamUrl")
                 if ClipStreamPolicy.needsInspection(realUrl, backup: source == .source2) {
                     return ResolvedClipPlayback(url: realUrl, headers: CollapsRepository.streamHeaders,
                                                 backupVoices: [], preferredVoice: clip.translationName)
@@ -289,7 +289,7 @@ public final class ClipStreamResolver {
             }
         }
 
-        AppDiagnostics.shared.log("[ClipStreamResolver] Failed to resolve stream for clip=\(clip.id)")
+        AppDiagnostics.shared.log("[ClipStreamResolver] Failed to resolve stream")
         return nil
     }
 

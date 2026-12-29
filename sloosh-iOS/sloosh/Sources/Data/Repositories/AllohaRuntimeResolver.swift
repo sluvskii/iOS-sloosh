@@ -119,11 +119,10 @@ final class AllohaRuntimeResolver: NSObject, WKNavigationDelegate, WKScriptMessa
         let task = DispatchWorkItem { [weak self] in
             guard let self, !self.didFinish else { return }
             let elapsedMs = Int(Date().timeIntervalSince(self.startedAt) * 1000)
-            let host = self.baseURL?.host ?? "unknown"
             let readiness = AllohaStreamHeaderPolicy.authReadiness(for: self.headers)
-            let diagSuffix = self.lastDiagSummary.isEmpty ? "" : ", diag=\(self.lastDiagSummary)"
+            let diagSuffix = self.lastDiagSummary.isEmpty ? "" : ", diagnosticsReceived=true"
             AppDiagnostics.shared.log(
-                "[AllohaRuntimeResolver] Timeout after \(elapsedMs)ms (host=\(host), hlsSource=\(self.bestHlsSourcePayload != nil), master=\(self.bestMasterPayload != nil), segCtrl=\(readiness.hasSegmentControl), plCtrl=\(readiness.hasPlaylistControl), bearer=\(readiness.hasBearerAuth), payloads=\(self.pendingPayloads.count)\(diagSuffix))"
+                "[AllohaRuntimeResolver] Timeout after \(elapsedMs)ms (hlsSource=\(self.bestHlsSourcePayload != nil), master=\(self.bestMasterPayload != nil), segCtrl=\(readiness.hasSegmentControl), plCtrl=\(readiness.hasPlaylistControl), bearer=\(readiness.hasBearerAuth), payloads=\(self.pendingPayloads.count)\(diagSuffix))"
             )
             self.finish(
                 with: NSError(
@@ -155,17 +154,17 @@ final class AllohaRuntimeResolver: NSObject, WKNavigationDelegate, WKScriptMessa
     func webView(_ webView: WKWebView, didFailProvisionalNavigation navigation: WKNavigation!, withError error: Error) {
         let nsErr = error as NSError
         guard !(nsErr.domain == NSURLErrorDomain && nsErr.code == NSURLErrorCancelled) else { return }
-        AppDiagnostics.shared.log("[AllohaRuntimeResolver] Provisional nav error (host=\(baseURL?.host ?? "unknown")): \(nsErr.domain) \(nsErr.code) \(nsErr.localizedDescription)")
+        AppDiagnostics.shared.log("[AllohaRuntimeResolver] Provisional nav error: \(DiagnosticLogPrivacy.errorSummary(error))")
     }
 
     func webView(_ webView: WKWebView, didFail navigation: WKNavigation!, withError error: Error) {
         let nsErr = error as NSError
         guard !(nsErr.domain == NSURLErrorDomain && nsErr.code == NSURLErrorCancelled) else { return }
-        AppDiagnostics.shared.log("[AllohaRuntimeResolver] Nav error (host=\(baseURL?.host ?? "unknown")): \(nsErr.domain) \(nsErr.code) \(nsErr.localizedDescription)")
+        AppDiagnostics.shared.log("[AllohaRuntimeResolver] Nav error: \(DiagnosticLogPrivacy.errorSummary(error))")
     }
 
     func webViewWebContentProcessDidTerminate(_ webView: WKWebView) {
-        AppDiagnostics.shared.log("[AllohaRuntimeResolver] WebContent process terminated (host=\(baseURL?.host ?? "unknown"))")
+        AppDiagnostics.shared.log("[AllohaRuntimeResolver] WebContent process terminated")
     }
 
     func userContentController(_ userContentController: WKUserContentController, didReceive message: WKScriptMessage) {
@@ -423,13 +422,12 @@ final class AllohaRuntimeResolver: NSObject, WKNavigationDelegate, WKScriptMessa
         didFinish = true
 
         let elapsedMs = Int(Date().timeIntervalSince(startedAt) * 1000)
-        let host = baseURL?.host ?? "unknown"
         let readiness = AllohaStreamHeaderPolicy.authReadiness(for: headers)
         let variantsCount = (result["audioVariants"] as? [[String: Any]])?.count ?? 0
         let hasAuth = (headers["authorizations"]?.isEmpty == false) || (headers["authorization"]?.isEmpty == false)
         let hasPlCtrl = headers[AllohaStreamHeaderPolicy.playlistControlKey]?.isEmpty == false
         AppDiagnostics.shared.log(
-            "[AllohaRuntimeResolver] Resolved host=\(host) in \(elapsedMs)ms (edge=\(readiness.hasSegmentControl), plCtrl=\(hasPlCtrl), auth=\(hasAuth), variants=\(variantsCount))"
+            "[AllohaRuntimeResolver] Resolved in \(elapsedMs)ms (edge=\(readiness.hasSegmentControl), plCtrl=\(hasPlCtrl), auth=\(hasAuth), variants=\(variantsCount))"
         )
 
         let hasEdgeSession = result["edgeSession"] != nil

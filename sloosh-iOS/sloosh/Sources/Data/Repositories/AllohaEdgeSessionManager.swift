@@ -366,7 +366,7 @@ final class AllohaEdgeSessionManager: NSObject, @unchecked Sendable, URLSessionW
             connectStartedAt = .distantPast
             socketTask = nil
             guard reconnectAttempt < 30 else {
-                AppDiagnostics.shared.log("[AllohaEdgeWS] Max reconnect attempts reached (\(reason))")
+                AppDiagnostics.shared.log("[AllohaEdgeWS] Max reconnect attempts reached")
                 return nil
             }
             reconnectAttempt += 1
@@ -460,7 +460,7 @@ final class AllohaEdgeSessionManager: NSObject, @unchecked Sendable, URLSessionW
                 self.isActive && self.generation == expectedGeneration && self.socketTask === task
             }
             if shouldReconnect {
-                AppDiagnostics.shared.log("[AllohaEdgeWS] Ping failed (\(error.localizedDescription)), reconnecting")
+                AppDiagnostics.shared.log("[AllohaEdgeWS] Ping failed (\(DiagnosticLogPrivacy.errorSummary(error))), reconnecting")
                 self.forceReconnect(expectedGeneration: expectedGeneration)
             }
         }
@@ -493,7 +493,7 @@ final class AllohaEdgeSessionManager: NSObject, @unchecked Sendable, URLSessionW
                 self.isActive && self.generation == expectedGeneration && self.socketTask === task
             }
             if shouldReconnect {
-                AppDiagnostics.shared.log("[AllohaEdgeWS] Send '\(type)' failed (\(error.localizedDescription)), reconnecting")
+                AppDiagnostics.shared.log("[AllohaEdgeWS] Send '\(type)' failed (\(DiagnosticLogPrivacy.errorSummary(error))), reconnecting")
                 self.forceReconnect(expectedGeneration: expectedGeneration)
             }
         }

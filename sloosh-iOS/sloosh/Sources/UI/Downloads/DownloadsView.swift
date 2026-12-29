@@ -252,7 +252,7 @@ struct DownloadsView: View {
                         title: UserFacingError.message(for: error, fallback: "Не удалось открыть загруженное видео."),
                         icon: "exclamationmark.triangle.fill"
                     )
-                    AppDiagnostics.shared.log("Failed to prepare download playback: \(error.localizedDescription)")
+                    AppDiagnostics.shared.log("Failed to prepare download playback: \(DiagnosticLogPrivacy.errorSummary(error))")
                 }
             }
         }
@@ -278,7 +278,7 @@ struct DownloadsView: View {
                         title: UserFacingError.message(for: error, fallback: "Не удалось экспортировать видео."),
                         icon: "exclamationmark.triangle.fill"
                     )
-                    AppDiagnostics.shared.log("Failed to export download item: \(error.localizedDescription)")
+                    AppDiagnostics.shared.log("Failed to export download item: \(DiagnosticLogPrivacy.errorSummary(error))")
                 }
             }
         }
@@ -305,7 +305,7 @@ struct DownloadsView: View {
                         title: UserFacingError.message(for: error, fallback: "Не удалось сохранить видео в Фото."),
                         icon: "exclamationmark.triangle.fill"
                     )
-                    AppDiagnostics.shared.log("Failed to save to Photos: \(error.localizedDescription)")
+                    AppDiagnostics.shared.log("Failed to save to Photos: \(DiagnosticLogPrivacy.errorSummary(error))")
                 }
             }
         }

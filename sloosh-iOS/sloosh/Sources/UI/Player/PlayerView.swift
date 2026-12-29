@@ -1542,8 +1542,7 @@ class PlayerViewModel: ObservableObject {
                 return
             } catch {
                 guard let self, !Task.isCancelled else { return }
-                let host = URL(string: iframeUrl)?.host ?? "unknown"
-                AppDiagnostics.shared.log("[PlayerView] startParsing failed (host=\(host)): \(error.localizedDescription)")
+                AppDiagnostics.shared.log("[PlayerView] startParsing failed: \(DiagnosticLogPrivacy.errorSummary(error))")
 
                 if let localized = error as? LocalizedError, let desc = localized.errorDescription {
                     self.error = desc

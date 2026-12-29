@@ -66,6 +66,9 @@ jobs:
           swiftc -parse-as-library sloosh/Sources/UI/Player/Controls/PlayerTransportGeometry.swift sloosh/Sources/UI/Player/Controls/BottomMenuDensityLayout.swift Tests/PlayerPresentationRegressionTests.swift -o "$test_dir/player-presentation-tests"
           "$test_dir/player-presentation-tests"
 
+      - name: Test player diagnostic checkpoints and privacy
+        run: bash sloosh-iOS/Tests/run-player-checkpoints.sh
+
       - name: Test clip playback policy
         run: bash sloosh-iOS/Tests/run-clip-playback-tests.sh
 
@@ -74,6 +77,9 @@ jobs:
           cd sloosh-iOS
           swiftc -parse-as-library -target "$(uname -m)-apple-macosx15.0" sloosh/Sources/Data/Models/LocalStoreOpenPolicy.swift Tests/LocalStoreOpenPolicyTests.swift -o "$RUNNER_TEMP/local-store-open-tests"
           "$RUNNER_TEMP/local-store-open-tests"
+
+      - name: Test progress merge across account and device races
+        run: python3 sloosh-iOS/Tests/run-progress-cloud-merge-isolated.py
 
       - name: Test local media path containment
         run: bash sloosh-iOS/Tests/run-local-media-path-tests.sh
