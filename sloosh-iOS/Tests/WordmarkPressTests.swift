@@ -203,10 +203,10 @@ enum WordmarkPressTests {
             if (index >= 9216) return;
             if (index >= 7680) {
                 uint offset = index - 7680;
-                uint vertex = offset % 512;
+                uint sampleIndex = offset % 512;
                 uint frame = offset / 512;
-                float2 position = float2(float(vertex % 32) * 128.0 / 31.0,
-                                         float(vertex / 32) * 48.0 / 15.0);
+                float2 position = float2(float(sampleIndex % 32) * 128.0 / 31.0,
+                                         float(sampleIndex / 32) * 48.0 / 15.0);
                 float pose = frame == 0 ? 0.0 : (frame == 1 ? 1.0 : -0.35);
                 float2 flexed = wordmarkPressFlexPosition(position, float2(128,48),
                                                          frame == 1 ? 0.12 : 0.8, pose);
