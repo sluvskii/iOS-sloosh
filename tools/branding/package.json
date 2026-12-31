@@ -4,10 +4,10 @@
   "version": "1.0.0",
   "scripts": {
     "generate": "node generate.cjs",
-    "test": "node generate.cjs --check && node verify-wordmark.cjs"
+    "test": "node verify-raster.cjs && node generate.cjs --check && node verify-wordmark.cjs"
   },
   "dependencies": {
-    "@resvg/resvg-js": "2.6.2",
-    "sharp": "0.34.5"
+    "@resvg/resvg-wasm": "2.6.2",
+    "pngjs": "7.0.0"
   }
 }

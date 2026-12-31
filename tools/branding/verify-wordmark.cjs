@@ -3,12 +3,13 @@
 const assert = require('node:assert/strict');
 const fs = require('node:fs/promises');
 const path = require('node:path');
-const { Resvg } = require('@resvg/resvg-js');
-const sharp = require('sharp');
+const { render } = require('./raster.cjs');
 
 async function mask(svg, width) {
-  const png = new Resvg(svg, {fitTo: {mode: 'width', value: width}}).render().asPng();
-  return sharp(png).extractChannel(3).raw().toBuffer({resolveWithObject: true});
+  const image = await render(svg, {fitTo: {mode: 'width', value: width}});
+  const data = Buffer.alloc(image.width * image.height);
+  for (let i = 0; i < data.length; i++) data[i] = image.data[i * 4 + 3];
+  return {data, info: {width: image.width, height: image.height}};
 }
 async function main() {
   const canonical = await fs.readFile(path.join(__dirname, '../../sloosh-iOS/sloosh/Resources/Assets.xcassets/LogoText.imageset/sloosh.svg'), 'utf8');

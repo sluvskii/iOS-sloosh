@@ -3,8 +3,7 @@
 const assert = require('node:assert/strict');
 const fs = require('node:fs/promises');
 const path = require('node:path');
-const sharp = require('sharp');
-const { Resvg } = require('@resvg/resvg-js');
+const { render, rgb, areaResize } = require('./raster.cjs');
 
 const sourceColors = ['#177361', '#248876', '#66ad76', '#89c46c', '#bcdedc', '#f3ffff', '#def4ef', '#bfdcd7'];
 const palettes = {
@@ -19,8 +18,7 @@ async function winterLayers(mode) {
   const svg = source.replace(/#[0-9a-f]{6}\b/gi, match => map.get(match) ?? match);
   const fields = svg.replace(/<g id="edge-crystals">[\s\S]*?<\/g>/, '');
   assert.notEqual(svg, fields, 'the winter SVG must have a separate crystal layer');
-  const render = markup => new Resvg(markup).render().asPng();
-  return { art: render(svg), fields: render(fields) };
+  return { art: await render(svg), fields: await render(fields) };
 }
 
 const linear = value => { const v = value / 255; return v <= 0.04045 ? v / 12.92 : ((v + 0.055) / 1.055) ** 2.4; };
@@ -33,8 +31,7 @@ function luma(pixels, i) {
 // Use the tangent-safe interior of the iOS squircle; do not score hidden corners.
 async function verifySnowAtLauncherSize(winter, fieldsOnly, mode) {
   for (const size of [58, 60, 174, 180]) {
-    const [painted, clean] = await Promise.all([winter, fieldsOnly].map(input =>
-      sharp(input).resize(size, size).removeAlpha().raw().toBuffer()));
+    const [painted, clean] = [winter, fieldsOnly].map(input => rgb(areaResize(input, size, size)));
     for (const [label, rect] of [['crown', [.40, .01, .985, .37]], ['sill', [.01, .66, .40, .995]]]) {
       let bright = 0, strong = 0, dark = 0, eligible = 0, peak = 1;
       for (let y = Math.ceil(rect[1] * size); y < rect[3] * size; y++) {
@@ -47,7 +44,8 @@ async function verifySnowAtLauncherSize(winter, fieldsOnly, mode) {
           const contrast = (a + .05) / (b + .05);
           peak = Math.max(peak, contrast);
           if (contrast >= 3) strong++;
-          // Lanczos can ring slightly below the field at bright boundaries.
+          // Count non-bright changes against the same background, allowing
+          // only minor bevel/coverage rounding.
           if (a + .04 < b) dark++;
           if (mode === 'tinted') assert(painted[off] === painted[off + 1] && painted[off] === painted[off + 2], 'tinted art is achromatic');
         }
