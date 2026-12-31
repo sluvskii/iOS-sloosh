@@ -261,6 +261,10 @@ jobs:
             done
           fi
 
+      - name: Verify native Icon Composer asset in compiled app
+        run: |
+          python3 sloosh-iOS/Tests/verify-native-app-icon.py --verify-app sloosh-iOS/build/Build/Products/Release-iphoneos/sloosh.app
+
       - name: Package IPA (Unsigned)
         run: |
           cd sloosh-iOS

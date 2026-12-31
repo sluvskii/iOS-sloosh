@@ -1,6 +1,12 @@
 name: sloosh
 options:
   bundleIdPrefix: com
+  # XcodeGen 2.42 predates Icon Composer package support; do not recurse into .icon.
+  fileTypes:
+    icon:
+      file: true
+      buildPhase: resources
+  postGenCommand: python3 Tests/verify-native-app-icon.py --configure-project sloosh.xcodeproj/project.pbxproj
 targets:
   sloosh:
     type: application

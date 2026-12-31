@@ -13,7 +13,7 @@ const layouts = [
 ];
 const colors = { light: '#000000', dark: '#93f300', tinted: '#ffffff' };
 
-const { winterLayers, verifySnowAtLauncherSize } = require('./winter-frost.cjs');
+const { winterLayers, verifySnowAtLauncherSize, composerPackage } = require('./winter-frost.cjs');
 
 async function output(relative, png) {
   const file = path.join(assets, relative);
@@ -125,8 +125,8 @@ async function main() {
         const pixels = rgb(region(png, band));
         const originalPixels = rgb(region(original, band));
         assert(pixels.equals(originalPixels), `${mode}: snow must not change the original wordmark band`);
-        const fieldsOnly = composeOpaque(background, [{ input: frost.fields, left: 0, top: 0 }, letterLayer]);
-        await verifySnowAtLauncherSize(png, fieldsOnly, mode);
+        await verifySnowAtLauncherSize(png, original, mode);
+        if (mode === 'light') await composerPackage(letterLayer, check);
       }
       await output(`${layout.name}.appiconset/${mode}.png`, png);
       if (mode === 'light') await output(`AppIconPreview-${layout.preview}.imageset/icon.png`, png);

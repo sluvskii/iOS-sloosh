@@ -24,11 +24,20 @@ light launcher artwork. Background PNGs are clean source layers restored from th
 existing icon art, with the old wordmark removed; do not replace them with rendered
 icons or old lettering will come back behind future revisions.
 
-The seasonal `AppIcon-Winter` is the primary icon. It composites a deterministic
-SVG snow layer around the unchanged canonical wordmark, with mode-specific contrast.
+The seasonal `AppIcon-Winter` is the primary icon. The layered `AppIcon-Winter.icon`
+package contains two registered, transparent 1024px PNG inputs (small white snow
+silhouettes from `winter-frost.svg`, and the exact canonical wordmark). Both have
+native Icon Composer glass enabled; the snow additionally has group translucency.
+The wordmark remains opaque for legibility. `icon.json` follows the fields used
+in Apple's Icon Composer sample projects (AlternateAppIcon and Landmarks). The
+system renders its glass, including appearance changes; these effects are not
+baked into the source layer PNGs. The conventional `AppIcon-Winter.appiconset`
+light/dark/tinted art and Settings preview remain synchronized deterministic
+flat renditions for feed artwork/legacy consumers, not screenshots of system glass.
 The original `AppIcon` remains the undecorated selectable «Классическая» (and
 keeps its existing public-feed URL); changing the canonical wordmark regenerates
-its lettering as well. All three appearances and previews are tested.
+its lettering as well. All appearances and registered native inputs are checked.
+CI's Mac asset compilation is the compatibility gate for the actual native icon.
 
 «Кириллица» and «Символ» are intentionally distinct alternate icon designs, not
 outdated copies of the Latin wordmark. Their artwork, asset identifiers and selection

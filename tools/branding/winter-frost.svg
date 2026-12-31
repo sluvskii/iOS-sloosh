@@ -1,34 +1,84 @@
-<svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink" width="1024" height="1024" viewBox="0 0 1024 1024">
-  <title>Sloosh — frost on the edge of a window</title>
-  <desc>The clear middle is reserved for the original Sloosh lettering. An asymmetric pair of six-sided crystals grows inward from the rim. Each branch has a pale lit face and an ice-blue bevel. The light appearance is the editable source palette.</desc>
-  <defs>
-    <radialGradient id="top-halo" gradientUnits="userSpaceOnUse" cx="0" cy="0" r="590" gradientTransform="translate(790 -18) scale(1 .68)">
-      <stop stop-color="#177361"/><stop offset=".43" stop-color="#248876" stop-opacity=".96"/><stop offset=".76" stop-color="#66ad76" stop-opacity=".57"/><stop offset="1" stop-color="#89c46c" stop-opacity="0"/>
-    </radialGradient>
-    <radialGradient id="lower-halo" gradientUnits="userSpaceOnUse" cx="0" cy="0" r="560" gradientTransform="translate(105 1060) scale(1 .73)">
-      <stop stop-color="#177361"/><stop offset=".42" stop-color="#248876" stop-opacity=".96"/><stop offset=".74" stop-color="#66ad76" stop-opacity=".57"/><stop offset="1" stop-color="#89c46c" stop-opacity="0"/>
-    </radialGradient>
-    <!-- These are cut facets, not an outlined snow glyph. The broad blade and
-         chevron tips taper independently, so the crystal reads at icon size. -->
-    <g id="blade">
-      <path fill="#bcdedc" d="M-5-3 -7-31 -26-42 -27-50 -19-49 -7-42 -6-58 -22-68 -23-76 -16-74 -5-67 -4-88 0-108 4-88 5-67 16-74 23-76 22-68 6-58 7-42 19-49 27-50 26-42 7-31 5-3 0 2Z"/>
-      <path fill="#f3ffff" d="M0-108 0 1 -5-3 -7-31 -26-42 -27-50 -6-37 -6-58 -22-68 -23-76 -5-64 -4-88Z"/>
-      <path fill="#def4ef" d="M0-54 0-64 23-76 22-68ZM0-28 0-36 27-50 26-42Z"/>
-    </g>
-    <g id="crystal">
-      <use xlink:href="#blade"/><use xlink:href="#blade" transform="rotate(60)"/><use xlink:href="#blade" transform="rotate(120)"/>
-      <use xlink:href="#blade" transform="rotate(180)"/><use xlink:href="#blade" transform="rotate(240)"/><use xlink:href="#blade" transform="rotate(300)"/>
-      <path fill="#def4ef" d="M0-16 14-8 14 8 0 16 -14 8 -14-8Z"/><path fill="#f3ffff" d="M0-16 14-8 0 0 -14-8Z"/>
-      <path fill="#bfdcd7" d="M14-8 14 8 0 16 0 0Z"/>
-    </g>
-    <path id="glint" fill="#f3ffff" d="M0-14 3-3 12 0 3 3 0 14 -3 3 -12 0 -3-3Z"/>
-  </defs>
-  <g id="light-fields"><path fill="url(#top-halo)" d="M0 0h1024v390H0z"/><path fill="url(#lower-halo)" d="M0 642h1024v382H0z"/></g>
-  <g id="edge-crystals">
-    <use xlink:href="#crystal" transform="translate(785 78) rotate(-13) scale(2.64)"/>
-    <use xlink:href="#crystal" transform="translate(108 964) rotate(23) scale(2.46)"/>
-    <use xlink:href="#glint" transform="translate(614 76) scale(1.05)"/>
-    <use xlink:href="#glint" transform="translate(941 258) scale(.71)"/>
-    <use xlink:href="#glint" transform="translate(296 908) scale(.93)"/>
+<svg xmlns="http://www.w3.org/2000/svg" width="1024" height="1024" viewBox="0 0 1024 1024">
+  <!-- Flat, full-canvas snow silhouettes for the Icon Composer material.
+       Rounded thick branches remain crisp in small launcher icons. -->
+  <g transform="translate(193 280) rotate(19) scale(38)" fill="none" stroke="#ffffff" stroke-width="0.22" stroke-linecap="round" stroke-linejoin="round">
+    <path d="M0 0L0 -1M0 -.48L-.32 -.79M0 -.48L.32 -.79" transform="rotate(0)"/>
+    <path d="M0 0L0 -1M0 -.48L-.32 -.79M0 -.48L.32 -.79" transform="rotate(60)"/>
+    <path d="M0 0L0 -1M0 -.48L-.32 -.79M0 -.48L.32 -.79" transform="rotate(120)"/>
+    <path d="M0 0L0 -1M0 -.48L-.32 -.79M0 -.48L.32 -.79" transform="rotate(180)"/>
+    <path d="M0 0L0 -1M0 -.48L-.32 -.79M0 -.48L.32 -.79" transform="rotate(240)"/>
+    <path d="M0 0L0 -1M0 -.48L-.32 -.79M0 -.48L.32 -.79" transform="rotate(300)"/>
+  </g>
+  <g transform="translate(399 153) rotate(7) scale(29)" fill="none" stroke="#ffffff" stroke-width="0.22" stroke-linecap="round" stroke-linejoin="round">
+    <path d="M0 0L0 -1M0 -.48L-.32 -.79M0 -.48L.32 -.79" transform="rotate(0)"/>
+    <path d="M0 0L0 -1M0 -.48L-.32 -.79M0 -.48L.32 -.79" transform="rotate(60)"/>
+    <path d="M0 0L0 -1M0 -.48L-.32 -.79M0 -.48L.32 -.79" transform="rotate(120)"/>
+    <path d="M0 0L0 -1M0 -.48L-.32 -.79M0 -.48L.32 -.79" transform="rotate(180)"/>
+    <path d="M0 0L0 -1M0 -.48L-.32 -.79M0 -.48L.32 -.79" transform="rotate(240)"/>
+    <path d="M0 0L0 -1M0 -.48L-.32 -.79M0 -.48L.32 -.79" transform="rotate(300)"/>
+  </g>
+  <g transform="translate(646 262) rotate(17) scale(34)" fill="none" stroke="#ffffff" stroke-width="0.22" stroke-linecap="round" stroke-linejoin="round">
+    <path d="M0 0L0 -1M0 -.48L-.32 -.79M0 -.48L.32 -.79" transform="rotate(0)"/>
+    <path d="M0 0L0 -1M0 -.48L-.32 -.79M0 -.48L.32 -.79" transform="rotate(60)"/>
+    <path d="M0 0L0 -1M0 -.48L-.32 -.79M0 -.48L.32 -.79" transform="rotate(120)"/>
+    <path d="M0 0L0 -1M0 -.48L-.32 -.79M0 -.48L.32 -.79" transform="rotate(180)"/>
+    <path d="M0 0L0 -1M0 -.48L-.32 -.79M0 -.48L.32 -.79" transform="rotate(240)"/>
+    <path d="M0 0L0 -1M0 -.48L-.32 -.79M0 -.48L.32 -.79" transform="rotate(300)"/>
+  </g>
+  <g transform="translate(826 181) rotate(9) scale(44)" fill="none" stroke="#ffffff" stroke-width="0.22" stroke-linecap="round" stroke-linejoin="round">
+    <path d="M0 0L0 -1M0 -.48L-.32 -.79M0 -.48L.32 -.79" transform="rotate(0)"/>
+    <path d="M0 0L0 -1M0 -.48L-.32 -.79M0 -.48L.32 -.79" transform="rotate(60)"/>
+    <path d="M0 0L0 -1M0 -.48L-.32 -.79M0 -.48L.32 -.79" transform="rotate(120)"/>
+    <path d="M0 0L0 -1M0 -.48L-.32 -.79M0 -.48L.32 -.79" transform="rotate(180)"/>
+    <path d="M0 0L0 -1M0 -.48L-.32 -.79M0 -.48L.32 -.79" transform="rotate(240)"/>
+    <path d="M0 0L0 -1M0 -.48L-.32 -.79M0 -.48L.32 -.79" transform="rotate(300)"/>
+  </g>
+  <g transform="translate(885 349) rotate(25) scale(25)" fill="none" stroke="#ffffff" stroke-width="0.22" stroke-linecap="round" stroke-linejoin="round">
+    <path d="M0 0L0 -1M0 -.48L-.32 -.79M0 -.48L.32 -.79" transform="rotate(0)"/>
+    <path d="M0 0L0 -1M0 -.48L-.32 -.79M0 -.48L.32 -.79" transform="rotate(60)"/>
+    <path d="M0 0L0 -1M0 -.48L-.32 -.79M0 -.48L.32 -.79" transform="rotate(120)"/>
+    <path d="M0 0L0 -1M0 -.48L-.32 -.79M0 -.48L.32 -.79" transform="rotate(180)"/>
+    <path d="M0 0L0 -1M0 -.48L-.32 -.79M0 -.48L.32 -.79" transform="rotate(240)"/>
+    <path d="M0 0L0 -1M0 -.48L-.32 -.79M0 -.48L.32 -.79" transform="rotate(300)"/>
+  </g>
+  <g transform="translate(138 708) rotate(25) scale(27)" fill="none" stroke="#ffffff" stroke-width="0.22" stroke-linecap="round" stroke-linejoin="round">
+    <path d="M0 0L0 -1M0 -.48L-.32 -.79M0 -.48L.32 -.79" transform="rotate(0)"/>
+    <path d="M0 0L0 -1M0 -.48L-.32 -.79M0 -.48L.32 -.79" transform="rotate(60)"/>
+    <path d="M0 0L0 -1M0 -.48L-.32 -.79M0 -.48L.32 -.79" transform="rotate(120)"/>
+    <path d="M0 0L0 -1M0 -.48L-.32 -.79M0 -.48L.32 -.79" transform="rotate(180)"/>
+    <path d="M0 0L0 -1M0 -.48L-.32 -.79M0 -.48L.32 -.79" transform="rotate(240)"/>
+    <path d="M0 0L0 -1M0 -.48L-.32 -.79M0 -.48L.32 -.79" transform="rotate(300)"/>
+  </g>
+  <g transform="translate(309 839) rotate(12) scale(41)" fill="none" stroke="#ffffff" stroke-width="0.22" stroke-linecap="round" stroke-linejoin="round">
+    <path d="M0 0L0 -1M0 -.48L-.32 -.79M0 -.48L.32 -.79" transform="rotate(0)"/>
+    <path d="M0 0L0 -1M0 -.48L-.32 -.79M0 -.48L.32 -.79" transform="rotate(60)"/>
+    <path d="M0 0L0 -1M0 -.48L-.32 -.79M0 -.48L.32 -.79" transform="rotate(120)"/>
+    <path d="M0 0L0 -1M0 -.48L-.32 -.79M0 -.48L.32 -.79" transform="rotate(180)"/>
+    <path d="M0 0L0 -1M0 -.48L-.32 -.79M0 -.48L.32 -.79" transform="rotate(240)"/>
+    <path d="M0 0L0 -1M0 -.48L-.32 -.79M0 -.48L.32 -.79" transform="rotate(300)"/>
+  </g>
+  <g transform="translate(524 722) rotate(16) scale(33)" fill="none" stroke="#ffffff" stroke-width="0.22" stroke-linecap="round" stroke-linejoin="round">
+    <path d="M0 0L0 -1M0 -.48L-.32 -.79M0 -.48L.32 -.79" transform="rotate(0)"/>
+    <path d="M0 0L0 -1M0 -.48L-.32 -.79M0 -.48L.32 -.79" transform="rotate(60)"/>
+    <path d="M0 0L0 -1M0 -.48L-.32 -.79M0 -.48L.32 -.79" transform="rotate(120)"/>
+    <path d="M0 0L0 -1M0 -.48L-.32 -.79M0 -.48L.32 -.79" transform="rotate(180)"/>
+    <path d="M0 0L0 -1M0 -.48L-.32 -.79M0 -.48L.32 -.79" transform="rotate(240)"/>
+    <path d="M0 0L0 -1M0 -.48L-.32 -.79M0 -.48L.32 -.79" transform="rotate(300)"/>
+  </g>
+  <g transform="translate(706 863) rotate(9) scale(31)" fill="none" stroke="#ffffff" stroke-width="0.22" stroke-linecap="round" stroke-linejoin="round">
+    <path d="M0 0L0 -1M0 -.48L-.32 -.79M0 -.48L.32 -.79" transform="rotate(0)"/>
+    <path d="M0 0L0 -1M0 -.48L-.32 -.79M0 -.48L.32 -.79" transform="rotate(60)"/>
+    <path d="M0 0L0 -1M0 -.48L-.32 -.79M0 -.48L.32 -.79" transform="rotate(120)"/>
+    <path d="M0 0L0 -1M0 -.48L-.32 -.79M0 -.48L.32 -.79" transform="rotate(180)"/>
+    <path d="M0 0L0 -1M0 -.48L-.32 -.79M0 -.48L.32 -.79" transform="rotate(240)"/>
+    <path d="M0 0L0 -1M0 -.48L-.32 -.79M0 -.48L.32 -.79" transform="rotate(300)"/>
+  </g>
+  <g transform="translate(856 697) rotate(22) scale(39)" fill="none" stroke="#ffffff" stroke-width="0.22" stroke-linecap="round" stroke-linejoin="round">
+    <path d="M0 0L0 -1M0 -.48L-.32 -.79M0 -.48L.32 -.79" transform="rotate(0)"/>
+    <path d="M0 0L0 -1M0 -.48L-.32 -.79M0 -.48L.32 -.79" transform="rotate(60)"/>
+    <path d="M0 0L0 -1M0 -.48L-.32 -.79M0 -.48L.32 -.79" transform="rotate(120)"/>
+    <path d="M0 0L0 -1M0 -.48L-.32 -.79M0 -.48L.32 -.79" transform="rotate(180)"/>
+    <path d="M0 0L0 -1M0 -.48L-.32 -.79M0 -.48L.32 -.79" transform="rotate(240)"/>
+    <path d="M0 0L0 -1M0 -.48L-.32 -.79M0 -.48L.32 -.79" transform="rotate(300)"/>
   </g>
 </svg>
