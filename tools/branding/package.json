@@ -4,7 +4,7 @@
   "version": "1.0.0",
   "scripts": {
     "generate": "node generate.cjs",
-    "test": "node generate.cjs --check"
+    "test": "node generate.cjs --check && node verify-wordmark.cjs"
   },
   "dependencies": {
     "@resvg/resvg-js": "2.6.2",

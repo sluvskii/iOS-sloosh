@@ -14,65 +14,7 @@ const layouts = [
 ];
 const colors = { light: '#000000', dark: '#93f300', tinted: '#ffffff' };
 
-// Four bold ice crystals, instead of a low-contrast scatter of snow dots.
-// The two larger shapes stay readable at home-screen and Settings sizes.
-// The canonical lettering and its quiet central band remain pixel-identical.
-const snowflakes = [
-  [194, 240, 76, -10], [766, 208, 112, 14],
-  [260, 795, 109, 8], [827, 753, 72, -14],
-];
-
-function winterDecoration(mode) {
-  const arm = '<path d="M0 0 V-96 M0 -54 L-29 -77 M0 -54 L29 -77"/>';
-  const shape = Array.from({ length: 6 }, (_, index) => `<g transform="rotate(${index * 60})">${arm}</g>`).join('');
-  const flakes = snowflakes.map(([x, y, radius, rotation]) => {
-    const transform = `translate(${x} ${y}) rotate(${rotation}) scale(${radius / 100})`;
-    const common = `transform="${transform}" fill="none" stroke-linecap="round" stroke-linejoin="round"`;
-    if (mode === 'light') {
-      // Deep evergreen ink contrasts with the lime field at 58/60 pt.
-      // A single, boldly drawn silhouette keeps the individual branches clear.
-      return `<g ${common} stroke="#365500" stroke-width="18">${shape}</g>`;
-    }
-    const stroke = mode === 'tinted' ? '#a9a9a9' : '#cbdfd7';
-    const opacity = mode === 'tinted' ? '.86' : '.84';
-    return `<g ${common} stroke="${stroke}" stroke-width="18" opacity="${opacity}">${shape}</g>`;
-  }).join('');
-  const svg = `<svg xmlns="http://www.w3.org/2000/svg" width="1024" height="1024" viewBox="0 0 1024 1024">${flakes}</svg>`;
-  return new Resvg(svg).render().asPng();
-}
-
-// Design regression check: compare each crystal with the same clean background
-// after downsampling to actual home-screen / Settings dimensions. This is a local
-// contrast measure for recognizability, not an accessibility conformance claim.
-function relativeLuminance(pixels, offset) {
-  const linear = value => {
-    const v = value / 255;
-    return v <= 0.04045 ? v / 12.92 : ((v + 0.055) / 1.055) ** 2.4;
-  };
-  return 0.2126 * linear(pixels[offset]) + 0.7152 * linear(pixels[offset + 1]) + 0.0722 * linear(pixels[offset + 2]);
-}
-
-async function verifySnowAtLauncherSize(winter, classic, mode) {
-  for (const size of [58, 60, 174, 180]) {
-    const [painted, clean] = await Promise.all([winter, classic].map(input => sharp(input).resize(size, size).raw().toBuffer()));
-    for (const [x, y, radius] of snowflakes) {
-      const minX = Math.max(0, Math.floor((x - radius * 1.1) * size / 1024));
-      const maxX = Math.min(size, Math.ceil((x + radius * 1.1) * size / 1024));
-      const minY = Math.max(0, Math.floor((y - radius * 1.1) * size / 1024));
-      const maxY = Math.min(size, Math.ceil((y + radius * 1.1) * size / 1024));
-      let strong = 0;
-      for (let row = minY; row < maxY; row++) {
-        for (let col = minX; col < maxX; col++) {
-          const offset = (row * size + col) * 3;
-          const a = relativeLuminance(painted, offset), b = relativeLuminance(clean, offset);
-          if ((Math.max(a, b) + 0.05) / (Math.min(a, b) + 0.05) >= 3) strong++;
-        }
-      }
-      assert(strong >= (maxX - minX) * (maxY - minY) * 0.12,
-        `${mode} ${size}px: crystal at ${x},${y} loses contrast at launcher size`);
-    }
-  }
-}
+const { winterLayers, verifySnowAtLauncherSize } = require('./winter-frost.cjs');
 
 async function output(relative, png) {
   const file = path.join(assets, relative);
@@ -175,7 +117,8 @@ async function main() {
       const letterLayer = {
         input: lettering, left: Math.round((1024 - layout.width) / 2), top: Math.round(layout.centerY - height / 2),
       };
-      const layers = layout.winter ? [{ input: winterDecoration(mode), left: 0, top: 0 }, letterLayer] : [letterLayer];
+      const frost = layout.winter ? await winterLayers(mode) : null;
+      const layers = frost ? [{ input: frost.art, left: 0, top: 0 }, letterLayer] : [letterLayer];
       const png = await sharp(background).composite(layers).removeAlpha().png().toBuffer();
       if (layout.winter) {
         const original = await sharp(background).composite([letterLayer]).removeAlpha().png().toBuffer();
@@ -183,7 +126,8 @@ async function main() {
         const pixels = await sharp(png).extract(band).raw().toBuffer();
         const originalPixels = await sharp(original).extract(band).raw().toBuffer();
         assert(pixels.equals(originalPixels), `${mode}: snow must not change the original wordmark band`);
-        await verifySnowAtLauncherSize(png, original, mode);
+        const fieldsOnly = await sharp(background).composite([{ input: frost.fields, left: 0, top: 0 }, letterLayer]).removeAlpha().png().toBuffer();
+        await verifySnowAtLauncherSize(png, fieldsOnly, mode);
       }
       await output(`${layout.name}.appiconset/${mode}.png`, png);
       if (mode === 'light') await output(`AppIconPreview-${layout.preview}.imageset/icon.png`, png);
