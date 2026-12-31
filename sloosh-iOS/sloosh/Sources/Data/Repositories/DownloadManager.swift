@@ -696,7 +696,6 @@ final class DownloadManager: NSObject, ObservableObject, URLSessionDownloadDeleg
             if forceRefresh {
                 AllohaRuntimeResolver.invalidateCache(for: item.iframeUrl)
             }
-            _ = await AllohaRepository.shared.ensureTokensLoaded()
             let resolver = AllohaRuntimeResolver()
             var resolved: [String: Any]? = nil
             do {
@@ -1261,16 +1260,14 @@ final class DownloadManager: NSObject, ObservableObject, URLSessionDownloadDeleg
         newRequest request: URLRequest,
         completionHandler: @escaping @Sendable (URLRequest?) -> Void
     ) {
-        var redirectedRequest = request
-        if let originalRequest = task.originalRequest {
-            let headersToPreserve = ["Range", "Referer", "Origin", "Accept", "User-Agent", "Accepts-Controls", "Authorizations", "Authorization"]
-            for header in headersToPreserve {
-                if let value = originalRequest.value(forHTTPHeaderField: header) {
-                    redirectedRequest.setValue(value, forHTTPHeaderField: header)
-                }
-            }
-        }
-        completionHandler(redirectedRequest)
+        // Foundation follows background-session redirects automatically. This
+        // handler is defensive if called, not a guarantee of download isolation.
+        completionHandler(MediaRedirectPolicy.redirectedRequest(
+            request,
+            responseURL: response.url,
+            currentRequest: task.currentRequest,
+            originalRequest: task.originalRequest
+        ))
     }
 
     nonisolated func urlSession(_ session: URLSession, downloadTask: URLSessionDownloadTask, didFinishDownloadingTo location: URL) {
@@ -1861,6 +1858,24 @@ final class DownloadManager: NSObject, ObservableObject, URLSessionDownloadDeleg
 
         if fm.fileExists(atPath: m3u8Url.path) {
             return try makeLocalProxyUrl(for: item.localDirectory, fileName: "local.m3u8")
+        }
+
+        // Earlier public builds could expose a completed standalone video.ts
+        // or a named MP4. Restore the old direct-file route without moving/
+        // deleting media, and use only recognized files within this item.
+        let legacyFiles = LocalMediaPathPolicy.legacyStandaloneFiles(
+            directory: item.localDirectory, preferredName: item.localPlayableFileName, documents: docs)
+        for legacyFile in legacyFiles {
+            let container = await Task.detached(priority: .userInitiated) {
+                OfflineMediaRemuxer.inspectContainer(at: legacyFile)
+            }.value
+            switch container {
+            case .standardMp4:
+                if await OfflineMediaRemuxer.isPlayableStandardMp4(at: legacyFile) { return legacyFile }
+            case .mpegTS:
+                return legacyFile
+            default: continue
+            }
         }
 
         throw NSError(domain: "ru.sloosh.download", code: 404, userInfo: [NSLocalizedDescriptionKey: "Файл видео не найден. Попробуйте скачать заново."])

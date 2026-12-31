@@ -58,12 +58,11 @@ class MoviesApi {
         get {
             let cached = UserDefaults.standard.string(forKey: userDefaultsKey)
             let migrated = UserDefaults.standard.bool(forKey: primaryGatewayMigratedKey)
-            return MoviesApiBootstrapPolicy.sanitizeCachedBaseURL(cached, hasMigratedToPrimary: migrated)
+            let migratedBase = MoviesApiBootstrapPolicy.sanitizeCachedBaseURL(cached, hasMigratedToPrimary: migrated)
+            return MoviesApiTrustedOriginPolicy.canonicalBaseURL(migratedBase) ?? defaultBaseURL
         }
         set {
-            let trimmed = newValue.trimmingCharacters(in: .whitespacesAndNewlines)
-            let clean = trimmed.hasSuffix("/") ? String(trimmed.dropLast()) : trimmed
-            if !clean.isEmpty && !clean.contains("vercel.app") {
+            if let clean = MoviesApiTrustedOriginPolicy.canonicalBaseURL(newValue), !clean.contains("vercel.app") {
                 UserDefaults.standard.set(clean, forKey: userDefaultsKey)
             }
         }
@@ -328,7 +327,7 @@ class MoviesApi {
         config.timeoutIntervalForRequest = 15.0
         config.timeoutIntervalForResource = 30.0
         config.requestCachePolicy = .useProtocolCachePolicy
-        self.session = URLSession(configuration: config)
+        self.session = URLSession(configuration: config, delegate: MoviesApiBearerRedirectDelegate(), delegateQueue: nil)
     }
 
     /// Проверяет удалённый конфиг, если прошло больше 5 минут с последней проверки
@@ -405,9 +404,8 @@ class MoviesApi {
 
         // 1. API Base URL (persisted unconditionally so legacy workers.dev entries in UserDefaults
         // are rewritten before flipping primaryGatewayMigratedKey)
-        if let remoteBase = (json["apiBaseUrl"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines),
-           !remoteBase.isEmpty {
-            let cleanBase = remoteBase.hasSuffix("/") ? String(remoteBase.dropLast()) : remoteBase
+        if let remoteBase = json["apiBaseUrl"] as? String,
+           let cleanBase = MoviesApiTrustedOriginPolicy.canonicalBaseURL(remoteBase) {
             if !cleanBase.contains("vercel.app") {
                 MoviesApi.activeBaseURL = cleanBase
                 if previousEffectiveBase != cleanBase {
@@ -566,12 +564,20 @@ class MoviesApi {
     ) async throws -> T {
         let isCatalogSearch = endpoint == "api/v1/search" || endpoint == "api/v2/search" || endpoint == "api/v1/search/suggestions"
         if isCatalogSearch { try Task.checkCancellation() }
+        let kpContract = CatalogKPDataContract(endpoint: endpoint, method: method)
+        var effectiveQueryItems = queryItems
+        if kpContract != nil {
+            // Differentiate the new contract from stale CDN responses before
+            // checking the authoritative header on every returning mirror.
+            effectiveQueryItems.removeAll { $0.name == CatalogKPDataContract.queryName }
+            effectiveQueryItems.append(URLQueryItem(name: CatalogKPDataContract.queryName,
+                                                    value: CatalogKPDataContract.version))
+        }
         let searchTrace = String(UUID().uuidString.prefix(8))
         let primaryBase = MoviesApi.activeBaseURL
-        let rawCandidates = MoviesApiBootstrapPolicy.candidateBaseURLs(
+        let rawCandidates = MoviesApiTrustedOriginPolicy.authenticatedCandidateBaseURLs(
             primary: primaryBase,
             fallbacks: MoviesApi.fallbackBaseURLs,
-            defaultBase: MoviesApi.defaultBaseURL,
             isOffline: !NetworkMonitor.currentProfileSnapshot.isOnline
         )
         let baseCandidates = MoviesApi.orderedCandidates(
@@ -585,11 +591,11 @@ class MoviesApi {
             let isPrimary = (currentBase == primaryBase || currentBase == MoviesApi.defaultBaseURL)
             let hasHealthyFallback = (candidateIndex + 1) < baseCandidates.count
             var components = URLComponents(string: "\(currentBase)/\(endpoint)")
-            if !queryItems.isEmpty {
-                components?.queryItems = queryItems
+            if !effectiveQueryItems.isEmpty {
+                components?.queryItems = effectiveQueryItems
                 if isCatalogSearch { components?.percentEncodedQuery = CatalogSearchRequest.encodedQuery(queryItems) }
             }
-            guard let url = components?.url else { continue }
+            guard let url = components?.url, MoviesApiTrustedOriginPolicy.isTrustedAPIRequest(url) else { continue }
             
             var request = URLRequest(url: url)
             request.httpMethod = method
@@ -625,6 +631,7 @@ class MoviesApi {
                     
                     guard let httpResponse = response as? HTTPURLResponse else {
                         lastError = NetworkError.serverError(500)
+                        if kpContract != nil { break }
                         continue
                     }
                     
@@ -636,6 +643,16 @@ class MoviesApi {
                         let hasContract = httpResponse.value(forHTTPHeaderField: "X-Search-Contract") != nil
                         AppDiagnostics.shared.log("[CatalogSearch] http trace=\(searchTrace) endpoint=\(endpoint) attempt=\(attempt + 1) status=\(httpResponse.statusCode) ms=\(elapsed) bytes=\(data.count) versioned=\(hasContract)")
                     }
+                    // Old mirrors/CDN can answer with the wrong numeric title
+                    // or a spurious 404. Reject an unverified response only for
+                    // the explicit-KP data contract and try the next candidate.
+                    // A missing marker says nothing about normal numeric routes.
+                    if let kpContract, !(500...599).contains(httpResponse.statusCode),
+                       !kpContract.acceptsMarker(httpResponse.value(forHTTPHeaderField: CatalogKPDataContract.header)) {
+                        lastError = NetworkError.serverError(502)
+                        break
+                    }
+
                     // 401 / 403 — ошибка авторизации. Истёкший/отозванный токен либо смена хоста
                     if httpResponse.statusCode == 401 || httpResponse.statusCode == 403 {
                         shouldTryRemoteConfigHealing = true
@@ -669,6 +686,10 @@ class MoviesApi {
                         decoded = try self.decoder.decode(T.self, from: data)
                     } catch {
                         try Task.checkCancellation()
+                        if kpContract != nil {
+                            lastError = NetworkError.decodingError
+                            break
+                        }
                         guard MoviesApiHostHealthTracker.shouldFailOverAfterDecodeFailure(method: method, data: data) else {
                             throw NetworkError.decodingError
                         }
@@ -677,6 +698,20 @@ class MoviesApi {
                         MoviesApi.logNetworkDiagnostic(host: currentBase, endpoint: endpoint, detail: "invalid_json")
                         break
                     }
+                    // Validate the attested details before accepting a host.
+                    // This also permits a good mirror after a malformed or
+                    // mismatched successful response on another one.
+                    if let kpContract, kpContract.isDetails {
+                        guard let details = (decoded as? ApiEnvelope<MediaDetailsDto>)?.data,
+                              CatalogKPIdentityPolicy.acceptsDetails(requestID: kpContract.requestID,
+                                                                    detailID: details.id,
+                                                                    externalKP: details.externalIds?.kp,
+                                                                    idsKP: details.ids?.kp) else {
+                            lastError = NetworkError.decodingError
+                            break
+                        }
+                    }
+
                     // Успешный ответ! Отмечаем хост здоровым, но не перезаписываем primaryBase
                     // временным резервным зеркалом (его меняет только endpoint.json).
                     MoviesApi.markHostHealthy(currentBase)
@@ -889,7 +924,7 @@ class MoviesApi {
 
     func getRelatedByStudio(type: String, id: String, page: Int = 1) async throws -> ApiEnvelope<RelatedStudioResponse> {
         let cleanType = (type.lowercased().contains("tv") || type.lowercased().contains("serial")) ? "tv" : "movie"
-        let cleanId = id.replacingOccurrences(of: "kp_", with: "")
+        let cleanId = CatalogKPIdentityPolicy.routeID(id)
         let queryItems = [
             URLQueryItem(name: "page", value: String(page))
         ]
@@ -897,7 +932,7 @@ class MoviesApi {
     }
 
     func getMovieCollection(id: String) async throws -> ApiEnvelope<MovieCollectionDto> {
-        let cleanId = id.replacingOccurrences(of: "kp_", with: "")
+        let cleanId = CatalogKPIdentityPolicy.routeID(id)
         return try await performRequest(endpoint: "api/v1/media/movie/\(cleanId)/collection")
     }
 
@@ -919,10 +954,9 @@ class MoviesApi {
     /// Прокси-запрос каталога Alloha через sloosh-api: клиент вообще не получает и не хранит токены балансера.
     func lookupAllohaCatalog(params: [String: String], allowAuthRetry: Bool = true, forMoment: Bool = false) async -> AllohaProxyLookupResult {
         let primaryBase = MoviesApi.activeBaseURL
-        let rawCandidates = MoviesApiBootstrapPolicy.candidateBaseURLs(
+        let rawCandidates = MoviesApiTrustedOriginPolicy.authenticatedCandidateBaseURLs(
             primary: primaryBase,
             fallbacks: MoviesApi.fallbackBaseURLs,
-            defaultBase: MoviesApi.defaultBaseURL,
             isOffline: !NetworkMonitor.currentProfileSnapshot.isOnline
         )
         let baseCandidates = MoviesApi.orderedCandidates(
@@ -937,7 +971,7 @@ class MoviesApi {
             let isPrimary = (currentBase == primaryBase || currentBase == MoviesApi.defaultBaseURL)
             guard var components = URLComponents(string: "\(currentBase)/api/v1/streams/alloha") else { continue }
             components.queryItems = queryItems
-            guard let url = components.url else { continue }
+            guard let url = components.url, MoviesApiTrustedOriginPolicy.isTrustedAPIRequest(url) else { continue }
 
             var request = URLRequest(url: url)
             request.httpMethod = "GET"

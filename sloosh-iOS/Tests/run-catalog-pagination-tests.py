@@ -21,7 +21,10 @@ def section(source, start, end):
 assert "await viewModel.retryLoad()" in genre
 assert "if viewModel.needsContinuation &&" in genre
 assert "else if viewModel.canLoadMore" in genre
-assert "movie.artworkIdentifier == viewModel.items.last?.artworkIdentifier" in studio
+assert "movie.artworkIdentifier == viewModel.items.last?.artworkIdentifier && !viewModel.needsContinuation" in studio
+assert "if viewModel.needsContinuation &&" in studio
+assert "else if viewModel.canLoadMore" in studio
+assert "await viewModel.retryLoad()" in studio
 actual = section(models, "struct MediaResponse: Codable", "enum AnyCodableValue: Codable")
 actual += section(models, "enum AnyCodableValue: Codable", "struct MediaDto: Codable")
 actual += section(models, "struct MediaDto: Codable", "    private func matchesCachedArtwork") + "\n}\n"
@@ -77,6 +80,10 @@ enum FixtureError: Error { case unavailable }
     }
     func getCollection(id: String, page: Int, force: Bool = false) async throws -> (items: [MediaDto], totalPages: Int) {
         requests.append(Request(page: page, cursor: nil, filters: SearchFilters(), scope: id))
+        if holdPage == page {
+            await withCheckedContinuation { held = $0 }
+        }
+        if failingPages.contains(page) { throw FixtureError.unavailable }
         return (studioReplies[page] ?? [], studioTotal)
     }
 }
@@ -194,6 +201,80 @@ enum FixtureError: Error { case unavailable }
         check(brand.items.map(\.artworkIdentifier) == [one,sameIDTV,two].map(\.artworkIdentifier), "studio retains different typed identities and removes same-page repeats")
         await brand.loadNextPage()
         check(repo.requests.map(\.page) == [1,2] && repo.requests.allSatisfy { $0.scope == "company-007" }, "studio route and terminal page unchanged")
+
+        @MainActor func waitStudioInitial(_ model: StudioCatalogViewModel) async {
+            for _ in 0..<1000 {
+                if !repo.requests.isEmpty && !model.isLoading { break }
+                await Task.yield()
+            }
+            precondition(!repo.requests.isEmpty && !model.isLoading, "studio initial load did not finish")
+        }
+
+        // Empty first page must not hide valid later content.
+        repo.reset()
+        repo.studioTotal = 3
+        repo.studioReplies = [1:[], 2:[], 3:[three]]
+        let blankStudio = StudioCatalogViewModel(studioId: "company-007", studioName: "Fixture")
+        await waitStudioInitial(blankStudio)
+        check(blankStudio.items.isEmpty && blankStudio.needsContinuation && blankStudio.canLoadMore && repo.requests.map(\.page) == [1,2], "studio empty first window exposes bounded explicit continuation")
+        await blankStudio.retryLoad()
+        check(blankStudio.items.map(\.artworkIdentifier) == [three.artworkIdentifier] && !blankStudio.canLoadMore && repo.requests.map(\.page) == [1,2,3], "studio empty view continuation reaches next unique release")
+
+        // Duplicate-only windows must make progress without depending on the last card changing.
+        repo.reset()
+        repo.studioTotal = 5
+        repo.studioReplies = [1:[one], 2:[one], 3:[one], 4:[one], 5:[sameIDTV, two]]
+        let duplicates = StudioCatalogViewModel(studioId: "company-007", studioName: "Fixture")
+        await waitStudioInitial(duplicates)
+        await duplicates.loadNextPage()
+        check(duplicates.items.count == 1 && duplicates.currentPage == 3 && duplicates.needsContinuation && repo.requests.map(\.page) == [1,2,3], "studio duplicate-only window advances boundedly")
+        await duplicates.retryLoad()
+        check(duplicates.items.map(\.artworkIdentifier) == [one,sameIDTV,two].map(\.artworkIdentifier) && !duplicates.canLoadMore && repo.requests.map(\.page) == [1,2,3,4,5], "studio continuation preserves typed identities and reaches later releases")
+
+        // A failure in a later page of a window must retain the exact retry boundary.
+        repo.reset()
+        repo.studioTotal = 3
+        repo.studioReplies = [1:[one], 2:[one], 3:[two]]
+        repo.failingPages = [3]
+        let failedStudio = StudioCatalogViewModel(studioId: "company-007", studioName: "Fixture")
+        await waitStudioInitial(failedStudio)
+        await failedStudio.loadNextPage()
+        check(failedStudio.items.count == 1 && failedStudio.currentPage == 1 && failedStudio.hasError && failedStudio.needsContinuation && !failedStudio.isAppending, "failed studio append keeps cards and retry page")
+        repo.failingPages = []
+        await failedStudio.retryLoad()
+        check(failedStudio.items.count == 2 && !failedStudio.hasError && !failedStudio.needsContinuation && repo.requests.map(\.page) == [1,2,3,2,3], "studio retry repeats failed window without skipping a page")
+
+        repo.reset()
+        repo.studioTotal = 2
+        repo.studioReplies = [1:[one], 2:[two]]
+        repo.failingPages = [1]
+        let failedInitialStudio = StudioCatalogViewModel(studioId: "company-007", studioName: "Fixture")
+        await waitStudioInitial(failedInitialStudio)
+        check(failedInitialStudio.items.isEmpty && failedInitialStudio.hasError && !failedInitialStudio.needsContinuation, "studio failed initial page exposes retry")
+        repo.failingPages = []
+        await failedInitialStudio.retryLoad()
+        check(failedInitialStudio.items.count == 1 && repo.requests.map(\.page) == [1,1], "studio initial retry replays page one")
+
+        repo.reset()
+        repo.studioTotal = 2
+        repo.studioReplies = [1:[one], 2:[two]]
+        let cancelledStudio = StudioCatalogViewModel(studioId: "company-007", studioName: "Fixture")
+        await waitStudioInitial(cancelledStudio)
+        repo.holdPage = 2
+        let pendingStudio = Task { await cancelledStudio.loadNextPage() }
+        for _ in 0..<1000 {
+            if repo.held != nil { break }
+            await Task.yield()
+        }
+        precondition(repo.held != nil, "injected studio page did not suspend")
+        await cancelledStudio.loadInitial(force: true)
+        check(repo.requests.map(\.page) == [1,2], "studio refresh cannot overlap pending append")
+        pendingStudio.cancel()
+        repo.held?.resume(); repo.held = nil; repo.holdPage = nil
+        await pendingStudio.value
+        check(cancelledStudio.items.count == 1 && cancelledStudio.currentPage == 1 && cancelledStudio.canLoadMore && !cancelledStudio.isAppending, "cancelled studio append does not consume page")
+        await cancelledStudio.loadNextPage()
+        check(cancelledStudio.items.count == 2 && repo.requests.map(\.page) == [1,2,2], "cancelled studio page safely repeats")
 
         print("PASS: \(checks) catalog pagination checks")
     }

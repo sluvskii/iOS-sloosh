@@ -348,9 +348,15 @@ class MoviesRepository: ObservableObject {
     func getCachedDetails(id: String, type: String? = nil) -> MediaDetailsDto? {
         let inferredType = type ?? (id.hasPrefix("tv_") ? "tv" : (id.hasPrefix("movie_") ? "movie" : nil))
         let cacheKey = canonicalDetailsKey(id: id, type: inferredType)
-        if let hit = detailsMemory[cacheKey] { return hit }
-        if cacheKey != id, let hit = detailsMemory[id], (inferredType == nil || hit.type == inferredType) { return hit }
+        if let hit = detailsMemory[cacheKey], hasMatchingKPDetails(hit, requestID: id) { return hit }
+        if cacheKey != id, let hit = detailsMemory[id],
+           (inferredType == nil || hit.type == inferredType), hasMatchingKPDetails(hit, requestID: id) { return hit }
         return nil
+    }
+
+    private func hasMatchingKPDetails(_ details: MediaDetailsDto, requestID: String) -> Bool {
+        CatalogKPIdentityPolicy.acceptsDetails(requestID: requestID, detailID: details.id,
+                                              externalKP: details.externalIds?.kp, idsKP: details.ids?.kp)
     }
 
     func getDetails(id: String, type: String? = nil, force: Bool = false) async throws -> MediaDetailsDto? {
@@ -359,7 +365,7 @@ class MoviesRepository: ObservableObject {
 
         if !force {
             // 1. Memory hit (with lazy SWR refresh if stale)
-            if let hit = detailsMemory[cacheKey] ?? (cacheKey != id ? detailsMemory[id].flatMap { inferredType == nil || $0.type == inferredType ? $0 : nil } : nil) {
+            if let hit = getCachedDetails(id: id, type: inferredType) {
                 let isFresh = detailsFetchedAt[cacheKey].map { Date().timeIntervalSince($0) < detailsMemoryFreshTTL } ?? false
                 if !isFresh && inFlightDetails[cacheKey] == nil {
                     triggerBackgroundDetailsRefresh(id: id, inferredType: inferredType, cacheKey: cacheKey)
@@ -368,7 +374,8 @@ class MoviesRepository: ObservableObject {
             }
 
             // 2. Disk hit (even stale -> instant UI + background revalidation)
-            if let snapshot = await detailsDiskCache.loadSnapshot(id: cacheKey) {
+            if let snapshot = await detailsDiskCache.loadSnapshot(id: cacheKey),
+               hasMatchingKPDetails(snapshot.details, requestID: id) {
                 detailsMemory[cacheKey] = snapshot.details
                 if snapshot.isFresh {
                     detailsFetchedAt[cacheKey] = snapshot.savedAt
@@ -379,7 +386,8 @@ class MoviesRepository: ObservableObject {
             }
             if cacheKey != id,
                let snapshot = await detailsDiskCache.loadSnapshot(id: id),
-               (inferredType == nil || snapshot.details.type == inferredType) {
+               (inferredType == nil || snapshot.details.type == inferredType),
+               hasMatchingKPDetails(snapshot.details, requestID: id) {
                 detailsMemory[cacheKey] = snapshot.details
                 if snapshot.isFresh {
                     detailsFetchedAt[cacheKey] = snapshot.savedAt
@@ -397,6 +405,9 @@ class MoviesRepository: ObservableObject {
         // 3. Network (coalesced)
         let task = Task<MediaDetailsDto?, Error> {
             let response = try await MoviesApi.shared.getDetails(id: id, type: inferredType, ignoreCache: force)
+            if let details = response.data, !self.hasMatchingKPDetails(details, requestID: id) {
+                throw CatalogSearchError.invalidResponse
+            }
             return response.data
         }
         inFlightDetails[cacheKey] = task
@@ -417,7 +428,8 @@ class MoviesRepository: ObservableObject {
                 inFlightDetails.removeValue(forKey: cacheKey)
             }
             if let cached = getCachedDetails(id: id, type: inferredType) { return cached }
-            if let stale = await detailsDiskCache.loadSnapshot(id: cacheKey)?.details {
+            if let stale = await detailsDiskCache.loadSnapshot(id: cacheKey)?.details,
+               hasMatchingKPDetails(stale, requestID: id) {
                 detailsMemory[cacheKey] = stale
                 return stale
             }
@@ -428,6 +440,9 @@ class MoviesRepository: ObservableObject {
     private func triggerBackgroundDetailsRefresh(id: String, inferredType: String?, cacheKey: String) {
         let task = Task<MediaDetailsDto?, Error> {
             let response = try await MoviesApi.shared.getDetails(id: id, type: inferredType)
+            if let details = response.data, !self.hasMatchingKPDetails(details, requestID: id) {
+                throw CatalogSearchError.invalidResponse
+            }
             return response.data
         }
         inFlightDetails[cacheKey] = task
@@ -861,7 +876,7 @@ class MoviesRepository: ObservableObject {
     }
 
     func getRelatedByStudio(type: String, id: String, page: Int = 1) async -> RelatedStudioResponse? {
-        let key = "related_v2_\(type)_\(id)_\(page)"
+        let key = CatalogKPIdentityPolicy.relatedCacheKey(type: type, id: id, page: page)
         if let cached = relatedByStudioCache[key] { return cached }
         if let snapshot = await auxDiskCache.load(RelatedStudioResponse.self, key: key, freshTTL: relatedFreshTTL) {
             relatedByStudioCache[key] = snapshot.value
@@ -889,7 +904,7 @@ class MoviesRepository: ObservableObject {
     }
 
     func getMovieCollection(id: String) async -> MovieCollectionDto? {
-        let key = "movie_col_\(id)"
+        let key = CatalogKPIdentityPolicy.collectionCacheKey(id: id)
         if let cached = movieCollectionCache[key] { return cached }
         if let snapshot = await auxDiskCache.load(MovieCollectionDto.self, key: key, freshTTL: movieCollectionFreshTTL) {
             movieCollectionCache[key] = snapshot.value

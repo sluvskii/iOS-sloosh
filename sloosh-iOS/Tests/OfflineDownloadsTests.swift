@@ -67,6 +67,29 @@ struct OfflineDownloadsTests {
             try write("temp", Data([2, 3]))
             try OfflineHLSPackage.commitSegment(from: url("temp"), to: url("segment_1.ts"), expectedSize: 2)
             check(accepts(manifest), "Completes only after the final segment commits")
+            let publicLegacyJson = """
+            {
+                "itemId": "test",
+                "segmentUrls": ["https://fixture.invalid/0.ts", "https://fixture.invalid/1.ts"],
+                "headers": {"Referer":"https://fixture.invalid/"},
+                "keyUrl": null,
+                "localDirectory": "downloads/movies/1"
+            }
+            """
+            let decodedLegacy = try JSONDecoder().decode(DownloadManifest.self, from: Data(publicLegacyJson.utf8))
+            check(decodedLegacy.entries.map(\.fileName) == ["segment_0.ts", "segment_1.ts"],
+                  "Old public manifest retains exact on-disk segment names")
+            check(decodedLegacy.entries.allSatisfy { $0.duration == 0 && $0.trackKind == "muxed" },
+                  "Legacy zero-duration entries remain compatible with stored media")
+            check(accepts(decodedLegacy), "Completed package from old public version remains valid")
+            let alreadySavedFirst = try Data(contentsOf: url("segment_0.ts"))
+            try fm.removeItem(at: url("segment_1.ts"))
+            check(!accepts(decodedLegacy), "Partial old public package remains incomplete until resumed")
+            try write("legacy-resume-tmp", Data([2, 3]))
+            try OfflineHLSPackage.commitSegment(from: url("legacy-resume-tmp"), to: url("segment_1.ts"), expectedSize: 2)
+            check(accepts(decodedLegacy) &&
+                  (try? Data(contentsOf: url("segment_0.ts"))) == alreadySavedFirst,
+                  "Resumed old package passes without changing previous downloaded bytes")
             do {
                 try OfflineHLSPackage.commitSegment(from: url("absent-temp"), to: url("segment_1.ts"), expectedSize: 2)
                 check(false, "Missing temporary file must fail without replacing valid bytes")

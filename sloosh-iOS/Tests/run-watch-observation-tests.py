@@ -17,6 +17,9 @@ for name in ["handleStreamPayload","pollSessionState"]+(["isCurrentObservation"]
 process=method("    private func processRemoteSessionUpdate(")
 # Actual closure mutation and teardown. No other playback code is needed for these identity tests.
 actual+=process[:process.index("        // 2. Notify host when guest connects")].replace("    private func","    func",1)+"        lastLive = remote.id\n    }"
+if "    private func finishLocalSession(" in source:
+    actual += "\n" + method("    private func finishLocalSession(")
+
 actual=actual.replace("URLSession.shared","FakeHTTP.shared")
 fixture=r"""
 import Foundation
@@ -54,6 +57,7 @@ final class AppDiagnostics { static let shared=AppDiagnostics();func log(_ s:Str
     let databaseBaseURL="https://fixture.invalid",authQueryParam="",currentUserName="Guest"
     var activeSession:WatchPartySession?,isHost=false,peerUser:SlooshUser?,isConnected=false
     var liveReactions=[String](),lastProcessedPlaybackUpdatedAtMs:Int64=0,lastProcessedWsPlaybackSeq=0
+    var peerClockOffsetMs:Int64=0
     var smoothedDrift=0.0,currentAppliedRate=1.0,lastDriftEvaluationTime=Date.distantPast,lastRateChangeTime=Date.distantPast
     var observationGeneration:UUID?,realtimeStreamTask:Task<Void,Never>?,pollingTask:Task<Void,Never>?,scheduledPlayTask:Task<Void,Never>?
     var onSessionEnded:(()->Void)?, localLeaveIntent=0, lastLive:String?

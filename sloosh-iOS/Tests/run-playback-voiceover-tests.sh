@@ -16,3 +16,10 @@ swiftc -parse-as-library -target "$(uname -m)-apple-macosx15.0" \
   Tests/PlaybackVoiceoverAndAdTests.swift \
   -o "$test_dir/playback-voiceover-tests"
 "$test_dir/playback-voiceover-tests"
+
+# Run the shared redirect policy against inert URLRequest fixtures.
+swiftc -parse-as-library -target "$(uname -m)-apple-macosx15.0" \
+  sloosh/Sources/Data/Repositories/MediaRedirectPolicy.swift \
+  Tests/MediaRedirectPolicyTests.swift \
+  -o "$test_dir/media-redirect-tests"
+"$test_dir/media-redirect-tests"

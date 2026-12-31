@@ -1,4 +1,7 @@
 import Foundation
+#if canImport(FoundationNetworking)
+import FoundationNetworking
+#endif
 
 /// Pure host-health and failover policy for `MoviesApi`.
 ///
@@ -164,6 +167,73 @@ public struct MoviesApiHostHealthTracker: Sendable {
     public static func shouldPersistActiveBase(succeededHost: String, currentActiveBase: String) -> Bool {
         // Never persist a transient fallback mirror over the remote-configured primary host.
         return false
+    }
+}
+
+/// Only these release-approved gateway origins may receive user Firebase ID tokens.
+/// A new gateway must be approved in a client update (or a future independently
+/// authenticated config policy); accepting arbitrary HTTPS config is not an authorization boundary.
+public enum MoviesApiTrustedOriginPolicy {
+    private static let apiHosts: Set<String> = [
+        "api.slooshapp.ru", "api-sloosh.vercel.app", "api.sloosh.workers.dev"
+    ]
+    public static let realtimeHost = "api.slooshapp.ru"
+
+    private static func origin(_ components: URLComponents) -> String? {
+        guard let scheme = components.scheme?.lowercased(),
+              let host = components.host?.lowercased(),
+              components.user == nil, components.password == nil,
+              components.port == nil || components.port == 443,
+              components.fragment == nil else { return nil }
+        if scheme == "https", apiHosts.contains(host) { return "https://\(host)" }
+        if scheme == "wss", host == realtimeHost { return "wss://\(host)" }
+        return nil
+    }
+
+    public static func canonicalBaseURL(_ raw: String) -> String? {
+        guard let components = URLComponents(string: raw.trimmingCharacters(in: .whitespacesAndNewlines)),
+              components.scheme?.lowercased() == "https",
+              components.percentEncodedPath.isEmpty || components.percentEncodedPath == "/",
+              components.query == nil else { return nil }
+        return origin(components)
+    }
+
+    public static func isTrustedAPIRequest(_ url: URL) -> Bool {
+        guard let components = URLComponents(url: url, resolvingAgainstBaseURL: false),
+              components.scheme?.lowercased() == "https" else { return false }
+        return origin(components) != nil
+    }
+
+    public static func authenticatedCandidateBaseURLs(primary: String, fallbacks: [String], isOffline: Bool) -> [String] {
+        let safePrimary = canonicalBaseURL(primary) ?? MoviesApiBootstrapPolicy.defaultBaseURL
+        return MoviesApiBootstrapPolicy.candidateBaseURLs(
+            primary: safePrimary,
+            fallbacks: fallbacks.compactMap(canonicalBaseURL),
+            isOffline: isOffline
+        )
+    }
+
+    /// Do not forward a credential across origins, even to another known mirror.
+    /// A retry on a mirror constructs a new request after passing its own origin gate.
+    public static func allowsAuthenticatedRedirect(from source: URL, to destination: URL) -> Bool {
+        guard let from = URLComponents(url: source, resolvingAgainstBaseURL: false),
+              let to = URLComponents(url: destination, resolvingAgainstBaseURL: false),
+              let original = origin(from), let next = origin(to) else { return false }
+        return original == next
+    }
+}
+
+/// Shared only by authenticated gateway API and WS transport. Media/CDN/image
+/// sessions keep their own policies; do not inject account credentials into them.
+final class MoviesApiBearerRedirectDelegate: NSObject, URLSessionTaskDelegate, @unchecked Sendable {
+    func urlSession(_ session: URLSession, task: URLSessionTask, willPerformHTTPRedirection response: HTTPURLResponse, newRequest request: URLRequest, completionHandler: @escaping @Sendable (URLRequest?) -> Void) {
+        guard let original = task.originalRequest?.url, let previous = response.url, let next = request.url,
+              MoviesApiTrustedOriginPolicy.allowsAuthenticatedRedirect(from: original, to: previous),
+              MoviesApiTrustedOriginPolicy.allowsAuthenticatedRedirect(from: original, to: next) else {
+            completionHandler(nil)
+            return
+        }
+        completionHandler(request)
     }
 }
 

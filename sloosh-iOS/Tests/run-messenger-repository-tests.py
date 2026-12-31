@@ -29,6 +29,7 @@ parts = [
     ("    private var deletedMessageIds:", "    public let messageDeliveryPublisher"),
     ("    private var lastMonotonicTimestampMs", "    public var unreadDirectCount"),
     ("    public func isMessageDeletedLocally", "    public func clearSearchResults"),
+    ("    private func confirmRealtimeDeletion", "    private func handleRealtimeChannelEvent"),
     ("    public func saveConversationsToDisk", "    public func loadConversationsFromDisk"),
     ("    public func saveChannelPostsToDisk", "    // MARK: - Local Known Users"),
     ("    private func reconcileConversations", "    func retryConversations"),
@@ -42,6 +43,12 @@ events = "\n".join(section(socket, "    public func " + name + "(", " {\n") + " 
                    for name in ["sendChatEvent", "sendChannelEvent"])
 harness = (tests / "MessengerRepositoryFixture.swift").read_text()
 harness = harness.replace("// @methods", methods).replace("// @events", events)
+chat_event = section(socket, "public struct SlooshRealtimeChatEvent {", "public struct SlooshRealtimeChannelEvent {")
+harness = harness.replace("// @chatEvent", chat_event)
+# The live route must stop before the ordinary unconditional UI publisher.
+delete_route = section(repo, '        case "delete":', '        case "reaction":')
+assert 'confirmRealtimeDeletion(event' in delete_route and 'return' in delete_route
+assert 'markMessageAsDeletedLocally' not in delete_route
 
 with TemporaryDirectory() as tmp:
     folder = Path(tmp)

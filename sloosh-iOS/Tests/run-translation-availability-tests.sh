@@ -8,3 +8,10 @@ swiftc -parse-as-library -target "$(uname -m)-apple-macosx15.0" \
   Tests/TranslationAvailabilityTests.swift \
   -o "$test_dir/translation-availability-tests"
 "$test_dir/translation-availability-tests"
+
+# Protect only legacy account-token catalog queries; never resume test tasks.
+swiftc -parse-as-library -target "$(uname -m)-apple-macosx15.0" \
+  sloosh/Sources/Data/Repositories/AllohaAccountCatalogOriginPolicy.swift \
+  Tests/AllohaAccountCatalogOriginTests.swift \
+  -o "$test_dir/alloha-account-catalog-origin-tests"
+"$test_dir/alloha-account-catalog-origin-tests"

@@ -192,7 +192,7 @@ public final class WatchPartyRepository: ObservableObject {
                 guard let self else { return }
                 if self.activeSession?.id == closedPartyId {
                     self.showToast("Совместный просмотр завершён")
-                    self.leaveSession()
+                    self.finishLocalSession(partyId: closedPartyId, closeParty: false)
                 }
                 if self.activeSwipeSession?.partyId == closedPartyId
                     || self.activeSwipeContextPartyId == closedPartyId
@@ -1000,11 +1000,54 @@ public final class WatchPartyRepository: ObservableObject {
 
     public func leaveSession(reason: WatchPartyActionType = .leave) {
         guard let session = activeSession else { return }
-        let partyId = session.id
-        let chatId = session.chatId
-        let myId = currentUserId
-        let myName = currentUserName
+        let actor = currentUserId
+        let closeParty = WatchPartyClosePolicy.canClose(session: session, localIsHost: isHost, actor: actor)
+        let intent = WatchPartyCloseIntent(
+            partyId: session.id, hostUid: actor, hostName: currentUserName,
+            reason: reason, timestampMs: calibratedNowMs
+        )
+        finishLocalSession(partyId: session.id, closeParty: closeParty)
 
+        // WS already has host-only close semantics. Guest leave must not write
+        // a contradictory closed state into Firebase fallback mirrors.
+        if closeParty {
+            Task { await self.closeFirebaseRoom(intent, chatId: session.chatId) }
+        }
+    }
+
+    private func closeFirebaseRoom(_ intent: WatchPartyCloseIntent, chatId: String?) async {
+        func stillCurrent() -> Bool {
+            AuthRepository.shared.currentUser?.id == intent.hostUid && activeSession?.id != intent.partyId
+        }
+        guard stillCurrent(), WatchPartyClosePolicy.validKey(intent.partyId) else { return }
+        _ = await AuthRepository.shared.ensureFreshToken()
+        guard stillCurrent(),
+              let token = AuthRepository.shared.currentUser?.idToken, !token.isEmpty else { return }
+
+        var paths = ["watch_parties/\(intent.partyId).json"]
+        if let chatId, WatchPartyClosePolicy.validKey(chatId) {
+            paths.append("chats/\(chatId)/watch_party.json")
+        }
+        for path in paths {
+            guard stillCurrent() else { return }
+            guard var components = URLComponents(string: "\(databaseBaseURL)/\(path)") else { continue }
+            components.queryItems = [URLQueryItem(name: "auth", value: token)]
+            guard let url = components.url else { continue }
+            do {
+                try await WatchPartyClosePolicy.close(url: url, intent: intent, stillCurrent: stillCurrent) { request in
+                    let (data, response) = try await URLSession.shared.data(for: request)
+                    guard let http = response as? HTTPURLResponse else { throw URLError(.badServerResponse) }
+                    return (data, http)
+                }
+            } catch {
+                guard stillCurrent() else { return }
+                AppDiagnostics.shared.log("WatchParty: fallback close not confirmed")
+            }
+        }
+    }
+
+    private func finishLocalSession(partyId: String, closeParty: Bool) {
+        guard activeSession?.id == partyId else { return }
         observationGeneration = nil
         realtimeStreamTask?.cancel()
         realtimeStreamTask = nil
@@ -1015,37 +1058,7 @@ public final class WatchPartyRepository: ObservableObject {
         smoothedDrift = 0.0
         currentAppliedRate = 1.0
 
-        Task {
-            let patchDict: [String: Any] = [
-                "status": WatchPartyStatus.closed.rawValue,
-                "updatedAtMs": calibratedNowMs,
-                "playback": [
-                    "actionType": reason.rawValue,
-                    "lastActionByUid": myId,
-                    "lastActionByName": myName
-                ]
-            ]
-            let patchData = try? JSONSerialization.data(withJSONObject: patchDict)
-
-            if let cid = chatId,
-               let url = URL(string: "\(databaseBaseURL)/chats/\(cid)/watch_party.json\(authQueryParam)") {
-                var req = URLRequest(url: url)
-                req.httpMethod = "PATCH"
-                req.setValue("application/json", forHTTPHeaderField: "Content-Type")
-                req.httpBody = patchData
-                _ = try? await URLSession.shared.data(for: req)
-            }
-
-            if let rootUrl = URL(string: "\(databaseBaseURL)/watch_parties/\(partyId).json\(authQueryParam)") {
-                var req = URLRequest(url: rootUrl)
-                req.httpMethod = "PATCH"
-                req.setValue("application/json", forHTTPHeaderField: "Content-Type")
-                req.httpBody = patchData
-                _ = try? await URLSession.shared.data(for: req)
-            }
-        }
-
-        SlooshRealtimeClient.shared.leaveWatchPartyRoom(partyId: partyId, closeParty: isHost)
+        SlooshRealtimeClient.shared.leaveWatchPartyRoom(partyId: partyId, closeParty: closeParty)
         self.liveReactions = []
         self.activeSession = nil
         self.peerUser = nil
@@ -1526,23 +1539,10 @@ public final class WatchPartyRepository: ObservableObject {
         guard activeSession?.id == remote.id else { return }
         // 1. Check if session was terminated
         if remote.status == .closed {
-            observationGeneration = nil
             let friendName = peerUser?.displayTitle ?? "Друг"
             showToast("\(friendName) вышел из совместного просмотра")
-            AppDiagnostics.shared.log("[WatchParty] Remote session closed by \(friendName)")
-            SlooshRealtimeClient.shared.leaveWatchPartyRoom(partyId: remote.id, closeParty: false)
-            self.liveReactions = []
-            self.activeSession = nil
-            self.peerUser = nil
-            self.isConnected = false
-            self.lastProcessedWsPlaybackSeq = 0
-            realtimeStreamTask?.cancel()
-            realtimeStreamTask = nil
-            pollingTask?.cancel()
-            pollingTask = nil
-            scheduledPlayTask?.cancel()
-            scheduledPlayTask = nil
-            onSessionEnded?()
+            AppDiagnostics.shared.log("[WatchParty] Remote session closed")
+            finishLocalSession(partyId: remote.id, closeParty: false)
             return
         }
 

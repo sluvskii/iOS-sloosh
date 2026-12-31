@@ -66,24 +66,18 @@ public final class CloudSyncService: ObservableObject {
         let task = Task<Void, Never> { @MainActor [weak self] in
             guard let self else { return }
             // 0. Если были неотправленные данные (офлайн/сбой сети), повторяем их выгрузку
-            if self.hasPendingFavoritesPush {
-                await FavoritesRepository.shared.pushLocalFavoritesToCloud()
-            }
             if self.hasPendingProgressPush {
                 await PlaybackProgressStore.shared.pushLocalProgressToCloud()
             }
             guard !Task.isCancelled, AuthRepository.shared.currentUser?.id == syncUserId else { return }
 
             // 1–3. Параллельно забираем избранное, прогресс и метаданные из облака
-            async let remoteFavoritesTask = self.fetchRemoteFavorites(userId: syncUserId, idToken: syncToken)
+            async let favoriteSync: Void = FavoritesRepository.shared.syncFavorites(userId: syncUserId)
             async let remoteProgressTask = self.fetchRemoteProgress(userId: syncUserId, idToken: syncToken)
             async let remoteMetadataTask = self.fetchRemoteMetadata(userId: syncUserId, idToken: syncToken)
-            let (remoteFavorites, remoteProgress, remoteMetadata) = await (remoteFavoritesTask, remoteProgressTask, remoteMetadataTask)
+            let (_, remoteProgress, remoteMetadata) = await (favoriteSync, remoteProgressTask, remoteMetadataTask)
 
             guard !Task.isCancelled, AuthRepository.shared.currentUser?.id == syncUserId else { return }
-            if let remoteFavorites {
-                await FavoritesRepository.shared.syncRemoteFavoritesToLocal(remoteFavorites, userId: syncUserId)
-            }
             if let remoteProgress {
                 await PlaybackProgressStore.shared.syncRemoteProgressToLocal(remoteProgress, userId: syncUserId)
             }
@@ -112,65 +106,23 @@ public final class CloudSyncService: ObservableObject {
         return URL(string: urlString)
     }
 
-    /// Загружает избранное аккаунта с сервера Firebase (поддерживает как массив, так и словарь)
-    public func fetchRemoteFavorites(userId: String, idToken: String? = nil) async -> [FavoriteDto]? {
-        guard !userId.isEmpty, userId != "guest" else { return nil }
-        guard let url = await makeURL(path: "\(userId)/favorites", idToken: idToken) else { return nil }
-
-        isSyncing = true
-        defer { isSyncing = false }
-
-        do {
-            var request = URLRequest(url: url)
-            request.httpMethod = "GET"
-            request.timeoutInterval = 10.0
-
-            let (data, response) = try await URLSession.shared.data(for: request)
-            guard let httpResponse = response as? HTTPURLResponse, (200...299).contains(httpResponse.statusCode) else {
-                return nil
-            }
-
-            if data.isEmpty || String(data: data, encoding: .utf8) == "null" {
-                return []
-            }
-
-            let favorites = decodeFlexibleList(FavoriteDto.self, from: data)
-            lastSyncDate = Date()
-            AppDiagnostics.shared.log("CloudSyncService: fetched \(favorites?.count ?? 0) remote favorites for user \(userId)")
-            return favorites
-        } catch {
-            AppDiagnostics.shared.log("CloudSyncService fetch error: \(error.localizedDescription)")
-            return nil
-        }
+    func makeFavoritesURL(userId: String) async -> URL? {
+        guard AppDatabase.shared.isPersistent, AuthRepository.shared.currentUser?.id == userId else { return nil }
+        _ = await AuthRepository.shared.ensureFreshToken()
+        // Re-read the current credential only after validating the account again.
+        // Never attach another account's refreshed/fallback token to this UID's path.
+        guard AuthRepository.shared.currentUser?.id == userId,
+              let token = AuthRepository.shared.currentUser?.idToken, !token.isEmpty,
+              let encoded = userId.addingPercentEncoding(withAllowedCharacters: CharacterSet.alphanumerics.union(CharacterSet(charactersIn: "-_"))),
+              var parts = URLComponents(string: "\(databaseBaseURL)/\(encoded)/favorites.json") else { return nil }
+        parts.queryItems = [URLQueryItem(name: "auth", value: token)]
+        return parts.url
     }
 
-    /// Сохраняет избранное аккаунта на сервер Firebase
-    public func pushRemoteFavorites(_ favorites: [FavoriteDto], userId: String, idToken: String? = nil) async {
-        guard !userId.isEmpty, userId != "guest" else { return }
-        guard let url = await makeURL(path: "\(userId)/favorites", idToken: idToken) else { return }
-
-        isSyncing = true
-        defer { isSyncing = false }
-
-        do {
-            var request = URLRequest(url: url)
-            request.httpMethod = "PUT"
-            request.setValue("application/json", forHTTPHeaderField: "Content-Type")
-            request.httpBody = try JSONEncoder().encode(favorites)
-            request.timeoutInterval = 10.0
-
-            let (_, response) = try await URLSession.shared.data(for: request)
-            if let httpResponse = response as? HTTPURLResponse, (200...299).contains(httpResponse.statusCode) {
-                lastSyncDate = Date()
-                hasPendingFavoritesPush = false
-                AppDiagnostics.shared.log("CloudSyncService: pushed \(favorites.count) favorites to cloud for user \(userId)")
-            } else {
-                hasPendingFavoritesPush = true
-            }
-        } catch {
-            hasPendingFavoritesPush = true
-            AppDiagnostics.shared.log("CloudSyncService push error: \(error.localizedDescription)")
-        }
+    func setFavoriteSyncStatus(userId: String, pending: Bool, completed: Bool = false) {
+        guard AuthRepository.shared.currentUser?.id == userId else { return }
+        hasPendingFavoritesPush = pending
+        if completed { lastSyncDate = Date() }
     }
 
     /// Загружает прогресс просмотров ("Продолжить смотреть") с сервера Firebase

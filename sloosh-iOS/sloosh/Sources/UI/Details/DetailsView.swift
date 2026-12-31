@@ -1273,7 +1273,7 @@ struct DetailsView: View {
             backdropPrefetchTask = nil
             backdropColorPreloadTask?.cancel()
             backdropColorPreloadTask = nil
-            viewModel.cancelSecondaryTasks()
+            viewModel.cancelPendingDetailWork()
         }
         .sheet(item: activeOuterSheet, onDismiss: {
             if let pending = pendingDirectPlayerConfig {
@@ -3606,6 +3606,8 @@ class DetailsViewModel: ObservableObject {
     private var favoritesCancellable: AnyCancellable?
     private var detailsRefreshCancellable: AnyCancellable?
     private var trackedDetailsKey: String?
+    private var detailLoadGeneration = 0
+    private var secondaryGeneration = 0
     private var inlineSeasonsTask: Task<Void, Never>?
     private var relatedStudioTask: Task<Void, Never>?
     private var movieCollectionTask: Task<Void, Never>?
@@ -3635,13 +3637,31 @@ class DetailsViewModel: ObservableObject {
             }
     }
 
+    func cancelPendingDetailWork() {
+        detailLoadGeneration &+= 1
+        cancelSecondaryTasks()
+        isLoading = false
+    }
+
+    private func isCurrentDetailRequest(key: String, generation: Int) -> Bool {
+        !Task.isCancelled && trackedDetailsKey == key && detailLoadGeneration == generation
+    }
+
+    private func isCurrentSecondaryRequest(key: String?, generation: Int) -> Bool {
+        !Task.isCancelled && trackedDetailsKey == key && secondaryGeneration == generation
+    }
+
     func cancelSecondaryTasks() {
+        secondaryGeneration &+= 1
         inlineSeasonsTask?.cancel()
         inlineSeasonsTask = nil
         relatedStudioTask?.cancel()
         relatedStudioTask = nil
         movieCollectionTask?.cancel()
         movieCollectionTask = nil
+        isFetchingInlineSeasons = false
+        isFetchingRelatedStudio = false
+        isFetchingCollection = false
     }
 
     // MARK: - Sources cache (5 min TTL)
@@ -3691,13 +3711,44 @@ class DetailsViewModel: ObservableObject {
     }
 
     func loadDetails(id: String, type: String? = nil, force: Bool = false, studio: StudioBrand? = nil) async {
+        guard !Task.isCancelled else { return }
         let inferredType = type ?? (id.hasPrefix("tv_") ? "tv" : (id.hasPrefix("movie_") ? "movie" : nil))
-        trackedDetailsKey = MoviesRepository.shared.canonicalDetailsKey(id: id, type: inferredType)
-        let hasMatchingDetails = details != nil
-            && (details?.id == id || details?.ids?.kp?.description == id.replacingOccurrences(of: "kp_", with: ""))
-            && (inferredType == nil || details?.type == inferredType)
+        let requestKey = MoviesRepository.shared.canonicalDetailsKey(id: id, type: inferredType)
+        let changedTitle = trackedDetailsKey != nil && trackedDetailsKey != requestKey
+        if changedTitle {
+            cancelSecondaryTasks()
+            details = nil
+            relatedStudio = nil
+            movieCollection = nil
+            inlineSourceWrapper = nil
+            selectedInlineSeason = 1
+            isFavorite = false
+        }
+        trackedDetailsKey = requestKey
+        detailLoadGeneration &+= 1
+        let generation = detailLoadGeneration
+        guard isCurrentDetailRequest(key: requestKey, generation: generation) else { return }
+        let hasMatchingDetails = details.map { current in
+            if CatalogKPIdentityPolicy.number(id) != nil {
+                return CatalogKPIdentityPolicy.acceptsDetails(requestID: id, detailID: current.id,
+                                                               externalKP: current.externalIds?.kp, idsKP: current.ids?.kp)
+            }
+            return (current.id == id || current.ids?.kp?.description == id)
+                && (inferredType == nil || current.type == inferredType)
+        } ?? false
+
+        if CatalogKPIdentityPolicy.number(id) != nil && !hasMatchingDetails && details != nil {
+            // Do not display or keep secondary sections from a different cached title
+            // while resolving the explicit KP route.
+            cancelSecondaryTasks()
+            details = nil
+            relatedStudio = nil
+            movieCollection = nil
+            inlineSourceWrapper = nil
+        }
 
         if !force && hasMatchingDetails {
+            isLoading = false
             checkFavoriteStatus()
             loadSecondarySectionsIfNeeded(id: id, inferredType: inferredType, studio: studio, force: false)
             if !MoviesRepository.shared.isDetailsFresh(id: id, type: inferredType) {
@@ -3712,6 +3763,7 @@ class DetailsViewModel: ObservableObject {
 
         do {
             let loaded = try await MoviesRepository.shared.getDetails(id: id, type: inferredType, force: force)
+            guard isCurrentDetailRequest(key: requestKey, generation: generation) else { return }
             if let loaded {
                 details = loaded
                 PlaybackProgressStore.shared.saveMetadata(details: loaded)
@@ -3720,14 +3772,20 @@ class DetailsViewModel: ObservableObject {
             isLoading = false
             loadSecondarySectionsIfNeeded(id: id, inferredType: inferredType, studio: studio, force: force)
         } catch {
+            guard isCurrentDetailRequest(key: requestKey, generation: generation) else { return }
             print("Error loading details: \(error)")
             isLoading = false
         }
     }
 
     private func loadSecondarySectionsIfNeeded(id: String, inferredType: String?, studio: StudioBrand?, force: Bool) {
-        guard let currentDetails = details else { return }
-        let isTv = currentDetails.type == "tv" || inferredType == "tv"
+        guard !Task.isCancelled, let currentDetails = details else { return }
+        let requestKey = trackedDetailsKey
+        let generation = secondaryGeneration
+        let explicitKP = CatalogKPIdentityPolicy.number(id)
+        let isTv = explicitKP != nil
+            ? (currentDetails.type ?? inferredType) == "tv"
+            : currentDetails.type == "tv" || inferredType == "tv"
         let effectiveKpId = currentDetails.ids?.kp ?? currentDetails.externalIds?.kp ?? (id.hasPrefix("kp_") ? Int(id.replacingOccurrences(of: "kp_", with: "")) : nil)
         let tmdbId = currentDetails.externalIds?.tmdb ?? currentDetails.ids?.tmdb ?? Int(currentDetails.id ?? "")
         let effectiveImdbId = currentDetails.externalIds?.imdb ?? currentDetails.ids?.imdb
@@ -3744,40 +3802,56 @@ class DetailsViewModel: ObservableObject {
                     imdbId: effectiveImdbId,
                     title: currentDetails.title,
                     originalTitle: currentDetails.originalTitle,
-                    year: currentDetails.year
+                    year: currentDetails.year,
+                    requestKey: requestKey,
+                    generation: generation
                 )
             }
         }
 
+        let catalogID = CatalogKPIdentityPolicy.secondaryRequestID(
+            requestID: id, detailID: currentDetails.id, detailType: currentDetails.type,
+            externalKP: currentDetails.externalIds?.kp, idsKP: currentDetails.ids?.kp,
+            externalTMDB: currentDetails.externalIds?.tmdb, idsTMDB: currentDetails.ids?.tmdb
+        )
         let studioToFetch = currentDetails.identifiedStudio ?? studio
         let resolvedType = currentDetails.type ?? inferredType ?? "movie"
         if force || relatedStudio == nil {
             relatedStudioTask?.cancel()
             relatedStudioTask = Task { [weak self] in
-                await self?.fetchRelatedByStudio(type: resolvedType, id: id, studio: studioToFetch)
+                await self?.fetchRelatedByStudio(type: resolvedType, id: catalogID, requestedID: id, studio: studioToFetch,
+                                                 requestKey: requestKey, generation: generation)
             }
         }
         if !isTv && (force || movieCollection == nil) {
             movieCollectionTask?.cancel()
             movieCollectionTask = Task { [weak self] in
-                await self?.fetchMovieCollection(id: id)
+                await self?.fetchMovieCollection(id: catalogID, requestKey: requestKey, generation: generation)
             }
         }
     }
 
-    func fetchRelatedByStudio(type: String, id: String, studio: StudioBrand? = nil) async {
+    private func fetchRelatedByStudio(type: String, id: String, requestedID: String? = nil, studio: StudioBrand? = nil,
+                                      requestKey: String?, generation: Int) async {
+        guard isCurrentSecondaryRequest(key: requestKey, generation: generation) else { return }
         isFetchingRelatedStudio = true
-        defer { isFetchingRelatedStudio = false }
+        defer {
+            if isCurrentSecondaryRequest(key: requestKey, generation: generation) { isFetchingRelatedStudio = false }
+        }
         
-        let rawCleanId = id.replacingOccurrences(of: "kp_", with: "")
+        func isOtherRelease(_ item: MediaDto) -> Bool {
+            !CatalogKPIdentityPolicy.isSameRelease(
+                requestID: requestedID ?? id, catalogID: id, type: type,
+                itemID: item.id, itemType: item.type, itemKP: item.externalIds?.kp, itemTMDB: item.externalIds?.tmdb
+            )
+        }
 
-        if let apiResult = await MoviesRepository.shared.getRelatedByStudio(type: type, id: id) {
+        let result = await MoviesRepository.shared.getRelatedByStudio(type: type, id: id)
+        guard isCurrentSecondaryRequest(key: requestKey, generation: generation) else { return }
+        if let apiResult = result {
             let items = apiResult.allItems
             if !items.isEmpty {
-                let otherMovies = items.filter {
-                    let itemCleanId = $0.id.replacingOccurrences(of: "kp_", with: "")
-                    return itemCleanId != rawCleanId && $0.id != id
-                }
+                let otherMovies = items.filter(isOtherRelease)
                 if !otherMovies.isEmpty {
                     let randomized = Array(otherMovies.shuffled().prefix(20))
                     self.relatedStudio = RelatedStudioResponse(
@@ -3798,10 +3872,8 @@ class DetailsViewModel: ObservableObject {
         if let brand = studio {
             do {
                 let collection = try await MoviesRepository.shared.getCollection(id: brand.id, page: 1)
-                let otherMovies = collection.items.filter {
-                    let itemCleanId = $0.id.replacingOccurrences(of: "kp_", with: "")
-                    return itemCleanId != rawCleanId && $0.id != id
-                }
+                guard isCurrentSecondaryRequest(key: requestKey, generation: generation) else { return }
+                let otherMovies = collection.items.filter(isOtherRelease)
                 if !otherMovies.isEmpty {
                     let randomized = Array(otherMovies.shuffled().prefix(20))
                     self.relatedStudio = RelatedStudioResponse(
@@ -3821,22 +3893,32 @@ class DetailsViewModel: ObservableObject {
         }
     }
 
-    func fetchMovieCollection(id: String) async {
+    private func fetchMovieCollection(id: String, requestKey: String?, generation: Int) async {
+        guard isCurrentSecondaryRequest(key: requestKey, generation: generation) else { return }
         isFetchingCollection = true
-        defer { isFetchingCollection = false }
-        self.movieCollection = await MoviesRepository.shared.getMovieCollection(id: id)
+        defer {
+            if isCurrentSecondaryRequest(key: requestKey, generation: generation) { isFetchingCollection = false }
+        }
+        let result = await MoviesRepository.shared.getMovieCollection(id: id)
+        guard isCurrentSecondaryRequest(key: requestKey, generation: generation) else { return }
+        self.movieCollection = result
     }
 
-    func fetchInlineSeasons(
+    private func fetchInlineSeasons(
         kpId: Int,
         tmdbId: Int? = nil,
         imdbId: String? = nil,
         title: String? = nil,
         originalTitle: String? = nil,
-        year: Int? = nil
+        year: Int? = nil,
+        requestKey: String?,
+        generation: Int
     ) async {
+        guard isCurrentSecondaryRequest(key: requestKey, generation: generation) else { return }
         isFetchingInlineSeasons = true
-        defer { isFetchingInlineSeasons = false }
+        defer {
+            if isCurrentSecondaryRequest(key: requestKey, generation: generation) { isFetchingInlineSeasons = false }
+        }
 
         let effectiveTmdbId = tmdbId ?? details?.externalIds?.tmdb ?? details?.ids?.tmdb ?? Int(details?.id ?? "")
         let effectiveImdbId = imdbId ?? details?.externalIds?.imdb ?? details?.ids?.imdb
@@ -3855,11 +3937,11 @@ class DetailsViewModel: ObservableObject {
                 title: effectiveTitle,
                 isTv: true
             ), collaps.apiResult.isSerial && !collaps.apiResult.seasons.isEmpty {
-                guard !Task.isCancelled else { return }
+                guard isCurrentSecondaryRequest(key: requestKey, generation: generation) else { return }
                 self.inlineSourceWrapper = SourceResultWrapper(allohaResult: collaps.apiResult, collapsResult: collaps, kpId: resolvedKpId)
                 return
             }
-            guard !Task.isCancelled else { return }
+            guard isCurrentSecondaryRequest(key: requestKey, generation: generation) else { return }
             if let al = try? await AllohaRepository.shared.fetchByKpId(
                 kpId: kpId,
                 tmdbId: effectiveTmdbId,
@@ -3869,7 +3951,7 @@ class DetailsViewModel: ObservableObject {
                 year: effectiveYear,
                 isTv: true
             ), al.isSerial && !al.seasons.isEmpty {
-                guard !Task.isCancelled else { return }
+                guard isCurrentSecondaryRequest(key: requestKey, generation: generation) else { return }
                 self.inlineSourceWrapper = SourceResultWrapper(allohaResult: al, collapsResult: nil, kpId: resolvedKpId)
             }
         } else {
@@ -3882,18 +3964,18 @@ class DetailsViewModel: ObservableObject {
                 year: effectiveYear,
                 isTv: true
             ), al.isSerial && !al.seasons.isEmpty {
-                guard !Task.isCancelled else { return }
+                guard isCurrentSecondaryRequest(key: requestKey, generation: generation) else { return }
                 self.inlineSourceWrapper = SourceResultWrapper(allohaResult: al, collapsResult: nil, kpId: resolvedKpId)
                 return
             }
-            guard !Task.isCancelled else { return }
+            guard isCurrentSecondaryRequest(key: requestKey, generation: generation) else { return }
             if let collaps = try? await CollapsRepository.shared.fetchMedia(
                 kpId: effectiveKp,
                 imdbId: effectiveImdbId,
                 title: effectiveTitle,
                 isTv: true
             ), collaps.apiResult.isSerial && !collaps.apiResult.seasons.isEmpty {
-                guard !Task.isCancelled else { return }
+                guard isCurrentSecondaryRequest(key: requestKey, generation: generation) else { return }
                 self.inlineSourceWrapper = SourceResultWrapper(allohaResult: collaps.apiResult, collapsResult: collaps, kpId: resolvedKpId)
             }
         }

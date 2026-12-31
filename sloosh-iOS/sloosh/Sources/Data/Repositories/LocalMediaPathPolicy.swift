@@ -34,4 +34,24 @@ enum LocalMediaPathPolicy {
         guard resolved.path.hasPrefix(resolvedDownloads.path + "/") else { return nil }
         return resolved
     }
+
+    /// Legacy completed downloads before video.mp4 became the canonical file.
+    /// Do not change their contents or accept arbitrary paths from stored metadata.
+    static func legacyStandaloneFiles(directory: String, preferredName: String, documents: URL) -> [URL] {
+        let named = preferredName.lowercased().hasSuffix(".mp4") && preferredName != "video.mp4"
+            ? [preferredName] : []
+        let names = named + ["video.ts"]
+        return names.compactMap { name in
+            guard !name.contains("/"), !name.contains("\\"), !name.contains(":"),
+                  let url = resolve(directory + "/" + name, documents: documents),
+                  let attributes = try? FileManager.default.attributesOfItem(atPath: url.path),
+                  attributes[.type] as? FileAttributeType == .typeRegular,
+                  let size = (attributes[.size] as? NSNumber)?.int64Value, size > 0 else { return nil }
+            // Even a symlink within downloads may point at another item; require
+            // this candidate's parent to be exactly the item's resolved directory.
+            guard let expectedDirectory = resolve(directory, documents: documents),
+                  url.deletingLastPathComponent().path == expectedDirectory.path else { return nil }
+            return url
+        }
+    }
 }

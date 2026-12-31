@@ -27,6 +27,8 @@ public final class MessengerRepository: ObservableObject {
     private var cancellables = Set<AnyCancellable>()
     private var lastKnownUserId: String? = nil
     private var deletedMessageIds: Set<String> = []
+    private var relayDeletedMessageIds: [String: Set<String>] = [:]
+    private var relayDeletionChecks = Set<String>()
     private var posting = Set<String>()
     private var deletingChats = Set<String>()
     private var drainingChats = Set<String>()
@@ -122,8 +124,27 @@ public final class MessengerRepository: ObservableObject {
         ]
     }
 
-    public func isMessageDeletedLocally(_ messageId: String) -> Bool {
-        deletedMessageIds.contains(messageId)
+    public func isMessageDeletedLocally(_ messageId: String, chatId: String? = nil, userId: String? = nil) -> Bool {
+        let uid = userId ?? accountScope
+        let global = uid == accountScope ? deletedMessageIds
+            : Set(UserDefaults.standard.stringArray(forKey: "sloosh_messenger_deleted_message_ids_v2_\(uid)") ?? [])
+        if global.contains(messageId) { return true }
+        guard let chatId else { return false }
+        let key = MessageReliability.key(owner: uid, kind: "confirmed_relay_deletes_v1", destination: chatId)
+        if let values = relayDeletedMessageIds[key] { return values.contains(messageId) }
+        let values = Set(UserDefaults.standard.stringArray(forKey: key) ?? [])
+        relayDeletedMessageIds[key] = values
+        return values.contains(messageId)
+    }
+
+    // Only confirmed, chat-scoped relay removals are stored here. A peer can
+    // choose a message ID in their own chat; it must never hide an unrelated chat.
+    private func markRelayDeletion(_ messageId: String, chatId: String, userId: String) {
+        let key = MessageReliability.key(owner: userId, kind: "confirmed_relay_deletes_v1", destination: chatId)
+        var values = relayDeletedMessageIds[key] ?? Set(UserDefaults.standard.stringArray(forKey: key) ?? [])
+        values.insert(messageId)
+        relayDeletedMessageIds[key] = values
+        UserDefaults.standard.set(Array(values), forKey: key)
     }
 
     public func markMessageAsDeletedLocally(_ messageId: String) {
@@ -300,7 +321,7 @@ public final class MessengerRepository: ObservableObject {
                let data = try? JSONSerialization.data(withJSONObject: dict),
                var decoded = try? JSONDecoder().decode(ChatMessage.self, from: data),
                decoded.senderId == event.senderUid, decoded.receiverId == event.peerUid,
-               !isMessageDeletedLocally(decoded.id) {
+               !isMessageDeletedLocally(decoded.id, chatId: chatId, userId: currentUserId) {
                 if decoded.deliveryStatus == nil {
                     decoded.deliveryStatus = .sent
                 }
@@ -379,26 +400,13 @@ public final class MessengerRepository: ObservableObject {
             }
 
         case "delete":
-            if let messageId = event.messageId {
-                markMessageAsDeletedLocally(messageId)
-                list.removeAll { $0.id == messageId }
-                saveMessagesToDisk(list, chatId: chatId)
-                if let preview = event.conversationPreview {
-                    var convs = self.conversations
-                    if let idx = convs.firstIndex(where: { $0.chatId == chatId }) {
-                        let old = convs[idx]
-                        convs[idx] = ChatConversation(
-                            chatId: old.chatId,
-                            peerUser: old.peerUser,
-                            lastMessageText: preview,
-                            unreadCount: old.unreadCount,
-                            updatedAtMs: list.last?.timestampMs ?? old.updatedAtMs
-                        )
-                        self.conversations = convs
-                        saveConversationsToDisk(convs)
-                    }
-                }
+            // The WebSocket event is a hint, not authorization or proof of a
+            // durable removal. Do not notify the UI until the exact row is checked.
+            let generation = listGeneration
+            Task { [weak self] in
+                await self?.confirmRealtimeDeletion(event, account: currentUserId, generation: generation)
             }
+            return
 
         case "reaction":
             if let messageId = event.messageId,
@@ -430,6 +438,63 @@ public final class MessengerRepository: ObservableObject {
         realtimeChatEventPublisher.send(event)
     }
 
+    private func confirmRealtimeDeletion(_ event: SlooshRealtimeChatEvent, account: String, generation: Int) async {
+        let chatId = event.chatId
+        let peer = event.senderUid == account ? event.peerUid : event.senderUid
+        func stillCurrent() -> Bool {
+            !Task.isCancelled && accountScope == account && listGeneration == generation
+        }
+        guard stillCurrent(), account != "guest", event.action == "delete",
+              event.senderUid == account || event.peerUid == account,
+              let id = event.messageId, id.utf8.count <= 128,
+              let path = MessageMutation.rowPath(user: account, peer: peer, chat: chatId, id: id),
+              let baseline = loadMessagesFromDisk(chatId: chatId).first(where: { $0.id == id }),
+              [baseline.senderId, baseline.receiverId].sorted() == [account, peer].sorted(),
+              baseline.deliveryStatus != .sending, baseline.deliveryStatus != .failed,
+              !isMessageInOutbox(chatId: chatId, messageId: id) else { return }
+        let checkKey = MessageReliability.key(owner: account, kind: "relay-delete-\(generation)", destination: "\(chatId):\(id)")
+        guard relayDeletionChecks.count < 32, relayDeletionChecks.insert(checkKey).inserted else { return }
+        defer { relayDeletionChecks.remove(checkKey) }
+
+        // Older senders can relay before their write is visible. One short retry,
+        // never a global listing or a durable deletion based on a failed lookup.
+        for attempt in 0..<2 {
+            guard stillCurrent(), let url = await makeURL(path: path), stillCurrent() else { return }
+            let request = URLRequest(url: url, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 8)
+            if let (bytes, response) = try? await URLSession.shared.data(for: request),
+               (response as? HTTPURLResponse)?.statusCode == 200,
+               String(decoding: bytes, as: UTF8.self).trimmingCharacters(in: .whitespacesAndNewlines) == "null" {
+                guard stillCurrent(), !isMessageInOutbox(chatId: chatId, messageId: id) else { return }
+                let list = loadMessagesFromDisk(chatId: chatId)
+                // Never remove a row changed/replaced while a check was in flight.
+                guard list.first(where: { $0.id == id }) == baseline else { return }
+                markRelayDeletion(id, chatId: chatId, userId: account)
+                let remaining = list.filter { $0.id != id }
+                saveMessagesToDisk(remaining, chatId: chatId)
+                if let index = conversations.firstIndex(where: { $0.chatId == chatId }),
+                   conversations[index].updatedAtMs == baseline.timestampMs {
+                    let old = conversations[index]
+                    let last = remaining.last
+                    let preview: String
+                    if let media = last?.media { preview = "🎬 \(media.title)" }
+                    else if let party = last?.watchParty { preview = "🍿 Смотреть вместе: \(party.title)" }
+                    else { preview = last?.text ?? "" }
+                    conversations[index] = ChatConversation(
+                        chatId: old.chatId, peerUser: old.peerUser,
+                        lastMessageText: preview, unreadCount: old.unreadCount,
+                        updatedAtMs: last?.timestampMs ?? old.updatedAtMs
+                    )
+                    saveConversationsToDisk(conversations)
+                }
+                realtimeChatEventPublisher.send(event)
+                return
+            }
+            guard stillCurrent() else { return }
+            if attempt == 0 { try? await Task.sleep(nanoseconds: 150_000_000) }
+        }
+        // Regular canonical timeline reconciliation remains the fallback.
+    }
+
     private func handleRealtimeChannelEvent(_ event: SlooshRealtimeChannelEvent) {
         let channelId = event.channelId
         let uid = accountScope
@@ -459,6 +524,7 @@ public final class MessengerRepository: ObservableObject {
         inFlightConversations?.cancel()
         inFlightConversations = nil
         messagesMemoryCache.removeAll()
+        relayDeletedMessageIds.removeAll()
         markedReadMessageIdsByChat.removeAll()
         deferredRead.removeAll()
         lastProfileSyncAt = .distantPast
@@ -500,6 +566,7 @@ public final class MessengerRepository: ObservableObject {
         inFlightConversations?.cancel()
         inFlightConversations = nil
         messagesMemoryCache.removeAll()
+        relayDeletedMessageIds.removeAll()
         markedReadMessageIdsByChat.removeAll()
         deferredRead.removeAll()
         knownUserFetchedAt.removeAll()
@@ -610,7 +677,7 @@ public final class MessengerRepository: ObservableObject {
         let uid = userId ?? AuthRepository.shared.currentUser?.id ?? "guest"
         let key = "sloosh_messenger_messages_v2_\(uid)_\(chatId)"
         let sorted = messages
-            .filter { !deletedMessageIds.contains($0.id) }
+            .filter { !isMessageDeletedLocally($0.id, chatId: chatId, userId: uid) }
             .sorted { $0.timestampMs < $1.timestampMs || ($0.timestampMs == $1.timestampMs && $0.id < $1.id) }
         messagesMemoryCache[key] = sorted
         diskPersistenceQueue.async {
@@ -628,11 +695,11 @@ public final class MessengerRepository: ObservableObject {
     func recentMessages(chatId: String) -> [ChatMessage] {
         let key = "sloosh_messenger_messages_v2_\(accountScope)_\(chatId)"
         if let memory = messagesMemoryCache[key] {
-            return memory.suffix(HistoryQuery.size).filter { !deletedMessageIds.contains($0.id) }
+            return memory.suffix(HistoryQuery.size).filter { !isMessageDeletedLocally($0.id, chatId: chatId) }
         }
         if let data = UserDefaults.standard.data(forKey: "recent_" + key),
            let rows = try? JSONDecoder().decode([ChatMessage].self, from: data) {
-            return rows.filter { !deletedMessageIds.contains($0.id) }
+            return rows.filter { !isMessageDeletedLocally($0.id, chatId: chatId) }
         }
         return Array(loadMessagesFromDisk(chatId: chatId).suffix(HistoryQuery.size))
     }
@@ -641,7 +708,7 @@ public final class MessengerRepository: ObservableObject {
         let uid = userId ?? AuthRepository.shared.currentUser?.id ?? "guest"
         let key = "sloosh_messenger_messages_v2_\(uid)_\(chatId)"
         if let cached = messagesMemoryCache[key] {
-            let filtered = cached.filter { !deletedMessageIds.contains($0.id) }
+            let filtered = cached.filter { !isMessageDeletedLocally($0.id, chatId: chatId, userId: uid) }
             return filtered
         }
         guard let data = UserDefaults.standard.data(forKey: key),
@@ -649,7 +716,7 @@ public final class MessengerRepository: ObservableObject {
             return []
         }
         let sorted = list
-            .filter { !deletedMessageIds.contains($0.id) }
+            .filter { !isMessageDeletedLocally($0.id, chatId: chatId, userId: uid) }
             .sorted { $0.timestampMs < $1.timestampMs || ($0.timestampMs == $1.timestampMs && $0.id < $1.id) }
         messagesMemoryCache[key] = sorted
         if let maxTs = sorted.map(\.timestampMs).max() {
@@ -1483,7 +1550,7 @@ public final class MessengerRepository: ObservableObject {
         let current = cache ? loadMessagesFromDisk(chatId: chatId) : []
         let read = Set(current.lazy.filter { $0.isRead == true }.map(\.id))
         let page = rows.compactMap { row -> ChatMessage? in
-            guard !isMessageDeletedLocally(row.id) else { return nil }
+            guard !isMessageDeletedLocally(row.id, chatId: chatId, userId: uid) else { return nil }
             var item = row
             item.deliveryStatus = .sent
             if read.contains(row.id) { item.isRead = true }

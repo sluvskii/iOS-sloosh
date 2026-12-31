@@ -92,11 +92,19 @@ jobs:
       - name: Test progress merge across account and device races
         run: python3 sloosh-iOS/Tests/run-progress-cloud-merge-isolated.py
 
+      - name: Test favorites synchronization and durable account intent
+        run: |
+          python3 sloosh-iOS/Tests/run-favorite-sync-tests.py
+          python3 sloosh-iOS/Tests/run-favorite-repository-fixture.py
+
       - name: Test local media path containment
         run: bash sloosh-iOS/Tests/run-local-media-path-tests.sh
 
       - name: Test watch party sync
         run: bash sloosh-iOS/Tests/run-watch-party-tests.sh
+
+      - name: Test Watch Party host-only closure and room identity
+        run: python3 sloosh-iOS/Tests/run-watch-close-tests.py
 
       - name: Test messenger search
         run: bash sloosh-iOS/Tests/run-messenger-search-tests.sh
@@ -345,12 +353,12 @@ jobs:
           EOF
           else
             echo "[AltStore] Development build: preserving existing PUBLIC apps.json"
-            # Сохраняем текущий публичный apps.json: сначала пробуем скачать с живого Pages, fallback — локальный шаблон
-            if ! curl -sSfL "https://sluvskii.github.io/iOS-sloosh/apps.json" -o altstore/apps.json; then
-              if [ -f altstore-public.json ]; then
-                cp altstore-public.json altstore/apps.json
-              fi
+            # Preserve the actual public feed, never replace it with an older repository template.
+            if ! curl -sSfL --retry 2 --max-time 15 "https://sluvskii.github.io/iOS-sloosh/apps.json" -o altstore/apps.json; then
+              echo "::error::Cannot fetch current public AltStore feed; refusing Pages publication"
+              exit 1
             fi
+            python3 -c 'import json, sys; d = json.load(open(sys.argv[1])); a = d.get("apps") if isinstance(d, dict) else None; sys.exit(0 if isinstance(a, list) and any(isinstance(x, dict) and x.get("bundleIdentifier") == "com.sloosh.ios" and isinstance(x.get("version"), str) and x["version"] and isinstance(x.get("downloadURL"), str) and x["downloadURL"] for x in a) else 1)' altstore/apps.json
           fi
 
           cp endpoint.json altstore/endpoint.json 2>/dev/null || true

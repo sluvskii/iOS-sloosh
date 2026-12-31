@@ -32,3 +32,8 @@ cat "$test_dir/compiler.log"
 
 # Test production genre/studio paging methods on injected local responses.
 python3 Tests/run-catalog-pagination-tests.py
+
+# Verify explicit KP identity routes and stale cache rejection using production methods.
+python3 Tests/run-kp-identity-tests.py
+python3 Tests/run-kp-transport-tests.py
+python3 Tests/run-details-lifecycle-tests.py

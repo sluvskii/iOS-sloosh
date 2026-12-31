@@ -151,7 +151,7 @@ public final class SlooshRealtimeClient: ObservableObject {
         let cfg = URLSessionConfiguration.default
         cfg.waitsForConnectivity = false
         cfg.timeoutIntervalForRequest = 15
-        self.session = URLSession(configuration: cfg)
+        self.session = URLSession(configuration: cfg, delegate: MoviesApiBearerRedirectDelegate(), delegateQueue: nil)
 
         self.networkCancellable = NetworkMonitor.shared.$reconnectGeneration
             .dropFirst()

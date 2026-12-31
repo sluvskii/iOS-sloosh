@@ -10,17 +10,24 @@ public enum SlooshRealtimeURLPolicy {
         guard !trimmed.isEmpty, var components = URLComponents(string: trimmed) else {
             return nil
         }
-        guard let host = components.host?.lowercased(), !host.isEmpty else {
-            return nil
-        }
-        if host.hasSuffix(".workers.dev") || host.hasSuffix(".vercel.app") {
+        guard let host = components.host?.lowercased(), !host.isEmpty,
+              components.user == nil, components.password == nil,
+              components.query == nil, components.fragment == nil,
+              components.percentEncodedPath.isEmpty || components.percentEncodedPath == "/" else {
             return nil
         }
 
         switch components.scheme?.lowercased() {
         case "https", "wss":
+            // Only the approved first-party stateful VPS hosts authenticated WS.
+            // The approved stateless mirrors are intentionally excluded.
+            guard host == MoviesApiTrustedOriginPolicy.realtimeHost,
+                  components.port == nil || components.port == 443 else { return nil }
             components.scheme = "wss"
         case "http", "ws":
+            // Keep explicit loopback development/testing; never send a user token
+            // to a remote cleartext socket from endpoint.json or cached preferences.
+            guard ["127.0.0.1", "localhost", "::1", "[::1]"].contains(host) else { return nil }
             components.scheme = "ws"
         default:
             return nil

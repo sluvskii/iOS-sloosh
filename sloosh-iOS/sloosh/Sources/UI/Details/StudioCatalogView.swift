@@ -12,6 +12,11 @@ final class StudioCatalogViewModel: ObservableObject {
     @Published var hasError = false
     @Published var currentPage = 1
     @Published var totalPages = 1
+    @Published private(set) var needsContinuation = false
+    private let scanLimit = 2
+    private let pageLimit = 500
+
+    var canLoadMore: Bool { currentPage < min(totalPages, pageLimit) }
     @Published var directPlaybackMovie: MediaDto? = nil
     @Published var playerConfig: PlayerConfig? = nil
     
@@ -34,34 +39,58 @@ final class StudioCatalogViewModel: ObservableObject {
         defer { isLoading = false }
         
         do {
-            let result = try await MoviesRepository.shared.getCollection(id: studioId, page: 1, force: force)
-            self.items = uniqueItems(result.items)
-            self.currentPage = 1
-            self.totalPages = result.totalPages
-            self.hasError = false
+            try await loadPageWindow(startPage: 1, replacing: true, force: force)
         } catch {
-            if self.items.isEmpty {
-                self.hasError = true
+            if !Task.isCancelled && items.isEmpty {
+                hasError = true
             }
         }
     }
-    
-    func loadNextPage() async {
-        guard !isLoading, !isAppending, currentPage < totalPages else { return }
-        isAppending = true
-        let nextPage = currentPage + 1
-        
-        do {
-            let result = try await MoviesRepository.shared.getCollection(id: studioId, page: nextPage)
-            let newItems = uniqueItems(result.items, excluding: items)
-            self.items.append(contentsOf: newItems)
-            self.currentPage = nextPage
-            self.totalPages = result.totalPages
-        } catch {
-            // End of pages or network error
+
+    func retryLoad() async {
+        if needsContinuation && canLoadMore {
+            await loadNextPage()
+        } else {
+            await loadInitial(force: true)
         }
-        
-        isAppending = false
+    }
+
+    func loadNextPage() async {
+        guard !isLoading, !isAppending, canLoadMore else { return }
+        isAppending = true
+        hasError = false
+        defer { isAppending = false }
+
+        do {
+            try await loadPageWindow(startPage: currentPage + 1, replacing: false)
+        } catch {
+            if !Task.isCancelled {
+                hasError = true
+                needsContinuation = true
+            }
+        }
+    }
+
+    private func loadPageWindow(startPage: Int, replacing: Bool, force: Bool = false) async throws {
+        var requestPage = startPage
+        var seen = Set(replacing ? [] : items.map(\.artworkIdentifier))
+        var additions: [MediaDto] = []
+        var lastTotalPages = 1
+        for index in 0..<scanLimit {
+            let result = try await MoviesRepository.shared.getCollection(id: studioId, page: requestPage, force: force)
+            try Task.checkCancellation()
+            additions.append(contentsOf: result.items.filter { seen.insert($0.artworkIdentifier).inserted })
+            lastTotalPages = result.totalPages
+            if !additions.isEmpty || requestPage >= min(lastTotalPages, pageLimit) || index + 1 == scanLimit { break }
+            requestPage += 1
+        }
+        // Keep the existing page and items on failure/cancellation, even if a
+        // previous page in the bounded window contained only duplicates.
+        items = replacing ? additions : items + additions
+        currentPage = requestPage
+        totalPages = lastTotalPages
+        needsContinuation = canLoadMore && additions.isEmpty
+        hasError = false
     }
 
     private func uniqueItems(_ candidates: [MediaDto], excluding existing: [MediaDto] = []) -> [MediaDto] {
@@ -107,7 +136,7 @@ struct StudioCatalogView: View {
     var body: some View {
         ScrollView {
             LazyVStack(spacing: 0) {
-                if viewModel.isLoading && viewModel.items.isEmpty {
+                if (viewModel.isLoading || viewModel.isAppending) && viewModel.items.isEmpty {
                     let spacing: CGFloat = cardDensity == .compact ? 8 : 16
                     let padding: CGFloat = cardDensity == .compact ? 12 : 16
                     LazyVGrid(columns: columns, spacing: spacing) {
@@ -119,9 +148,17 @@ struct StudioCatalogView: View {
                 } else if viewModel.items.isEmpty {
                     if !networkMonitor.isConnected || viewModel.hasError {
                         AppEmptyStateView.networkError {
-                            Task { await viewModel.loadInitial(force: true) }
+                            Task { await viewModel.retryLoad() }
                         }
                         .padding(.top, 60)
+                    } else if viewModel.canLoadMore {
+                        AppEmptyStateView(
+                            icon: "film.stack",
+                            title: "Продолжить загрузку",
+                            description: "На следующих страницах могут быть другие релизы"
+                        )
+                        .padding(.top, 60)
+                        continuationButton
                     } else {
                         AppEmptyStateView(
                             icon: "film.stack",
@@ -151,7 +188,7 @@ struct StudioCatalogView: View {
                                     .tint(nil)
                                 }
                                 .onAppear {
-                                    if movie.artworkIdentifier == viewModel.items.last?.artworkIdentifier {
+                                    if movie.artworkIdentifier == viewModel.items.last?.artworkIdentifier && !viewModel.needsContinuation {
                                         Task {
                                             await viewModel.loadNextPage()
                                         }
@@ -166,6 +203,9 @@ struct StudioCatalogView: View {
                         }
                     }
                     .padding(padding)
+                    if viewModel.needsContinuation && !viewModel.isLoading && !viewModel.isAppending {
+                        continuationButton
+                    }
                 }
             }
         }
@@ -173,8 +213,8 @@ struct StudioCatalogView: View {
         .refreshable {
             await viewModel.loadInitial(force: true)
         }
-        .autoRetryOnReconnect(when: viewModel.items.isEmpty && !viewModel.isLoading) {
-            await viewModel.loadInitial(force: true)
+        .autoRetryOnReconnect(when: viewModel.items.isEmpty && !viewModel.isLoading && !viewModel.isAppending) {
+            await viewModel.retryLoad()
         }
         .navigationTitle("")
         .navigationBarTitleDisplayMode(.inline)
@@ -206,5 +246,21 @@ struct StudioCatalogView: View {
                 .preferredColorScheme(.dark)
                 .environment(\.colorScheme, .dark)
         }
+    }
+
+    private var continuationButton: some View {
+        Button {
+            Task { await viewModel.retryLoad() }
+        } label: {
+            Text(viewModel.hasError ? "Повторить загрузку" : "Продолжить загрузку")
+                .font(.system(size: 14, weight: .semibold))
+                .foregroundStyle(.primary)
+                .glassForeground()
+                .padding(.horizontal, 18)
+                .padding(.vertical, 9)
+                .glassEffect(.regular.interactive(), in: Capsule())
+        }
+        .buttonStyle(.glassPress)
+        .padding(.vertical, 16)
     }
 }

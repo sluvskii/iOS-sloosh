@@ -36,6 +36,11 @@ final class AuthRepository {
 struct DeliveryEvents {
     func send(_ event: (chatId: String, messageId: String, status: MessageDeliveryStatus)) {}
 }
+// @chatEvent
+final class RelayEvents {
+    var events: [SlooshRealtimeChatEvent] = []
+    func send(_ event: SlooshRealtimeChatEvent) { events.append(event) }
+}
 
 @MainActor
 final class RepositoryFixture {
@@ -45,6 +50,7 @@ final class RepositoryFixture {
     var activeChatId: String?
     var listGeneration = 0
     let messageDeliveryPublisher = DeliveryEvents()
+    let realtimeChatEventPublisher = RelayEvents()
     func saveSubscribedChannelsToDisk(_ rows: [ChannelModel], userId: String? = nil) {}
     func savePublicChannelsToDisk(_ rows: [ChannelModel]) {}
     func getLocalKnownUsers() -> [String: SlooshUser] { [:] }
@@ -53,6 +59,9 @@ final class RepositoryFixture {
     func makeURL(path: String) async -> URL? { makeURL(path: path, token: nil) }
     // @methods
     func restore() { loadDeletedMessageIds(); loadOutboxFromDisk() }
+    func checkRelay(_ event: SlooshRealtimeChatEvent, account: String = "a") async {
+        await confirmRealtimeDeletion(event, account: account, generation: listGeneration)
+    }
     func flush() { diskPersistenceQueue.sync {} }
     func finishReaction() async { for task in reactionWrites.values { await task.value } }
     func finishReading() async {
@@ -81,6 +90,91 @@ struct Scenarios {
         })
         repository.flush()
         print("PASS repository deletion on partial cache, 403/503/200, exactly one row path")
+
+        // An authenticated peer's relay is not durable authorization. Verify the
+        // exact row, avoid persistent global tombstones and reject stale callbacks.
+        let relay = RepositoryFixture()
+        let truth = ChatMessage(id: "relay_target", senderId: "b", receiverId: "a", text: "canonical", timestampMs: 200)
+        let priorRow = ChatMessage(id: "relay_prior", senderId: "b", receiverId: "a", text: "previous", timestampMs: 100)
+        let unrelated = ChatMessage(id: truth.id, senderId: "c", receiverId: "a", text: "other conversation", timestampMs: 300)
+        relay.saveMessagesToDisk([priorRow, truth], chatId: "a_b")
+        relay.saveMessagesToDisk([unrelated], chatId: "a_c")
+        relay.conversations = [.init(chatId: "a_b", peerUser: peer, lastMessageText: "canonical", unreadCount: 2, updatedAtMs: 200)]
+        func deleteEvent(id: String, chat: String = "a_b", sender: String = "b", recipient: String = "a") -> SlooshRealtimeChatEvent {
+            SlooshRealtimeChatEvent(chatId: chat, senderUid: sender, peerUid: recipient, action: "delete", messageId: id,
+                                    messageDict: nil, reactions: nil, emoji: nil, readUpToMs: nil,
+                                    conversationPreview: "forged preview", serverNowMs: 0)
+        }
+        let event = deleteEvent(id: truth.id)
+        let original = try JSONEncoder().encode(truth)
+        let preRelay = http.requests.count
+        http.respond = { (req: URLRequest) in
+            precondition(req.url?.path == "/chats/a_b/messages/relay_target.json")
+            return (200, original)
+        }
+        await relay.checkRelay(event)
+        precondition(relay.loadMessagesFromDisk(chatId: "a_b") == [priorRow, truth] && relay.realtimeChatEventPublisher.events.isEmpty)
+        precondition(http.requests.count == preRelay + 2 && !relay.isMessageDeletedLocally(truth.id, chatId: "a_b"))
+        print("PASS forged or premature delete cannot erase an existing canonical row")
+        let beforeInvalid = http.requests.count
+        await relay.checkRelay(deleteEvent(id: truth.id, chat: "a_c"))
+        await relay.checkRelay(deleteEvent(id: "not-cached"))
+        await relay.checkRelay(deleteEvent(id: "bad/path"))
+        precondition(http.requests.count == beforeInvalid && !relay.isMessageDeletedLocally("not-cached"))
+        print("PASS mismatched chat/path and uncached ID issue no lookup or tombstone")
+        for (code, payload) in [(403, Data("null".utf8)), (503, Data()), (200, Data()), (200, Data("\"null\"".utf8))] {
+            http.respond = { _ in (code, payload) }
+            await relay.checkRelay(event)
+            precondition(relay.loadMessagesFromDisk(chatId: "a_b") == [priorRow, truth] && relay.realtimeChatEventPublisher.events.isEmpty)
+        }
+        print("PASS non-200, partial body and JSON string null do not erase or emit UI event")
+        // A legacy sender can announce before persistence is visible; one retry allows it.
+        var attempts = 0
+        http.respond = { request in
+            precondition(request.httpMethod == nil || request.httpMethod == "GET")
+            attempts += 1
+            return (200, attempts == 1 ? original : Data("null".utf8))
+        }
+        await relay.checkRelay(event)
+        precondition(attempts == 2 && relay.loadMessagesFromDisk(chatId: "a_b") == [priorRow])
+        precondition(relay.realtimeChatEventPublisher.events.count == 1 && relay.conversations[0].lastMessageText == "previous")
+        precondition(relay.loadMessagesFromDisk(chatId: "a_c") == [unrelated] && !relay.isMessageDeletedLocally(truth.id))
+        precondition(relay.isMessageDeletedLocally(truth.id, chatId: "a_b"))
+        relay.flush()
+        let restoredRelay = RepositoryFixture()
+        restoredRelay.restore()
+        restoredRelay.saveMessagesToDisk([priorRow, truth], chatId: "a_b") // delayed stale row
+        precondition(restoredRelay.loadMessagesFromDisk(chatId: "a_b") == [priorRow])
+        precondition(restoredRelay.loadMessagesFromDisk(chatId: "a_c") == [unrelated])
+        print("PASS legacy late confirmed deletion removes exactly one chat row; durable scoped tombstone blocks stale resurrection only there")
+        let raced = ChatMessage(id: "race", senderId: "b", receiverId: "a", text: "old", timestampMs: 400)
+        let replaced = ChatMessage(id: "race", senderId: "b", receiverId: "a", text: "new", timestampMs: 500)
+        relay.saveMessagesToDisk([raced], chatId: "a_b")
+        http.respond = { _ in
+            relay.saveMessagesToDisk([replaced], chatId: "a_b")
+            return (200, Data("null".utf8))
+        }
+        await relay.checkRelay(deleteEvent(id: raced.id))
+        precondition(relay.loadMessagesFromDisk(chatId: "a_b") == [replaced] && !relay.isMessageDeletedLocally(raced.id, chatId: "a_b"))
+        print("PASS delayed null cannot delete a replaced local row")
+        http.respond = { _ in
+            AuthRepository.shared.currentUser = UserProfile(id: "c", displayName: "C", isAnonymous: false)
+            relay.listGeneration += 1
+            return (200, Data("null".utf8))
+        }
+        await relay.checkRelay(deleteEvent(id: raced.id))
+        AuthRepository.shared.currentUser = UserProfile(id: "a", displayName: "A", isAnonymous: false)
+        precondition(relay.loadMessagesFromDisk(chatId: "a_b") == [replaced] && !relay.isMessageDeletedLocally(raced.id, chatId: "a_b"))
+        print("PASS late account-generation change cannot delete or persist tombstone")
+        var pendingRelay = ChatMessage(id: "unsent", senderId: "a", receiverId: "b", text: "draft")
+        pendingRelay.deliveryStatus = .sending
+        relay.saveMessagesToDisk([pendingRelay], chatId: "a_b")
+        let pendingRequests = http.requests.count
+        await relay.checkRelay(deleteEvent(id: pendingRelay.id))
+        precondition(http.requests.count == pendingRequests && relay.loadMessagesFromDisk(chatId: "a_b") == [pendingRelay])
+        print("PASS unsent local row is not erased by a relay")
+        relay.saveMessagesToDisk([], chatId: "a_b")
+        relay.flush()
 
         let film = MediaCardPayload(mediaId: "movie", type: "movie", title: "Тест")
         let source = ChatMessage(senderId: "a", receiverId: "b", type: .media, text: "подпись", media: film)

@@ -3412,7 +3412,8 @@ final class ProxyStreamContext: @unchecked Sendable {
     }
 }
 
-// MARK: - Trust-All Session & Data Delegate
+// MARK: - Media HTTP Session & Data Delegate
+// The historical type name remains for source compatibility.
 
 final class ProxyTrustAllSessionDelegate: NSObject, URLSessionDelegate, URLSessionTaskDelegate, URLSessionDataDelegate, @unchecked Sendable {
     private let contextsLock = NSLock()
@@ -3493,13 +3494,9 @@ final class ProxyTrustAllSessionDelegate: NSObject, URLSessionDelegate, URLSessi
         didReceive challenge: URLAuthenticationChallenge,
         completionHandler: @escaping @Sendable (URLSession.AuthChallengeDisposition, URLCredential?) -> Void
     ) {
-        guard challenge.protectionSpace.authenticationMethod == NSURLAuthenticationMethodServerTrust,
-              let serverTrust = challenge.protectionSpace.serverTrust else {
-            completionHandler(.performDefaultHandling, nil)
-            return
-        }
-        // Accept server trust for media proxying (handles Russian CA and dynamic CDN intermediates)
-        completionHandler(.useCredential, URLCredential(trust: serverTrust))
+        // Let URLSession perform its normal server-trust checks on all media origins.
+        // CDN failover may use a different host, but must not waive platform trust.
+        completionHandler(.performDefaultHandling, nil)
     }
 
     func urlSession(
@@ -3509,15 +3506,11 @@ final class ProxyTrustAllSessionDelegate: NSObject, URLSessionDelegate, URLSessi
         newRequest request: URLRequest,
         completionHandler: @escaping @Sendable (URLRequest?) -> Void
     ) {
-        var redirectedRequest = request
-        if let originalRequest = task.originalRequest {
-            let headersToPreserve = ["Range", "Referer", "Origin", "Accept", "User-Agent", "Accepts-Controls", "Authorizations", "Authorization"]
-            for header in headersToPreserve {
-                if let value = originalRequest.value(forHTTPHeaderField: header) {
-                    redirectedRequest.setValue(value, forHTTPHeaderField: header)
-                }
-            }
-        }
-        completionHandler(redirectedRequest)
+        completionHandler(MediaRedirectPolicy.redirectedRequest(
+            request,
+            responseURL: response.url,
+            currentRequest: task.currentRequest,
+            originalRequest: task.originalRequest
+        ))
     }
 }

@@ -3,48 +3,20 @@ import Foundation
 // Models and translation matching helpers live in AllohaTranslationPolicy.swift.
 
 
-// Bypasses certificate validation only for Alloha CDN hosts that use self-signed certs.
-// This is intentionally narrow — all other hosts still go through default cert validation.
+// Keep the historical type name for compatibility. Media and balancer sessions
+// now use URLSession system trust; a provider host name is not a certificate pin.
 class AllohaTrustedSessionDelegate: NSObject, @preconcurrency URLSessionDelegate, URLSessionTaskDelegate, @unchecked Sendable {
-    
-    private static let trustedHosts: Set<String> = [
-        "alloha.tv", "alloh.tv",
-        "feeds.alloha.tv", "static.alloha.tv",
-        "cdn.alloha.tv",
-        "vgif.ru", "allohalive.ru",
-        "videocdn.tv", "dhklxm.ru", "cdnhl.ru",
-        "vkvideo.cloud", "stravers.live",
-        "interkh.com", "luxembd.ws", "kinokrad.my"
-    ]
-    
     nonisolated func urlSession(_ session: URLSession, didReceive challenge: URLAuthenticationChallenge, completionHandler: @escaping @Sendable (URLSession.AuthChallengeDisposition, URLCredential?) -> Void) {
-        guard challenge.protectionSpace.authenticationMethod == NSURLAuthenticationMethodServerTrust,
-              let serverTrust = challenge.protectionSpace.serverTrust else {
-            completionHandler(.performDefaultHandling, nil)
-            return
-        }
-        let host = challenge.protectionSpace.host.lowercased()
-        let dynamicBalancerHost = URL(string: AllohaRepository.activeBalancerBaseURL)?.host?.lowercased()
-        let isDynamicHost = dynamicBalancerHost.map { host == $0 || host.hasSuffix("." + $0) } ?? false
-        let isTrustedHost = isDynamicHost || Self.trustedHosts.contains(where: { host == $0 || host.hasSuffix("." + $0) })
-        if isTrustedHost {
-            completionHandler(.useCredential, URLCredential(trust: serverTrust))
-        } else {
-            completionHandler(.performDefaultHandling, nil)
-        }
+        completionHandler(.performDefaultHandling, nil)
     }
-    
+
     func urlSession(_ session: URLSession, task: URLSessionTask, willPerformHTTPRedirection response: HTTPURLResponse, newRequest request: URLRequest, completionHandler: @escaping @Sendable (URLRequest?) -> Void) {
-        var redirectedRequest = request
-        if let originalRequest = task.originalRequest {
-            let headersToPreserve = ["Range", "Referer", "Origin", "Accept", "User-Agent", "Accepts-Controls", "Authorizations", "Authorization"]
-            for header in headersToPreserve {
-                if let value = originalRequest.value(forHTTPHeaderField: header) {
-                    redirectedRequest.setValue(value, forHTTPHeaderField: header)
-                }
-            }
-        }
-        completionHandler(redirectedRequest)
+        completionHandler(MediaRedirectPolicy.redirectedRequest(
+            request,
+            responseURL: response.url,
+            currentRequest: task.currentRequest,
+            originalRequest: task.originalRequest
+        ))
     }
 }
 
@@ -210,7 +182,7 @@ final class AllohaRepository: @unchecked Sendable {
             guard let self = self else { return }
             self.failedTokens[failedToken] = Date().addingTimeInterval(self.tokenCooldownDuration)
             #if DEBUG
-            print("[AllohaRepository] Token ending with ...\(failedToken.suffix(6)) marked failed for 5m cooldown")
+            print("[AllohaRepository] Provider credential marked failed for 5m cooldown")
             #endif
         }
     }
@@ -233,14 +205,16 @@ final class AllohaRepository: @unchecked Sendable {
         }
     }
 
-    // Create a URLSession that ignores SSL certificate errors (eager `let` for thread safety)
+    // Dedicated account-key catalog fallback session; never reuse media/CDN TLS policy.
     private let session: URLSession = {
         let configuration = URLSessionConfiguration.default
         // Таймаут «простоя»: если балансер заблокирован провайдером, соединение висит
         // до системных 60 с — на это время зависает вся карточка фильма.
         configuration.timeoutIntervalForRequest = 10
         configuration.timeoutIntervalForResource = 20
-        let delegate = TrustAllSessionDelegate()
+        configuration.urlCache = nil
+        configuration.requestCachePolicy = .reloadIgnoringLocalCacheData
+        let delegate = AllohaAccountCatalogRedirectDelegate()
         return URLSession(configuration: configuration, delegate: delegate, delegateQueue: nil)
     }()
     
@@ -465,11 +439,9 @@ final class AllohaRepository: @unchecked Sendable {
         for (key, val) in params {
             queryItems.append(URLQueryItem(name: key, value: val))
         }
-        guard var comps = URLComponents(string: "\(AllohaRepository.activeBalancerBaseURL)/") else {
-            return .failed(candidateToken, URLError(.badURL))
-        }
-        comps.queryItems = queryItems
-        guard let url = comps.url else {
+        guard let url = AllohaAccountCatalogOriginPolicy.lookupURL(
+            configuredBase: AllohaRepository.activeBalancerBaseURL, queryItems: queryItems
+        ) else {
             return .failed(candidateToken, URLError(.badURL))
         }
 
