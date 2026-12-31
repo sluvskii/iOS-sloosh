@@ -57,8 +57,11 @@ struct AuthenticatedGatewayOriginTests {
         defer { task.cancel() }
         let response = HTTPURLResponse(url: origin, statusCode: 302, httpVersion: nil, headerFields: nil)!
         for (destination, allowed) in [(same, true), (URL(string: worker+"/x")!, false), (URL(string: "https://evil.invalid/x")!, false), (URL(string: "http://api.slooshapp.ru/x")!, false)] {
-            var candidate = original
-            candidate.url = destination
+            // Construct a redirect request with an explicit synthetic inherited header.
+            // Foundation may clear headers when mutating URLRequest.url across origins.
+            var candidate = URLRequest(url: destination)
+            candidate.setValue("Bearer synthetic-fixture", forHTTPHeaderField: "Authorization")
+            check(candidate.value(forHTTPHeaderField: "Authorization") == "Bearer synthetic-fixture", "Synthetic inherited header is present before delegate")
             let result = RedirectResult()
             delegate.urlSession(session, task: task, willPerformHTTPRedirection: response, newRequest: candidate) { request in
                 result.handled = true

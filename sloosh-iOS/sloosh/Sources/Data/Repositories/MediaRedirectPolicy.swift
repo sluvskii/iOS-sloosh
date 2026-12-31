@@ -53,7 +53,7 @@ enum MediaRedirectPolicy {
         currentRequest: URLRequest?,
         originalRequest: URLRequest?
     ) -> URLRequest? {
-        guard let destination = Origin(proposed.url) else { return nil }
+        guard let url = proposed.url, let destination = Origin(url) else { return nil }
 
         let source = Origin(responseURL)
         let currentOrigin = Origin(currentRequest?.url)
@@ -69,11 +69,35 @@ enum MediaRedirectPolicy {
             && destination == source && destination == currentOrigin
             && destination == originalOrigin
 
-        // Never start from a proposed inherited header dictionary on an
-        // origin change. It may already include private values.
-        var output = proposed
-        output.allHTTPHeaderFields = proposed.allHTTPHeaderFields?.filter {
-            crossOriginOrdinaryHeaders.contains($0.key.lowercased())
+        // Redirecting authenticated request bodies (307/308 etc.) across
+        // origins is not part of this GET/HEAD media contract. Reject rather
+        // than silently changing the method or forwarding private bytes.
+        let method = proposed.httpMethod?.uppercased() ?? "GET"
+        if !sameSecureOrigin {
+            guard (method == "GET" || method == "HEAD"),
+                  proposed.httpBody == nil, proposed.httpBodyStream == nil
+            else { return nil }
+        }
+
+        // Rebuild from a fresh request, rather than trying to clear inherited
+        // headers on a URLRequest copied from URLSession. Foundation's header
+        // dictionary replacement behavior is not a security boundary.
+        var output = URLRequest(url: url, cachePolicy: proposed.cachePolicy, timeoutInterval: proposed.timeoutInterval)
+        output.httpMethod = proposed.httpMethod
+        output.networkServiceType = proposed.networkServiceType
+        output.allowsCellularAccess = proposed.allowsCellularAccess
+        #if canImport(Darwin)
+        output.allowsExpensiveNetworkAccess = proposed.allowsExpensiveNetworkAccess
+        output.allowsConstrainedNetworkAccess = proposed.allowsConstrainedNetworkAccess
+        #endif
+        // A cross-origin transition must not pick up a source-domain cookie,
+        // even on sibling hosts. Do not re-enable cookies after a bounce.
+        output.httpShouldHandleCookies = sameSecureOrigin && proposed.httpShouldHandleCookies
+            && (currentRequest?.httpShouldHandleCookies ?? false)
+
+        for (field, value) in proposed.allHTTPHeaderFields ?? [:] {
+            guard crossOriginOrdinaryHeaders.contains(field.lowercased()) else { continue }
+            output.setValue(value, forHTTPHeaderField: field)
         }
         let safeSource = currentRequest ?? originalRequest
         for field in ordinaryHeaders {
@@ -83,6 +107,13 @@ enum MediaRedirectPolicy {
         }
 
         if sameSecureOrigin, let currentRequest {
+            // Only a same-secure-origin redirect can carry a proposed body.
+            if let body = proposed.httpBody {
+                output.httpBody = body
+            } else if let stream = proposed.httpBodyStream {
+                output.httpBodyStream = stream
+            }
+            output.mainDocumentURL = proposed.mainDocumentURL
             // Keep the current request's provider-specific auth and browsing
             // context on the exact HTTPS origin. A redirect that previously
             // stripped them cannot resurrect the original or proposed values.
@@ -92,14 +123,6 @@ enum MediaRedirectPolicy {
             }
             return output
         }
-
-        // Redirecting authenticated request bodies (307/308 etc.) across
-        // origins is not part of this GET/HEAD media contract. Reject rather
-        // than silently changing the method or forwarding private bytes.
-        let method = proposed.httpMethod?.uppercased() ?? "GET"
-        guard (method == "GET" || method == "HEAD"),
-              proposed.httpBody == nil, proposed.httpBodyStream == nil
-        else { return nil }
 
         // Only origin-level context is needed for ordinary media routing.
         // Do not leak a captured iframe referer path/query/userinfo to a new

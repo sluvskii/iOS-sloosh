@@ -29,7 +29,16 @@ struct MediaRedirectPolicyTests {
             return MediaRedirectPolicy.redirectedRequest(new, responseURL: source, currentRequest: current, originalRequest: original)
         }
         func noCredentials(_ request: URLRequest) -> Bool {
-            authFields.allSatisfy { request.value(forHTTPHeaderField: $0) == nil }
+            // Check both the raw dictionary and the per-header API. Report only
+            // synthetic field names, so failures diagnose Foundation behavior.
+            let forbidden = Set(authFields.map { $0.lowercased() })
+            let raw = Set((request.allHTTPHeaderFields ?? [:]).keys.map { $0.lowercased() })
+            let named = forbidden.intersection(raw)
+            let lookedUp = authFields.filter { request.value(forHTTPHeaderField: $0) != nil }
+            if !named.isEmpty || !lookedUp.isEmpty {
+                FileHandle.standardError.write(Data("Unexpected redirect header names (inventory): \(named.sorted()), (lookup): \(lookedUp.sorted())\n".utf8))
+            }
+            return named.isEmpty && lookedUp.isEmpty
         }
         func mediaStillWorks(_ request: URLRequest) -> Bool {
             request.value(forHTTPHeaderField: "Range") == "bytes=0-8"
@@ -47,9 +56,38 @@ struct MediaRedirectPolicyTests {
         let cross = redirect(to: b, source: a, current: original, original: original, proposed: original)!
         check(cross.url == b, "public media redirect remains usable")
         check(noCredentials(cross), "cross-origin authorization, cookies, control, and unknown headers removed")
+        let allowedCrossNames: Set<String> = ["range", "accept", "user-agent", "accept-encoding", "accept-language", "cache-control", "pragma", "referer", "origin"]
+        check((cross.allHTTPHeaderFields ?? [:]).keys.allSatisfy { allowedCrossNames.contains($0.lowercased()) },
+              "cross-origin header inventory consists only of the allowed transport and origin fields")
         check(mediaStillWorks(cross), "range/accept/UA preserved")
         check(cross.value(forHTTPHeaderField: "Referer") == "https://player.invalid/", "only referrer origin retained")
         check(cross.value(forHTTPHeaderField: "Origin") == "https://player.invalid", "ordinary origin context retained")
+
+        check(!cross.httpShouldHandleCookies, "origin change disables automatic cookie replay")
+        check(same.httpShouldHandleCookies == original.httpShouldHandleCookies, "same-origin retains allowed session cookie policy")
+        var head = original
+        head.httpMethod = "HEAD"
+        head.cachePolicy = .reloadIgnoringLocalCacheData
+        head.timeoutInterval = 23.5
+        head.networkServiceType = .video
+        head.allowsCellularAccess = false
+        #if canImport(Darwin)
+        head.allowsExpensiveNetworkAccess = false
+        head.allowsConstrainedNetworkAccess = false
+        #endif
+        let headRedirect = redirect(to: b, source: a, current: head, original: head, proposed: head)!
+        check(headRedirect.httpMethod == "HEAD" &&
+              headRedirect.cachePolicy == head.cachePolicy &&
+              headRedirect.timeoutInterval == head.timeoutInterval &&
+              headRedirect.networkServiceType == head.networkServiceType &&
+              headRedirect.allowsCellularAccess == head.allowsCellularAccess,
+              "fresh redirect retains transport settings and original HEAD method")
+        #if canImport(Darwin)
+        check(headRedirect.allowsExpensiveNetworkAccess == head.allowsExpensiveNetworkAccess &&
+              headRedirect.allowsConstrainedNetworkAccess == head.allowsConstrainedNetworkAccess,
+              "fresh redirect retains Apple network access settings")
+        #endif
+        check(noCredentials(headRedirect) && mediaStillWorks(headRedirect), "HEAD redirect still strips private headers")
 
         let nonDefaultPort = URL(string: "https://media-a.invalid:8443/part.ts")!
         let differentPort = redirect(to: nonDefaultPort, source: a, current: original, original: original, proposed: original)!
@@ -73,6 +111,9 @@ struct MediaRedirectPolicyTests {
         post.httpBody = Data([1, 2, 3])
         check(redirect(to: b, source: a, current: post, original: post, proposed: post) == nil,
               "Cross-origin 307/308 request body cannot carry private bytes")
+        let samePost = redirect(to: aNext, source: a, current: post, original: post, proposed: post)!
+        check(samePost.httpMethod == post.httpMethod && samePost.httpBody == post.httpBody,
+              "same secure origin preserves the proposed method and body metadata")
         var getWithBody = original
         getWithBody.httpBody = Data([1])
         check(redirect(to: b, source: a, current: getWithBody, original: getWithBody, proposed: getWithBody) == nil,
@@ -98,6 +139,7 @@ struct MediaRedirectPolicyTests {
         check(noCredentials(bounced), "bouncing back does not restore original credentials")
         let afterBounce = redirect(to: aNext, source: a, current: bounced, original: original, proposed: original)!
         check(noCredentials(afterBounce), "another same-origin hop cannot resurrect stripped credentials")
+        check(!afterBounce.httpShouldHandleCookies, "same-origin hop after a bounce must not re-enable cookies")
         check(noCredentials(redirect(to: b, source: a, current: nil, original: original, proposed: original)!), "missing current request fails closed for credential propagation")
         check(noCredentials(redirect(to: aNext, source: nil, current: original, original: original, proposed: original)!), "unknown response origin fails closed for credential propagation")
 
