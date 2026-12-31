@@ -251,6 +251,7 @@ struct AppIntelligenceAndToastTests {
 
         let contentViewSource = try String(contentsOfFile: "sloosh/Sources/UI/Home/ContentView.swift", encoding: .utf8)
         check(contentViewSource.contains("SnowfallOverlayView("), "ContentView mounts SnowfallOverlayView")
+        try SnowfallTests.run(check)
 
         // MARK: - 7. Player Orientation Lock & Manual Source Selection Contracts
 

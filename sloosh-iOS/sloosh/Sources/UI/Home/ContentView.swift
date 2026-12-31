@@ -27,6 +27,7 @@ struct ContentView: View {
     @State private var presentedSwipeRoom: WatchPartySwipePresentation? = nil
     @State private var swipePresentationTask: Task<Void, Never>? = nil
     @State private var contentSafeAreaInsets: EdgeInsets = EdgeInsets()
+    @State private var snowfallMotion = SnowfallMotionSource()
     @Environment(\.colorScheme) private var colorScheme
     private static let renderedTabAvatarCache: NSCache<NSString, UIImage> = {
         let cache = NSCache<NSString, UIImage>()
@@ -147,7 +148,14 @@ struct ContentView: View {
                 }
                 .tabBarMinimizeBehavior(tabBarMinimizeOnScroll ? .onScrollDown : .never)
                 .tint(Color.slooshAccent)
+                .modifier(SnowfallScrollReaction(
+                    motion: snowfallMotion,
+                    isSuppressedByVideo: selectedTab == .clips
+                        || activePlayerConfig != nil
+                        || miniPlayer.isExpandedPresented
+                ))
                 .onChange(of: selectedTab) { _, newTab in
+                    snowfallMotion.reset()
                     if MomentsFeature.isEnabled && newTab == .clips {
                         Task {
                             await ClipsRepository.shared.fetchFeed()
@@ -159,7 +167,8 @@ struct ContentView: View {
                 SnowfallOverlayView(
                     isSuppressedByVideo: selectedTab == .clips
                         || activePlayerConfig != nil
-                        || miniPlayer.isExpandedPresented
+                        || miniPlayer.isExpandedPresented,
+                    scrollMotion: snowfallMotion
                 )
                 
                 let portraitTopInset = max(
@@ -297,6 +306,7 @@ struct ContentView: View {
                 }
             }
             .onChange(of: authRepo.currentUser?.id) { _, _ in
+                snowfallMotion.reset()
                 Task {
                     await loadAvatarImage()
                 }

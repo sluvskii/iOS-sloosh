@@ -3,6 +3,7 @@ import UIKit
 
 public enum AppIconOption: String, CaseIterable, Identifiable {
     case `default` = "default"
+    case classic = "AppIcon"
     case cyrillic = "AppIcon-Cyrillic"
     case glyph = "AppIcon-Glyph"
     case cinema = "AppIcon-Cinema"
@@ -12,7 +13,9 @@ public enum AppIconOption: String, CaseIterable, Identifiable {
     public var title: String {
         switch self {
         case .default:
-            return "Основная"
+            return "Основная (зимняя)"
+        case .classic:
+            return "Классическая"
         case .cyrillic:
             return "Кириллица"
         case .glyph:
@@ -26,6 +29,8 @@ public enum AppIconOption: String, CaseIterable, Identifiable {
         switch self {
         case .default:
             return "AppIconPreview-Default"
+        case .classic:
+            return "AppIconPreview-Classic"
         case .cyrillic:
             return "AppIconPreview-Cyrillic"
         case .glyph:

@@ -20,6 +20,11 @@ light launcher artwork. Background PNGs are clean source layers restored from th
 existing icon art, with the old wordmark removed; do not replace them with rendered
 icons or old lettering will come back behind future revisions.
 
+The seasonal `AppIcon-Winter` is the primary icon. It composites a deterministic
+SVG snow layer around the unchanged canonical wordmark, with mode-specific contrast.
+The original `AppIcon` remains byte-identical as the selectable «Классическая» (and
+keeps its existing public-feed URL). All three appearances and previews are tested.
+
 «Кириллица» and «Символ» are intentionally distinct alternate icon designs, not
 outdated copies of the Latin wordmark. Their artwork, asset identifiers and selection
 behavior remain unchanged.

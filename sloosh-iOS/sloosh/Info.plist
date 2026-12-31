@@ -15,7 +15,7 @@
     <key>CFBundlePackageType</key>
     <string>$(PRODUCT_BUNDLE_PACKAGE_TYPE)</string>
     <key>CFBundleShortVersionString</key>
-    <string>2.1</string>
+    <string>2.2</string>
     <key>CFBundleVersion</key>
     <string>890</string>
     <key>UIAppFonts</key>
@@ -53,13 +53,22 @@
         <dict>
             <key>CFBundleIconFiles</key>
             <array>
-                <string>AppIcon</string>
+                <string>AppIcon-Winter</string>
             </array>
             <key>UIPrerenderedIcon</key>
             <false/>
         </dict>
         <key>CFBundleAlternateIcons</key>
         <dict>
+            <key>AppIcon</key>
+            <dict>
+                <key>CFBundleIconFiles</key>
+                <array>
+                    <string>AppIcon</string>
+                </array>
+                <key>UIPrerenderedIcon</key>
+                <false/>
+            </dict>
             <key>AppIcon-Cyrillic</key>
             <dict>
                 <key>CFBundleIconFiles</key>

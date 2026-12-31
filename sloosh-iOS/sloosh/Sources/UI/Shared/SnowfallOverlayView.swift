@@ -6,6 +6,7 @@ import SwiftUI
 public struct SnowfallOverlayView: View {
     public var isSuppressedByVideo: Bool
     public var intensity: Double
+    private let scrollMotion: SnowfallMotionSource?
 
     @AppStorage(SnowfallPolicy.settingsKey) private var winterSnowEnabled: Bool = SnowfallPolicy.defaultEnabled
     @Environment(\.colorScheme) private var colorScheme
@@ -18,6 +19,13 @@ public struct SnowfallOverlayView: View {
     public init(isSuppressedByVideo: Bool = false, intensity: Double = 1.0) {
         self.isSuppressedByVideo = isSuppressedByVideo
         self.intensity = intensity
+        self.scrollMotion = nil
+    }
+
+    init(isSuppressedByVideo: Bool, intensity: Double = 1.0, scrollMotion: SnowfallMotionSource) {
+        self.isSuppressedByVideo = isSuppressedByVideo
+        self.intensity = intensity
+        self.scrollMotion = scrollMotion
     }
 
     private var shouldRender: Bool {
@@ -45,6 +53,7 @@ public struct SnowfallOverlayView: View {
                     let elapsed = Float(clock.time(at: timeline.date))
                     let darkFlag: Float = colorScheme == .dark ? 1.0 : 0.0
                     let clampedIntensity = Float(min(1.0, max(0.0, intensity)))
+                    let parallax = isPaused ? CGPoint.zero : (scrollMotion?.displacement() ?? .zero)
 
                     Rectangle()
                         .fill(Color.black.opacity(0.001))
@@ -54,7 +63,8 @@ public struct SnowfallOverlayView: View {
                                     .float(elapsed),
                                     .float2(proxy.size),
                                     .float(darkFlag),
-                                    .float(clampedIntensity)
+                                    .float(clampedIntensity),
+                                    .float2(parallax)
                                 )
                             )
                         }

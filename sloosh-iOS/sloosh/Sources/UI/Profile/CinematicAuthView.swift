@@ -33,7 +33,7 @@ public struct CinematicAuthView: View {
     }
 
     private var versionName: String {
-        Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "2.1"
+        Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "2.2"
     }
 
     public var body: some View {

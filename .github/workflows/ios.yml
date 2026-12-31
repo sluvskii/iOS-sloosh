@@ -318,7 +318,7 @@ jobs:
                 "versionDescription": "Internal Build #${{ github.run_number }}",
                 "downloadURL": "https://github.com/${{ github.repository }}/releases/download/build-${{ github.run_number }}/sloosh.ipa",
                 "localizedDescription": "sloosh — стриминг фильмов и сериалов (внутренняя тестовая сборка)",
-                "iconURL": "https://raw.githubusercontent.com/${{ github.repository }}/main/sloosh-iOS/sloosh/Resources/Assets.xcassets/AppIcon.appiconset/light.png",
+                "iconURL": "https://raw.githubusercontent.com/${{ github.repository }}/main/sloosh-iOS/sloosh/Resources/Assets.xcassets/AppIcon-Winter.appiconset/light.png",
                 "tintColor": "000000",
                 "size": $SIZE
               }
@@ -344,7 +344,7 @@ jobs:
                 "versionDescription": "Release #${{ github.run_number }}",
                 "downloadURL": "https://github.com/${{ github.repository }}/releases/download/build-${{ github.run_number }}/sloosh.ipa",
                 "localizedDescription": "sloosh — стриминг фильмов и сериалов",
-                "iconURL": "https://raw.githubusercontent.com/${{ github.repository }}/main/sloosh-iOS/sloosh/Resources/Assets.xcassets/AppIcon.appiconset/light.png",
+                "iconURL": "https://raw.githubusercontent.com/${{ github.repository }}/main/sloosh-iOS/sloosh/Resources/Assets.xcassets/AppIcon-Winter.appiconset/light.png",
                 "tintColor": "000000",
                 "size": $SIZE
               }
