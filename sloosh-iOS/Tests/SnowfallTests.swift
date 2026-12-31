@@ -1,155 +1,115 @@
 import Foundation
-#if canImport(Metal)
-import Metal
+#if canImport(CoreGraphics)
+import CoreGraphics
+import CoreFoundation
 #endif
 
 enum SnowfallTests {
     static func run(_ check: (Bool, String) -> Void) throws {
-        let start = 100.0
-        var motion = SnowfallScrollMotion()
-        check(motion.displacement(at: start) == .zero, "Snow starts without parallax")
-        motion.receive(delta: CGPoint(x: 24, y: -30), at: start)
-        let first = motion.displacement(at: start)
-        check(abs(first.x - 1.2) < 0.001 && abs(first.y + 2.1) < 0.001, "Scroll produces only a small signed displacement")
-        let decayed = motion.displacement(at: start + SnowfallScrollMotion.decayTime)
-        check(abs(decayed.x - first.x * exp(-1.0)) < 0.001 && abs(decayed.y - first.y * exp(-1.0)) < 0.001,
-              "Analytic scroll reaction settles smoothly at any frame rate")
-        check(abs(motion.displacement(at: start + 5).y) < 0.001, "Scroll offset returns to rest without a timer")
-        let beforeInvalid = motion
-        motion.receive(delta: CGPoint(x: CGFloat.nan, y: 1), at: start + 1)
-        motion.receive(delta: .zero, at: Double.infinity)
-        motion.receive(delta: CGPoint(x: 2, y: 3), at: start - 1)
-        check(motion == beforeInvalid, "Nonfinite and out-of-order gesture samples cannot corrupt snow")
-        for _ in 0..<100 {
-            motion.receive(delta: CGPoint(x: 100_000, y: -100_000), at: start + 1)
-        }
-        let bounded = motion.displacement(at: start + 1)
-        check(abs(bounded.x) <= SnowfallScrollMotion.maxHorizontal && abs(bounded.y) <= SnowfallScrollMotion.maxVertical,
-              "Fast or discontinuous scroll cannot cause excessive screen displacement")
-        motion.receive(delta: CGPoint(x: -36, y: 36), at: start + 1)
-        let reversed = motion.displacement(at: start + 1)
-        check(reversed.x < bounded.x && reversed.y > bounded.y, "Changing direction reverses the response without snapping")
-        motion.reset()
-        check(motion.displacement(at: start + 2) == .zero, "A new scene or disabled observer immediately clears scroll motion")
-        check(SnowfallPolicy.frameIntervalSeconds == 1.0 / 30.0, "Snow retains its bounded 30 Hz redraw budget")
+        let w = 390.0, h = 844.0
+        let count = SnowfallParticleField.count(width: w, height: h)
+        check(count == 26 && SnowfallParticleField.maxParticles == 32,
+              "Typical phone gets 26 tiny particles; all devices capped at 32")
+        check(SnowfallParticleField.count(width: 4096, height: 4096) == 32 &&
+              SnowfallParticleField.count(width: Double.infinity, height: h) == 0 &&
+              SnowfallParticleField.count(width: 0, height: 0) == 0,
+              "Particle budget stays bounded for larger or invalid geometry")
+        check(SnowfallPolicy.frameIntervalSeconds == 1.0 / 24.0, "Snow redraw capped at a gentle 24 Hz")
+        check(SnowfallParticleField.sample(index: 0, width: w, height: h, time: 1, intensity: 0, dark: true) == nil &&
+              SnowfallParticleField.sample(index: -1, width: w, height: h, time: 1, intensity: 1, dark: true) == nil &&
+              SnowfallParticleField.sample(index: 0, width: w, height: h, time: .nan, intensity: 1, dark: true) == nil,
+              "Zero intensity, invalid index and invalid timestamps produce no particle")
 
-        let source = try String(contentsOfFile: "sloosh/Sources/UI/Snowfall.metal", encoding: .utf8)
-        check(source.contains("snowCrystalInk(") && source.contains("snowSegmentDistanceSquared(") &&
-              source.contains("0.577350269") && source.contains("radius * 0.29") &&
-              source.contains("radius * 0.18") && !source.contains("float halo") &&
-              source.contains("dot(delta, delta) > coverageRadius"),
-              "Snow uses folded six-arm branching geometry and an early coverage rejection, not blurred discs")
-        let observer = try String(contentsOfFile: "sloosh/Sources/UI/Shared/SnowfallScrollObserver.swift", encoding: .utf8)
-        check(observer.contains("scroll.panGestureRecognizer.state") &&
-              observer.contains("cancelsTouchesInView = false") &&
-              observer.contains("delaysTouchesBegan = false") &&
-              observer.contains("delaysTouchesEnded = false") &&
-              observer.contains("state = .failed") &&
-              !observer.contains("state = .began") &&
-              !observer.contains("state = .recognized") &&
-              !observer.contains("state = .changed") &&
-              observer.contains("canPrevent(") && observer.contains("canBePrevented(by") &&
-              !observer.contains("addTarget(") && !observer.contains(".observe("),
-              "Scroll observation never recognizes, prevents or modifies the native pan, and uses no KVO or added scroll targets")
-        check(observer.contains("SnowfallPolicy.isAnimationPaused(") &&
-              observer.contains("motion.reset()") &&
-              !observer.contains("@Published") && !observer.contains("ObservableObject"),
-              "Passive observer respects energy/accessibility/video policy and does not publish drag frames to the app")
+        var seenCrystals = Set<Int>(), seenDust = Set<Int>()
+        var frameMaxDrawArea = 0.0
+        var adjacentMotionChecks = 0
+        var lowerViewportChecks = 0
+        for frame in 0..<600 {
+            let time = Double(frame) / 24
+            var drawArea = 0.0
+            for index in 0..<count {
+                guard let sample = SnowfallParticleField.sample(index: index, width: w, height: h, time: time, intensity: 1, dark: true) else { continue }
+                if sample.kind == .crystal {
+                    seenCrystals.insert(index)
+                    check(sample.diameter >= 5.2 && sample.diameter <= 7 && sample.opacity <= 0.32,
+                          "Rare foreground crystals stay tiny and low contrast")
+                } else {
+                    seenDust.insert(index)
+                    check(sample.diameter >= 2.6 && sample.diameter <= 5 && sample.opacity <= 0.43,
+                          "Fine dust stays small and soft")
+                }
+                check(sample == SnowfallParticleField.sample(index: index, width: w, height: h, time: time, intensity: 1, dark: true),
+                      "Particle field is deterministic across redraws")
+                drawArea += sample.diameter * sample.diameter
+                if sample.y / h >= 0.85 {
+                    lowerViewportChecks += 1
+                    check(sample.opacity < 0.12, "Lower-screen snow stays whisper faint over controls")
+                }
+                if let light = SnowfallParticleField.sample(index: index, width: w, height: h, time: time, intensity: 1, dark: false) {
+                    check(light.x == sample.x && light.y == sample.y && light.opacity <= sample.opacity,
+                          "Theme changes tint/contrast without moving particles")
+                }
+                if let next = SnowfallParticleField.sample(index: index, width: w, height: h, time: time + 1 / 24, intensity: 1, dark: true),
+                   abs(next.y - sample.y) < 30, abs(next.x - sample.x) < 30 {
+                    adjacentMotionChecks += 1
+                    check(next.y >= sample.y && next.y - sample.y < 1 && abs(next.x - sample.x) < 0.2,
+                          "Slow fall and drift advance by less than one point per frame")
+                }
+            }
+            frameMaxDrawArea = max(frameMaxDrawArea, drawArea)
+        }
+        check(seenCrystals.count == 4 && seenDust.count >= 18, "Mostly soft dust with just four possible crystals on a phone")
+        check(frameMaxDrawArea < 600 && adjacentMotionChecks > 100 && lowerViewportChecks > 100,
+              "Particle ink draw rectangles total less than 600 square points a frame, with smooth motion and low contrast")
+        print("Snowfield bounded sprite area: \(Int(frameMaxDrawArea.rounded())) pt² peak at 390×844, 600 sampled frames")
+
         let overlay = try String(contentsOfFile: "sloosh/Sources/UI/Shared/SnowfallOverlayView.swift", encoding: .utf8)
-        check(overlay.contains(".float2(parallax)") && overlay.contains(".allowsHitTesting(false)") &&
-              overlay.contains(".accessibilityHidden(true)") &&
-              overlay.contains("paused: isPaused"),
-              "Existing noninteractive overlay and paused timeline apply bounded scroll motion")
+        check(overlay.contains("Canvas(opaque: false, colorMode: .nonLinear, rendersAsynchronously: true)") &&
+              overlay.contains("context.resolve(Image(decorative: sprites.dust") &&
+              overlay.contains("context.resolve(Image(decorative: sprites.crystal") &&
+              overlay.contains("SnowfallParticleField.count(") &&
+              overlay.contains("particleContext.draw("),
+              "Actual overlay uses one asynchronous bounded sprite canvas")
+        check(overlay.contains("if let sprites = colorScheme == .dark ? SnowfallSpriteImages.dark : SnowfallSpriteImages.light") &&
+              overlay.contains("Rare allocation fallback") && overlay.contains("ShaderLibrary.winterSnowfall("),
+              "The old shader is an allocation fallback, not the normal renderer")
+        check(overlay.contains("paused: isPaused") && overlay.contains(".allowsHitTesting(false)") &&
+              overlay.contains(".accessibilityHidden(true)"),
+              "Existing pause and noninteractive accessibility behavior remains")
         let root = try String(contentsOfFile: "sloosh/Sources/UI/Home/ContentView.swift", encoding: .utf8)
-        check(root.contains("SnowfallScrollReaction(") && root.contains("scrollMotion: snowfallMotion") &&
-              root.contains("snowfallMotion.reset()"),
-              "The native tab hierarchy and the existing snow overlay share diffuse scroll motion")
-        #if canImport(Metal)
-        try verifyCrystalShader(source, check)
+        check(!root.contains("SnowfallScrollReaction") && !root.contains("SnowfallMotionSource") &&
+              !root.contains("snowfallMotion") && overlay.contains("SnowfallPolicy.shouldRender") &&
+              !FileManager.default.fileExists(atPath: "sloosh/Sources/UI/Shared/SnowfallScrollObserver.swift"),
+              "All scroll observation, gesture work and root motion state removed")
+        let sprites = try String(contentsOfFile: "sloosh/Sources/UI/Shared/SnowfallSpriteImages.swift", encoding: .utf8)
+        check(sprites.contains("static let dark = make(") && sprites.contains("static let light = make(") &&
+              sprites.contains("static let side = 40"),
+              "Only four tiny immutable bitmaps are initialized once, not generated per frame")
+
+        #if canImport(CoreGraphics)
+        guard let dark = SnowfallSpriteImages.dark, let light = SnowfallSpriteImages.light else {
+            fatalError("Snowfall sprite allocation failed on Apple host")
+        }
+        check(dark.dust.width == 40 && dark.dust.height == 40 &&
+              dark.crystal.width == 40 && light.crystal.height == 40, "Both appearance sprites rasterize to the tiny cache size")
+        func alphaStats(_ image: CGImage) -> (center: UInt8, corner: UInt8, nonzero: Int) {
+            guard let data = image.dataProvider?.data, let bytes = CFDataGetBytePtr(data),
+                  image.bytesPerRow == 160, image.bitsPerPixel == 32 else {
+                fatalError("Unexpected sprite bitmap format")
+            }
+            func alpha(x: Int, y: Int) -> UInt8 { bytes[y * image.bytesPerRow + x * 4 + 3] }
+            var count = 0
+            for y in 0..<40 {
+                for x in 0..<40 where alpha(x: x, y: y) > 8 { count += 1 }
+            }
+            return (alpha(x: 20, y: 20), alpha(x: 0, y: 0), count)
+        }
+        let dust = alphaStats(dark.dust)
+        let crystal = alphaStats(dark.crystal)
+        check(dust.center > 150 && dust.corner == 0 && dust.nonzero < 1200, "Dust is a soft transparent radial sprite")
+        check(crystal.center > 120 && crystal.corner == 0 && crystal.nonzero < 950, "Crystal is airy branching ink, not a solid disc")
         #else
-        print("Snowflake GPU probe requires Metal; pure motion and shader contracts verified")
+        print("Sprite raster verification requires Apple CoreGraphics; field and renderer contracts verified on this host")
         #endif
     }
-
-    #if canImport(Metal)
-    private static func verifyCrystalShader(_ source: String, _ check: (Bool, String) -> Void) throws {
-        guard let device = MTLCreateSystemDefaultDevice() else {
-            print("Snowflake GPU probe unavailable on this runner; motion and shader contract checked")
-            return
-        }
-        guard let end = source.range(of: "[[ stitchable ]] half4 winterSnowfall(") else {
-            fatalError("Missing real snowflake shader entry point")
-        }
-        let helpers = String(source[..<end.lowerBound])
-        let kernel = """
-        kernel void snowCrystalProbe(device float4 *output [[buffer(0)]], uint index [[thread_position_in_grid]]) {
-            if (index >= 4128) return;
-            if (index < 32) {
-                float radius = 8.0;
-                float2 probe;
-                float detail = 1.0;
-                if (index < 6) {
-                    float armAngle = float(index) * 1.047197551;
-                    probe = float2(sin(armAngle), cos(armAngle)) * radius * 0.92;
-                } else if (index < 12) {
-                    float gapAngle = (float(index - 6) + 0.5) * 1.047197551;
-                    probe = float2(sin(gapAngle), cos(gapAngle)) * radius * 0.91;
-                } else if (index < 18) {
-                    float armAngle = float(index - 12) * 1.047197551;
-                    float2 tip = radius * float2(0.29, 0.70);
-                    probe = float2(cos(armAngle) * tip.x + sin(armAngle) * tip.y,
-                                   -sin(armAngle) * tip.x + cos(armAngle) * tip.y);
-                } else if (index == 18 || index == 19) {
-                    probe = radius * float2(0.18, 0.88);
-                    detail = index == 18 ? 1.0 : 0.0;
-                } else {
-                    probe = radius * float2(0.0, 1.3);
-                }
-                output[index] = float4(snowCrystalInk(probe, radius, 0.0, detail));
-                return;
-            }
-            uint pixel = index - 32;
-            float2 position = float2(float(pixel % 64), float(pixel / 64)) * 3.0 + 1.0;
-            float2 shift = float2(6.0, -13.0);
-            float still = snowLayer(position, 4.0, float2(0), 0.56, 64.0, 23.0, 3.5, 0.11, 0.32, 5.2, 7.3, 1.0, 0.68, 2.7);
-            float shifted = snowLayer(position, 4.0, shift, 0.56, 64.0, 23.0, 3.5, 0.11, 0.32, 5.2, 7.3, 1.0, 0.68, 2.7);
-            float expected = snowLayer(position - shift * 0.56, 4.0, float2(0), 0.56, 64.0, 23.0, 3.5, 0.11, 0.32, 5.2, 7.3, 1.0, 0.68, 2.7);
-            float later = snowLayer(position, 4.5, float2(0), 0.56, 64.0, 23.0, 3.5, 0.11, 0.32, 5.2, 7.3, 1.0, 0.68, 2.7);
-            output[index] = float4(still, shifted, expected, later);
-        }
-        """
-        let library = try device.makeLibrary(source: helpers + kernel, options: nil)
-        guard let function = library.makeFunction(name: "snowCrystalProbe"),
-              let queue = device.makeCommandQueue() else { fatalError("Could not create Metal snow fixture") }
-        let pipeline = try device.makeComputePipelineState(function: function)
-        let count = 4128
-        guard let buffer = device.makeBuffer(length: count * MemoryLayout<SIMD4<Float>>.stride, options: .storageModeShared),
-              let command = queue.makeCommandBuffer(),
-              let encoder = command.makeComputeCommandEncoder() else { fatalError("Could not allocate snow GPU fixture") }
-        encoder.setComputePipelineState(pipeline)
-        encoder.setBuffer(buffer, offset: 0, index: 0)
-        encoder.dispatchThreads(MTLSize(width: count, height: 1, depth: 1),
-                                threadsPerThreadgroup: MTLSize(width: min(64, pipeline.maxTotalThreadsPerThreadgroup), height: 1, depth: 1))
-        encoder.endEncoding()
-        command.commit()
-        command.waitUntilCompleted()
-        check(command.status == .completed, "Production Metal crystal geometry executes")
-        let pixels = buffer.contents().bindMemory(to: SIMD4<Float>.self, capacity: count)
-        check((0..<6).allSatisfy { pixels[$0].x > 0.95 }, "All six actual snowflake arm tips contain opaque ink")
-        check((6..<12).allSatisfy { pixels[$0].x < 0.02 }, "Each gap between arms remains transparent")
-        check((12..<18).allSatisfy { pixels[$0].x > 0.95 }, "Every arm carries a visible mirrored branch")
-        check(pixels[18].x > 0.95 && pixels[19].x < 0.02, "Near crystals have additional fine branches")
-        check((20..<32).allSatisfy { pixels[$0].x < 0.02 }, "No diffuse halo surrounds the crystal")
-        var translated = 0, falling = 0, visible = 0
-        for index in 32..<count {
-            let p = pixels[index]
-            check(p.x >= 0 && p.x <= 1 && p.y >= 0 && p.y <= 1 &&
-                  abs(p.y - p.z) < 0.002, "Parallax moves the actual crystal field without modifying its shape")
-            if p.x > 0.02 { visible += 1 }
-            if abs(p.x - p.y) > 0.02 { translated += 1 }
-            if abs(p.x - p.w) > 0.02 { falling += 1 }
-        }
-        check(visible > 5 && translated > 10 && falling > 10, "Sparse actual flakes visibly fall and react to scroll")
-    }
-    #endif
 }

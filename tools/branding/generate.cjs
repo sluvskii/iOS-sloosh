@@ -14,33 +14,64 @@ const layouts = [
 ];
 const colors = { light: '#000000', dark: '#93f300', tinted: '#ffffff' };
 
-// Native vector decoration of the existing launcher background. The canonical
-// lettering and its quiet central band are intentionally left pixel-identical.
+// Four bold ice crystals, instead of a low-contrast scatter of snow dots.
+// The two larger shapes stay readable at home-screen and Settings sizes.
+// The canonical lettering and its quiet central band remain pixel-identical.
 const snowflakes = [
-  [173, 228, 65, -12], [432, 134, 35, 18], [761, 225, 85, 10], [921, 342, 31, -8],
-  [248, 790, 79, -8], [553, 895, 39, 20], [807, 738, 54, -13], [916, 882, 27, 8],
-];
-const snowDots = [
-  [98, 326, 7], [329, 188, 10], [365, 303, 6], [566, 247, 9], [649, 75, 6],
-  [880, 129, 8], [117, 715, 7], [410, 856, 8], [443, 698, 5],
-  [666, 810, 6], [745, 927, 9], [947, 677, 6],
+  [194, 240, 76, -10], [766, 208, 112, 14],
+  [260, 795, 109, 8], [827, 753, 72, -14],
 ];
 
 function winterDecoration(mode) {
-  const stroke = mode === 'tinted' ? '#bcbcbc' : mode === 'dark' ? '#e5f1ee' : '#ffffff';
-  // The low-contrast olive outline keeps white snow legible on a lime field.
-  // Dark/tinted artwork uses the same silhouette without an unnecessary halo.
-  const arm = '<path d="M0 0 V-96 M0 -58 L-26 -76 M0 -58 L26 -76"/>';
+  const arm = '<path d="M0 0 V-96 M0 -54 L-29 -77 M0 -54 L29 -77"/>';
   const shape = Array.from({ length: 6 }, (_, index) => `<g transform="rotate(${index * 60})">${arm}</g>`).join('');
   const flakes = snowflakes.map(([x, y, radius, rotation]) => {
     const transform = `translate(${x} ${y}) rotate(${rotation}) scale(${radius / 100})`;
-    const outline = mode === 'light' ? `<g stroke="#527817" stroke-width="18" opacity=".26">${shape}</g>` : '';
-    const opacity = mode === 'tinted' ? '.72' : mode === 'dark' ? '.82' : '.95';
-    return `<g transform="${transform}" fill="none" stroke-linecap="round" stroke-linejoin="round">${outline}<g stroke="${stroke}" stroke-width="10" opacity="${opacity}">${shape}</g></g>`;
+    const common = `transform="${transform}" fill="none" stroke-linecap="round" stroke-linejoin="round"`;
+    if (mode === 'light') {
+      // Deep evergreen ink contrasts with the lime field at 58/60 pt.
+      // A single, boldly drawn silhouette keeps the individual branches clear.
+      return `<g ${common} stroke="#365500" stroke-width="18">${shape}</g>`;
+    }
+    const stroke = mode === 'tinted' ? '#a9a9a9' : '#cbdfd7';
+    const opacity = mode === 'tinted' ? '.86' : '.84';
+    return `<g ${common} stroke="${stroke}" stroke-width="18" opacity="${opacity}">${shape}</g>`;
   }).join('');
-  const dots = snowDots.map(([x, y, radius]) => `<circle cx="${x}" cy="${y}" r="${radius}" fill="${stroke}" opacity="${mode === 'light' ? '.88' : '.60'}"${mode === 'light' ? ' stroke="#527817" stroke-width="2.5" stroke-opacity=".26"' : ''}/>`).join('');
-  const svg = `<svg xmlns="http://www.w3.org/2000/svg" width="1024" height="1024" viewBox="0 0 1024 1024">${flakes}${dots}</svg>`;
+  const svg = `<svg xmlns="http://www.w3.org/2000/svg" width="1024" height="1024" viewBox="0 0 1024 1024">${flakes}</svg>`;
   return new Resvg(svg).render().asPng();
+}
+
+// Design regression check: compare each crystal with the same clean background
+// after downsampling to actual home-screen / Settings dimensions. This is a local
+// contrast measure for recognizability, not an accessibility conformance claim.
+function relativeLuminance(pixels, offset) {
+  const linear = value => {
+    const v = value / 255;
+    return v <= 0.04045 ? v / 12.92 : ((v + 0.055) / 1.055) ** 2.4;
+  };
+  return 0.2126 * linear(pixels[offset]) + 0.7152 * linear(pixels[offset + 1]) + 0.0722 * linear(pixels[offset + 2]);
+}
+
+async function verifySnowAtLauncherSize(winter, classic, mode) {
+  for (const size of [58, 60, 174, 180]) {
+    const [painted, clean] = await Promise.all([winter, classic].map(input => sharp(input).resize(size, size).raw().toBuffer()));
+    for (const [x, y, radius] of snowflakes) {
+      const minX = Math.max(0, Math.floor((x - radius * 1.1) * size / 1024));
+      const maxX = Math.min(size, Math.ceil((x + radius * 1.1) * size / 1024));
+      const minY = Math.max(0, Math.floor((y - radius * 1.1) * size / 1024));
+      const maxY = Math.min(size, Math.ceil((y + radius * 1.1) * size / 1024));
+      let strong = 0;
+      for (let row = minY; row < maxY; row++) {
+        for (let col = minX; col < maxX; col++) {
+          const offset = (row * size + col) * 3;
+          const a = relativeLuminance(painted, offset), b = relativeLuminance(clean, offset);
+          if ((Math.max(a, b) + 0.05) / (Math.min(a, b) + 0.05) >= 3) strong++;
+        }
+      }
+      assert(strong >= (maxX - minX) * (maxY - minY) * 0.12,
+        `${mode} ${size}px: crystal at ${x},${y} loses contrast at launcher size`);
+    }
+  }
 }
 
 async function output(relative, png) {
@@ -152,6 +183,7 @@ async function main() {
         const pixels = await sharp(png).extract(band).raw().toBuffer();
         const originalPixels = await sharp(original).extract(band).raw().toBuffer();
         assert(pixels.equals(originalPixels), `${mode}: snow must not change the original wordmark band`);
+        await verifySnowAtLauncherSize(png, original, mode);
       }
       await output(`${layout.name}.appiconset/${mode}.png`, png);
       if (mode === 'light') await output(`AppIconPreview-${layout.preview}.imageset/icon.png`, png);
